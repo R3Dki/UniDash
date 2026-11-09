@@ -1,0 +1,307 @@
+package main
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// The local policy lists the modules that root approved on this machine, with a hash of their
+// files. Installing a module with "dashboard module install" approves it; a module that isn't
+// approved, or whose files changed since, doesn't run. Root owns the file, so neither the server
+// nor a module can approve anything.
+const defaultPolicy = "/etc/dashboard/policy.json"
+
+type Policy struct {
+	Enforce bool                `json:"enforce"`
+	Modules map[string]Approval `json:"modules"`
+}
+
+type Approval struct {
+	Version      string   `json:"version,omitempty"`
+	Capabilities []string `json:"capabilities"`
+	SHA256       string   `json:"sha256"`
+}
+
+// loadPolicy reads the policy. A missing file means none is in use (a setup without the
+// installer); an unreadable one blocks every module.
+func loadPolicy(path string) (*Policy, error) {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	p := &Policy{}
+	if err == nil {
+		err = json.Unmarshal(b, p)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("local policy %s: %w", path, err)
+	}
+	return p, nil
+}
+
+// applyPolicy blocks the modules the policy at path doesn't approve as they are now.
+func applyPolicy(mods map[string]*Module, path string) {
+	p, err := loadPolicy(path)
+	switch {
+	case err != nil:
+		log.Print(err)
+	case p == nil:
+		log.Printf("no local policy at %s, so modules aren't checked", path)
+		return
+	case !p.Enforce:
+		log.Printf("the local policy %s is turned off, so modules aren't checked", path)
+		return
+	}
+	for id, m := range mods {
+		if m.Blocked != "" {
+			continue
+		}
+		if err != nil {
+			m.Blocked = "the local policy file can't be read"
+			continue
+		}
+		ap, ok := p.Modules[id]
+		sum, herr := moduleHash(m.Dir)
+		switch {
+		case !ok:
+			m.Blocked = "not approved by this machine's local policy: install it with dashboard module install"
+		case herr != nil || sum != ap.SHA256:
+			m.Blocked = "its files changed since this machine's local policy approved them: reinstall it with dashboard module install"
+		}
+	}
+}
+
+// moduleHash hashes the names, kinds, execute bits and contents of every file in a module's folder.
+func moduleHash(dir string) (string, error) {
+	h := sha256.New()
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(dir, path)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(h, "%q %v %d\n", rel, info.Mode().Type(), info.Mode().Perm()&0o111)
+		switch {
+		case info.Mode().Type() == fs.ModeSymlink:
+			target, err := os.Readlink(path)
+			fmt.Fprintf(h, "%q\n", target)
+			return err
+		case info.Mode().IsRegular():
+			f, err := os.Open(path)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			fh := sha256.New()
+			if _, err := io.Copy(fh, f); err != nil {
+				return err
+			}
+			fmt.Fprintf(h, "%x\n", fh.Sum(nil))
+		}
+		return nil
+	})
+	return hex.EncodeToString(h.Sum(nil)), err
+}
+
+// approve records m as it is now in the policy.
+func (p *Policy) approve(m *Module) error {
+	sum, err := moduleHash(m.Dir)
+	if err != nil {
+		return err
+	}
+	p.Modules[m.ID] = Approval{Version: m.Version, Capabilities: m.Capabilities, SHA256: sum}
+	return nil
+}
+
+// readPolicyForUpdate loads the policy for changing it; a missing one starts out enforced.
+func readPolicyForUpdate(path string) *Policy {
+	p, err := loadPolicy(path)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if p == nil {
+		p = &Policy{Enforce: true}
+	}
+	if p.Modules == nil {
+		p.Modules = map[string]Approval{}
+	}
+	return p
+}
+
+func savePolicy(path string, p *Policy) {
+	b, _ := json.MarshalIndent(p, "", "  ")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		log.Fatal(err)
+	}
+	if err := writeAtomic(path, append(b, '\n')); err != nil {
+		log.Fatal(err)
+	}
+	os.Chmod(path, 0o644) // the services read it; only root writes it
+}
+
+// describe prints what a module needs, so whoever installs it knows what they approve.
+func describe(w io.Writer, m *Module, old *Module) {
+	fmt.Fprintf(w, "%s (%s) %s\n", m.Name, m.ID, m.Version)
+	if old != nil {
+		fmt.Fprintf(w, "  replaces version %s\n", old.Version)
+	}
+	if m.Description != "" {
+		fmt.Fprintf(w, "  %s\n", m.Description)
+	}
+	if len(m.Runs) == 1 {
+		fmt.Fprintf(w, "  runs on: the %s only\n", m.Runs[0])
+	}
+	for _, c := range m.Capabilities {
+		info, _ := capabilityInfo(c)
+		isNew := ""
+		if old != nil && !slices.Contains(old.Capabilities, c) {
+			isNew = "  NEW"
+		}
+		fmt.Fprintf(w, "  can: %-15s %-8s %s%s\n", c, info.Risk, info.Meaning, isNew)
+	}
+	if len(m.Requires) > 0 {
+		missing := m.missing()
+		var parts []string
+		for _, r := range m.Requires {
+			if slices.Contains(missing, r) {
+				r += " (not installed)"
+			}
+			parts = append(parts, r)
+		}
+		fmt.Fprintf(w, "  needs: %s\n", strings.Join(parts, ", "))
+	}
+}
+
+func ask(question string) bool {
+	fmt.Printf("%s [y/N] ", question)
+	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(line)), "y")
+}
+
+// restartServices restarts whichever of the server and agent run here, so they load the change.
+func restartServices() {
+	if _, err := exec.LookPath("systemctl"); err != nil || os.Geteuid() != 0 {
+		fmt.Println("Restart the dashboard server or agent on this machine to apply it.")
+		return
+	}
+	for _, unit := range []string{"dashboard.service", "dashboard-agent.service"} {
+		if exec.Command("systemctl", "is-active", "--quiet", unit).Run() != nil {
+			continue // not installed or not running here
+		}
+		if out, err := exec.Command("systemctl", "restart", unit).CombinedOutput(); err != nil {
+			fmt.Printf("Restarting %s failed: %v %s\n", unit, err, out)
+		} else {
+			fmt.Printf("Restarted %s.\n", unit)
+		}
+	}
+}
+
+// moduleCmd installs or updates modules: it shows what each needs, asks, copies it into the
+// modules folder and approves it in the local policy.
+func moduleCmd(args []string) {
+	if len(args) == 0 || args[0] != "install" {
+		usage()
+	}
+	fl := flag.NewFlagSet("module install", flag.ExitOnError)
+	dir := fl.String("modules", "/usr/local/lib/dashboard/modules", "modules directory")
+	path := fl.String("policy", defaultPolicy, "local policy file")
+	yes := fl.Bool("y", false, "don't ask")
+	restart := fl.Bool("restart", true, "restart the services on this machine afterwards")
+	fl.Parse(args[1:])
+	if fl.NArg() == 0 {
+		usage()
+	}
+	p := readPolicyForUpdate(*path)
+	installed := loadModules(*dir)
+	for _, src := range fl.Args() {
+		src = strings.TrimRight(src, "/")
+		m, err := loadModule(src)
+		if err != nil {
+			log.Fatalf("%s: %v", src, err)
+		}
+		if m.ID == "agent" || !nameRe.MatchString(m.ID) {
+			log.Fatalf("%s: the folder name is the module's id: lowercase letters, digits and dashes, and not agent", src)
+		}
+		describe(os.Stdout, m, installed[m.ID])
+		if !*yes && !ask("Install it?") {
+			fmt.Println("Skipped.")
+			continue
+		}
+		dst := filepath.Join(*dir, m.ID)
+		tmp := dst + ".new"
+		os.RemoveAll(tmp)
+		if err := os.CopyFS(tmp, os.DirFS(src)); err != nil {
+			os.RemoveAll(tmp)
+			log.Fatalf("copying %s: %v", src, err)
+		}
+		os.RemoveAll(dst)
+		if err := os.Rename(tmp, dst); err != nil {
+			log.Fatal(err)
+		}
+		m.Dir = dst
+		if err := p.approve(m); err != nil {
+			log.Fatal(err)
+		}
+		savePolicy(*path, p) // after each, so a later failure doesn't leave an installed module blocked
+		fmt.Printf("Installed %s.\n\n", m.ID)
+	}
+	if *restart {
+		restartServices()
+	}
+}
+
+// policyCmd: "update" approves every installed module as it is now, "on" and "off" turn checking on and off.
+func policyCmd(args []string) {
+	if len(args) == 0 {
+		usage()
+	}
+	fl := flag.NewFlagSet("policy", flag.ExitOnError)
+	dir := fl.String("modules", "/usr/local/lib/dashboard/modules", "modules directory")
+	path := fl.String("policy", defaultPolicy, "local policy file")
+	yes := fl.Bool("y", false, "don't ask")
+	restart := fl.Bool("restart", true, "restart the services on this machine afterwards")
+	fl.Parse(args[1:])
+	p := readPolicyForUpdate(*path)
+	switch args[0] {
+	case "update":
+		mods := loadModules(*dir)
+		for _, id := range slices.Sorted(maps.Keys(mods)) {
+			describe(os.Stdout, mods[id], nil)
+		}
+		if !*yes && !ask("Approve these modules on this machine?") {
+			return
+		}
+		p.Modules = map[string]Approval{} // modules no longer installed drop out
+		for _, m := range mods {
+			if err := p.approve(m); err != nil {
+				log.Fatal(err)
+			}
+		}
+	case "on", "off":
+		p.Enforce = args[0] == "on"
+	default:
+		usage()
+	}
+	savePolicy(*path, p)
+	fmt.Printf("Saved %s.\n", *path)
+	if *restart {
+		restartServices()
+	}
+}

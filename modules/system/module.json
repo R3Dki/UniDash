@@ -1,0 +1,28 @@
+{
+  "name": "System",
+  "version": "1.0.0",
+  "description": "CPU, memory, disk, load, uptime, and the CPU, GPU and disk temperatures.",
+  "capabilities": ["read"],
+  "requires": ["awk", "df"],
+  "size": [4, 3],
+  "settings": [
+    { "key": "every", "label": "Seconds between updates", "hint": "Default 2" }
+  ],
+  "table": {
+    "host": "text",
+    "cpu": "real",
+    "mem": "real",
+    "memUsed": "int",
+    "memTotal": "int",
+    "disk": "real",
+    "diskUsed": "int",
+    "diskTotal": "int",
+    "load.0": "real",
+    "load.1": "real",
+    "load.2": "real",
+    "uptime": "int",
+    "temps.cpu": "real",
+    "temps.gpu": "real",
+    "temps.disk": "real"
+  }
+}

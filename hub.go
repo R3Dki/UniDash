@@ -1,0 +1,278 @@
+package main
+
+import (
+	"encoding/json"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// A feed is one source of messages: "server/<instance>" or "<agent>/<module>". It keeps the
+// latest messages for new viewers and the API, and passes each new one to every subscriber.
+type feed struct {
+	id, module string
+	prefix     []byte // start of this feed's server-sent event frames
+
+	mu    sync.Mutex
+	keep  int
+	msgs  [][]byte // frames, oldest first
+	bytes int64
+	last  time.Time
+	err   string
+	bad   string // the error shown because a message couldn't be saved; cleared by the next one saved
+	off   bool
+	subs  []*client // replaced, never changed in place, so it can be read after unlocking
+}
+
+func (f *feed) setKeep(n int) {
+	f.mu.Lock()
+	f.keep = n
+	f.mu.Unlock()
+}
+
+// latest returns the newest message kept, or nil.
+func (f *feed) latest() json.RawMessage {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.msgs) == 0 {
+		return nil
+	}
+	return f.payload(f.msgs[len(f.msgs)-1])
+}
+
+// payload returns the message inside one of the feed's frames.
+func (f *feed) payload(frame []byte) []byte { return frame[len(f.prefix) : len(frame)-3] }
+
+func (f *feed) statusFrame() []byte {
+	b, _ := json.Marshal(struct {
+		F   string `json:"f"`
+		M   string `json:"m"`
+		Off bool   `json:"off"`
+		E   string `json:"e"`
+	}{f.id, f.module, f.off, f.err})
+	return frameOf(b)
+}
+
+func frameOf(b []byte) []byte { return append(append([]byte("data: "), b...), "\n\n"...) }
+
+// A client is one browser connection. Its queue is bounded: when the browser can't keep up,
+// messages are dropped and counted instead of slowing down the agents.
+type client struct {
+	mu      sync.Mutex
+	q       [][]byte
+	n, max  int
+	dropped int
+	wake    chan struct{}
+
+	feeds   []*feed
+	modules []string
+	board   string
+}
+
+func newClient(max int) *client { return &client{max: max, wake: make(chan struct{}, 1)} }
+
+func (c *client) push(b []byte) {
+	c.mu.Lock()
+	if c.n+len(b) > c.max {
+		c.dropped++
+	} else {
+		c.q = append(c.q, b)
+		c.n += len(b)
+	}
+	c.mu.Unlock()
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *client) take() ([][]byte, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	q, d := c.q, c.dropped
+	c.q, c.n, c.dropped = nil, 0, 0
+	return q, d
+}
+
+type hub struct {
+	rules     *atomic.Pointer[Rules]
+	db        atomic.Pointer[logDB]               // nil until opened, replaced by a restore
+	onStatus  func(f *feed, off bool, err string) // optional: called after a feed's status changes
+	noHistory atomic.Pointer[map[string]bool]     // feeds and modules not to save
+
+	mu       sync.RWMutex
+	feeds    map[string]*feed
+	watchers map[string][]*client // module → clients watching "*/<module>"
+	boards   map[string]map[*client]bool
+}
+
+func newHub(rules *atomic.Pointer[Rules]) *hub {
+	return &hub{rules: rules, feeds: map[string]*feed{}, watchers: map[string][]*client{}, boards: map[string]map[*client]bool{}}
+}
+
+func (h *hub) lookup(id string) *feed {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.feeds[id]
+}
+
+// ensure returns the feed, creating it (offline if off is set) when it doesn't exist yet.
+func (h *hub) ensure(id, module string, off bool) *feed {
+	if f := h.lookup(id); f != nil {
+		return f
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if f := h.feeds[id]; f != nil {
+		return f
+	}
+	idj, _ := json.Marshal(id)
+	modj, _ := json.Marshal(module)
+	prefix := append(append(append(append([]byte(`data: {"f":`), idj...), `,"m":`...), modj...), `,"d":`...)
+	f := &feed{id: id, module: module, prefix: prefix, keep: 1, off: off}
+	h.feeds[id] = f
+	return f
+}
+
+// publish sends a message (one line of JSON) to everyone watching the feed, and saves it in the
+// log database, unless the history settings say not to save that feed or module. A message that
+// doesn't fit its module's table is still shown, and the feed says why it wasn't saved.
+func (h *hub) publish(f *feed, msg []byte) {
+	h.add(f, msg)
+	db := h.db.Load()
+	if db == nil {
+		return
+	}
+	if off := h.noHistory.Load(); off != nil && ((*off)[f.id] || (*off)[f.module]) {
+		return
+	}
+	err := db.append(f, msg)
+	f.mu.Lock()
+	was, cur, off := f.bad, f.err, f.off
+	f.bad = ""
+	if err != nil {
+		f.bad = "not saved: " + clip(err.Error(), 200)
+	}
+	now := f.bad
+	f.mu.Unlock()
+	if now != "" && now != cur {
+		h.setStatus(f, off, now)
+	} else if now == "" && was != "" && cur == was {
+		h.setStatus(f, off, "")
+	}
+}
+
+// add keeps a message in the feed and sends it to viewers, without saving it. It returns how many
+// messages the feed keeps.
+func (h *hub) add(f *feed, msg []byte) (keep int) {
+	frame := make([]byte, 0, len(f.prefix)+len(msg)+3)
+	frame = append(append(append(frame, f.prefix...), msg...), "}\n\n"...)
+	maxKeep := h.rules.Load().MaxKeep
+	f.mu.Lock()
+	f.msgs = append(f.msgs, frame)
+	f.bytes += int64(len(frame))
+	for len(f.msgs) > 0 && (len(f.msgs) > f.keep || f.bytes > maxKeep) {
+		f.bytes -= int64(len(f.msgs[0]))
+		f.msgs[0] = nil
+		f.msgs = f.msgs[1:]
+	}
+	f.last = time.Now()
+	subs, keep := f.subs, f.keep
+	f.mu.Unlock()
+	h.send(f, subs, frame)
+	return keep
+}
+
+// setStatus marks a feed offline or failing ("" clears the error) and tells viewers if that changed.
+func (h *hub) setStatus(f *feed, off bool, err string) {
+	f.mu.Lock()
+	changed := f.off != off || f.err != err
+	f.off, f.err = off, err
+	subs, frame := f.subs, f.statusFrame()
+	f.mu.Unlock()
+	if changed {
+		h.send(f, subs, frame)
+		if h.onStatus != nil {
+			h.onStatus(f, off, err)
+		}
+	}
+}
+
+func (h *hub) send(f *feed, subs []*client, frame []byte) {
+	for _, c := range subs {
+		c.push(frame)
+	}
+	h.mu.RLock()
+	watchers := h.watchers[f.module]
+	h.mu.RUnlock()
+	for _, c := range watchers {
+		c.push(frame)
+	}
+}
+
+// subscribe starts sending the feeds, and every feed of the given modules, to c, beginning
+// with what each feed has kept.
+func (h *hub) subscribe(c *client, board string, feeds []*feed, modules []string) {
+	c.feeds, c.modules, c.board = feeds, modules, board
+	for _, f := range feeds {
+		f.mu.Lock()
+		f.subs = append(slices.Clip(f.subs), c)
+		h.snapshot(c, f)
+		f.mu.Unlock()
+	}
+	h.mu.Lock()
+	for _, m := range modules {
+		h.watchers[m] = append(slices.Clip(h.watchers[m]), c)
+	}
+	if h.boards[board] == nil {
+		h.boards[board] = map[*client]bool{}
+	}
+	h.boards[board][c] = true
+	var matching []*feed
+	for _, f := range h.feeds {
+		if slices.Contains(modules, f.module) {
+			matching = append(matching, f)
+		}
+	}
+	h.mu.Unlock()
+	for _, f := range matching {
+		f.mu.Lock()
+		h.snapshot(c, f)
+		f.mu.Unlock()
+	}
+}
+
+// snapshot queues what f has kept. The caller holds f.mu.
+func (h *hub) snapshot(c *client, f *feed) {
+	for _, m := range f.msgs {
+		c.push(m)
+	}
+	c.push(f.statusFrame())
+}
+
+func (h *hub) unsubscribe(c *client) {
+	drop := func(s []*client) []*client {
+		return slices.DeleteFunc(slices.Clone(s), func(x *client) bool { return x == c })
+	}
+	for _, f := range c.feeds {
+		f.mu.Lock()
+		f.subs = drop(f.subs)
+		f.mu.Unlock()
+	}
+	h.mu.Lock()
+	for _, m := range c.modules {
+		h.watchers[m] = drop(h.watchers[m])
+	}
+	delete(h.boards[c.board], c)
+	h.mu.Unlock()
+}
+
+// reload tells everyone viewing a dashboard to load it again.
+func (h *hub) reload(board string) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for c := range h.boards[board] {
+		c.push([]byte("data: {\"reload\":true}\n\n"))
+	}
+}

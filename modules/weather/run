@@ -1,0 +1,24 @@
+#!/bin/sh
+# Prints the current weather and a 5-day forecast from Open-Meteo as one JSON line.
+set -eu
+place=${SETTING_CITY:-}
+lat=${SETTING_LAT:-} lon=${SETTING_LON:-}
+if [ -n "$place" ]; then
+	geo=$(curl -fsS --max-time 15 -G https://geocoding-api.open-meteo.com/v1/search --data-urlencode "name=$place" -d count=1)
+	lat=$(printf '%s' "$geo" | grep -o '"latitude":[-0-9.]*' | head -n 1 | cut -d: -f2)
+	lon=$(printf '%s' "$geo" | grep -o '"longitude":[-0-9.]*' | head -n 1 | cut -d: -f2)
+	[ -n "$lat" ] || { echo "can't find the city \"$place\"" >&2; exit 1; }
+fi
+number='^-?[0-9]+([.][0-9]+)?$'
+if ! printf '%s' "$lat" | grep -Eq "$number" || ! printf '%s' "$lon" | grep -Eq "$number"; then
+	echo "set a city, or a latitude and longitude" >&2
+	exit 1
+fi
+unit=celsius
+[ "${SETTING_UNITS:-}" = fahrenheit ] && unit=fahrenheit
+data=$(curl -fsS --max-time 20 -G https://api.open-meteo.com/v1/forecast \
+	-d "latitude=$lat" -d "longitude=$lon" -d "temperature_unit=$unit" -d timezone=auto -d forecast_days=5 \
+	-d current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m,is_day \
+	-d daily=weather_code,temperature_2m_max,temperature_2m_min)
+place=$(printf '%s' "$place" | tr -d '"\\[:cntrl:]')
+printf '{"place":"%s","forecast":%s}\n' "$place" "$data"

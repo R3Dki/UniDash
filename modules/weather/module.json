@@ -1,0 +1,25 @@
+{
+  "name": "Weather",
+  "version": "1.0.0",
+  "description": "Current weather and a 5-day forecast from Open-Meteo. No account or API key needed.",
+  "capabilities": ["network"],
+  "requires": ["curl"],
+  "interval": 900,
+  "size": [4, 3],
+  "settings": [
+    { "key": "city", "label": "City", "hint": "Or leave it empty and fill in latitude and longitude" },
+    { "key": "lat", "label": "Latitude", "hint": "Like 52.52" },
+    { "key": "lon", "label": "Longitude", "hint": "Like 13.41" },
+    { "key": "units", "label": "Units", "hint": "celsius (default) or fahrenheit" }
+  ],
+  "table": {
+    "place": "text",
+    "forecast.current.temperature_2m": "real",
+    "forecast.current.apparent_temperature": "real",
+    "forecast.current.relative_humidity_2m": "real",
+    "forecast.current.wind_speed_10m": "real",
+    "forecast.current.weather_code": "int",
+    "forecast.current.is_day": "int",
+    "forecast.current_units.temperature_2m": "text"
+  }
+}

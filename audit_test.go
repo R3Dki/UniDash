@@ -1,0 +1,123 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestAuditAndModuleLogs(t *testing.T) {
+	dir := t.TempDir()
+	os.MkdirAll(filepath.Join(dir, "tick"), 0o755)
+	os.WriteFile(filepath.Join(dir, "tick", "module.json"), []byte(`{"name":"Tick","actions":[{"name":"hello","label":"Say hello"},{"name":"bye","label":"Bye"}]}`), 0o644)
+	os.WriteFile(filepath.Join(dir, "tick", "run"), []byte("#!/bin/sh\necho \"did $1\"\n"), 0o755)
+	hash := hashPassword("password1")
+	s := testServer(t, func(st *State) {
+		st.Users["admin"] = &User{Password: hash, Admin: true}
+		st.Users["kid"] = &User{Password: hash, Modules: []string{"tick"}, Actions: []string{"tick/hello"}, Dashboards: map[string]string{"*": "view"}}
+		st.Instances["tick"] = &Instance{Module: "tick"}
+		st.Agents["desk"] = &AgentInfo{Token: hashToken("desk-token")}
+	})
+	s.mods = loadModules(dir)
+	s.openLogDB()
+	defer s.closeLogDB()
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+	call := func(method, path, auth, body string) (int, string, string) {
+		t.Helper()
+		req, _ := http.NewRequest(method, ts.URL+path, strings.NewReader(body))
+		if strings.HasPrefix(auth, "Bearer ") {
+			req.Header.Set("Authorization", auth)
+		} else if auth != "" {
+			req.AddCookie(&http.Cookie{Name: "session", Value: auth})
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		cookie := ""
+		for _, c := range resp.Cookies() {
+			cookie = c.Value
+		}
+		return resp.StatusCode, string(b), cookie
+	}
+	call("POST", "/api/login", "", `{"user":"kid","password":"wrong-one"}`)
+	_, _, kid := call("POST", "/api/login", "", `{"user":"kid","password":"password1"}`)
+	_, _, admin := call("POST", "/api/login", "", `{"user":"admin","password":"password1","remember":true}`)
+	call("POST", "/api/feeds/server/tick/actions/hello", kid, `{"args":{"mac":"aa:bb"}}`)
+	call("POST", "/api/feeds/server/tick/actions/bye", kid, "")
+	call("POST", "/api/feeds/server/tick/actions/hello", "Bearer "+s.internal, "") // a module: not a user's doing
+	call("POST", "/api/dashboards", admin, `{"name":"Living room"}`)
+	call("PUT", "/api/agents/desk/config", admin, `{"modules":{}}`)
+	call("GET", "/api/dashboards", admin, "")
+
+	_, body, _ := call("GET", "/api/audit", admin, "")
+	var entries []auditEntry
+	json.Unmarshal([]byte(body), &entries)
+	var got []string
+	for _, e := range entries {
+		got = append(got, fmt.Sprintf("%s|%s|%v|%s", e.User, e.What, e.OK, e.Target))
+	}
+	want := []string{
+		"admin|Changed the modules of agent desk|true|agent:desk",
+		`admin|Created dashboard "Living room"|true|`,
+		"kid|Pressed Bye on server/tick|false|feed:server/tick",
+		"kid|Pressed Say hello on server/tick (mac=aa:bb)|true|feed:server/tick",
+		"admin|Logged in, automatically from now on on this device|true|",
+		"kid|Logged in|true|",
+		"kid|Failed to log in|false|",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("audit log:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if len(entries) > 2 && (entries[2].Error == "" || !strings.Contains(entries[2].Device, "127.0.0.1")) {
+		t.Errorf("a refused action should say why and from where: %+v", entries[2])
+	}
+	if _, body, _ := call("GET", "/api/audit?user=kid&limit=2", admin, ""); strings.Count(body, `"user":"kid"`) != 2 || strings.Contains(body, "admin") {
+		t.Errorf("filtered audit: %s", body)
+	}
+	if code, _, _ := call("GET", "/api/audit", kid, ""); code != 403 {
+		t.Errorf("only admins read the audit log: %d", code)
+	}
+
+	// The module log: a failing module, the same error again, the agent going away, working again.
+	f := s.hub.ensure("desk/power", "power", true)
+	s.hub.setStatus(f, false, "boom")
+	s.hub.setStatus(f, false, "boom")
+	s.hub.setStatus(f, true, "")
+	s.hub.setStatus(f, false, "boom")
+	s.hub.setStatus(f, false, "")
+	s.record(1, "desk", true, "")
+	logs := func(q string) []logLine {
+		t.Helper()
+		_, body, _ := call("GET", "/api/logs?"+q, admin, "")
+		var out []logLine
+		if err := json.Unmarshal([]byte(body), &out); err != nil {
+			t.Fatalf("%s: %s", q, body)
+		}
+		return out
+	}
+	kinds := func(ls []logLine) (out []string) {
+		for _, l := range ls {
+			out = append(out, l.Kind+" "+l.Text)
+		}
+		return out
+	}
+	if k := kinds(logs("agent=desk")); strings.Join(k, "|") != "ok Working again|error boom|change Changed the modules of agent desk|online connected" {
+		t.Errorf("agent log: %q", k)
+	}
+	if k := kinds(logs("feed=server/tick")); len(k) != 2 || !strings.HasPrefix(k[0], "action Pressed Bye on server/tick: failed") {
+		t.Errorf("feed log: %q", k)
+	}
+	if code, _, _ := call("GET", "/api/logs?feed=x", admin, ""); code != 400 {
+		t.Errorf("a bad feed should be refused: %d", code)
+	}
+}

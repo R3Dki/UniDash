@@ -1,0 +1,19 @@
+{
+  "name": "Logs",
+  "version": "1.0.0",
+  "description": "Streams the systemd journal. A widget can show one machine, or all machines together.",
+  "capabilities": ["read"],
+  "requires": ["journalctl"],
+  "keep": 500,
+  "size": [6, 4],
+  "settings": [
+    { "key": "unit", "label": "Only this systemd unit", "hint": "Empty for everything" },
+    { "key": "lines", "label": "Past entries to show at start", "hint": "Default 100" }
+  ],
+  "table": {
+    "MESSAGE": "text",
+    "PRIORITY": "text",
+    "SYSLOG_IDENTIFIER": "text",
+    "_SYSTEMD_UNIT": "text"
+  }
+}

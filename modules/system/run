@@ -1,0 +1,63 @@
+#!/bin/sh
+# Prints CPU, memory, disk, load, uptime and temperatures as one JSON line every few seconds.
+# Reads /proc and /sys directly, so it needs nothing installed.
+every=${SETTING_EVERY:-2}
+case $every in '' | *[!0-9.]*) every=2 ;; esac
+
+# temps prints "<sensor> <millidegrees>" for every temperature sensor.
+temps() {
+	found=
+	for d in /sys/class/hwmon/hwmon*; do
+		[ -r "$d/name" ] || continue
+		read -r name < "$d/name"
+		for f in "$d"/temp*_input; do
+			if [ -r "$f" ] && read -r t 2> /dev/null < "$f"; then
+				echo "$name $t"
+				found=1
+			fi
+		done
+	done
+	[ -n "$found" ] && return
+	for z in /sys/class/thermal/thermal_zone*; do
+		[ -r "$z/temp" ] && read -r name < "$z/type" && read -r t < "$z/temp" && echo "$name $t"
+	done
+}
+
+cpu_sample() {
+	read -r _ u n s i w q sq st _ < /proc/stat
+	total=$((u + n + s + i + w + q + sq + st)) idle=$((i + w))
+}
+
+read -r host < /proc/sys/kernel/hostname
+cpu_sample
+sleep 1
+while :; do
+	prev_total=$total prev_idle=$idle
+	cpu_sample
+	dt=$((total - prev_total))
+	cpu=0
+	[ "$dt" -gt 0 ] && cpu=$((1000 * (dt - (idle - prev_idle)) / dt))
+
+	while read -r k v _; do
+		case $k in MemTotal:) mt=$v ;; MemAvailable:) ma=$v ;; esac
+	done < /proc/meminfo
+	mem=$((1000 * (mt - ma) / mt))
+	read -r l1 l5 l15 _ < /proc/loadavg
+	read -r up _ < /proc/uptime
+	set -- $(df -Pk / | awk 'NR == 2 { print $2, $3 }')
+	dtot=${1:-0} dused=${2:-0}
+	disk=0
+	[ "$dtot" -gt 0 ] && disk=$((1000 * dused / dtot))
+	# The hottest sensor of each kind, by driver name; other sensors are left out.
+	t=$(temps | awk '
+		$1 ~ /^(coretemp|k10temp|zenpower|cpu[_-]thermal|soc[_-]thermal|x86_pkg_temp)$/ { k = "cpu" }
+		$1 ~ /^(amdgpu|radeon|nouveau|gpu[_-]thermal)$/ { k = "gpu" }
+		$1 ~ /^(nvme|drivetemp)$/ { k = "disk" }
+		k != "" { v = $2 / 1000; if (!(k in m) || v > m[k]) m[k] = v; k = "" }
+		END { for (k in m) printf "%s\"%s\":%.1f", (s++ ? "," : ""), k, m[k] }')
+
+	printf '{"host":"%s","cpu":%d.%d,"mem":%d.%d,"memUsed":%d,"memTotal":%d,"disk":%d.%d,"diskUsed":%d,"diskTotal":%d,"load":[%s,%s,%s],"uptime":%d,"temps":{%s}}\n' \
+		"$host" $((cpu / 10)) $((cpu % 10)) $((mem / 10)) $((mem % 10)) $((mt - ma)) "$mt" \
+		$((disk / 10)) $((disk % 10)) "$dused" "$dtot" "$l1" "$l5" "$l15" "${up%.*}" "$t"
+	sleep "$every"
+done

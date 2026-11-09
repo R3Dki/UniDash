@@ -1,0 +1,739 @@
+package main
+
+// The agent protocol uses two long HTTP requests per agent, so it works through any reverse proxy:
+//
+//   POST /api/agent/connect  The agent sends its module manifests; the response stays open and
+//                            carries commands to the agent, one JSON object per line ({} = ping,
+//                            {"config":{...}} = module settings and {"agent":{...}} = what the
+//                            built-in agent module sends, both sent first and after every change).
+//   POST /api/agent/upload   The request body stays open and carries everything the modules
+//                            print, one line per message: "<module>\t<json>", "!<module>\t<error
+//                            as JSON string>" or "#<action id>\t<result>". Empty lines are heartbeats.
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"maps"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+type agentCommand struct {
+	ID      string                  `json:"id,omitempty"`
+	Module  string                  `json:"module,omitempty"`
+	Action  string                  `json:"action,omitempty"`
+	Args    map[string]string       `json:"args,omitempty"`
+	Refresh bool                    `json:"refresh,omitempty"`
+	Config  map[string]*AgentModule `json:"config,omitempty"`
+	Agent   *AgentSetup             `json:"agent,omitempty"`
+	Info    bool                    `json:"info,omitempty"`   // answer with the built-in module's data now
+	Fields  []string                `json:"fields,omitempty"` // for Info; nil = the standing selection
+	Pin     string                  `json:"pin,omitempty"`    // the server's HTTPS key, sent to agents on plain HTTP
+}
+
+// ---- server side
+
+type agentConn struct {
+	name   string
+	addr   string // the agent's IP address, as this server sees it
+	mods   map[string]*Manifest
+	feeds  map[string]*feed
+	cmds   chan []byte
+	kicked chan struct{}
+	once   sync.Once
+	rx     atomic.Int64
+	bye    atomic.Pointer[string] // why the agent said it is leaving, if it did
+}
+
+func (c *agentConn) kick() { c.once.Do(func() { close(c.kicked) }) }
+
+func (c *agentConn) send(cmd any) error {
+	b, _ := json.Marshal(cmd)
+	select {
+	case c.cmds <- append(b, '\n'):
+		return nil
+	default:
+		return errors.New("agent is busy")
+	}
+}
+
+func (c *agentConn) sendSetup(a *AgentInfo) {
+	if err := c.send(agentCommand{Agent: a.setup(c.name)}); err != nil {
+		log.Printf("agent %s: setup not sent: %v", c.name, err)
+	}
+}
+
+// sendConfig sends the agent its module settings. Not with omitempty: an empty config is news too.
+func (c *agentConn) sendConfig(cfg map[string]*AgentModule) {
+	if cfg == nil {
+		cfg = map[string]*AgentModule{}
+	}
+	if err := c.send(map[string]any{"config": cfg}); err != nil {
+		log.Printf("agent %s: settings not sent: %v", c.name, err)
+	}
+}
+
+func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
+	_, name := s.bearer(r)
+	if name == "" {
+		http.Error(w, "unknown agent token", http.StatusUnauthorized)
+		return
+	}
+	var hello struct {
+		Modules map[string]*Manifest `json:"modules"`
+	}
+	if !readJSON(w, r, &hello) {
+		return
+	}
+	c := &agentConn{name: name, addr: remoteHost(r), mods: map[string]*Manifest{}, feeds: map[string]*feed{},
+		cmds: make(chan []byte, 64), kicked: make(chan struct{})}
+	for id, m := range hello.Modules {
+		if len(c.mods) >= 200 || !nameRe.MatchString(id) || m == nil || m.check(id) != nil {
+			continue
+		}
+		c.mods[id] = m
+		f := s.hub.ensure(name+"/"+id, id, true)
+		f.setKeep(m.Keep)
+		c.feeds[id] = f
+		if db := s.hub.db.Load(); db != nil {
+			if err := db.define(id, m); err != nil {
+				log.Printf("log database: agent %s, module %s: %v", name, id, err)
+			}
+		}
+	}
+	names := slices.Sorted(maps.Keys(c.mods))
+	s.st.update(func(st *State) error {
+		a := st.Agents[name]
+		if a == nil || slices.Equal(a.Modules, names) {
+			return errUnchanged
+		}
+		na := *a
+		na.Modules = names
+		st.Agents[name] = &na
+		return nil
+	})
+
+	s.mu.Lock()
+	if old := s.agents[name]; old != nil {
+		old.kick()
+	}
+	s.agents[name] = c
+	s.mu.Unlock()
+	var cfg map[string]*AgentModule
+	s.st.view(func(st *State) {
+		a := st.Agents[name]
+		if a != nil {
+			cfg = a.Config
+		}
+		c.sendConfig(cfg) // under the store's lock, like later changes, so they arrive in order
+		c.sendSetup(a)
+	})
+	if s.pin != "" && r.TLS == nil {
+		c.send(agentCommand{Pin: s.pin}) // installed before HTTPS: invite it over
+	}
+	for id, f := range c.feeds {
+		s.showTurnedOff(f, disabled(cfg, id))
+	}
+	s.agentUp(c)
+	log.Printf("agent %s connected with modules %v", name, names)
+	defer func() {
+		c.kick() // also ends the upload
+		s.mu.Lock()
+		current := s.agents[name] == c
+		if current {
+			delete(s.agents, name)
+		}
+		s.mu.Unlock()
+		if current {
+			for _, f := range c.feeds {
+				s.hub.setStatus(f, true, "")
+			}
+			s.agentDown(c)
+			log.Printf("agent %s disconnected", name)
+		}
+	}()
+
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	rc := http.NewResponseController(w)
+	ping := time.NewTicker(15 * time.Second)
+	defer ping.Stop()
+	msg := []byte("{}\n")
+	for {
+		rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		if _, err := w.Write(msg); err != nil || rc.Flush() != nil {
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-c.kicked:
+			return
+		case <-s.ctx.Done():
+			return
+		case msg = <-c.cmds:
+		case <-ping.C:
+			msg = []byte("{}\n")
+		}
+	}
+}
+
+func (s *Server) agentUpload(w http.ResponseWriter, r *http.Request) {
+	_, name := s.bearer(r)
+	s.mu.Lock()
+	c := s.agents[name]
+	s.mu.Unlock()
+	if name == "" || c == nil {
+		http.Error(w, "connect first", http.StatusConflict)
+		return
+	}
+	body := &meter{r: r.Body, s: s, c: c, rc: http.NewResponseController(w), start: time.Now()}
+	limit := s.rule().MaxMessage + 128 // room for the module name
+	eachLine(bufio.NewReaderSize(body, 64<<10), limit, func(line []byte, tooLong bool) bool {
+		select {
+		case <-c.kicked:
+			return false
+		default:
+		}
+		if tooLong {
+			mod, _, _ := bytes.Cut(line, []byte{'\t'})
+			if f := c.feeds[string(mod)]; f != nil {
+				s.hub.setStatus(f, false, fmt.Sprintf("dropped a message over the %d byte limit", limit-128))
+			}
+			return true
+		}
+		s.ingest(c, line)
+		return true
+	})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) ingest(c *agentConn, line []byte) {
+	tag, payload, ok := bytes.Cut(line, []byte{'\t'})
+	if !ok || len(tag) == 0 {
+		return
+	}
+	switch tag[0] {
+	case '#':
+		if ch, ok := s.pending.LoadAndDelete(string(tag[1:])); ok {
+			ch.(chan []byte) <- bytes.Clone(payload)
+		}
+	case '!':
+		id, off := string(tag[1:]), false
+		s.st.view(func(st *State) { off = st.Agents[c.name] != nil && disabled(st.Agents[c.name].Config, id) })
+		if f := c.feeds[id]; f != nil && !off { // a turned-off module's feed keeps saying so
+			var msg string
+			json.Unmarshal(payload, &msg)
+			s.hub.setStatus(f, false, clip(msg, 2000))
+		}
+	default:
+		if f := c.feeds[string(tag)]; f != nil {
+			s.hub.publish(f, toJSON(payload))
+		}
+	}
+}
+
+// agentAction asks the agent to run an action and waits for its result.
+func (s *Server) agentAction(ctx context.Context, c *agentConn, module, action string, args map[string]string) (string, error) {
+	b, err := s.ask(ctx, c, agentCommand{Module: module, Action: action, Args: args}, 70*time.Second)
+	if err != nil {
+		return "", err
+	}
+	var res struct {
+		OK     bool
+		Output string
+	}
+	json.Unmarshal(b, &res)
+	if !res.OK {
+		return "", errors.New(res.Output)
+	}
+	return res.Output, nil
+}
+
+var errNoAnswer = errors.New("the agent didn't answer in time")
+
+// ask sends the agent a command with a new id and waits for the result frame with that id.
+func (s *Server) ask(ctx context.Context, c *agentConn, cmd agentCommand, wait time.Duration) ([]byte, error) {
+	cmd.ID = rand.Text()
+	ch := make(chan []byte, 1)
+	s.pending.Store(cmd.ID, ch)
+	defer s.pending.Delete(cmd.ID)
+	if err := c.send(cmd); err != nil {
+		return nil, err
+	}
+	select {
+	case b := <-ch:
+		return b, nil
+	case <-c.kicked:
+		return nil, errOffline
+	case <-time.After(wait):
+		return nil, errNoAnswer
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// meter counts what an agent uploads and slows the upload down to the MaxRate rule.
+// Slowing down (rather than dropping) pushes back through TCP to the agent, and from there to
+// the module's script, so nothing is lost.
+type meter struct {
+	r     io.Reader
+	s     *Server
+	c     *agentConn
+	rc    *http.ResponseController
+	start time.Time
+	n     int64
+}
+
+func (m *meter) Read(p []byte) (int, error) {
+	m.rc.SetReadDeadline(time.Now().Add(45 * time.Second)) // agents send a heartbeat every 15s
+	n, err := m.r.Read(p)
+	m.c.rx.Add(int64(n))
+	if rate := m.s.rule().MaxRate; rate > 0 {
+		m.n += int64(n)
+		ahead := time.Duration(float64(m.n)/float64(rate)*float64(time.Second)) - time.Since(m.start)
+		if ahead > 0 {
+			time.Sleep(ahead)
+		} else if ahead < -time.Second {
+			m.start, m.n = time.Now(), 0 // don't let a quiet minute buy a huge burst
+		}
+	}
+	return n, err
+}
+
+// ---- the agent
+
+type agent struct {
+	server, token string
+	ctx           context.Context
+	mods          map[string]*Module
+	env           []string
+	out           chan []byte             // frames for the upload
+	cfgPath       string                  // where the last config from the server is saved; "" for nowhere
+	cfg           map[string]*AgentModule // the last config; only the goroutine in run touches it
+	runs          map[string]*agentRun    // running modules; only the goroutine in run changes it, under runsMu
+	runsMu        sync.Mutex
+	wg            sync.WaitGroup
+
+	started  time.Time
+	setup    atomic.Pointer[AgentSetup] // what the built-in agent module sends, and how often
+	wake     chan struct{}              // makes the built-in module send now
+	online   atomic.Bool
+	sent     atomic.Int64 // bytes uploaded since the agent started
+	received atomic.Int64 // bytes of commands received from the server since the agent started
+	status   atomic.Value // the agent module's "status": "running" until it leaves
+	from     string       // the configured server address, when it moved to HTTPS since
+	moving   atomic.Bool  // checking the server's HTTPS
+	restart  func()       // stops the agent and starts it again; nil in tests
+
+	mu   sync.Mutex
+	errs map[string]string // modules failing right now, re-sent on every new session
+
+	ipMu sync.Mutex // the public address, cached
+	ip   string
+	ipAt time.Time
+}
+
+// agentRun is a module running with these settings.
+type agentRun struct {
+	*runner
+	settings map[string]string
+	stop     context.CancelFunc
+	keep     atomic.Pointer[[]string] // the top-level keys its messages keep; none = all of the message
+}
+
+var agentClient = &http.Client{Transport: &http.Transport{
+	Proxy:                 http.ProxyFromEnvironment,
+	DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 15 * time.Second}).DialContext,
+	TLSHandshakeTimeout:   10 * time.Second,
+	ResponseHeaderTimeout: 30 * time.Second,
+	ForceAttemptHTTP2:     true,
+}}
+
+func agentCmd(args []string) {
+	fs := flag.NewFlagSet("agent", flag.ExitOnError)
+	server := fs.String("server", os.Getenv("DASHBOARD_SERVER"), "server URL")
+	token := fs.String("token", os.Getenv("DASHBOARD_TOKEN"), "agent token")
+	dir := fs.String("modules", "modules", "modules directory")
+	policy := fs.String("policy", defaultPolicy, "local policy file")
+	pin := fs.String("pin", os.Getenv("DASHBOARD_PIN"), "the server's key pin (sha256/...), for its self-signed certificate")
+	fs.Parse(args)
+	if *server == "" || *token == "" {
+		log.Fatal("set the server URL and token (-server and -token, or DASHBOARD_SERVER and DASHBOARD_TOKEN)")
+	}
+	from := strings.TrimRight(*server, "/")
+	url, p := from, *pin
+	if p == "" {
+		url, p = loadSavedServer(from) // moved to HTTPS earlier
+	}
+	if p != "" {
+		if !strings.HasPrefix(url, "https://") {
+			log.Fatal("a pin needs an https:// server URL")
+		}
+		agentClient.Transport.(*http.Transport).TLSClientConfig = pinnedTLS(p)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	mods := onlyFor(loadModules(*dir), "agent")
+	applyPolicy(mods, *policy)
+	a := newAgent(ctx, url, *token, mods)
+	a.from = from
+	var restarting atomic.Bool
+	a.restart = func() {
+		restarting.Store(true)
+		a.leave("restart")
+		cancel()
+	}
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sig
+		a.leave(stopReason())
+		cancel()
+	}()
+	a.run()
+	if restarting.Load() {
+		reexec()
+	}
+}
+
+func newAgent(ctx context.Context, server, token string, mods map[string]*Module) *agent {
+	a := &agent{server: server, token: token, ctx: ctx, mods: mods,
+		out: make(chan []byte, 4096), runs: map[string]*agentRun{}, errs: map[string]string{},
+		started: time.Now(), wake: make(chan struct{}, 1)}
+	modURL := server
+	if strings.HasPrefix(server, "https://") {
+		u, err := a.moduleProxy()
+		if err != nil {
+			log.Printf("modules can't reach the server: %v", err)
+		}
+		modURL = u
+	}
+	a.env = baseEnv(modURL, token, "agent")
+	a.setup.Store(&AgentSetup{Every: 30})
+	a.status.Store("running")
+	for id, m := range mods {
+		if m.Blocked != "" {
+			a.errs[id] = m.Blocked // sent on connecting, so its widgets say why
+			log.Printf("module %s can't run: %s", id, m.Blocked)
+		}
+	}
+	if dir := stateDir(); dir != "" {
+		a.cfgPath = filepath.Join(dir, "config.json")
+	}
+	return a
+}
+
+// run starts the modules as the last saved config says, keeps a session with the server going,
+// and waits for the modules to stop once the agent's context ends.
+func (a *agent) run() {
+	a.configure(a.loadConfig())
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		a.report()
+	}()
+	a.loop()
+	a.wg.Wait()
+}
+
+// configure applies the server's config to the local modules (other ids are ignored): a turned-off
+// module stops, the others start, or restart when their settings changed.
+func (a *agent) configure(cfg map[string]*AgentModule) {
+	a.cfg = cfg
+	for id, m := range a.mods {
+		mc, run := cfg[id], a.runs[id]
+		if mc == nil {
+			mc = &AgentModule{}
+		}
+		if mc.Disabled || m.Blocked != "" {
+			if run != nil {
+				run.stop()
+				a.runsMu.Lock()
+				delete(a.runs, id)
+				a.runsMu.Unlock()
+				a.moduleChanged()
+			}
+			continue
+		}
+		set, err := checkSettings(&m.Manifest, mc.Settings, nil, "agent")
+		if err != nil {
+			log.Printf("module %s: ignoring its settings from the server: %v", id, err)
+		}
+		if run == nil || err == nil && !maps.Equal(run.settings, set) {
+			a.start(id, m, set, mc.Fields)
+		} else {
+			run.keep.Store(&mc.Fields)
+		}
+	}
+}
+
+// start (re)starts a module with these settings, keeping only these keys of its messages (none = all).
+func (a *agent) start(id string, m *Module, settings map[string]string, keep []string) {
+	if old := a.runs[id]; old != nil {
+		old.stop()
+	}
+	ctx, stop := context.WithCancel(a.ctx)
+	run := &agentRun{settings: settings, stop: stop}
+	run.keep.Store(&keep)
+	r := newRunner(m, m.env(a.env, settings), func() int { return 16 << 20 },
+		func(line []byte) {
+			if k := run.keep.Load(); len(*k) > 0 {
+				line = keepFields(line, *k)
+			}
+			a.send(ctx, frame(id, line))
+		},
+		func(msg string) {
+			a.mu.Lock() // held while sending, so a re-sent error can't overtake a newer one
+			defer a.mu.Unlock()
+			if ctx.Err() == nil { // a stopped runner no longer speaks for the module
+				a.errs[id] = msg
+				a.sendError(ctx, id, msg)
+			}
+		})
+	r.changed = a.moduleChanged
+	run.runner = r
+	a.runsMu.Lock()
+	a.runs[id] = run
+	a.runsMu.Unlock()
+	a.wg.Add(1)
+	go func() {
+		defer a.wg.Done()
+		a.mu.Lock()
+		if a.errs[id] != "" { // from the old settings
+			a.errs[id] = ""
+			a.sendError(ctx, id, "")
+		}
+		a.mu.Unlock()
+		r.run(ctx)
+	}()
+}
+
+// loadConfig reads the config saved last, so a turned-off module stays off while the server is
+// unreachable. It also applies the saved setup of the built-in module.
+func (a *agent) loadConfig() (cfg map[string]*AgentModule) {
+	if a.cfgPath == "" {
+		return nil
+	}
+	b, err := os.ReadFile(a.cfgPath)
+	if err == nil {
+		err = json.Unmarshal(b, &cfg)
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Printf("saved settings: %v", err)
+		return nil
+	}
+	var saved struct {
+		Agent *AgentSetup `json:"_agent"`
+	}
+	if json.Unmarshal(b, &saved) == nil && saved.Agent != nil {
+		a.setup.Store(saved.Agent)
+	}
+	delete(cfg, "_agent")
+	return cfg
+}
+
+// saveConfig saves the module config and, under "_agent" (never a module id), the built-in module's setup.
+func (a *agent) saveConfig() {
+	if a.cfgPath == "" {
+		return
+	}
+	all := map[string]any{"_agent": a.setup.Load()}
+	for id, mc := range a.cfg {
+		all[id] = mc
+	}
+	b, _ := json.Marshal(all)
+	if err := writeAtomic(a.cfgPath, b); err != nil {
+		log.Printf("saving settings: %v", err)
+	}
+}
+
+func (a *agent) sendError(ctx context.Context, id, msg string) {
+	b, _ := json.Marshal(msg)
+	a.send(ctx, frame("!"+id, b))
+}
+
+func frame(tag string, payload []byte) []byte {
+	b := make([]byte, 0, len(tag)+len(payload)+2)
+	b = append(append(append(b, tag...), '\t'), payload...)
+	return append(b, '\n')
+}
+
+// send queues a frame. While the server is unreachable the queue fills up and modules wait,
+// until ctx ends.
+func (a *agent) send(ctx context.Context, b []byte) {
+	select {
+	case a.out <- b:
+	case <-ctx.Done():
+	}
+}
+
+// loop keeps a session with the server going, reconnecting with backoff.
+func (a *agent) loop() {
+	delay := time.Second
+	for a.ctx.Err() == nil {
+		start := time.Now()
+		err := a.session()
+		if a.ctx.Err() != nil {
+			return
+		}
+		if time.Since(start) > time.Minute {
+			delay = time.Second
+		}
+		log.Printf("disconnected: %v (retrying in %s)", err, delay)
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, 30*time.Second)
+	}
+}
+
+func (a *agent) request(ctx context.Context, path string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", a.server+path, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+a.token)
+	return agentClient.Do(req)
+}
+
+func (a *agent) session() error {
+	ctx, cancel := context.WithCancelCause(a.ctx)
+	defer cancel(nil)
+	manifests := map[string]*Manifest{"agent": {Name: "Agent", Version: version, Keep: 1, Size: [2]int{4, 3}}}
+	for id, m := range a.mods {
+		manifests[id] = &m.Manifest
+	}
+	hello, _ := json.Marshal(map[string]any{"modules": manifests})
+	resp, err := a.request(ctx, "/api/agent/connect", bytes.NewReader(hello))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return fmt.Errorf("server said %s: %s", resp.Status, strings.TrimSpace(string(b)))
+	}
+	log.Printf("connected to %s", a.server)
+	a.online.Store(true)
+	defer a.online.Store(false)
+
+	pr, pw := io.Pipe()
+	go func() {
+		resp, err := a.request(ctx, "/api/agent/upload", pr)
+		if err == nil {
+			resp.Body.Close()
+			err = fmt.Errorf("upload ended: %s", resp.Status)
+		}
+		cancel(err)
+	}()
+	go func() { cancel(a.write(ctx, pw)) }()
+	go func() { // the server forgets errors when an agent reconnects
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		for id, msg := range a.errs {
+			if msg != "" {
+				a.sendError(ctx, id, msg)
+			}
+		}
+	}()
+
+	watchdog := time.AfterFunc(45*time.Second, func() { cancel(errors.New("no word from the server for 45s")) })
+	defer watchdog.Stop()
+	dec := json.NewDecoder(readCounter{resp.Body, &a.received})
+	for {
+		var c agentCommand
+		if err := dec.Decode(&c); err != nil {
+			cancel(err)
+			return context.Cause(ctx)
+		}
+		watchdog.Reset(45 * time.Second)
+		a.handle(c)
+	}
+}
+
+// write sends queued frames, batching whatever is waiting into one flush.
+func (a *agent) write(ctx context.Context, pw *io.PipeWriter) error {
+	defer pw.Close()
+	bw := bufio.NewWriterSize(counter{pw, &a.sent}, 256<<10)
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-heartbeat.C:
+			bw.WriteByte('\n')
+		case f := <-a.out:
+			bw.Write(f)
+			for n := len(a.out); n > 0; n-- {
+				bw.Write(<-a.out)
+			}
+		}
+		if err := bw.Flush(); err != nil {
+			return err
+		}
+	}
+}
+
+func (a *agent) handle(c agentCommand) {
+	r := a.runs[c.Module]
+	switch {
+	case c.Config != nil:
+		a.configure(c.Config)
+		a.saveConfig()
+	case c.Agent != nil:
+		a.setup.Store(c.Agent)
+		a.saveConfig()
+		a.wakeReport() // the server sends this right after connecting, which is when the first report goes
+	case c.Info:
+		go a.answer(c.ID, c.Fields)
+	case c.Pin != "":
+		go a.moveToHTTPS(c.Pin)
+	case c.Module == "": // ping
+	case c.Module == "agent" && c.Refresh:
+		a.wakeReport()
+	case a.mods[c.Module] == nil:
+		a.result(c.ID, "", errNotFound)
+	case a.mods[c.Module].Blocked != "":
+		a.result(c.ID, "", errors.New(a.mods[c.Module].Blocked))
+	case r == nil:
+		a.result(c.ID, "", errTurnedOff)
+	case c.Refresh:
+		r.wake()
+	case c.Action != "":
+		go func() {
+			out, err := r.mod.act(a.ctx, r.env, c.Action, c.Args) // act checks the args again
+			a.result(c.ID, out, err)
+		}()
+	}
+}
+
+func (a *agent) result(id, out string, err error) {
+	if id == "" {
+		return
+	}
+	if err != nil {
+		out = err.Error()
+	}
+	b, _ := json.Marshal(map[string]any{"ok": err == nil, "output": out})
+	a.send(a.ctx, frame("#"+id, b))
+}
