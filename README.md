@@ -39,7 +39,7 @@ It creates a `unidash` system user and a systemd service on port 8080 (`sudo POR
 
 UniDash uses HTTPS with its own certificate, made on first start. No authority signed it, so each browser warns once: accept it to continue. Behind an HTTPS reverse proxy such as Caddy, install with `sudo TLS=off ./install.sh server` to serve plain HTTP to the proxy.
 
-For each other machine, open **Settings → Agents → Add agent** in UniDash. It shows a command like this to run on that machine:
+For each other machine, open **Server settings → Agents → Add agent** in UniDash. It shows a command like this to run on that machine:
 
 ```bash
 sudo ./install.sh agent https://192.168.1.10:8080 TOKEN sha256/PIN
@@ -55,12 +55,14 @@ sudo ./uninstall.sh server
 
 ## Using it
 
-- **Settings → Server sources**: run a module on the server, such as weather for your city.
-- **Edit → Add widget**: pick any feed. `server/<name>` is a server source, `<agent>/<module>` comes from an agent, and *All machines* merges one module from every machine (for logs).
-- Drag widgets to move them and drag their corner to resize. With the keyboard, use the arrow keys, or Shift+arrows to resize.
-- **Dashboard settings**: name, public or private, whether viewers may press buttons, and the look.
-- **Settings → Agents → Configure**: turn an agent's modules on or off and change their settings from here. Changes reach the agent as soon as it's online, and it remembers them while the server is unreachable.
-- **Settings → Rules**: failsafe limits per agent (upload rate, largest message, how much recent data to keep).
+Move the mouse (or tap) on a dashboard and a menu button shows at the bottom left. It opens the menu: your dashboards, *Edit this dashboard*, *Dashboard settings*, *Server settings* and your account.
+
+- **Server settings → Server sources**: run a module on the server, such as weather for your city.
+- **Edit this dashboard → Add widget**: drag a module from the list onto the grid, or press its **+** to put it in the first free spot. `server/<name>` is a server source, `<agent>/<module>` comes from an agent, and *All machines* merges one module from every machine (for logs).
+- Drag widgets to move them and drag their corner to resize; they snap to the grid's cells. With the keyboard, use the arrow keys, or Shift+arrows to resize. **Done** saves, **Cancel** throws the changes away.
+- **Dashboard settings**: name, sharing, the grid (columns, row height, gap), the background (a color, a gradient, an animated shader, an image or a video) and the style: a preset (Midnight, Daylight, Ember, Forest, Mono), accent color, card opacity, corners, blur and font. Changes preview live behind the panel.
+- **Server settings → Agents → Configure**: turn an agent's modules on or off and change their settings from here. Changes reach the agent as soon as it's online, and it remembers them while the server is unreachable.
+- **Server settings → Rules**: failsafe limits per agent (upload rate, largest message, how much recent data to keep).
 
 ## Installing modules
 
@@ -74,14 +76,14 @@ It shows what the module can do (its capabilities, colored by risk: `shell` is c
 
 A module that needs other modules on the same machine lists them in `depends`. If a dependency is neither installed nor in the same command, the command stops with an error and installs nothing: install them together (`unidash module install ./temp ./ac`) or the dependency first. A module whose dependency is removed later, or doesn't run there (a server-only module on an agent), is blocked.
 
-The approvals live in `/etc/unidash/policy.json`, with a hash of each module's files. A module that isn't approved, or whose files changed since, is **blocked**: it doesn't run, and its widgets and *Settings → Agents → Configure* say why. So does a module whose required programs are missing.
+The approvals live in `/etc/unidash/policy.json`, with a hash of each module's files. A module that isn't approved, or whose files changed since, is **blocked**: it doesn't run, and its widgets and *Server settings → Agents → Configure* say why. So does a module whose required programs are missing.
 
 - `sudo unidash policy update` approves every installed module as it is now, for example after copying one in by hand.
 - `sudo unidash policy off` turns the checks off, and `sudo unidash policy on` turns them back on.
 
 ## Users and logging in
 
-The installer creates the `admin` account. Under **Settings → Users** you can add more accounts and choose for each one:
+The installer creates the `admin` account. Under **Server settings → Users** you can add more accounts and choose for each one:
 
 - **Administrator**: can do everything, including settings and users, and sees and changes every dashboard.
 - **Can create their own dashboards**: dashboards they make are theirs. Only they and admins see them, unless they share them.
@@ -89,13 +91,13 @@ The installer creates the `admin` account. Under **Settings → Users** you can 
 - **Modules**: which modules' widgets and data the user sees. Widgets of other modules don't appear for them.
 - **Actions**: which buttons the user may press, one by one. For example *Power: Turn on* but not *Power: Shut down*.
 
-A dashboard's owner, or an admin, chooses who else sees or changes it under *Edit → Dashboard settings → Choose who can see it*; admins can also hand a dashboard to another owner. Changing a dashboard doesn't allow deleting it: only its owner or an admin can. Public dashboards can be viewed by anyone without logging in.
+A dashboard's owner, or an admin, chooses who else sees or changes it under *Dashboard settings → Who can see it*; admins can also hand a dashboard to another owner. Changing a dashboard doesn't allow deleting it: only its owner or an admin can. Public dashboards can be viewed by anyone without logging in.
 
-**Audit**: *Settings → Audit* lists what each user did, newest first: logins and failed logins, every button pressed (with its result), and every change to dashboards, sources, agents, users, rules and backups, with the device and address it came from. It's kept in `/var/lib/unidash/audit.sqlite` and copied into backups, but restoring a backup never rolls it back.
+**Audit**: *Server settings → Audit* lists what each user did, newest first: logins and failed logins, every button pressed (with its result), and every change to dashboards, sources, agents, users, rules and backups, with the device and address it came from. It's kept in `/var/lib/unidash/audit.sqlite` and copied into backups, but restoring a backup never rolls it back.
 
-**Automatic login**: when it's allowed (*Settings → Login*), the login form offers *Log in automatically on this device*, for a wall tablet for example. That device stays logged in until you remove it under *Settings → Signed-in devices*.
+**Automatic login**: when it's allowed (*Server settings → Login*), the login form offers *Log in automatically on this device*, for a wall tablet for example. That device stays logged in until you remove it under *Server settings → Signed-in devices*.
 
-**Turning login off**: while `admin` is the only account, *Settings → Login → Turn off login* lets anyone who opens UniDash use it as admin. It's off by default, and it stops applying as soon as another account exists.
+**Turning login off**: while `admin` is the only account, *Server settings → Login → Turn off login* lets anyone who opens UniDash use it as admin. It's off by default, and it stops applying as soon as another account exists.
 
 > Automatic login and turning login off are for home networks only. Anyone who can reach the server, or pick up a device with automatic login, gets that access, including shutting machines down.
 
@@ -115,16 +117,16 @@ sudo systemctl start unidash
 
 ## History and backups
 
-Modules that declare a table in their `module.json` have every message saved in an SQLite database, `/var/lib/unidash/logdb.sqlite`, so it survives restarts and can be charted. Each module gets its own table, named after it (`system`, `weather`), with the time, the feed (`desk/system`) and a column per declared field. A table can mix numbers and text, like `temp` (real) and `sky` (text): every `int` and `real` column gets a chart without any setup. The database's own tables start with `_`, so `sqlite3 logdb.sqlite .tables` lists the modules' tables next to them. *Settings → History* sets how long:
+Modules that declare a table in their `module.json` have every message saved in an SQLite database, `/var/lib/unidash/logdb.sqlite`, so it survives restarts and can be charted. Each module gets its own table, named after it (`system`, `weather`), with the time, the feed (`desk/system`) and a column per declared field. A table can mix numbers and text, like `temp` (real) and `sky` (text): every `int` and `real` column gets a chart without any setup. The database's own tables start with `_`, so `sqlite3 logdb.sqlite .tables` lists the modules' tables next to them. *Server settings → History* sets how long:
 
 - **Keep as received**: each row stays exactly as it came for this long (7 days by default).
 - **Then compress**: in stages. By default, from 7 days old each feed's numbers become one point per 5 minutes, and from 90 days one point per hour. Each point keeps the average, the lowest and the highest value and how many readings it covers, so a short spike still shows. Text and bools (like log lines, or `sunny`) can't be averaged, so they're deleted when their time as received is up; a row with both keeps its numbers as points.
 - **Delete after**: 2 years by default; 0 keeps it forever.
 - **Exceptions**: for one module everywhere (`logs`: keep 30 days) or one feed (`desk/logs`, `server/weather`), with their own times, or *Don't save* at all. A feed's exception wins over its module's.
 
-*Settings → Rules → Log storage limit* caps the space; when it's reached, the oldest rows of all tables are compressed early to make room. The *Logs* view of a source or agent charts any of its numbers over the last hour, day, week, month or year.
+*Server settings → Rules → Log storage limit* caps the space; when it's reached, the oldest rows of all tables are compressed early to make room. The *Logs* view of a source or agent charts any of its numbers over the last hour, day, week, month or year.
 
-*Settings → Backups* backs up on a schedule: daily, weekly, monthly or every so many minutes, hours or days. It also sets how long backups are kept, and how many: with a limit of 3, the fourth backup replaces the oldest. *Back up now* makes one immediately.
+*Server settings → Backups* backs up on a schedule: daily, weekly, monthly or every so many minutes, hours or days. It also sets how long backups are kept, and how many: with a limit of 3, the fourth backup replaces the oldest. *Back up now* makes one immediately.
 
 Each backup holds the history, the availability log and the settings: users, dashboards and their backgrounds, sources, agents, rules, and the server's HTTPS key (so agents still trust a server restored on a new machine). They're kept in `/var/lib/unidash/backups`; copy that folder elsewhere to survive a broken disk.
 
@@ -132,14 +134,14 @@ Each backup holds the history, the availability log and the settings: users, das
 
 ## Availability
 
-*Settings → Availability* lists when the server and each agent came online and went offline, and why:
+*Server settings → Availability* lists when the server and each agent came online and went offline, and why:
 
 - **machine shut down** or **machine rebooting**: the agent saw the machine going down and said so before it went.
 - **agent stopped** or **agent restarting**: only the agent's service stopped or restarted.
 - **connection lost**: it disappeared without saying goodbye, for example a crash, a network problem or a power cut.
 - **stopped unexpectedly**: the server itself didn't shut down cleanly.
 
-*Settings → Agents* shows the same for agents that are offline. Before going, the agent also sends a last message on its `agent` feed with its status: *shutting down*, *rebooting*, *agent restarting* or *agent stopping*, instead of *running*. It finds out from systemd which one it is.
+*Server settings → Agents* shows the same for agents that are offline. Before going, the agent also sends a last message on its `agent` feed with its status: *shutting down*, *rebooting*, *agent restarting* or *agent stopping*, instead of *running*. It finds out from systemd which one it is.
 
 ## Logs of a source or an agent
 
@@ -155,7 +157,7 @@ For an agent, *Show* narrows it all to one of its modules. The `logs` widget its
 
 Every agent has a built-in `agent` module, even with no other modules installed. Its feed (`<agent>/agent`) reports data about the agent itself: its name, version, platform, status, machine and agent uptime, local time and time zone, local addresses, each module's version and status (active, idle, crashed, disabled or blocked, with its last error), and how much it has sent and received since it started. Its public address is also available, but it isn't sent by default, because finding it means contacting an outside service (api.ipify.org).
 
-Under *Settings → Agents → Configure → Agent data* you choose which of these the agent sends from now on, and how often. It defaults to every 30 seconds; 0 means only when a module's status changes. *Ask now* fetches any fields once without changing the choice. Asking for the field `fields` shows what the agent is set to send.
+Under *Server settings → Agents → Configure → Agent data* you choose which of these the agent sends from now on, and how often. It defaults to every 30 seconds; 0 means only when a module's status changes. *Ask now* fetches any fields once without changing the choice. Asking for the field `fields` shows what the agent is set to send.
 
 The same works from the API:
 
@@ -240,6 +242,8 @@ export default class extends HTMLElement {
   // and this.canControl says whether the viewer may use buttons.
 }
 ```
+
+Plain buttons, inputs, selects, checkboxes and radio buttons already follow the dashboard's style, and so do these classes: `button.primary`, `.danger`, `.ghost`; `<input type=checkbox class=switch>` for a toggle; `<div class="seg">` of `<label><input type=radio><span>Text</span></label>` for a segmented choice; `<span class="badge good">Online</span>` (`good`, `warn`, `bad`, `neutral`); and `<div class="meter warn"><i style="width: 40%"></i></div>`. Colors are CSS variables: `--text`, `--muted`, `--accent`, `--good`, `--warn`, `--bad`, `--line`, `--control` and `--field`. `icon(name, size)` from `/static/app.js` gives the UI's line icons.
 
 **Reading other feeds**: a module can fetch any feed's latest data, or trigger a fresh reading, through the API. It gets `$UNIDASH_URL` and `$UNIDASH_TOKEN` for this:
 

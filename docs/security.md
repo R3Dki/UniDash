@@ -117,7 +117,7 @@ Two-factor login was dropped from the plan; it can be added on top later.
 
 ### 4. Audit log (built)
 
-Built as *Settings → Audit*: logins and failed logins, every button pressed, every settings change, by
+Built as *Server settings → Audit*: logins and failed logins, every button pressed, every settings change, by
 whom (a user, or a server source "through" its key), from which device. It lives in `audit.sqlite` in the data
 folder, outside the log database, so restoring a backup never rolls it back. Both database files are readable
 only by the server's own user. Planned on top: entries in each
@@ -136,7 +136,7 @@ Recorded with who, from which device and address, what, on which machine, and th
 - every permission change
 - every remote session start and end
 
-It's stored in the log database, so it's included in backups, and shown under Settings → Audit. Each agent
+It's stored in the log database, so it's included in backups, and shown under Server settings → Audit. Each agent
 also writes its own entries to the local journal, where the server can't erase them.
 
 ### 5. Transport (built)

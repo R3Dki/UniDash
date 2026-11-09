@@ -193,3 +193,28 @@ while :; do i=$((i+1)); echo "{\"n\":$i}"; echo "not json"; sleep 0.05; done
 		t.Fatalf("got %d data frames from the event stream", frames)
 	}
 }
+
+// TestCheckDashboardGrid checks that widgets must fit the dashboard's own column count, and the theme's limits.
+func TestCheckDashboardGrid(t *testing.T) {
+	for _, c := range []struct {
+		theme map[string]string
+		x, w  int
+		ok    bool
+	}{
+		{nil, 8, 4, true},
+		{nil, 9, 4, false},
+		{map[string]string{"cols": "16"}, 12, 4, true},
+		{map[string]string{"cols": "16"}, 13, 4, false},
+		{map[string]string{"cols": "8"}, 6, 4, false},
+		{map[string]string{"cols": "3"}, 0, 1, false},
+		{map[string]string{"cols": "twelve"}, 0, 1, false},
+		{map[string]string{"shader": strings.Repeat("x", 5000)}, 0, 1, true},
+		{map[string]string{"bg": strings.Repeat("x", 5000)}, 0, 1, false},
+		{map[string]string{"nope": "1"}, 0, 1, false},
+	} {
+		d := &Dashboard{Name: "t", Theme: c.theme, Widgets: []*Widget{{ID: "a", Feed: "server/x", X: c.x, W: c.w, H: 1}}}
+		if err := checkDashboard(d); (err == nil) != c.ok {
+			t.Errorf("theme %.40v, x %d w %d: got %v, want ok %v", c.theme, c.x, c.w, err, c.ok)
+		}
+	}
+}
