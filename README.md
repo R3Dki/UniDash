@@ -232,18 +232,34 @@ A new version of a module can add columns; columns it no longer declares stay wi
 
 `keep` is how many recent messages a new viewer gets: 1 for a status, hundreds for logs. After a restart they come back from the module's table, so keys that aren't columns are missing until the next message. `runs` limits where the module runs: `["server"]` (like the scheduler) or `["agent"]`; without it, both. Secret settings are never sent back to the browser. A setting with `options` shows as a list to choose from; empty means the first option. A setting with `"role": "server"` or `"role": "agent"` only shows, and only reaches the script, in that place. A setting with `"lines": true` is a box for several lines of text. A `hidden` action gets no button: it's for other modules to call through the API.
 
-**`widget.js`** is optional. Without it, the dashboard shows the latest message as a table. With it, export a custom element class:
+**`widget.js`** is optional. Without it, the dashboard shows the latest message as a table. With it, export a custom element class, built from the standard UI elements in `/static/ui.js`:
 
 ```js
-import { h } from '/static/app.js';
+import * as ui from '/static/ui.js';
 export default class extends HTMLElement {
-  push(data, feed) { this.replaceChildren(h('b', {}, `Load ${data.load}`)); }
+  connectedCallback() {
+    this.cpu ||= ui.bar(null, { label: 'CPU', warn: 70, bad: 90 });
+    this.state ||= ui.indicator(null, { label: 'Unknown' });
+    this.replaceChildren(ui.col(this.state, this.cpu, ui.actions(this)));
+  }
+  push(data, feed) {
+    this.cpu.set(data.cpu);
+    this.state.set(data.online, data.online ? 'Online' : 'Offline');
+  }
   // this.act('reset') runs an action, this.refresh() asks for a new reading,
   // and this.canControl says whether the viewer may use buttons.
 }
 ```
 
-Plain buttons, inputs, selects, checkboxes and radio buttons already follow the dashboard's style, and so do these classes: `button.primary`, `.danger`, `.ghost`; `<input type=checkbox class=switch>` for a toggle; `<div class="seg">` of `<label><input type=radio><span>Text</span></label>` for a segmented choice; `<span class="badge good">Online</span>` (`good`, `warn`, `bad`, `neutral`); and `<div class="meter warn"><i style="width: 40%"></i></div>`. Colors are CSS variables: `--text`, `--muted`, `--accent`, `--good`, `--warn`, `--bad`, `--line`, `--control` and `--field`. `icon(name, size)` from `/static/app.js` gives the UI's line icons.
+**Standard UI elements**: every function in `/static/ui.js` returns a plain element that follows the dashboard's style, so all widgets look and work alike. Open `/static/ui.html` on your server to see them all, in every preset, with live data. Outputs have `set()` to update them in place as data arrives; inputs call back with the new value, and have `set()` and `value` too (`set()` doesn't call back). Colors come in tones: `accent`, `good`, `warn`, `bad`, `neutral` and `off`. `warn` and `bad` are levels: past them, a value takes that tone (higher is worse, unless `bad` is below `warn`, like a battery).
+
+| | |
+|---|---|
+| Inputs | `button(text, onclick, { kind, icon, small, confirm })` (kind `primary`, `danger`, `soft`, `ghost`; busy while a returned promise runs) · `actions(widget)` (buttons for the module's actions, when the viewer may use them) · `toggle(text, on, cb)` · `checkbox(text, on, cb)` · `radios(options, value, cb)` · `segmented(options, value, cb)` · `select(options, value, cb)` · `input(value, cb, { type, unit, suggestions, live })` · `slider(value, cb, { min, max, step, unit })` · `stepper(value, cb, { min, max, step, unit })` |
+| Outputs | `bar(value, { label, max, unit, detail, warn, bad })` (`null` shows it busy) · `stackedBar(parts)` · `gauge(value, { label, max, unit, warn, bad })` · `indicator(state, { shape, icon, label, pulse })` (shape `dot`, `square`, `ring`, `led`, `bar` or `icon`; state a tone, or `true`/`false`) · `badge(text, tone, { icon })` · `stat(value, { label, unit, sub, trend })` · `sparkline(values)` (and `.push(v)`) · `columns(values, { labels })` · `keyValue(object)` · `table(columns, rows)` · `spinner()` · `empty(text)` |
+| Text and layout | `label(text, icon)` · `text(text, { size, tone, muted, mono })` · `field(label, control, hint)` · `col(...)` · `row(...)` · `spread(...)` (to both ends) · `grid(n, ...)` · `divider()` · `icon(name, size)` (names in `ICONS`) · `format(value, { unit, digits })` · `level(value, { warn, bad })` · `h(tag, attrs, ...children)` |
+
+Options are values, `[value, text]` pairs or `{ value, label }`. Widgets that build their own HTML still match: plain buttons, inputs, selects, checkboxes and radio buttons are styled already, and the colors are CSS variables (`--text`, `--muted`, `--accent`, `--good`, `--warn`, `--bad`, `--line`, `--control`, `--field`, and `--tone` under any `data-tone`). `h` and `addStyle` are also still exported from `/static/app.js`.
 
 **Reading other feeds**: a module can fetch any feed's latest data, or trigger a fresh reading, through the API. It gets `$UNIDASH_URL` and `$UNIDASH_TOKEN` for this:
 

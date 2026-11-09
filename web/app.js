@@ -1,7 +1,10 @@
 // UniDash web UI: the dashboard list, live widgets, the menu, edit mode and settings.
-// Widgets are custom elements from each module's widget.js; they can import h, addStyle and icon from here.
-// Plain buttons, inputs, selects, checkboxes and radios, and the classes switch, seg, badge and meter, are styled
-// from the dashboard's theme by style.css, so widgets that use them follow the user's style.
+// Widgets are custom elements from each module's widget.js. They build their inputs and outputs from ui.js, the
+// standard elements; h, addStyle and icon are still exported here for the widgets that import them from app.js.
+
+import * as ui from './ui.js';
+import { h, icon, field, PRESETS } from './ui.js';
+export { h, addStyle, icon, fill, field } from './ui.js';
 
 const main = document.getElementById('main');
 const bar = document.getElementById('bar');
@@ -9,54 +12,6 @@ const bgfx = document.getElementById('bgfx');
 let me = {}; // GET /api/me: { user, admin, edit, create, noLogin, autoLogin }
 let cur = null; // the open dashboard: { d, grid, es, editing }
 
-// h('a', {href, onclick}, 'text', child, [more]) builds an element.
-export function h(tag, attrs = {}, ...kids) {
-  const el = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) {
-    if (v == null || v === false && k !== 'spellcheck') continue; // spellcheck: false turns it off
-    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
-    else if (k === 'class') el.className = v;
-    else if (k in el && k !== 'list') el[k] = v;
-    else el.setAttribute(k, v === true ? '' : v);
-  }
-  el.append(...kids.flat(Infinity).filter(k => k != null && k !== false));
-  return el;
-}
-
-export function addStyle(css) {
-  document.head.append(h('style', {}, css));
-}
-
-const ICONS = {
-  menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
-  x: '<path d="M18 6 6 18M6 6l12 12"/>',
-  plus: '<path d="M12 5v14M5 12h14"/>',
-  pencil: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
-  grid: '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
-  grip: '<circle cx="9" cy="6" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="18" r="1"/>',
-  refresh: '<path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>',
-  resize: '<path d="M21 11v10H11"/>',
-  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
-  sliders: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
-  server: '<rect x="3" y="3" width="18" height="8" rx="2"/><rect x="3" y="13" width="18" height="8" rx="2"/><path d="M7 7h.01M7 17h.01"/>',
-  logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>',
-  login: '<path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/>',
-};
-
-// icon('pencil', 14) is one of the UI's line icons, drawn in the current text color.
-export function icon(name, size = 16) {
-  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  for (const [k, v] of Object.entries({ viewBox: '0 0 24 24', width: size, height: size, class: 'ic', 'aria-hidden': 'true' })) s.setAttribute(k, v);
-  s.innerHTML = ICONS[name] || '';
-  return s;
-}
-
-// fill colors a range input's track up to its value (style.css reads --p). Inputs get it as they move.
-export function fill(r) {
-  const min = +r.min || 0, max = r.max === '' ? 100 : +r.max;
-  r.style.setProperty('--p', ((r.value - min) / (max - min || 1)) * 100 + '%');
-}
-addEventListener('input', e => e.target.type === 'range' && fill(e.target), true);
 
 export async function api(path, { method = 'GET', body } = {}) {
   const init = { method, headers: {} };
@@ -100,7 +55,6 @@ export function modal(title, ...content) {
   return d;
 }
 export const buttons = (...b) => h('div', { class: 'buttons' }, ...b);
-export const field = (label, input, hint) => h('label', {}, h('span', {}, label), input, hint && h('small', {}, hint));
 export const cancel = d => h('button', { type: 'button', onclick: () => d().close() }, 'Cancel');
 export const bytes = n => n < 1024 ? n + ' B' : n < 1 << 20 ? (n / 1024).toFixed(1) + ' KB'
   : n < 1 << 30 ? (n / (1 << 20)).toFixed(1) + ' MB' : (n / (1 << 30)).toFixed(2) + ' GB';
@@ -276,14 +230,6 @@ function newDashboard() {
 
 // ---- a dashboard's look
 
-// Presets set every color at once; glow and base are the background's two colors.
-const PRESETS = {
-  Midnight: { base: '#0a0d14', glow: '#1f2b47', cardColor: '#121826', text: '#e9edf5', accent: '#7c9cff', good: '#4ade80', warn: '#fbbf24', bad: '#f87171' },
-  Daylight: { base: '#eef1f7', glow: '#ffffff', cardColor: '#ffffff', text: '#1a2130', accent: '#3b6cf6', good: '#16a34a', warn: '#d97706', bad: '#dc2626' },
-  Ember: { base: '#140d0a', glow: '#43210f', cardColor: '#1e1512', text: '#f5ebe6', accent: '#ff8a4c', good: '#86efac', warn: '#fbbf24', bad: '#fb7185' },
-  Forest: { base: '#0b120f', glow: '#1d3a2c', cardColor: '#121c17', text: '#e6f0ea', accent: '#5eead4', good: '#86efac', warn: '#fbbf24', bad: '#fca5a5' },
-  Mono: { base: '#0c0c0c', glow: '#2a2a2a', cardColor: '#171717', text: '#f2f2f2', accent: '#f2f2f2', good: '#d4d4d4', warn: '#e5e5e5', bad: '#a3a3a3' },
-};
 const ACCENTS = ['#7c9cff', '#5eead4', '#4ade80', '#fbbf24', '#ff8a4c', '#f472b6'];
 const FONTS = [['Inter', 'Inter, system-ui, sans-serif'], ['System', 'system-ui, -apple-system, "Segoe UI", sans-serif'],
   ['Rounded', 'ui-rounded, "SF Pro Rounded", Nunito, system-ui, sans-serif'], ['Serif', 'ui-serif, Georgia, serif'],
@@ -748,15 +694,6 @@ addEventListener('keydown', e => {
   if (e.key === 'Escape' && panel && !document.querySelector('dialog[open]') && !e.target.closest?.('select')) closePanel('cancel');
 });
 
-let uid = 0;
-// seg is a segmented choice of options ([value, text] pairs); radios is the same as round radio buttons.
-function seg(label, options, value, change, cls = 'seg', item = 'span') {
-  const name = 'choice' + ++uid;
-  return h('div', { class: cls, role: 'radiogroup', 'aria-label': label }, options.map(([v, text]) =>
-    h('label', { class: cls === 'seg' ? null : 'check' }, h('input', { type: 'radio', name, value: v, checked: v === value, onchange: () => change(v) }),
-      item ? h(item, {}, text) : text)));
-}
-const radios = (label, options, value, change) => seg(label, options, value, change, 'group', null);
 
 // settingsPanel edits the dashboard's name, sharing, grid, background and style, previewing every change live.
 // Outside edit mode Done saves at once; while editing, the toolbar's Done saves it with the widgets.
@@ -794,17 +731,7 @@ function settingsPanel() {
 
   const row = (label, ...ctl) => h('div', { class: 'row' }, h('span', {}, label), ...ctl);
   const sec = (title, ...kids) => h('section', { class: 'sec' }, h('h3', { class: 'label' }, title), ...kids);
-  const toggle = (label, on, change) => h('label', { class: 'check' }, h('input', { type: 'checkbox', class: 'switch', checked: on, onchange: e => change(e.target.checked) }), label);
-  const slider = (label, k, min, max, def, unit, step = 1) => {
-    const out = h('output');
-    const inp = h('input', { type: 'range', min, max, step, value: t[k] || def, 'aria-label': label, oninput: () => { show(); set(k, inp.value); } });
-    const show = () => {
-      out.textContent = inp.value + unit;
-      fill(inp);
-    };
-    show();
-    return row(label, h('div', { class: 'range' }, inp, out));
-  };
+  const slider = (label, k, min, max, def, unit, step = 1) => row(label, ui.slider(+(t[k] || def), v => set(k, v), { min, max, step, unit, label }));
   let presetButtons = [];
   const custom = () => { // a hand-picked color: no preset any more
     delete t.preset;
@@ -851,25 +778,21 @@ function settingsPanel() {
       case 'solid':
         return [row('Color', chip('Color', 'bgB', t.base || '#0a0d14'))];
       case 'gradient':
-        return [row('Shape', radios('Shape', [['radial', 'Radial'], ['linear', 'Linear']], t.bgShape || 'radial', v => {
+        return [row('Shape', ui.radios([['radial', 'Radial'], ['linear', 'Linear']], t.bgShape || 'radial', v => {
           delete t.bgPos;
           set('bgShape', v === 'radial' ? '' : v);
           render();
-        })), colors, t.bgShape === 'linear' ? slider('Angle', 'bgPos', 0, 360, 180, '°') : slider('Glow position', 'bgPos', 0, 100, 20, ' %')];
+        }, { label: 'Shape' })), colors, t.bgShape === 'linear' ? slider('Angle', 'bgPos', 0, 360, 180, '°') : slider('Glow position', 'bgPos', 0, 100, 20, '%')];
       case 'shader': {
         const err = h('p', { class: 'error', role: 'alert' });
         fxFail = msg => (err.textContent = msg);
         const own = !SHADERS.includes(t.shader || 'aurora');
         let timer = 0;
-        return [row('Effect', h('select', {
-          'aria-label': 'Effect',
-          onchange: async e => {
-            const v = e.target.value;
+        return [row('Effect', ui.select([...SHADERS.map(s => [s, s[0].toUpperCase() + s.slice(1)]), ['custom', 'Your own GLSL']],
+          own ? 'custom' : t.shader || 'aurora', async v => {
             set('shader', v === 'custom' ? (await import('/static/shaders.js')).TEMPLATE : v);
             render();
-          },
-        }, [...SHADERS.map(s => [s, s[0].toUpperCase() + s.slice(1)]), ['custom', 'Your own GLSL']]
-          .map(([v, l]) => h('option', { value: v, selected: v === (own ? 'custom' : t.shader || 'aurora') }, l)))),
+          }, { label: 'Effect' })),
         colors,
         own && h('textarea', {
           rows: 10, spellcheck: false, value: t.shader, 'aria-label': 'Shader code',
@@ -913,22 +836,24 @@ function settingsPanel() {
     return [
       sec('General',
         row('Name', h('input', { value: d.name, required: true, maxlength: 100, 'aria-label': 'Name', oninput: e => { d.name = e.target.value; updateNav(); } })),
-        toggle('Anyone can view it without logging in', d.public, v => (d.public = v)),
-        toggle('Viewers can use its buttons too (turn on, shut down…)', d.openControls, v => (d.openControls = v)),
+        ui.toggle('Anyone can view it without logging in', d.public, v => (d.public = v)),
+        ui.toggle('Viewers can use its buttons too (turn on, shut down…)', d.openControls, v => (d.openControls = v)),
         d.share && row('Who can see it', h('button', { type: 'button', onclick: shareDialog }, 'Choose…'))),
       sec('Grid',
-        row('Columns', h('select', { 'aria-label': 'Columns', onchange: e => { setCols(+e.target.value); changed(); } },
-          [...new Set([6, 8, 12, 16, 24, n])].sort((a, b) => a - b).map(c => h('option', { value: c, selected: c === n }, c + ' columns')))),
-        slider('Row height', 'row', 40, 200, 80, ' px', 4),
-        slider('Gap between widgets', 'gap', 0, 40, 12, ' px'),
-        toggle('Show the grid while editing', t.showGrid !== 'no', v => set('showGrid', v ? '' : 'no'))),
+        row('Columns', ui.select([...new Set([6, 8, 12, 16, 24, n])].sort((a, b) => a - b).map(c => [c, c + ' columns']), n, v => {
+          setCols(v);
+          changed();
+        }, { label: 'Columns' })),
+        slider('Row height', 'row', 40, 200, 80, 'px', 4),
+        slider('Gap between widgets', 'gap', 0, 40, 12, 'px'),
+        ui.toggle('Show the grid while editing', t.showGrid !== 'no', v => set('showGrid', v ? '' : 'no'))),
       sec('Background',
-        seg('Background', [['solid', 'Solid'], ['gradient', 'Gradient'], ['shader', 'Shader'], ['image', 'Image'], ['video', 'Video']], type, v => {
+        ui.segmented([['solid', 'Solid'], ['gradient', 'Gradient'], ['shader', 'Shader'], ['image', 'Image'], ['video', 'Video']], type, v => {
           type = v;
           fxFail = failToast;
           set('bgType', v);
           render();
-        }),
+        }, { label: 'Background' }),
         pv, background(), hints[type] && h('p', { class: 'hint' }, hints[type])),
       sec('Style',
         h('div', { class: 'presets', role: 'group', 'aria-label': 'Presets' }, presetButtons),
@@ -941,12 +866,11 @@ function settingsPanel() {
               for (const s of swatches) s.setAttribute('aria-pressed', 'false');
             },
           })))),
-        slider('Card opacity', 'cardOpacity', 0, 100, 72, ' %'),
-        slider('Corner radius', 'radius', 0, 32, 16, ' px'),
-        slider('Card blur', 'blur', 0, 40, 16, ' px'),
-        row('Font', h('select', { 'aria-label': 'Font', onchange: e => set('font', e.target.value) },
-          FONTS.map(([name, v]) => h('option', { value: v, selected: (t.font || FONTS[0][1]) === v }, name)),
-          t.font && !FONTS.some(([, v]) => v === t.font) && h('option', { value: t.font, selected: true }, 'Custom')))),
+        slider('Card opacity', 'cardOpacity', 0, 100, 72, '%'),
+        slider('Corner radius', 'radius', 0, 32, 16, 'px'),
+        slider('Card blur', 'blur', 0, 40, 16, 'px'),
+        row('Font', ui.select([...FONTS.map(([name, v]) => [v, name]), ...(t.font && !FONTS.some(([, v]) => v === t.font) ? [[t.font, 'Custom']] : [])],
+          t.font || FONTS[0][1], v => set('font', v), { label: 'Font' }))),
       sec('Advanced',
         row('Text', chip('Text color', 'text', '#e9edf5')),
         row('Cards', chip('Card color', 'cardColor', '#121826')),
@@ -1164,7 +1088,7 @@ async function agentConfigDialog(a, fill) {
       ask.disabled = true;
       const r = await attempt(() => api(`/agents/${a.name}/info`, { method: 'POST', body: useDefault.checked ? undefined : { fields: picked() } }));
       ask.disabled = false;
-      if (r && typeof r === 'object') answer.replaceChildren(kv(Object.fromEntries(Object.entries(r).map(([k, v]) => [labels.get(k) || k, agentValue(k, v)]))));
+      if (r && typeof r === 'object') answer.replaceChildren(ui.keyValue(Object.fromEntries(Object.entries(r).map(([k, v]) => [labels.get(k) || k, agentValue(k, v)]))));
     },
   }, 'Ask now');
   const status = new Map((modList(a.info?.modules) || []).map(m => [m.id, m]));
@@ -1252,17 +1176,10 @@ async function rulesSection() {
     buttons(h('button', { class: 'primary' }, 'Save rules'))));
 }
 
-const prim = v => v === null || typeof v !== 'object';
-// kv shows an object as a key/value list: primitives as text, lists of primitives comma-joined, anything else as compact JSON.
-function kv(data) {
-  return h('dl', { class: 'kv' }, Object.entries(data).map(([k, v]) => [h('dt', {}, k),
-    h('dd', {}, prim(v) ? String(v) : Array.isArray(v) && v.every(prim) ? v.map(String).join(', ') : h('code', {}, JSON.stringify(v)))]));
-}
-
 // The fallback widget for modules without a widget.js: shows the latest message.
 customElements.define('w-json', class extends HTMLElement {
   push(data) {
-    this.replaceChildren(data && typeof data === 'object' && !Array.isArray(data) ? kv(data)
+    this.replaceChildren(data && typeof data === 'object' && !Array.isArray(data) ? ui.keyValue(data)
       : h('pre', {}, typeof data === 'string' ? data : JSON.stringify(data, null, 2)));
   }
 });
