@@ -61,7 +61,7 @@ func TestAgentOverTLS(t *testing.T) {
 	// modules reach the server through the agent's plain-HTTP proxy on loopback
 	var url string
 	for _, e := range a.env {
-		if v, ok := strings.CutPrefix(e, "DASHBOARD_URL="); ok {
+		if v, ok := strings.CutPrefix(e, "UNIDASH_URL="); ok {
 			url = v
 		}
 	}

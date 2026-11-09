@@ -1,6 +1,6 @@
 package main
 
-// "dashboard schedule" is the scheduler module's engine. It reads rules from $SETTING_RULES, one
+// "unidash schedule" is the scheduler module's engine. It reads rules from $SETTING_RULES, one
 // per line, and presses buttons of other server sources through the API:
 //
 //	every 30m: press server/desk-power wake
@@ -307,9 +307,9 @@ func scheduleCmd(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	base, token := os.Getenv("DASHBOARD_URL"), os.Getenv("DASHBOARD_TOKEN")
+	base, token := os.Getenv("UNIDASH_URL"), os.Getenv("UNIDASH_TOKEN")
 	if base == "" || token == "" {
-		log.Fatal("dashboard schedule runs as a server module: it needs DASHBOARD_URL and DASHBOARD_TOKEN")
+		log.Fatal("unidash schedule runs as a server module: it needs UNIDASH_URL and UNIDASH_TOKEN")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

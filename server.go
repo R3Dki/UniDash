@@ -817,7 +817,7 @@ func (s *Server) widgetOp(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// ---- feeds API, for users, for modules (with $DASHBOARD_TOKEN) and for anything else with a token
+// ---- feeds API, for users, for modules (with $UNIDASH_TOKEN) and for anything else with a token
 
 // moduleOf returns which module produces a feed, or "" if unknown.
 func (s *Server) moduleOf(id string) (mod string) {
@@ -986,7 +986,7 @@ func (s *Server) act(ctx context.Context, id, action string, args map[string]str
 	return s.agentAction(ctx, a, name, action, args)
 }
 
-// listFeeds lists every feed for the server's own modules ($DASHBOARD_TOKEN) and, while the rules
+// listFeeds lists every feed for the server's own modules ($UNIDASH_TOKEN) and, while the rules
 // allow it, for agents' modules; users get the feeds of the modules they may see.
 func (s *Server) listFeeds(w http.ResponseWriter, r *http.Request) {
 	internal, agent := s.bearer(r)

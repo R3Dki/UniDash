@@ -40,7 +40,7 @@ stolen login, a compromised server, or a fake server on the network would mean f
 
 1. **The machine's owner has the last word.** Only root on a machine decides which modules run there. The
    server can turn modules off and change their settings, never add one or widen what one can do.
-2. **Two keys for dangerous powers.** Opening a remote session needs the dashboard user's permission *and* a
+2. **Two keys for dangerous powers.** Opening a remote session needs the UniDash user's permission *and* a
    password: either the user's own (the server then fills in the machine account's stored password), or the
    machine account's password. Which one is a setting.
 3. **Off by default.** Every critical capability starts disabled everywhere.
@@ -77,17 +77,18 @@ Modules declare what they can do, from a fixed list, and the programs they need:
 
 ### 2. Local policy (built)
 
-A root-owned file, `/etc/dashboard/policy.json`, lists the modules approved on that machine, each with its
+A root-owned file, `/etc/unidash/policy.json`, lists the modules approved on that machine, each with its
 version, capabilities and a SHA-256 hash of all its files. It applies to whatever runs there: server, agent,
 or both.
 
-- **Nobody edits it by hand.** `sudo dashboard module install FOLDER` shows what the module can do and what it
+- **Nobody edits it by hand.** `sudo unidash module install FOLDER` shows what the module can do and what it
   needs, flagging new capabilities on an update, asks, installs it and rebuilds its entry. `install.sh`
-  approves the modules it ships. `sudo dashboard policy update` approves everything installed as it is now.
+  does the same for module folders put next to it, and turns the policy on on a fresh install.
+  `sudo unidash policy update` approves everything installed as it is now.
 - **A module that isn't approved, or whose files changed since, is blocked**: it doesn't run, its actions
   fail, and its widgets and the agent's settings say why. "blocked" is a module status alongside active,
   idle, crashed and disabled.
-- **Off switch:** `sudo dashboard policy off` (and `on`). Off, every installed module runs, as before.
+- **Off switch:** `sudo unidash policy off` (and `on`). Off, every installed module runs, as before.
 - No policy file at all (running from a source folder, say) means no checks. An unreadable one blocks every
   module.
 
@@ -98,7 +99,7 @@ root installing a malicious module, which is what signing (7) is for.
 ### 3. Server security settings (planned)
 
 - **Second key for remote sessions** (decided). Per machine, one of:
-  - **Dashboard password**: the user types their own dashboard password; the server then uses the machine
+  - **UniDash password**: the user types their own UniDash password; the server then uses the machine
     account's password stored in the agent's settings. Convenient, but the server holds those passwords, so
     a compromised server leaks them.
   - **Machine password**: the user types the machine account's password each time. The server never stores

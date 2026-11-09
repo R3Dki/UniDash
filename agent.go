@@ -369,14 +369,14 @@ var agentClient = &http.Client{Transport: &http.Transport{
 
 func agentCmd(args []string) {
 	fs := flag.NewFlagSet("agent", flag.ExitOnError)
-	server := fs.String("server", os.Getenv("DASHBOARD_SERVER"), "server URL")
-	token := fs.String("token", os.Getenv("DASHBOARD_TOKEN"), "agent token")
+	server := fs.String("server", os.Getenv("UNIDASH_SERVER"), "server URL")
+	token := fs.String("token", os.Getenv("UNIDASH_TOKEN"), "agent token")
 	dir := fs.String("modules", "modules", "modules directory")
 	policy := fs.String("policy", defaultPolicy, "local policy file")
-	pin := fs.String("pin", os.Getenv("DASHBOARD_PIN"), "the server's key pin (sha256/...), for its self-signed certificate")
+	pin := fs.String("pin", os.Getenv("UNIDASH_PIN"), "the server's key pin (sha256/...), for its self-signed certificate")
 	fs.Parse(args)
 	if *server == "" || *token == "" {
-		log.Fatal("set the server URL and token (-server and -token, or DASHBOARD_SERVER and DASHBOARD_TOKEN)")
+		log.Fatal("set the server URL and token (-server and -token, or UNIDASH_SERVER and UNIDASH_TOKEN)")
 	}
 	from := strings.TrimRight(*server, "/")
 	url, p := from, *pin

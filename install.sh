@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installs or upgrades the dashboard server or agent as a systemd service with its own system user.
+# Installs or upgrades the UniDash server or agent as a systemd service with its own system user.
 #   sudo ./install.sh server        (PORT=9000 for another port than 8080, TLS=off behind an HTTPS reverse proxy)
 #   sudo ./install.sh agent https://SERVER:8080 [TOKEN [PIN]]   (asks for the token if you leave it out)
 set -eu
@@ -20,7 +20,7 @@ armv7* | armv8l) arch=arm ;;
 *) echo "unsupported CPU: $(uname -m)" >&2; exit 1 ;;
 esac
 
-lib=/usr/local/lib/dashboard
+lib=/usr/local/lib/unidash
 nologin=$(command -v nologin || echo /bin/false)
 
 # make_user NAME HOME creates a system user that can't log in, in the journal group for the logs module.
@@ -29,55 +29,64 @@ make_user() {
 	if getent group systemd-journal > /dev/null; then usermod -aG systemd-journal "$1"; fi
 }
 
-# The binary and modules are shared by server and agent. Modules you added yourself are kept.
-install -m 755 "$here/bin/dashboard-$arch" /usr/local/bin/dashboard
+# The binary and the modules folder are shared by server and agent. Installed modules are kept.
+install -m 755 "$here/bin/unidash-$arch" /usr/local/bin/unidash
 mkdir -p "$lib/modules"
-cp -R "$here/modules/." "$lib/modules/"
+
+# Modules come separately. Module folders put in a modules folder next to this script are installed
+# and approved now; later, "unidash module install FOLDER" adds or updates one.
+install_modules() {
+	set --
+	for m in "$here"/modules/*/; do
+		if [ -d "$m" ]; then set -- "$@" "$m"; fi
+	done
+	if [ $# -gt 0 ]; then
+		/usr/local/bin/unidash module install -y -restart=false -modules "$lib/modules" "$@"
+	fi
+}
+install_modules
 chown -R root:root "$lib"
 chmod -R go-w "$lib"
-
-# The local policy: only modules approved here run. This approves the installed ones as they are now;
-# later, "dashboard module install FOLDER" adds or updates one, and "dashboard policy off" turns checking off.
-echo "Modules on this machine:"
-/usr/local/bin/dashboard policy update -y -restart=false -modules "$lib/modules"
+# The local policy: only modules approved here run. A fresh install turns it on; "unidash policy off" turns it off.
+[ -e /etc/unidash/policy.json ] || /usr/local/bin/unidash policy on -restart=false
 
 if [ "$role" = server ]; then
 	port=${PORT:-8080}
 	scheme=https tls=
 	if [ "${TLS:-on}" = off ]; then scheme=http tls=" -tls=false"; fi
-	make_user dashboard /var/lib/dashboard
-	install -d -m 750 /var/lib/dashboard
-	if [ ! -e /var/lib/dashboard/state.json ]; then
+	make_user unidash /var/lib/unidash
+	install -d -m 750 /var/lib/unidash
+	if [ ! -e /var/lib/unidash/state.json ]; then
 		password=$(head -c 15 /dev/urandom | base64 | tr '+/' 'xy')
-		printf '%s\n' "$password" | /usr/local/bin/dashboard passwd -data /var/lib/dashboard > /dev/null
+		printf '%s\n' "$password" | /usr/local/bin/unidash passwd -data /var/lib/unidash > /dev/null
 	fi
-	chown -R dashboard:dashboard /var/lib/dashboard
-	cat > /etc/systemd/system/dashboard.service << EOF
+	chown -R unidash:unidash /var/lib/unidash
+	cat > /etc/systemd/system/unidash.service << EOF
 [Unit]
-Description=Dashboard server
+Description=UniDash server
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=dashboard
-ExecStart=/usr/local/bin/dashboard serve -addr :$port -data /var/lib/dashboard -modules $lib/modules$tls
+User=unidash
+ExecStart=/usr/local/bin/unidash serve -addr :$port -data /var/lib/unidash -modules $lib/modules$tls
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-ReadWritePaths=/var/lib/dashboard
+ReadWritePaths=/var/lib/unidash
 LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
 EOF
 	systemctl daemon-reload
-	systemctl enable dashboard.service
-	systemctl restart dashboard.service
+	systemctl enable unidash.service
+	systemctl restart unidash.service
 	ip=$(hostname -I 2> /dev/null | awk '{ print $1 }')
-	echo "The dashboard is running at $scheme://${ip:-$(hostname)}:$port"
+	echo "UniDash is running at $scheme://${ip:-$(hostname)}:$port"
 	if [ "$scheme" = https ]; then
 		echo "Its certificate is its own, not from an authority, so the browser warns once on each device: accept it to continue."
 	fi
@@ -98,17 +107,17 @@ if [ -z "$token" ]; then
 	stty echo 2> /dev/null || true
 	echo
 fi
-make_user dashboard-agent /var/lib/dashboard-agent
+make_user unidash-agent /var/lib/unidash-agent
 
 # systemd reads this file as root before starting the agent, so only root needs to read it.
-mkdir -p /etc/dashboard
-(umask 077 && printf 'DASHBOARD_SERVER=%s\nDASHBOARD_TOKEN=%s\nDASHBOARD_PIN=%s\n' "$server" "$token" "$pin" > /etc/dashboard/agent.env)
+mkdir -p /etc/unidash
+(umask 077 && printf 'UNIDASH_SERVER=%s\nUNIDASH_TOKEN=%s\nUNIDASH_PIN=%s\n' "$server" "$token" "$pin" > /etc/unidash/agent.env)
 
 # Lets the power module shut down and restart this machine, and nothing else.
 if [ -d /etc/sudoers.d ]; then
 	sc=$(command -v systemctl)
-	rule=/etc/sudoers.d/dashboard-agent
-	printf 'dashboard-agent ALL=(root) NOPASSWD: %s poweroff, %s reboot\n' "$sc" "$sc" > "$rule"
+	rule=/etc/sudoers.d/unidash-agent
+	printf 'unidash-agent ALL=(root) NOPASSWD: %s poweroff, %s reboot\n' "$sc" "$sc" > "$rule"
 	chmod 440 "$rule"
 	if command -v visudo > /dev/null && ! visudo -cf "$rule" > /dev/null; then
 		rm -f "$rule"
@@ -118,18 +127,18 @@ else
 	echo "note: sudo isn't installed, so the power module can't shut this machine down" >&2
 fi
 
-cat > /etc/systemd/system/dashboard-agent.service << EOF
+cat > /etc/systemd/system/unidash-agent.service << EOF
 [Unit]
-Description=Dashboard agent
+Description=UniDash agent
 # Stopped before the network and D-Bus at shutdown, so it can still ask systemd why and tell the server.
 After=network-online.target dbus.service
 Wants=network-online.target
 
 [Service]
-User=dashboard-agent
-EnvironmentFile=/etc/dashboard/agent.env
-ExecStart=/usr/local/bin/dashboard agent -modules $lib/modules
-StateDirectory=dashboard-agent
+User=unidash-agent
+EnvironmentFile=/etc/unidash/agent.env
+ExecStart=/usr/local/bin/unidash agent -modules $lib/modules
+StateDirectory=unidash-agent
 Restart=always
 RestartSec=5
 # Only the agent gets the stop signal: it stops its modules itself, and what it runs while leaving survives.
@@ -140,6 +149,6 @@ KillMode=mixed
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload
-systemctl enable dashboard-agent.service
-systemctl restart dashboard-agent.service
-echo "The agent is running and connecting to $server (logs: journalctl -u dashboard-agent)"
+systemctl enable unidash-agent.service
+systemctl restart unidash-agent.service
+echo "The agent is running and connecting to $server (logs: journalctl -u unidash-agent)"

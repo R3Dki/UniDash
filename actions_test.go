@@ -20,8 +20,8 @@ const probeJSON = `{"name":"Probe","settings":[{"key":"mode","label":"Mode","opt
 	"actions":[{"name":"show","label":"Show"},{"name":"peek","label":"Peek","hidden":true}]}`
 
 const probeRun = `#!/bin/sh
-if [ -n "$1" ]; then echo "$1 role=$DASHBOARD_ROLE mode=$SETTING_MODE pass=$SETTING_PASS mac=$ARG_MAC ip=$ARG_IP"; exit 0; fi
-while :; do echo "{\"role\":\"$DASHBOARD_ROLE\",\"mode\":\"$SETTING_MODE\",\"pass\":\"$SETTING_PASS\"}"; sleep 0.05; done
+if [ -n "$1" ]; then echo "$1 role=$UNIDASH_ROLE mode=$SETTING_MODE pass=$SETTING_PASS mac=$ARG_MAC ip=$ARG_IP"; exit 0; fi
+while :; do echo "{\"role\":\"$UNIDASH_ROLE\",\"mode\":\"$SETTING_MODE\",\"pass\":\"$SETTING_PASS\"}"; sleep 0.05; done
 `
 
 // rig is a server with the probe module, an admin logged in with the cookie "sess", and the agent

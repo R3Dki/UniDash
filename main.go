@@ -1,4 +1,4 @@
-// Command dashboard is a modular home dashboard. "serve" runs the web server, which shows data
+// Command unidash (UniDash) is a modular home dashboard. "serve" runs the web server, which shows data
 // from module scripts; "agent" runs modules on another machine and streams their output to it.
 package main
 
@@ -54,21 +54,21 @@ func main() {
 
 func usage() {
 	fmt.Fprint(os.Stderr, `usage:
-  dashboard serve  [-addr :8080] [-data DIR] [-modules DIR] [-policy FILE] [-tls=false]
-  dashboard agent  [-server URL] [-token TOKEN] [-pin PIN] [-modules DIR] [-policy FILE]
-                   (or set DASHBOARD_SERVER, DASHBOARD_TOKEN and DASHBOARD_PIN)
-  dashboard passwd [-data DIR] [-user admin]
-                   reads the user's new password from stdin; a new user is an admin
-  dashboard wol MAC [ADDRESS]      sends a Wake-on-LAN packet (default address 255.255.255.255)
-  dashboard wol -check MAC [IP]    exits 0 if the PC seems to be on one of this machine's networks
-  dashboard watch FEED...          inside a module: prints the feeds' data as it arrives, one
-                   JSON line each ({"f":feed,"d":data}), like desk/system or */logs
-  dashboard schedule               the scheduler module's engine: runs the rules in $SETTING_RULES
-  dashboard module install [-y] FOLDER...
-                   shows what each module can do and needs, installs it and approves it
-  dashboard policy update [-y]     approves every installed module as it is now
-  dashboard policy on | off        turns checking modules against the local policy on or off
-                   (module and policy take -modules DIR and -policy FILE, default /etc/dashboard/policy.json)
+  unidash serve  [-addr :8080] [-data DIR] [-modules DIR] [-policy FILE] [-tls=false]
+  unidash agent  [-server URL] [-token TOKEN] [-pin PIN] [-modules DIR] [-policy FILE]
+                 (or set UNIDASH_SERVER, UNIDASH_TOKEN and UNIDASH_PIN)
+  unidash passwd [-data DIR] [-user admin]
+                 reads the user's new password from stdin; a new user is an admin
+  unidash wol MAC [ADDRESS]      sends a Wake-on-LAN packet (default address 255.255.255.255)
+  unidash wol -check MAC [IP]    exits 0 if the PC seems to be on one of this machine's networks
+  unidash watch FEED...          inside a module: prints the feeds' data as it arrives, one
+                 JSON line each ({"f":feed,"d":data}), like desk/system or */logs
+  unidash schedule               the scheduler module's engine: runs the rules in $SETTING_RULES
+  unidash module install [-y] FOLDER...
+                 shows what each module can do and needs, installs it and approves it
+  unidash policy update [-y]     approves every installed module as it is now
+  unidash policy on | off        turns checking modules against the local policy on or off
+                 (module and policy take -modules DIR and -policy FILE, default /etc/unidash/policy.json)
 `)
 	os.Exit(2)
 }
@@ -87,7 +87,7 @@ func serveCmd(args []string) {
 		log.Fatal(err)
 	}
 	if len(st.s.Users) == 0 {
-		log.Fatalf("no admin password yet, set one with: dashboard passwd -data %s", *data)
+		log.Fatalf("no admin password yet, set one with: unidash passwd -data %s", *data)
 	}
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {

@@ -95,14 +95,14 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 
 // watchCmd prints the live stream of the given feeds on stdout, one JSON object per line, and
 // reconnects when the connection drops (starting again with each feed's current data). It's for
-// module scripts: it reads $DASHBOARD_URL and $DASHBOARD_TOKEN.
+// module scripts: it reads $UNIDASH_URL and $UNIDASH_TOKEN.
 func watchCmd(args []string) {
 	if len(args) == 0 {
 		usage()
 	}
-	base, token := os.Getenv("DASHBOARD_URL"), os.Getenv("DASHBOARD_TOKEN")
+	base, token := os.Getenv("UNIDASH_URL"), os.Getenv("UNIDASH_TOKEN")
 	if base == "" || token == "" {
-		log.Fatal("dashboard watch runs inside a module: it needs DASHBOARD_URL and DASHBOARD_TOKEN")
+		log.Fatal("unidash watch runs inside a module: it needs UNIDASH_URL and UNIDASH_TOKEN")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

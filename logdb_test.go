@@ -201,7 +201,7 @@ func TestLogDBTables(t *testing.T) {
 // TestShippedTables checks that the modules in ./modules load, and that messages like theirs fit
 // their tables.
 func TestShippedTables(t *testing.T) {
-	mods := loadModules("modules")
+	mods := loadModules(modulesRepo(t))
 	s := newTestServer(t)
 	s.mods = mods
 	s.openLogDB()

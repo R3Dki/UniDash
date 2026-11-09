@@ -84,7 +84,7 @@ func issueCert(path string, key *ecdsa.PrivateKey, names []string, ips []net.IP)
 	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 127))
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "Dashboard on " + host},
+		Subject:      pkix.Name{CommonName: "UniDash on " + host},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().AddDate(20, 0, 0),
 		KeyUsage:     x509.KeyUsageDigitalSignature,
@@ -152,7 +152,7 @@ func pinnedTLS(pin string) *tls.Config {
 			if len(cs.PeerCertificates) > 0 && keyPin(cs.PeerCertificates[0]) == pin {
 				return nil
 			}
-			return errors.New("the server's key doesn't match the pinned one (DASHBOARD_PIN): this may not be your server")
+			return errors.New("the server's key doesn't match the pinned one (UNIDASH_PIN): this may not be your server")
 		},
 	}
 }

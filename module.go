@@ -45,6 +45,7 @@ type Manifest struct {
 	Runs         []string `json:"runs,omitempty"`         // "server" and/or "agent": where it runs; none = both
 	Capabilities []string `json:"capabilities,omitempty"` // what it can do, from the capabilities table
 	Requires     []string `json:"requires,omitempty"`     // programs it needs on the machine
+	Depends      []string `json:"depends,omitempty"`      // modules it needs on the same machine
 	Blocked      string   `json:"blocked,omitempty"`      // why it can't run here; set when loading
 
 	// What its messages save to the log database: column → int, real, text or bool. Without
@@ -120,8 +121,8 @@ func (m *Manifest) check(id string) error {
 	if m.Size[1] < 1 || m.Size[1] > 50 {
 		m.Size[1] = 2
 	}
-	if len(m.Settings) > 50 || len(m.Actions) > 20 || len(m.Capabilities) > len(capabilities) || len(m.Requires) > 20 {
-		return errors.New("too many settings, actions, capabilities or requirements")
+	if len(m.Settings) > 50 || len(m.Actions) > 20 || len(m.Capabilities) > len(capabilities) || len(m.Requires) > 20 || len(m.Depends) > 20 {
+		return errors.New("too many settings, actions, capabilities, requirements or dependencies")
 	}
 	for _, c := range m.Capabilities {
 		if _, ok := capabilityInfo(c); !ok {
@@ -142,6 +143,11 @@ func (m *Manifest) check(id string) error {
 	for _, p := range m.Requires {
 		if !programRe.MatchString(p) {
 			return fmt.Errorf("bad required program %q", p)
+		}
+	}
+	for _, d := range m.Depends {
+		if !nameRe.MatchString(d) || d == id || d == "agent" {
+			return fmt.Errorf("bad dependency %q: a module id, not its own or agent", d)
 		}
 	}
 	m.Blocked = clip(m.Blocked, 300)
@@ -262,14 +268,30 @@ func capabilityInfo(name string) (capability, bool) {
 	return capabilities[i], true
 }
 
-// onlyFor drops the modules that don't run in this role ("server" or "agent").
+// onlyFor drops the modules that don't run in this role ("server" or "agent"), then blocks the
+// ones that depend on a module that isn't left.
 func onlyFor(mods map[string]*Module, role string) map[string]*Module {
 	for id, m := range mods {
 		if len(m.Runs) > 0 && !slices.Contains(m.Runs, role) {
 			delete(mods, id)
 		}
 	}
+	for _, m := range mods {
+		if miss := m.absent(func(id string) bool { return mods[id] != nil }); len(miss) > 0 && m.Blocked == "" {
+			m.Blocked = "needs other modules that aren't on this machine: " + strings.Join(miss, ", ")
+		}
+	}
 	return mods
+}
+
+// absent returns the modules m depends on that has says aren't there.
+func (m *Manifest) absent(has func(id string) bool) (out []string) {
+	for _, d := range m.Depends {
+		if !has(d) {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // missing returns the required programs that aren't on the PATH.
@@ -348,7 +370,7 @@ func checkArgs(args map[string]string) error {
 // script can request any feed's data with curl, and its role ("server" or "agent").
 func baseEnv(url, token, role string) []string {
 	exe, _ := os.Executable()
-	env := []string{"LANG=C.UTF-8", "DASHBOARD_URL=" + url, "DASHBOARD_TOKEN=" + token, "DASHBOARD_BIN=" + exe, "DASHBOARD_ROLE=" + role}
+	env := []string{"LANG=C.UTF-8", "UNIDASH_URL=" + url, "UNIDASH_TOKEN=" + token, "UNIDASH_BIN=" + exe, "UNIDASH_ROLE=" + role}
 	for _, k := range []string{"PATH", "HOME", "TZ"} {
 		if v, ok := os.LookupEnv(k); ok {
 			env = append(env, k+"="+v)

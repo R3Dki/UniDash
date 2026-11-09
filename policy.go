@@ -20,10 +20,10 @@ import (
 )
 
 // The local policy lists the modules that root approved on this machine, with a hash of their
-// files. Installing a module with "dashboard module install" approves it; a module that isn't
+// files. Installing a module with "unidash module install" approves it; a module that isn't
 // approved, or whose files changed since, doesn't run. Root owns the file, so neither the server
 // nor a module can approve anything.
-const defaultPolicy = "/etc/dashboard/policy.json"
+const defaultPolicy = "/etc/unidash/policy.json"
 
 type Policy struct {
 	Enforce bool                `json:"enforce"`
@@ -78,9 +78,9 @@ func applyPolicy(mods map[string]*Module, path string) {
 		sum, herr := moduleHash(m.Dir)
 		switch {
 		case !ok:
-			m.Blocked = "not approved by this machine's local policy: install it with dashboard module install"
+			m.Blocked = "not approved by this machine's local policy: install it with unidash module install"
 		case herr != nil || sum != ap.SHA256:
-			m.Blocked = "its files changed since this machine's local policy approved them: reinstall it with dashboard module install"
+			m.Blocked = "its files changed since this machine's local policy approved them: reinstall it with unidash module install"
 		}
 	}
 }
@@ -187,6 +187,26 @@ func describe(w io.Writer, m *Module, old *Module) {
 		}
 		fmt.Fprintf(w, "  needs: %s\n", strings.Join(parts, ", "))
 	}
+	if len(m.Depends) > 0 {
+		fmt.Fprintf(w, "  needs modules: %s\n", strings.Join(m.Depends, ", "))
+	}
+}
+
+// checkDepends fails if any of mods depends on a module that is neither installed nor among mods.
+func checkDepends(mods []*Module, installed map[string]*Module) error {
+	var errs []string
+	for _, m := range mods {
+		miss := m.absent(func(id string) bool {
+			return installed[id] != nil || slices.ContainsFunc(mods, func(o *Module) bool { return o.ID == id })
+		})
+		if len(miss) > 0 {
+			errs = append(errs, m.ID+" needs "+strings.Join(miss, ", "))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("missing modules: %s. Install them in the same command, or first", strings.Join(errs, "; "))
+	}
+	return nil
 }
 
 func ask(question string) bool {
@@ -198,10 +218,10 @@ func ask(question string) bool {
 // restartServices restarts whichever of the server and agent run here, so they load the change.
 func restartServices() {
 	if _, err := exec.LookPath("systemctl"); err != nil || os.Geteuid() != 0 {
-		fmt.Println("Restart the dashboard server or agent on this machine to apply it.")
+		fmt.Println("Restart the UniDash server or agent on this machine to apply it.")
 		return
 	}
-	for _, unit := range []string{"dashboard.service", "dashboard-agent.service"} {
+	for _, unit := range []string{"unidash.service", "unidash-agent.service"} {
 		if exec.Command("systemctl", "is-active", "--quiet", unit).Run() != nil {
 			continue // not installed or not running here
 		}
@@ -220,7 +240,7 @@ func moduleCmd(args []string) {
 		usage()
 	}
 	fl := flag.NewFlagSet("module install", flag.ExitOnError)
-	dir := fl.String("modules", "/usr/local/lib/dashboard/modules", "modules directory")
+	dir := fl.String("modules", "/usr/local/lib/unidash/modules", "modules directory")
 	path := fl.String("policy", defaultPolicy, "local policy file")
 	yes := fl.Bool("y", false, "don't ask")
 	restart := fl.Bool("restart", true, "restart the services on this machine afterwards")
@@ -228,43 +248,66 @@ func moduleCmd(args []string) {
 	if fl.NArg() == 0 {
 		usage()
 	}
-	p := readPolicyForUpdate(*path)
-	installed := loadModules(*dir)
-	for _, src := range fl.Args() {
-		src = strings.TrimRight(src, "/")
-		m, err := loadModule(src)
-		if err != nil {
-			log.Fatalf("%s: %v", src, err)
-		}
-		if m.ID == "agent" || !nameRe.MatchString(m.ID) {
-			log.Fatalf("%s: the folder name is the module's id: lowercase letters, digits and dashes, and not agent", src)
-		}
-		describe(os.Stdout, m, installed[m.ID])
-		if !*yes && !ask("Install it?") {
-			fmt.Println("Skipped.")
-			continue
-		}
-		dst := filepath.Join(*dir, m.ID)
-		tmp := dst + ".new"
-		os.RemoveAll(tmp)
-		if err := os.CopyFS(tmp, os.DirFS(src)); err != nil {
-			os.RemoveAll(tmp)
-			log.Fatalf("copying %s: %v", src, err)
-		}
-		os.RemoveAll(dst)
-		if err := os.Rename(tmp, dst); err != nil {
-			log.Fatal(err)
-		}
-		m.Dir = dst
-		if err := p.approve(m); err != nil {
-			log.Fatal(err)
-		}
-		savePolicy(*path, p) // after each, so a later failure doesn't leave an installed module blocked
-		fmt.Printf("Installed %s.\n\n", m.ID)
+	if err := installModules(*dir, *path, fl.Args(), *yes); err != nil {
+		log.Fatal(err)
 	}
 	if *restart {
 		restartServices()
 	}
+}
+
+// installModules installs the modules in the folders srcs into dir. A module that depends on
+// another one needs it installed already or among srcs; otherwise nothing is installed.
+func installModules(dir, policy string, srcs []string, yes bool) error {
+	installed := loadModules(dir)
+	var mods []*Module
+	for _, src := range srcs {
+		src = strings.TrimRight(src, "/")
+		m, err := loadModule(src)
+		if err != nil {
+			return fmt.Errorf("%s: %v", src, err)
+		}
+		if m.ID == "agent" || !nameRe.MatchString(m.ID) {
+			return fmt.Errorf("%s: the folder name is the module's id: lowercase letters, digits and dashes, and not agent", src)
+		}
+		mods = append(mods, m)
+	}
+	if err := checkDepends(mods, installed); err != nil {
+		return err
+	}
+	var chosen []*Module
+	for _, m := range mods {
+		describe(os.Stdout, m, installed[m.ID])
+		if yes || ask("Install it?") {
+			chosen = append(chosen, m)
+		} else {
+			fmt.Println("Skipped.")
+		}
+	}
+	if err := checkDepends(chosen, installed); err != nil {
+		return fmt.Errorf("nothing installed: %w", err) // a module skipped is needed by one chosen
+	}
+	p := readPolicyForUpdate(policy)
+	for _, m := range chosen {
+		src, dst := m.Dir, filepath.Join(dir, m.ID)
+		tmp := dst + ".new"
+		os.RemoveAll(tmp)
+		if err := os.CopyFS(tmp, os.DirFS(src)); err != nil {
+			os.RemoveAll(tmp)
+			return fmt.Errorf("copying %s: %v", src, err)
+		}
+		os.RemoveAll(dst)
+		if err := os.Rename(tmp, dst); err != nil {
+			return err
+		}
+		m.Dir = dst
+		if err := p.approve(m); err != nil {
+			return err
+		}
+		savePolicy(policy, p) // after each, so a later failure doesn't leave an installed module blocked
+		fmt.Printf("Installed %s.\n\n", m.ID)
+	}
+	return nil
 }
 
 // policyCmd: "update" approves every installed module as it is now, "on" and "off" turn checking on and off.
@@ -273,7 +316,7 @@ func policyCmd(args []string) {
 		usage()
 	}
 	fl := flag.NewFlagSet("policy", flag.ExitOnError)
-	dir := fl.String("modules", "/usr/local/lib/dashboard/modules", "modules directory")
+	dir := fl.String("modules", "/usr/local/lib/unidash/modules", "modules directory")
 	path := fl.String("policy", defaultPolicy, "local policy file")
 	yes := fl.Bool("y", false, "don't ask")
 	restart := fl.Bool("restart", true, "restart the services on this machine afterwards")

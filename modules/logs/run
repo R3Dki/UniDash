@@ -1,7 +1,0 @@
-#!/bin/sh
-# Streams the systemd journal, one JSON line per entry.
-set -eu
-lines=${SETTING_LINES:-100}
-case $lines in '' | *[!0-9]*) lines=100 ;; esac
-exec journalctl --follow --lines="$lines" --output=json \
-	--output-fields=MESSAGE,PRIORITY,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT ${SETTING_UNIT:+--unit="$SETTING_UNIT"}

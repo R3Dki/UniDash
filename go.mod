@@ -1,4 +1,4 @@
-module dashboard
+module unidash
 
 go 1.26.0
 

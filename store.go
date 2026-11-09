@@ -153,7 +153,7 @@ func openStore(dir string) (*store, error) {
 	}
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		lock.Close()
-		return nil, fmt.Errorf("%s is in use by another dashboard process; stop the server first", dir)
+		return nil, fmt.Errorf("%s is in use by another UniDash process; stop the server first", dir)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "state.json"))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {

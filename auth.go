@@ -483,7 +483,7 @@ func (s *Server) putLoginSettings(w http.ResponseWriter, r *http.Request) {
 
 // ---- server sources' keys
 
-// sourceKey returns the API key a server source's module gets as $DASHBOARD_TOKEN, made on first
+// sourceKey returns the API key a server source's module gets as $UNIDASH_TOKEN, made on first
 // use. Keys live as long as the server process.
 func (s *Server) sourceKey(name string) string {
 	s.keyMu.Lock()

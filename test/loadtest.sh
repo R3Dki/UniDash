@@ -30,7 +30,7 @@ api -X PUT -d '{"maxRate":0,"maxMessage":4194304,"maxKeep":16777216,"agentRead":
 api -X POST -d '{"name":"Load"}' $u/dashboards > /dev/null
 api -X PUT -d '{"name":"Load","theme":{},"widgets":[{"id":"a","feed":"flood/flood","x":0,"y":0,"w":6,"h":4}]}' $u/dashboards/load
 
-DASHBOARD_SERVER=$scheme://127.0.0.1:18080 DASHBOARD_TOKEN=$token DASHBOARD_PIN=$pin "$bin" agent -modules "$work/mods" 2> "$work/agent.log" &
+UNIDASH_SERVER=$scheme://127.0.0.1:18080 UNIDASH_TOKEN=$token UNIDASH_PIN=$pin "$bin" agent -modules "$work/mods" 2> "$work/agent.log" &
 agent=$!
 curl -ksN --max-time 20 -b "$work/jar" -o /dev/null -w "%{size_download}" $u/dashboards/load/events > "$work/sse-bytes" &
 sse=$!

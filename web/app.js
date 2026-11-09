@@ -1,4 +1,4 @@
-// Dashboard web UI: the dashboard list, live widgets, edit mode and admin settings.
+// UniDash web UI: the dashboard list, live widgets, edit mode and admin settings.
 // Widgets are custom elements from each module's widget.js; they can import h and addStyle from here.
 
 const main = document.getElementById('main');
@@ -696,7 +696,7 @@ function agentDialog(fill) {
       if (!a) return;
       fill();
       e.target.replaceWith(h('div', { class: 'settings' },
-        h('p', {}, 'On that machine, unpack dashboard.tar.gz and run this in its folder:'),
+        h('p', {}, 'On that machine, unpack unidash.tar.gz and run this in its folder:'),
         h('textarea', { class: 'cmd', readOnly: true, rows: 3, value: `sudo ./install.sh agent ${location.origin} ${a.token}${a.pin ? ' ' + a.pin : ''}`, onfocus: ev => ev.target.select() }),
         h('p', { class: 'hint' }, 'The token is shown only once. If you lose it, remove the agent and add it again.'),
         buttons(h('button', { class: 'primary', onclick: () => d.close() }, 'Done'))));

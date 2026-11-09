@@ -43,10 +43,24 @@ func TestPassword(t *testing.T) {
 	}
 }
 
-// TestShippedModules loads ./modules by a relative path, like the default -modules flag does.
+// modulesRepo is the modules folder of the UniDash-Modules repository: $UNIDASH_MODULES, or a
+// checkout next to this one. Tests of the modules skip without it.
+func modulesRepo(t *testing.T) string {
+	dir := os.Getenv("UNIDASH_MODULES")
+	if dir == "" {
+		dir = "../UniDash-Modules/modules"
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Skipf("no modules at %s: set UNIDASH_MODULES to test them", dir)
+	}
+	return dir
+}
+
+// TestShippedModules loads the modules by a relative path, like the default -modules flag does.
 func TestShippedModules(t *testing.T) {
-	mods := loadModules("modules")
-	if m := onlyFor(loadModules("modules"), "agent"); m["scheduler"] != nil || m["system"] == nil {
+	dir := modulesRepo(t)
+	mods := loadModules(dir)
+	if m := onlyFor(loadModules(dir), "agent"); m["scheduler"] != nil || m["system"] == nil {
 		t.Error("the scheduler runs on the server only")
 	}
 	for _, id := range []string{"system", "weather", "power", "logs", "scheduler"} {

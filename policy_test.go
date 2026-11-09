@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -125,5 +127,50 @@ func TestModuleInstall(t *testing.T) {
 	applyPolicy(ms, path)
 	if m := ms["term"]; m == nil || m.Blocked != "" || m.Version != "3" {
 		t.Fatalf("an update should replace the module and approve it again: %+v", m)
+	}
+}
+
+func TestModuleDepends(t *testing.T) {
+	dir := t.TempDir()
+	src, mods, path := filepath.Join(dir, "src"), filepath.Join(dir, "modules"), filepath.Join(dir, "policy.json")
+	ac := writeModule(t, src, "ac", `{"depends":["temp"]}`)
+	temp := writeModule(t, src, "temp", `{"runs":["agent"]}`)
+	fan := writeModule(t, src, "fan", `{"depends":["ac"]}`)
+	installed := func() string {
+		return strings.Join(slices.Sorted(maps.Keys(loadModules(mods))), ",")
+	}
+
+	if err := installModules(mods, path, []string{ac}, true); err == nil || !strings.Contains(err.Error(), "ac needs temp") {
+		t.Errorf("a missing dependency should stop the install: %v", err)
+	}
+	if got := installed(); got != "" {
+		t.Errorf("nothing should be installed: %s", got)
+	}
+	if err := installModules(mods, path, []string{ac, temp + "/"}, true); err != nil {
+		t.Errorf("a dependency installed alongside: %v", err)
+	}
+	if err := installModules(mods, path, []string{fan}, true); err != nil {
+		t.Errorf("a dependency installed before: %v", err)
+	}
+	if got := installed(); got != "ac,fan,temp" {
+		t.Errorf("installed: %s", got)
+	}
+	if p := readPolicyForUpdate(path); len(p.Modules) != 3 {
+		t.Errorf("all three should be approved: %v", p.Modules)
+	}
+
+	// temp runs on agents only, so on the server ac lacks it; fan still has ac.
+	if b := onlyFor(loadModules(mods), "server"); !strings.Contains(b["ac"].Blocked, "temp") || b["fan"].Blocked != "" {
+		t.Errorf("on the server: ac %q, fan %q", b["ac"].Blocked, b["fan"].Blocked)
+	}
+	os.RemoveAll(filepath.Join(mods, "temp"))
+	if b := onlyFor(loadModules(mods), "agent"); !strings.Contains(b["ac"].Blocked, "temp") {
+		t.Errorf("with temp removed, ac should be blocked: %q", b["ac"].Blocked)
+	}
+
+	for _, bad := range []string{`{"depends":["self"]}`, `{"depends":["Bad id"]}`, `{"depends":["agent"]}`} {
+		if _, err := loadModule(writeModule(t, dir, "self", bad)); err == nil {
+			t.Errorf("%s should be refused", bad)
+		}
 	}
 }

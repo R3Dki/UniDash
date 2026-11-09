@@ -1,5 +1,4 @@
 # Built binaries and releases
-/dashboard
 /unidash
 /dist/
 # A local server's data folder

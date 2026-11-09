@@ -1,3 +1,0 @@
-#!/bin/sh
-# The rules engine is built into the dashboard binary; see "dashboard schedule".
-exec "$DASHBOARD_BIN" schedule
