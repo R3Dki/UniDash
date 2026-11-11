@@ -283,6 +283,62 @@ button.busy { cursor: progress; }
 .ui-columns.labeled i { height: calc(var(--p) * (100% - 18px)); }
 .ui-columns small { font-size: 11px; line-height: 14px; color: var(--muted); text-align: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+/* Charts (ui.chart). Series take --s1…--s8 in this order, checked for color blindness, each stepped for light and dark. */
+:root {
+  --s1: light-dark(#2a78d6, #3987e5); --s2: light-dark(#eb6834, #d95926); --s3: light-dark(#1baf7a, #199e70); --s4: light-dark(#eda100, #c98500);
+  --s5: light-dark(#e87ba4, #d55181); --s6: #008300; --s7: light-dark(#6250d6, #9085e9); --s8: light-dark(#e34948, #e66767);
+}
+.ui-chart { display: grid; gap: 8px; min-width: 0; }
+.ui-chart .box { position: relative; min-width: 0; border-radius: 6px; touch-action: pan-y; }
+.ui-chart .box:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+.ui-chart svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.ui-chart text { font-size: 11px; fill: var(--muted); font-variant-numeric: tabular-nums; }
+.ui-chart .val { fill: var(--text); font-weight: 500; }
+.ui-chart .val.in { font-weight: 600; }
+.ui-chart .total { font-size: 18px; font-weight: 600; fill: var(--text); }
+.ui-chart .none { font-size: 13px; }
+.ui-chart .rule { fill: none; stroke: var(--line); shape-rendering: crispEdges; }
+.ui-chart path.rule { shape-rendering: auto; }
+.ui-chart .axis { stroke: color-mix(in srgb, var(--text) 22%, transparent); shape-rendering: crispEdges; }
+.ui-chart .line { fill: none; stroke: var(--c); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.ui-chart .area { fill: color-mix(in srgb, var(--c) 14%, transparent); }
+.ui-chart .band { fill: color-mix(in srgb, var(--c) 20%, transparent); }
+.ui-chart .shape { fill: color-mix(in srgb, var(--c) 12%, transparent); stroke: var(--c); stroke-width: 2; stroke-linejoin: round; }
+.ui-chart .bar { fill: var(--c); }
+.ui-chart .slice { fill: var(--c); stroke: var(--panel); stroke-width: 2; stroke-linejoin: round; }
+.ui-chart .pt { fill: var(--c); stroke: var(--panel); stroke-width: 2; }
+.ui-chart .heat { fill: var(--control); }
+.ui-chart .heat.v { fill: color-mix(in srgb, var(--accent) var(--p), var(--panel)); }
+.ui-chart .hov { pointer-events: none; }
+.ui-chart .cross { stroke: var(--muted); }
+.ui-chart .wash { fill: var(--text); opacity: 0.07; }
+.ui-chart .lift { fill: none; stroke: var(--text); stroke-width: 2; }
+.ui-chart .slice.lift { fill: var(--c); }
+.ui-chart .more { position: absolute; top: -4px; right: -4px; opacity: 0.55; }
+.ui-chart .box:hover .more, .ui-chart .more:focus-visible { opacity: 1; }
+@media (hover: none) { .ui-chart .more { opacity: 1; } }
+.ui-tip {
+  position: absolute; z-index: 5; display: grid; gap: 3px; min-width: 96px; padding: 7px 10px; pointer-events: none;
+  background: var(--raised); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgb(0 0 0 / 0.25);
+  font-size: 12px; white-space: nowrap;
+}
+.ui-tip small { font-size: 11px; color: var(--muted); }
+.ui-tip div { display: flex; align-items: center; gap: 6px; }
+.ui-tip i { flex: none; width: 10px; height: 2px; border-radius: 1px; background: var(--c); }
+.ui-tip b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.ui-tip span { color: var(--muted); }
+.ui-legend .key { display: inline-flex; align-items: center; gap: 6px; padding: 2px 0; background: none; border: 0; border-radius: 4px; color: inherit; font: inherit; cursor: pointer; }
+.ui-legend .key:hover { color: var(--text); }
+.ui-legend .key i { background: var(--c); }
+.ui-legend .key i.ln { width: 12px; height: 2px; border-radius: 1px; }
+.ui-legend .key[aria-pressed=false] { text-decoration: line-through; opacity: 0.5; }
+.ui-legend .scale { gap: 8px; }
+.ui-legend .scale i { width: 96px; height: 8px; background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 12%, var(--panel)), var(--accent)); }
+dialog.ui-detail { width: min(64rem, calc(100% - 2rem)); }
+.ui-detail h2 { margin: 0; }
+.ui-detail > .ui-spread { align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.ui-detail-table { max-height: 60vh; overflow: auto; }
+
 .ui-stat { display: grid; gap: 4px; min-width: 0; }
 .ui-stat .v { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px; }
 .ui-stat .v b { font-size: 32px; font-weight: 600; line-height: 1.1; color: var(--tone, var(--text)); font-variant-numeric: tabular-nums; }

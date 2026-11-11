@@ -29,7 +29,7 @@ export function addStyle(css) {
 
 const svg = (tag, attrs = {}) => {
   const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
-  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+  for (const [k, v] of Object.entries(attrs)) if (v != null) el.setAttribute(k, v);
   return el;
 };
 
@@ -50,6 +50,7 @@ export const ICONS = {
   grip: '<circle cx="9" cy="6" r="1"/><circle cx="15" cy="6" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="9" cy="18" r="1"/><circle cx="15" cy="18" r="1"/>',
   refresh: '<path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/>',
   resize: '<path d="M21 11v10H11"/>',
+  maximize: '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
   sliders: '<path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/>',
   server: '<rect x="3" y="3" width="18" height="8" rx="2"/><rect x="3" y="13" width="18" height="8" rx="2"/><path d="M7 7h.01M7 17h.01"/>',
@@ -426,6 +427,573 @@ export function columns(values, { max, labels, tone, warn, bad, height = 64, uni
     return el;
   };
   return el.set(values);
+}
+
+// ---- charts
+
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const num = v => v == null || v === '' ? NaN : +v;
+const textW = s => String(s).length * 6.4 + 2; // about how wide 11px text is
+const STATUS_INK = 'light-dark(#fff, #0b0b0b)';
+const TONES = { accent: 'var(--accent)', good: 'var(--good)', warn: 'var(--warn)', bad: 'var(--bad)', neutral: 'var(--muted)', off: 'color-mix(in srgb, var(--text) 25%, transparent)' };
+
+// paint is [color, text color on it] for series i of n: its tone, the accent when it's alone, else one of the eight
+// chart colors (--s1…--s8 in style.css, in an order checked for color blindness). They're never reused.
+function paint(tone, i, n) {
+  if (tone) return [TONES[tone] || tone, tone === 'accent' ? 'var(--on-accent)' : /^(good|warn|bad)$/.test(tone) ? STATUS_INK : 'var(--base)'];
+  if (n === 1) return ['var(--accent)', 'var(--on-accent)'];
+  return i < 8 ? [`var(--s${i + 1})`, i === 3 ? 'light-dark(#0b0b0b, #fff)' : '#fff'] : ['var(--muted)', 'var(--base)'];
+}
+
+// ticks picks round values (steps of 1, 2, 2.5 or 5 × 10ⁿ) from lo to hi in about n steps. The ends are rounded
+// outwards, unless fixLo or fixHi keeps them where they are.
+function ticks(lo, hi, n, fixLo, fixHi) {
+  const raw = (hi - lo) / Math.max(1, n), p = 10 ** Math.floor(Math.log10(raw));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * p).find(s => s >= raw * 0.999);
+  const a = fixLo ? Math.ceil(lo / step - 1e-9) : Math.floor(lo / step + 1e-9);
+  const b = fixHi ? Math.floor(hi / step + 1e-9) : Math.ceil(hi / step - 1e-9);
+  const out = [];
+  for (let k = a; k <= b && out.length < 60; k++) out.push(+(k * step).toPrecision(12));
+  return { out, step, lo: fixLo ? lo : a * step, hi: fixHi ? hi : b * step };
+}
+const compact = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 });
+const tickText = (v, step, unit) => format(Math.abs(v) >= 1e4 ? compact.format(v) : v,
+  { unit, digits: Math.min(4, (String(+step.toPrecision(6)).split('.')[1] || '').length) });
+
+// curvePath is an SVG path through points: straight, smooth (never overshooting) or in steps. join 'L' continues a
+// path; back says the points run right to left, for the lower edge of a band.
+function curvePath(p, curve, join = 'M', back = false) {
+  const xy = q => `${q[0].toFixed(1)} ${q[1].toFixed(1)}`;
+  if (curve === 'step') return join + p.map((q, i) => !i ? xy(q) : back ? `V${q[1].toFixed(1)}H${q[0].toFixed(1)}` : `H${q[0].toFixed(1)}V${q[1].toFixed(1)}`).join('');
+  if (curve !== 'smooth' || p.length < 3) return join + p.map(xy).join('L');
+  const n = p.length, d = [], m = [];
+  for (let i = 0; i < n - 1; i++) d[i] = (p[i + 1][1] - p[i][1]) / (p[i + 1][0] - p[i][0] || 1);
+  for (let i = 0; i < n; i++) m[i] = !i ? d[0] : i === n - 1 ? d[n - 2] : d[i - 1] * d[i] <= 0 ? 0 : 2 / (1 / d[i - 1] + 1 / d[i]);
+  let s = join + xy(p[0]);
+  for (let i = 0; i < n - 1; i++) {
+    const k = (p[i + 1][0] - p[i][0]) / 3;
+    s += `C${xy([p[i][0] + k, p[i][1] + m[i] * k])} ${xy([p[i + 1][0] - k, p[i + 1][1] - m[i + 1] * k])} ${xy(p[i + 1])}`;
+  }
+  return s;
+}
+
+// segments splits points into runs without gaps (missing values), pairing each with the same point of b.
+function segments(a, b = a) {
+  const out = [];
+  let run = null;
+  a.forEach((p, i) => {
+    if (!Number.isFinite(p[1]) || !Number.isFinite(b[i][1])) return void (run = null);
+    if (!run) out.push(run = []);
+    run.push([p, b[i]]);
+  });
+  return out;
+}
+
+// barPath is a bar from base y0 to the value's end y1, rounded at that end only; hbarPath is the same sideways.
+function barPath(x, y0, y1, w, r) {
+  const s = y1 < y0 ? 1 : -1;
+  r = Math.min(r, w / 2, Math.abs(y0 - y1));
+  return `M${x} ${y0}V${y1 + s * r}Q${x} ${y1} ${x + r} ${y1}H${x + w - r}Q${x + w} ${y1} ${x + w} ${y1 + s * r}V${y0}Z`;
+}
+function hbarPath(x0, x1, y, h, r) {
+  const s = x1 > x0 ? -1 : 1;
+  r = Math.min(r, h / 2, Math.abs(x1 - x0));
+  return `M${x0} ${y}H${x1 + s * r}Q${x1} ${y} ${x1} ${y + r}V${y + h - r}Q${x1} ${y + h} ${x1 + s * r} ${y + h}H${x0}Z`;
+}
+
+// arc is a pie slice from angle a0 to a1, or a ring's when r (the hole) is set.
+function arc(cx, cy, R, r, a0, a1) {
+  a1 = Math.min(a1, a0 + 2 * Math.PI - 1e-4); // a whole circle isn't one arc
+  const p = (rad, a) => `${(cx + rad * Math.cos(a)).toFixed(1)} ${(cy + rad * Math.sin(a)).toFixed(1)}`, big = a1 - a0 > Math.PI ? 1 : 0;
+  return `M${p(R, a0)}A${R} ${R} 0 ${big} 1 ${p(R, a1)}` + (r ? `L${p(r, a1)}A${r} ${r} 0 ${big} 0 ${p(r, a0)}Z` : `L${cx} ${cy}Z`);
+}
+
+const stepKey = (c, k, n) => {
+  const d = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[k];
+  if (d) return c == null ? (d > 0 ? 0 : n - 1) : clamp(c + d, 0, n - 1);
+  return k === 'Home' ? 0 : k === 'End' ? n - 1 : undefined;
+};
+
+// chart draws data as a line, area, bar, hbar (bars sideways), scatter, pie, donut, radar or heatmap chart. data is
+// a list of numbers (one series), or of rows: objects with an x value and a value for each series.
+//   ui.chart([{ day: 'Mon', solar: 3.1, grid: 1.2 }, …], { type: 'bar', x: 'day', unit: 'kWh', values: 'over' })
+// Options:
+//   x        the rows' key for x: a label, a number or a Date (line, area and scatter charts space those by value)
+//   series   keys, or { key, label, tone, unit, type, curve, band: [lowKey, highKey] }; default every number in the
+//            rows. type mixes kinds (bars with a line); band shades the range around a line, like lowest to highest
+//   curve    linear, smooth or step, for lines and areas
+//   stacked  stacks bars and areas
+//   values   shows each value: 'over' the bar or point, 'inside' the bar near its end, or 'under' the chart; pies and
+//            heatmaps take true. A value that doesn't fit is left to the hover readout
+//   grid     gridlines at round values that follow the data's range and the chart's size (default true)
+//   hover    under the pointer (or with the arrow keys once focused), a crosshair or highlight and every series'
+//            value there (default true)
+//   detail   a button that opens a larger view, with a table of the data; a function returns other data for it,
+//            like a longer history, or a promise of it
+//   legend   shown for two or more series (or pie slices); clicking a key hides or shows that series
+//   min, max, unit, digits, warn and bad (bars past them take those tones), height (px, default 160), label (what
+//   it shows, for screen readers and the detail view), xFormat(x) for x labels, keep (rows kept, default 1000)
+// set(data) redraws it; push(row) adds a row.
+export function chart(data, o = {}) {
+  const type = o.type || 'line', round = type === 'pie' || type === 'donut', X = o.x;
+  const plot = svg('svg', { class: 'plot', role: 'img' }), tip = h('div', { class: 'ui-tip', hidden: true, 'aria-live': 'polite' });
+  const box = h('div', { class: 'box', style: `height: ${o.height ?? 160}px` }, plot, tip), keys = h('div', { class: 'ui-legend' });
+  const el = h('div', { class: 'ui-chart' }, box, keys);
+  let rows = [], S = [], G = null, cur = null, hov = null, span = 0;
+  const off = new Set();
+  const shown = () => S.filter(s => !off.has(s.key));
+  const fv = (v, s) => format(v, { unit: s?.unit ?? o.unit ?? '', digits: o.digits });
+  const xText = v => o.xFormat ? o.xFormat(v) : v instanceof Date
+    ? span > 2 * 864e5 ? v.toLocaleDateString([], { month: 'short', day: 'numeric' }) : v.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    : typeof v === 'number' ? format(v) : String(v ?? '');
+  const lab = i => X != null ? xText(rows[i][X]) : String(i + 1);
+  const put = (parent, tag, attrs, text) => {
+    const e = svg(tag, attrs);
+    if (text != null) e.textContent = text;
+    parent.append(e);
+    return e;
+  };
+  const add = (tag, attrs, text) => put(plot, tag, attrs, text);
+  const val = (x, y, t, anchor = 'middle', ink) => add('text', { class: 'val' + (ink ? ' in' : ''), x, y, 'text-anchor': anchor, style: ink ? `fill: ${ink}` : null }, t);
+
+  // xLabels writes the x labels that fit along the bottom, always including the last.
+  const stride = (left, right) => {
+    let w = 0;
+    for (let i = 0; i < rows.length; i += Math.ceil(rows.length / 40)) w = Math.max(w, textW(lab(i)));
+    return Math.max(1, Math.ceil(rows.length * (w + 10) / (right - left)));
+  };
+  const xLabels = (P, left, right, y) => {
+    let edge = Infinity; // the left end of the label placed last, to its right
+    for (let i = rows.length - 1, k = stride(left, right); i >= 0; i -= k) {
+      const t = lab(i), half = textW(t) / 2, x = clamp(P[i], left + half, Math.max(left + half, right - half));
+      if (x + half > edge - 6) continue;
+      add('text', { class: 'tick', x, y, 'text-anchor': 'middle' }, t);
+      edge = x - half;
+    }
+  };
+  // fit is the value with its unit if that fits in w pixels, else without it, else null.
+  const fit = (v, s, w) => [fv(v, s), format(v, { digits: o.digits })].find(t => textW(t) <= w) ?? null;
+  // stack gives each series its [from, to] per row: from is the stack under it, NaN when it isn't stacked.
+  const stack = (vis, stacks) => {
+    const runs = {};
+    return new Map(vis.map(s => {
+      const k = stacks(s), st = k && (runs[k] ||= rows.map(() => 0));
+      return [s, rows.map((r, i) => {
+        const v = num(r[s.key]);
+        if (!st) return [NaN, v];
+        const b = st[i];
+        st[i] += Number.isFinite(v) ? v : 0;
+        return [b, st[i]];
+      })];
+    }));
+  };
+
+  function cartesian(W, H) {
+    const vis = shown(), n = rows.length, V = o.values;
+    const kind = s => s.type || (type === 'bar' || type === 'area' || type === 'scatter' ? type : 'line');
+    const xs = rows.map((r, i) => X != null ? r[X] : i);
+    const cat = vis.some(s => kind(s) === 'bar') || !xs.every(v => typeof v === 'number' || v instanceof Date);
+    const ends = stack(vis, s => o.stacked && (kind(s) === 'bar' || kind(s) === 'area') && kind(s));
+    const vals = [...ends.values()].flat(2);
+    for (const s of vis) if (s.band) for (const r of rows) vals.push(num(r[s.band[0]]), num(r[s.band[1]]));
+    const zero = vis.some(s => kind(s) === 'bar' || kind(s) === 'area'), fin = vals.filter(Number.isFinite).concat(zero ? [0] : []);
+    let lo = o.min ?? (fin.length ? Math.min(...fin) : 0), hi = o.max ?? (fin.length ? Math.max(...fin) : 1);
+    if (hi <= lo) {
+      if (o.max == null) hi = lo + 1;
+      if (o.min == null && !zero) lo -= 1;
+      if (hi <= lo) hi = lo + 1;
+    }
+    const top = V === 'over' ? 22 : 8, bottom = H - (X != null ? 20 : 4) - (V === 'under' ? 16 : 0);
+    const tk = ticks(lo, hi, Math.max(1, Math.floor((bottom - top) / 34)), o.min != null, o.max != null);
+    lo = tk.lo;
+    hi = tk.hi;
+    const unit = o.unit ?? vis[0]?.unit ?? '', grid = o.grid !== false;
+    const labels = tk.out.map((v, i) => tickText(v, tk.step, i === tk.out.length - 1 ? unit : ''));
+    const left = grid ? 6 + Math.max(...labels.map(textW)) : 4, right = W - 6;
+    const y = v => bottom - (v - lo) / (hi - lo) * (bottom - top);
+    const xn = xs.map(Number), x0 = Math.min(...xn), x1 = Math.max(...xn), band = (right - left) / n;
+    const P = xn.map((v, i) => cat ? left + band * (i + 0.5) : x1 === x0 ? (left + right) / 2 : left + (v - x0) / (x1 - x0) * (right - left));
+    const base = y(clamp(0, lo, hi));
+    if (grid) tk.out.forEach((v, i) => {
+      add('line', { class: 'rule', x1: left, x2: right, y1: y(v), y2: y(v) });
+      add('text', { class: 'tick', x: left - 6, y: y(v) + 4, 'text-anchor': 'end' }, labels[i]);
+    });
+    if (zero) add('line', { class: 'axis', x1: left, x2: right, y1: base, y2: base });
+    if (X != null) xLabels(P, left, right, H - 6);
+
+    for (const s of vis) {
+      const E = ends.get(s), k = kind(s), c = `--c: ${s.paint[0]}`, curve = s.curve ?? o.curve;
+      if (s.band) {
+        const up = rows.map((r, i) => [P[i], y(num(r[s.band[1]]))]), down = rows.map((r, i) => [P[i], y(num(r[s.band[0]]))]);
+        for (const run of segments(up, down)) add('path', { class: 'band', style: c, d: curvePath(run.map(q => q[0]), curve) + curvePath(run.map(q => q[1]).reverse(), curve, 'L', true) + 'Z' });
+      }
+      if (k === 'area') {
+        const up = E.map((e, i) => [P[i], y(e[1])]), down = E.map((e, i) => [P[i], o.stacked ? y(e[0]) : base]);
+        for (const run of segments(up, down)) add('path', { class: 'area', style: c, d: curvePath(run.map(q => q[0]), curve) + curvePath(run.map(q => q[1]).reverse(), curve, 'L', true) + 'Z' });
+      }
+    }
+
+    const bars = vis.filter(s => kind(s) === 'bar'), groups = o.stacked ? Math.min(1, bars.length) : bars.length;
+    const inside = V === 'inside' ? Math.max(0, ...bars.flatMap(s => rows.map(r => textW(fv(num(r[s.key]), s))))) + 8 : 0;
+    const bw = Math.max(1, Math.min(Math.max(24, inside), (band * 0.8 - 2 * (groups - 1)) / (groups || 1)));
+    const room = groups > 1 ? bw + 2 : band;
+    const topBar = rows.map(r => bars.findLast(s => num(r[s.key])));
+    bars.forEach((s, j) => {
+      const E = ends.get(s), shift = o.stacked ? 0 : (j - (groups - 1) / 2) * (bw + 2);
+      rows.forEach((r, i) => {
+        const v = num(r[s.key]);
+        if (!Number.isFinite(v)) return;
+        const [b, t] = E[i], y0 = o.stacked ? y(b) - (b > 0 ? 2 : 0) : base, y1 = y(o.stacked ? t : v);
+        if (o.stacked && y0 - y1 < 0.5) return;
+        const tone = bars.length === 1 && level(v, o), [fill, ink] = tone ? paint(tone) : s.paint, cx = P[i] + shift;
+        add('path', { class: 'bar', style: `--c: ${fill}`, d: barPath(cx - bw / 2, y0, y1, bw, !o.stacked || topBar[i] === s ? 4 : 0) });
+        if (!V) return;
+        const total = o.stacked && V !== 'inside', amount = total ? t : v, up = y1 <= y0;
+        if (total && topBar[i] !== s) return;
+        const inner = V === 'inside' && Math.abs(y0 - y1) >= 18 && fit(amount, s, bw - 2), outer = fit(amount, s, room);
+        if (inner) val(cx, up ? y1 + 13 : y1 - 5, inner, 'middle', ink);
+        else if (V === 'under') outer && val(cx, bottom + 14, outer);
+        else if (!(o.stacked && V === 'inside') && outer && (up ? y1 - 5 > 10 : y1 + 13 < bottom)) val(cx, up ? y1 - 5 : y1 + 13, outer);
+      });
+    });
+
+    const every = stride(left, right);
+    for (const s of vis) {
+      const E = ends.get(s), k = kind(s), c = `--c: ${s.paint[0]}`;
+      if (k === 'bar') continue;
+      const pts = E.map((e, i) => [P[i], y(e[1])]);
+      if (k !== 'scatter') for (const run of segments(pts)) {
+        add('path', { class: 'line', style: c, d: curvePath(run.map(q => q[0]), s.curve ?? o.curve) });
+        if (run.length === 1) add('circle', { class: 'pt', style: c, cx: run[0][0][0], cy: run[0][0][1], r: 3 });
+      }
+      else pts.forEach(p => Number.isFinite(p[1]) && add('circle', { class: 'pt', style: c, cx: p[0], cy: p[1], r: 4 }));
+      if (V) for (let i = n - 1; i >= 0; i -= every) if (Number.isFinite(pts[i][1])) val(P[i], V === 'under' ? bottom + 14 : pts[i][1] - 8, fv(num(rows[i][s.key]), s));
+    }
+
+    return {
+      n,
+      pick(mx, my) {
+        let best = 0, d = Infinity;
+        P.forEach((p, i) => {
+          const e = type === 'scatter' ? Math.min(...vis.map(s => (p - mx) ** 2 + (y(num(rows[i][s.key])) - my) ** 2).filter(Number.isFinite)) : Math.abs(p - mx);
+          if (e < d) [best, d] = [i, e];
+        });
+        return best;
+      },
+      mark(i) {
+        if (bars.length) put(hov, 'rect', { class: 'wash', x: P[i] - band / 2, y: top, width: band, height: bottom - top });
+        else put(hov, 'line', { class: 'cross', x1: P[i], x2: P[i], y1: top, y2: bottom });
+        let at = bars.length ? top + 12 : bottom;
+        for (const s of vis) {
+          const v = ends.get(s)[i][1];
+          if (kind(s) === 'bar' || !Number.isFinite(v)) continue;
+          put(hov, 'circle', { class: 'pt', style: `--c: ${s.paint[0]}`, cx: P[i], cy: y(v), r: 4 });
+          at = Math.min(at, y(v));
+        }
+        return {
+          x: P[i], y: at, title: X != null ? lab(i) : null,
+          lines: vis.map(s => [s.paint[0], fv(num(rows[i][s.key]), s),
+            s.label + (s.band ? ` (${fv(num(rows[i][s.band[0]]), s)} – ${fv(num(rows[i][s.band[1]]), s)})` : '')]),
+        };
+      },
+    };
+  }
+
+  function hbars(W, H) {
+    const vis = shown(), n = rows.length, V = o.values, grid = o.grid !== false, groups = o.stacked ? 1 : vis.length;
+    const ends = stack(vis, () => o.stacked && 'bar');
+    const fin = [...ends.values()].flat(2).filter(Number.isFinite).concat(0);
+    const texts = vis.flatMap(s => ends.get(s).map(e => fv(e[1], s)));
+    const room = V === 'over' || V === 'under' ? Math.max(...texts.map(textW)) + 8 : 0;
+    const left = X != null ? Math.min(W * 0.4, Math.max(...rows.map((_, i) => textW(lab(i)))) + 8) : 4;
+    const right = W - 8 - room, top = 4, bottom = H - (grid ? 20 : 4);
+    let lo = o.min ?? Math.min(...fin), hi = o.max ?? Math.max(...fin);
+    if (hi <= lo) hi = lo + 1;
+    const tk = ticks(lo, hi, Math.max(1, Math.floor((right - left) / 64)), o.min != null, o.max != null);
+    const x = v => left + (v - tk.lo) / (tk.hi - tk.lo) * (right - left), base = x(clamp(0, tk.lo, tk.hi));
+    const unit = o.unit ?? vis[0]?.unit ?? '', band = (bottom - top) / n, bh = Math.max(1, Math.min(24, (band * 0.8 - 2 * (groups - 1)) / (groups || 1)));
+    if (grid) tk.out.forEach((v, i) => {
+      const t = tickText(v, tk.step, i === tk.out.length - 1 ? unit : ''), half = textW(t) / 2;
+      add('line', { class: 'rule', x1: x(v), x2: x(v), y1: top, y2: bottom });
+      add('text', { class: 'tick', x: clamp(x(v), half, W - half), y: H - 6, 'text-anchor': 'middle' }, t);
+    });
+    add('line', { class: 'axis', x1: base, x2: base, y1: top, y2: bottom });
+    const topBar = rows.map(r => vis.findLast(s => num(r[s.key])));
+    rows.forEach((r, i) => {
+      if (X == null) return;
+      let t = lab(i);
+      while (t.length > 1 && textW(t) > left - 4) t = t.slice(0, -2) + '…';
+      add('text', { class: 'tick', x: left - 6, y: top + band * (i + 0.5) + 4, 'text-anchor': 'end' }, t);
+    });
+    vis.forEach((s, j) => ends.get(s).forEach(([b, t], i) => {
+      const v = num(rows[i][s.key]);
+      if (!Number.isFinite(v)) return;
+      const cy = top + band * (i + 0.5) + (o.stacked ? 0 : (j - (groups - 1) / 2) * (bh + 2));
+      const x0 = o.stacked ? x(b) + (b > 0 ? 2 : 0) : base, x1 = x(o.stacked ? t : v);
+      if (o.stacked && x1 - x0 < 0.5) return;
+      const tone = vis.length === 1 && level(v, o), [fill, ink] = tone ? paint(tone) : s.paint;
+      add('path', { class: 'bar', style: `--c: ${fill}`, d: hbarPath(x0, x1, cy - bh / 2, bh, !o.stacked || topBar[i] === s ? 4 : 0) });
+      if (!V) return;
+      const total = o.stacked && V !== 'inside', txt = fv(total ? t : v, s), fwd = x1 >= x0;
+      if (total && topBar[i] !== s) return;
+      const inner = V === 'inside' && bh >= 14 && fit(v, s, Math.abs(x1 - x0) - 8);
+      if (inner) val(fwd ? x1 - 6 : x1 + 6, cy + 4, inner, fwd ? 'end' : 'start', ink);
+      else if (V === 'under') (groups === 1 || bh >= 12) && val(W - 4, cy + 4, txt, 'end');
+      else if (!(o.stacked && V === 'inside') && (groups === 1 || bh >= 12)) val(fwd ? x1 + 5 : x1 - 5, cy + 4, txt, fwd ? 'start' : 'end');
+    }));
+    return {
+      n,
+      pick: (mx, my) => clamp(Math.floor((my - top) / band), 0, n - 1),
+      mark(i) {
+        put(hov, 'rect', { class: 'wash', x: left, y: top + band * i, width: right - left, height: band });
+        return { x: Math.max(...vis.map(s => x(ends.get(s)[i][1])).filter(Number.isFinite), base), y: top + band * (i + 0.5), title: X != null ? lab(i) : null, lines: vis.map(s => [s.paint[0], fv(num(rows[i][s.key]), s), s.label]) };
+      },
+    };
+  }
+
+  function pie(W, H) {
+    const s = shown()[0] || S[0], n = rows.length, color = i => paint(null, i, n);
+    const vals = rows.map((r, i) => off.has('#' + i) ? 0 : Math.max(0, num(r[s.key]) || 0)), total = vals.reduce((a, b) => a + b, 0);
+    const cx = W / 2, cy = H / 2, R = Math.max(10, Math.min(W, H) / 2 - 8), r0 = type === 'donut' ? R * 0.62 : 0, A = [];
+    const pct = i => total ? Math.round(vals[i] / total * 100) + '%' : '';
+    vals.reduce((a, v) => (A.push([a, a + (total ? v / total * 2 * Math.PI : 0)]), A.at(-1)[1]), -Math.PI / 2);
+    if (!total) add('circle', { class: 'rule', cx, cy, r: R });
+    A.forEach(([a0, a1], i) => {
+      if (a1 <= a0) return;
+      add('path', { class: 'slice', style: `--c: ${color(i)[0]}`, d: arc(cx, cy, R, r0, a0, a1) });
+      const m = (a0 + a1) / 2, rr = r0 ? (R + r0) / 2 : R * 0.62;
+      if (o.values && (a1 - a0) * rr > 30) val(cx + rr * Math.cos(m), cy + rr * Math.sin(m) + 4, pct(i), 'middle', color(i)[1]);
+    });
+    if (r0) {
+      add('text', { class: 'total', x: cx, y: cy + (o.label ? 3 : 7), 'text-anchor': 'middle' }, fv(total, s));
+      if (o.label) add('text', { class: 'tick', x: cx, y: cy + 19, 'text-anchor': 'middle' }, o.label);
+    }
+    return {
+      n,
+      pick(mx, my) {
+        const d = Math.hypot(mx - cx, my - cy);
+        let a = Math.atan2(my - cy, mx - cx);
+        if (a < -Math.PI / 2) a += 2 * Math.PI;
+        const i = A.findIndex(([a0, a1]) => a >= a0 && a < a1);
+        return d > R + 8 || d < r0 - 4 || i < 0 ? null : i;
+      },
+      mark(i) {
+        const [a0, a1] = A[i], m = (a0 + a1) / 2;
+        if (a1 > a0) put(hov, 'path', { class: 'slice lift', style: `--c: ${color(i)[0]}`, d: arc(cx + 4 * Math.cos(m), cy + 4 * Math.sin(m), R, r0, a0, a1) });
+        return { x: cx + R * Math.cos(m), y: cy + R * Math.sin(m), title: lab(i), lines: [[color(i)[0], fv(num(rows[i][s.key]), s), pct(i)]] };
+      },
+    };
+  }
+
+  function radar(W, H) {
+    const vis = shown(), n = rows.length, grid = o.grid !== false;
+    const vals = vis.flatMap(s => rows.map(r => num(r[s.key]))).filter(Number.isFinite);
+    const tk = ticks(o.min ?? 0, o.max ?? Math.max(1e-9, ...vals), 4, true, o.max != null);
+    const lw = X != null ? Math.max(...rows.map((_, i) => textW(lab(i)))) : 0;
+    const cx = W / 2, cy = H / 2, R = Math.max(10, Math.min(W / 2 - lw - 10, H / 2 - 16));
+    const ang = i => -Math.PI / 2 + i * 2 * Math.PI / n;
+    const pt = (i, v) => {
+      const r = (clamp(v, tk.lo, tk.hi) - tk.lo) / (tk.hi - tk.lo) * R;
+      return [cx + r * Math.cos(ang(i)), cy + r * Math.sin(ang(i))];
+    };
+    const ring = (f) => 'M' + rows.map((r, i) => pt(i, f(r)).map(c => c.toFixed(1)).join(' ')).join('L') + 'Z';
+    if (grid) tk.out.forEach((v, k) => {
+      if (v <= tk.lo) return;
+      add('path', { class: 'rule', d: ring(() => v) });
+      add('text', { class: 'tick', x: cx + 4, y: pt(0, v)[1] + 11 }, tickText(v, tk.step, k === tk.out.length - 1 ? o.unit ?? '' : ''));
+    });
+    rows.forEach((_, i) => {
+      const [ex, ey] = pt(i, tk.hi), c = Math.cos(ang(i)), sn = Math.sin(ang(i));
+      add('line', { class: 'rule', x1: cx, y1: cy, x2: ex, y2: ey });
+      if (X != null) add('text', { class: 'tick', x: cx + (R + 8) * c, y: cy + (R + 8) * sn + 4 + sn * 5, 'text-anchor': c > 0.3 ? 'start' : c < -0.3 ? 'end' : 'middle' }, lab(i));
+    });
+    for (const s of vis) add('path', { class: 'shape', style: `--c: ${s.paint[0]}`, d: ring(r => num(r[s.key]) || 0) });
+    return {
+      n,
+      pick(mx, my) {
+        let a = Math.atan2(my - cy, mx - cx) + Math.PI / 2;
+        if (a < 0) a += 2 * Math.PI;
+        return Math.round(a / (2 * Math.PI / n)) % n;
+      },
+      mark(i) {
+        const [ex, ey] = pt(i, tk.hi);
+        put(hov, 'line', { class: 'cross', x1: cx, y1: cy, x2: ex, y2: ey });
+        for (const s of vis) {
+          const v = num(rows[i][s.key]);
+          if (Number.isFinite(v)) put(hov, 'circle', { class: 'pt', style: `--c: ${s.paint[0]}`, cx: pt(i, v)[0], cy: pt(i, v)[1], r: 4 });
+        }
+        return { x: ex, y: ey, title: lab(i), lines: vis.map(s => [s.paint[0], fv(num(rows[i][s.key]), s), s.label]) };
+      },
+    };
+  }
+
+  function heat(W, H) {
+    const vis = shown(), n = rows.length, m = vis.length;
+    if (!m) return null;
+    const vals = vis.flatMap(s => rows.map(r => num(r[s.key]))).filter(Number.isFinite);
+    const lo = o.min ?? Math.min(...vals), hi = o.max ?? Math.max(...vals), range = hi - lo || 1;
+    const left = Math.min(W * 0.35, Math.max(...vis.map(s => textW(s.label))) + 8), right = W - 2, top = 2, bottom = H - (X != null ? 20 : 2);
+    const cw = (right - left) / n, ch = (bottom - top) / m, P = rows.map((_, i) => left + cw * (i + 0.5));
+    const cell = (i, j, cls, style) => put(cls === 'heat lift' ? hov : plot, 'rect', { class: cls, style, x: left + i * cw + 1, y: top + j * ch + 1, width: Math.max(0, cw - 2), height: Math.max(0, ch - 2), rx: Math.min(3, cw / 4) });
+    const share = v => clamp((v - lo) / range, 0, 1);
+    vis.forEach((s, j) => {
+      add('text', { class: 'tick', x: left - 6, y: top + ch * (j + 0.5) + 4, 'text-anchor': 'end' }, s.label);
+      rows.forEach((r, i) => {
+        const v = num(r[s.key]), ok = Number.isFinite(v);
+        cell(i, j, ok ? 'heat v' : 'heat', ok ? `--p: ${Math.round(12 + 88 * share(v))}%` : null);
+        const t = ok && o.values && fv(v, s);
+        if (t && textW(t) <= cw - 4 && ch >= 14) val(P[i], top + ch * (j + 0.5) + 4, t, 'middle', share(v) > 0.6 ? 'var(--on-accent)' : 'var(--text)');
+      });
+    });
+    if (X != null) xLabels(P, left, right, H - 6);
+    return {
+      n, m, lo, hi,
+      pick: (mx, my) => [clamp(Math.floor((mx - left) / cw), 0, n - 1), clamp(Math.floor((my - top) / ch), 0, m - 1)],
+      key(c, k) {
+        const [i, j] = c || [0, 0], d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[k];
+        return d ? [clamp(i + d[0], 0, n - 1), clamp(j + d[1], 0, m - 1)] : k === 'Home' ? [0, j] : k === 'End' ? [n - 1, j] : undefined;
+      },
+      mark([i, j]) {
+        cell(i, j, 'heat lift');
+        const s = vis[j], v = num(rows[i][s.key]);
+        return { x: P[i] + cw / 2, y: top + ch * (j + 0.5), title: lab(i), lines: [[`color-mix(in srgb, var(--accent) ${Math.round(12 + 88 * share(v))}%, var(--panel))`, fv(v, s), s.label]] };
+      },
+    };
+  }
+
+  const legend = () => {
+    if (type === 'heatmap') {
+      keys.hidden = !G;
+      return G && keys.replaceChildren(h('span', { class: 'scale' }, fv(G.lo), h('i'), fv(G.hi)));
+    }
+    const s0 = shown()[0] || S[0];
+    const items = round ? rows.map((r, i) => ['#' + i, lab(i), paint(null, i, rows.length)[0], fv(num(r[s0?.key]), s0), false])
+      : S.map(s => [s.key, s.label, s.paint[0], null, type === 'radar' || !/bar|area|scatter/.test(s.type || type)]);
+    keys.hidden = !(o.legend ?? items.length > 1);
+    keys.replaceChildren(...items.map(([k, t, c, v, line]) => h('button', {
+      type: 'button', class: 'key', 'aria-pressed': String(!off.has(k)), style: `--c: ${c}`,
+      onclick: () => {
+        off.has(k) ? off.delete(k) : off.add(k);
+        draw();
+      },
+    }, h('i', { class: line ? 'ln' : null }), t, v != null && h('b', {}, v))));
+  };
+
+  const summary = () => {
+    const name = o.label ?? 'Chart', s0 = shown()[0] || S[0];
+    if (!G) return name + ': no data yet';
+    if (round) return name + ': ' + rows.map((r, i) => `${lab(i)} ${fv(num(r[s0.key]), s0)}`).join(', ');
+    return name + ': ' + shown().map(s => {
+      const v = rows.map(r => num(r[s.key])).filter(Number.isFinite);
+      return v.length ? `${s.label} from ${fv(Math.min(...v), s)} to ${fv(Math.max(...v), s)}, latest ${fv(v.at(-1), s)}` : `${s.label}: no data`;
+    }).join('; ');
+  };
+
+  const hide = () => {
+    cur = null;
+    tip.hidden = true;
+    hov?.replaceChildren();
+  };
+  const show = c => {
+    if (!G || c == null) return hide();
+    cur = Array.isArray(c) ? [Math.min(c[0], G.n - 1), Math.min(c[1], G.m - 1)] : Math.min(c, G.n - 1);
+    hov.replaceChildren();
+    const m = G.mark(cur);
+    tip.replaceChildren(...[m.title && h('small', {}, m.title),
+      ...m.lines.map(([color, v, l]) => h('div', { style: `--c: ${color}` }, h('i'), h('b', {}, v), l && h('span', {}, l)))].filter(Boolean));
+    tip.hidden = false;
+    const w = tip.offsetWidth, th = tip.offsetHeight;
+    tip.style.left = Math.max(0, m.x + 14 + w > box.clientWidth ? m.x - 14 - w : m.x + 14) + 'px';
+    tip.style.top = clamp(m.y - th / 2, 0, Math.max(0, box.clientHeight - th)) + 'px';
+  };
+
+  const draw = () => {
+    const W = box.clientWidth, H = box.clientHeight;
+    if (!W || !H) return;
+    plot.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    plot.replaceChildren();
+    G = rows.length && S.length ? (round ? pie : type === 'radar' ? radar : type === 'heatmap' ? heat : type === 'hbar' ? hbars : cartesian)(W, H) : null;
+    if (!G) add('text', { class: 'none', x: W / 2, y: H / 2, 'text-anchor': 'middle' }, 'No data yet');
+    plot.append(hov = svg('g', { class: 'hov' }));
+    legend();
+    plot.setAttribute('aria-label', summary());
+    cur != null && G ? show(cur) : hide();
+  };
+  new ResizeObserver(draw).observe(box);
+
+  if (o.hover !== false) {
+    box.tabIndex = 0;
+    const at = e => {
+      const b = plot.getBoundingClientRect();
+      return G?.pick(e.clientX - b.left, e.clientY - b.top);
+    };
+    plot.addEventListener('pointermove', e => show(at(e)));
+    plot.addEventListener('pointerdown', e => show(at(e)));
+    plot.addEventListener('pointerleave', e => e.pointerType === 'mouse' && hide());
+    box.addEventListener('focus', () => G && box.matches(':focus-visible') && show(G.key ? G.key(null, 'End') : G.n - 1));
+    box.addEventListener('blur', hide);
+    box.addEventListener('keydown', e => {
+      const c = G && (G.key ? G.key(cur, e.key) : stepKey(cur, e.key, G.n));
+      if (c != null) {
+        e.preventDefault();
+        show(c);
+      } else if (e.key === 'Escape') hide();
+    });
+  }
+
+  if (o.detail) {
+    const more = button('', () => openDetail(), { icon: 'maximize', title: 'Open larger', small: true });
+    more.classList.add('more');
+    box.append(more);
+  }
+  const openDetail = async () => {
+    const title = o.label ?? 'Chart', big = chart([], { ...o, detail: false, height: Math.round(clamp(innerHeight * 0.55, 200, 460)) });
+    const list = h('div', { class: 'ui-detail-table', hidden: true });
+    const d = h('dialog', { class: 'modal ui-detail', 'aria-label': title, onclose: () => d.remove(), onclick: e => e.target === d && d.close() },
+      h('div', { class: 'ui-spread' }, h('h2', {}, title), row(
+        segmented(['Chart', 'Table'], 'Chart', v => {
+          big.hidden = v === 'Table';
+          list.hidden = v !== 'Table';
+        }, { label: 'View' }),
+        button('', () => d.close(), { icon: 'x', title: 'Close' }))),
+      big, list);
+    document.body.append(d);
+    d.showModal();
+    let full = rows;
+    if (typeof o.detail === 'function') {
+      const wait = spinner();
+      big.hidden = true;
+      big.before(wait);
+      try {
+        full = (await o.detail()) || [];
+      } catch (e) {
+        full = [];
+        big.after(empty(e.message || 'Could not load the data'));
+      } finally {
+        wait.remove();
+        big.hidden = !list.hidden;
+      }
+    }
+    big.set(full);
+    const col = (key, label, s) => ({ key, label, unit: s.unit ?? o.unit, digits: o.digits });
+    const cols = [{ key: '_x', label: o.xLabel ?? (span ? 'Time' : X ?? '#') },
+      ...S.flatMap(s => [col(s.key, s.label, s), ...s.band ? [col(s.band[0], s.label + ' lowest', s), col(s.band[1], s.label + ' highest', s)] : []])];
+    list.replaceChildren(table(cols, full.map((r, i) => r !== null && typeof r === 'object' ? { ...r, _x: X != null ? xText(r[X]) : i + 1 } : { value: r, _x: i + 1 })));
+  };
+
+  el.set = list => {
+    rows = (list || []).slice(-(o.keep ?? 1000)).map(r => r !== null && typeof r === 'object' ? r : { value: r });
+    S = (o.series || Object.keys(rows[0] || {}).filter(k => k !== X && rows.some(r => typeof r[k] === 'number'))).map((s, i, all) => {
+      s = typeof s === 'string' ? { key: s } : s;
+      return { ...s, label: s.label ?? (s.key === 'value' ? o.label ?? 'Value' : s.key), paint: paint(s.tone, i, all.length) };
+    });
+    const t = X != null ? rows.map(r => r[X]).filter(v => v instanceof Date).map(Number) : [];
+    span = t.length ? Math.max(...t) - Math.min(...t) : 0;
+    draw();
+    return el;
+  };
+  el.push = r => el.set([...rows, r]);
+  return el.set(data);
 }
 
 // stat is a big number with its unit, a label above and a line below. trend shows a change with an arrow.

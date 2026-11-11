@@ -29,6 +29,30 @@ const load = ui.stat(23, { label: 'CPU', icon: 'cpu', unit: '%', sub: '8 cores �
 const down = ui.stat(42.1, { label: 'Download', icon: 'arrow-down', unit: 'Mb/s', size: 'lg', sub: 'nas · eth0' });
 const live = ui.indicator('off', { pulse: true, label: 'Paused' });
 
+// charts
+const days = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+const minute = 60000, now = Date.now();
+const hour = Array.from({ length: 60 }, (_, i) => {
+  const cpu = 34 + 14 * Math.sin(i / 7) + 6 * Math.sin(i / 2.3);
+  return { t: new Date(now - (59 - i) * minute), cpu: +cpu.toFixed(1), low: +(cpu - 5 - 3 * Math.abs(Math.sin(i))).toFixed(1), high: +(cpu + 6 + 5 * Math.abs(Math.cos(i / 2))).toFixed(1) };
+});
+const net = Array.from({ length: 40 }, (_, i) => ({ t: new Date(now - (39 - i) * minute), down: +(30 + 25 * Math.sin(i / 5) ** 2 + 8 * Math.sin(i)).toFixed(1), up: +(6 + 4 * Math.cos(i / 4) ** 2).toFixed(1) }));
+const room = Array.from({ length: 48 }, (_, i) => ({ t: new Date(now - (47 - i) * 30 * minute), temp: +(20.4 + 1.6 * Math.sin(i / 8) + 0.3 * Math.sin(i)).toFixed(1), target: i < 14 ? 18 : i < 34 ? 21 : 19.5 }));
+const energy = days.map((day, i) => ({ day, used: [7.2, 8.1, 6.4, 9.6, 8.8, 4.3, 3.9][i], solar: [2.1, 3.4, 1.2, 4.2, 3.8, 4.9, 5.2][i], grid: [5.1, 4.7, 5.2, 5.4, 5, 1.2, 0.8][i] }));
+energy.forEach((d, i) => (d.average = +(energy.slice(0, i + 1).reduce((a, b) => a + b.used, 0) / (i + 1)).toFixed(1)));
+const rooms = days.map((day, i) => ({ day, Kitchen: [2.1, 2.4, 1.9, 2.8, 2.2, 1.4, 1.2][i], Office: [3.2, 3.6, 2.9, 4.1, 3.8, 0.4, 0.3][i], Living: [1.9, 2.1, 1.6, 2.7, 2.8, 2.5, 2.4][i] }));
+const disks = [{ machine: 'nas', used: 6.9 }, { machine: 'gaming-pc', used: 1.6 }, { machine: 'laptop', used: 0.4 }, { machine: 'raspberry', used: 0.06 }];
+const storage = [{ kind: 'Media', tb: 4.1 }, { kind: 'Backups', tb: 1.8 }, { kind: 'Photos', tb: 0.9 }, { kind: 'Other', tb: 0.4 }];
+const heating = Array.from({ length: 36 }, (_, i) => { const temp = -4 + i * 0.5; return { temp, kw: +Math.max(0.2, 4.2 - temp * 0.22 + Math.sin(i * 1.7) * 0.5).toFixed(2) }; });
+const cores = Array.from({ length: 8 }, (_, i) => ({ core: 'CPU ' + i, desk: [62, 48, 71, 39, 55, 44, 80, 36][i], nas: [12, 18, 9, 22, 15, 11, 7, 19][i] }));
+const byHour = Array.from({ length: 24 }, (_, hr) => Object.fromEntries([['hour', String(hr).padStart(2, '0')],
+  ...days.map((d, j) => [d, +(0.2 + (hr > 6 && hr < 23 ? 0.5 : 0) + (hr > 17 && hr < 22 ? 0.9 : 0) + (j < 5 && hr > 8 && hr < 18 ? 0.6 : 0) + 0.15 * Math.sin(hr * j)).toFixed(2)])]));
+
+const cpuChart = ui.chart(hour, { x: 't', series: [{ key: 'cpu', label: 'CPU', band: ['low', 'high'] }], unit: '%', min: 0, max: 100, curve: 'smooth', label: 'CPU, last hour', keep: 60, detail: true });
+const placed = h('div');
+const place = v => placed.replaceChildren(ui.chart(energy, { type: 'bar', x: 'day', series: [{ key: 'used', label: 'Used' }], unit: 'kWh', warn: 9, values: v === 'off' ? undefined : v, label: 'Energy used this week' }));
+place('over');
+
 let timer = 0, v = 23;
 function tick() {
   v = Math.max(2, Math.min(99, v + (Math.random() - 0.45) * 22));
@@ -41,6 +65,7 @@ function tick() {
   down.set(20 + Math.random() * 60);
   mem.set(8 + Math.random() * 12);
   spark.push(v);
+  cpuChart.push({ t: new Date(), cpu: +v.toFixed(1), low: +Math.max(0, v - 6).toFixed(1), high: +Math.min(100, v + 9).toFixed(1) });
   week.set(Array.from({ length: 7 }, () => 2 + Math.random() * 9));
 }
 
@@ -91,8 +116,35 @@ document.getElementById('main').append(
     demo('Gauges', "ui.gauge(23, { label: 'CPU', warn: 70, bad: 90 })", ui.row({ gap: 16 }, ...gauges)),
     demo('Stats', "ui.stat(23, { label: 'CPU', unit: '%', trend: 4, sub: '8 cores' })", ui.grid(2, load, down),
       ui.grid(3, ui.stat(14, { label: 'Rome', icon: 'sun', unit: '°', size: 'md' }), ui.stat(3, { label: 'Agents', icon: 'server', size: 'md' }), ui.stat(2, { label: 'Alerts', icon: 'bell', size: 'md', tone: 'bad' }))),
-    demo('Charts', "ui.sparkline(values)  // then .push(v)\nui.columns(values, { labels })",
+    demo('Small charts', "ui.sparkline(values)  // then .push(v)\nui.columns(values, { labels })",
       ui.text('CPU, last minute', { muted: true, size: 'sm' }), spark, week),
+    demo('Line charts', "ui.chart(rows, { x: 't', series: [{ key: 'cpu', band: ['low', 'high'] }],\n  curve: 'smooth', unit: '%', detail: true })\nui.chart(rows, { type: 'area', stacked: true })\n{ key: 'target', curve: 'step' }",
+      ui.text('CPU with lowest and highest · hover, arrow keys, ⤢ for details', { muted: true, size: 'sm' }), cpuChart,
+      ui.text('Network, stacked areas', { muted: true, size: 'sm' }),
+      ui.chart(net, { type: 'area', x: 't', stacked: true, curve: 'smooth', unit: 'Mb/s', series: [{ key: 'down', label: 'Download' }, { key: 'up', label: 'Upload' }], label: 'Network' }),
+      ui.text('Room temperature and set point (step)', { muted: true, size: 'sm' }),
+      ui.chart(room, { x: 't', unit: '°C', series: [{ key: 'temp', label: 'Temperature', curve: 'smooth' }, { key: 'target', label: 'Set point', curve: 'step' }], label: 'Living room' })),
+    demo('Bar values', "ui.chart(rows, { type: 'bar', x: 'day', warn: 9,\n  values: 'over' })  // or 'inside', 'under'",
+      ui.segmented([['off', 'Off'], ['over', 'Over'], ['inside', 'Inside'], ['under', 'Under']], 'over', place, { label: 'Values' }), placed,
+      ui.text('Grouped, values inside', { muted: true, size: 'sm' }),
+      ui.chart(energy, { type: 'bar', x: 'day', series: [{ key: 'solar', label: 'Solar' }, { key: 'grid', label: 'Grid' }], unit: 'kWh', values: 'inside', height: 180, label: 'Solar and grid' })),
+    demo('Bar charts', "ui.chart(rows, { type: 'bar', stacked: true, values: 'under' })\nui.chart(rows, { type: 'hbar', values: 'over' })\n{ key: 'average', type: 'line' }  // mixed",
+      ui.text('Stacked by room, totals under', { muted: true, size: 'sm' }),
+      ui.chart(rooms, { type: 'bar', x: 'day', stacked: true, unit: 'kWh', values: 'under', label: 'Energy by room' }),
+      ui.text('Sideways', { muted: true, size: 'sm' }),
+      ui.chart(disks, { type: 'hbar', x: 'machine', series: [{ key: 'used', label: 'Used' }], unit: 'TB', values: 'over', height: 120, label: 'Disk used' }),
+      ui.text('Bars with a line: day and running average', { muted: true, size: 'sm' }),
+      ui.chart(energy, { type: 'bar', x: 'day', unit: 'kWh', series: [{ key: 'used', label: 'Used' }, { key: 'average', label: 'Average', type: 'line', curve: 'smooth' }], label: 'Energy and average' })),
+    demo('Parts and shapes', "ui.chart(rows, { type: 'donut', x: 'kind', values: true })\nui.chart(rows, { type: 'radar', x: 'core' })\nui.chart(rows, { type: 'scatter', x: 'temp' })",
+      ui.grid(2, ui.chart(storage, { type: 'pie', x: 'kind', unit: 'TB', values: true, label: 'Storage' }),
+        ui.chart(storage, { type: 'donut', x: 'kind', unit: 'TB', label: 'TB used' })),
+      ui.text('Load per core', { muted: true, size: 'sm' }),
+      ui.chart(cores, { type: 'radar', x: 'core', unit: '%', max: 100, height: 220, label: 'Load per core' }),
+      ui.text('Heating power by outside temperature', { muted: true, size: 'sm' }),
+      ui.chart(heating, { type: 'scatter', x: 'temp', series: [{ key: 'kw', label: 'Heating' }], unit: 'kW', xFormat: v => v + '°', label: 'Heating' })),
+    demo('Heatmap', "ui.chart(rows, { type: 'heatmap', x: 'hour', series: days })",
+      ui.text('Power by hour and day', { muted: true, size: 'sm' }),
+      ui.chart(byHour, { type: 'heatmap', x: 'hour', series: days, unit: 'kW', height: 200, label: 'Power by hour' })),
     demo('Text and labels', "ui.label('Network')\nui.text('42.1 Mb/s', { size: 'xl' })\nui.badge('Online', 'good')",
       ui.label('Section label', 'activity'),
       ui.text('42.1 Mb/s', { size: 'xl' }), ui.text('Large text', { size: 'lg' }), ui.text('Body text, the default.'),

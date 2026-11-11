@@ -256,8 +256,31 @@ export default class extends HTMLElement {
 | | |
 |---|---|
 | Inputs | `button(text, onclick, { kind, icon, small, confirm })` (kind `primary`, `danger`, `soft`, `ghost`; busy while a returned promise runs) · `actions(widget)` (buttons for the module's actions, when the viewer may use them) · `toggle(text, on, cb)` · `checkbox(text, on, cb)` · `radios(options, value, cb)` · `segmented(options, value, cb)` · `select(options, value, cb)` · `input(value, cb, { type, unit, suggestions, live })` · `slider(value, cb, { min, max, step, unit })` · `stepper(value, cb, { min, max, step, unit })` |
-| Outputs | `bar(value, { label, max, unit, detail, warn, bad })` (`null` shows it busy) · `stackedBar(parts)` · `gauge(value, { label, max, unit, warn, bad })` · `indicator(state, { shape, icon, label, pulse })` (shape `dot`, `square`, `ring`, `led`, `bar` or `icon`; state a tone, or `true`/`false`) · `badge(text, tone, { icon })` · `stat(value, { label, unit, sub, trend })` · `sparkline(values)` (and `.push(v)`) · `columns(values, { labels })` · `keyValue(object)` · `table(columns, rows)` · `spinner()` · `empty(text)` |
+| Outputs | `bar(value, { label, max, unit, detail, warn, bad })` (`null` shows it busy) · `stackedBar(parts)` · `gauge(value, { label, max, unit, warn, bad })` · `indicator(state, { shape, icon, label, pulse })` (shape `dot`, `square`, `ring`, `led`, `bar` or `icon`; state a tone, or `true`/`false`) · `badge(text, tone, { icon })` · `stat(value, { label, unit, sub, trend })` · `sparkline(values)` (and `.push(v)`) · `columns(values, { labels })` · `chart(rows, options)` (below) · `keyValue(object)` · `table(columns, rows)` · `spinner()` · `empty(text)` |
 | Text and layout | `label(text, icon)` · `text(text, { size, tone, muted, mono })` · `field(label, control, hint)` · `col(...)` · `row(...)` · `spread(...)` (to both ends) · `grid(n, ...)` · `divider()` · `icon(name, size)` (names in `ICONS`) · `format(value, { unit, digits })` · `level(value, { warn, bad })` · `h(tag, attrs, ...children)` |
+
+**Charts**: `chart(data, options)` draws a `line`, `area`, `bar`, `hbar` (sideways bars), `scatter`, `pie`, `donut`, `radar` or `heatmap` chart. `data` is a list of numbers, or of rows with an x value and one value per series; `set(data)` redraws it and `push(row)` adds a row.
+
+```js
+ui.chart(rows, { type: 'bar', x: 'day', series: ['solar', 'grid'], unit: 'kWh', values: 'over' })
+ui.chart(rows, { x: 'time', series: [{ key: 'cpu', label: 'CPU', band: ['low', 'high'] }], unit: '%', curve: 'smooth',
+  detail: () => loadWeek() })   // the larger view can show other data, like a longer history
+```
+
+| Option | |
+|---|---|
+| `x` | the rows' key for x: a label, a number or a `Date` (lines, areas and scatter charts space those by value) |
+| `series` | keys, or `{ key, label, tone, unit, type, curve, band }`; default every number in the rows. `type` mixes kinds (bars with a line); `band: [low, high]` shades a range around a line |
+| `curve` | `linear`, `smooth` or `step` |
+| `stacked` | stacks bars and areas |
+| `values` | each value `over` the bar or point, `inside` the bar near its end, or `under` the chart; `true` on pies and heatmaps. Values that don't fit drop their unit, then are left to the hover readout |
+| `grid` | gridlines at round values that follow the data's range and the chart's height (on by default) |
+| `hover` | a crosshair (lines) or a highlight (bars, slices, cells) with every series' value under the pointer, or with the arrow keys once the chart is focused (on by default) |
+| `detail` | a button that opens a larger view with a table of the data; a function returns other data for it, or a promise of it |
+| `legend` | shown for two or more series or slices; clicking a key hides or shows its series |
+| others | `min`, `max`, `unit`, `digits`, `warn` and `bad` (bars past them take those tones), `height` (pixels, default 160), `label` (for screen readers and the larger view), `xFormat(x)`, `keep` (rows kept, default 1000) |
+
+Every chart has one value axis: show measures in different units as separate charts. One series is drawn in the accent color; several take eight chart colors in a fixed order chosen to stay distinguishable with color blindness.
 
 Options are values, `[value, text]` pairs or `{ value, label }`. Widgets that build their own HTML still match: plain buttons, inputs, selects, checkboxes and radio buttons are styled already, and the colors are CSS variables (`--text`, `--muted`, `--accent`, `--good`, `--warn`, `--bad`, `--line`, `--control`, `--field`, and `--tone` under any `data-tone`). `h` and `addStyle` are also still exported from `/static/app.js`.
 
