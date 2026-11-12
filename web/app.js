@@ -29,13 +29,7 @@ export async function api(path, { method = 'GET', body } = {}) {
   return (r.headers.get('Content-Type') || '').includes('json') ? r.json() : r.text();
 }
 
-export function toast(msg, bad) {
-  const t = document.getElementById('toast');
-  t.textContent = msg;
-  t.className = bad ? 'show bad' : 'show';
-  clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => (t.className = ''), 4000);
-}
+export const toast = (msg, bad) => ui.toast(msg, { tone: bad ? 'bad' : undefined });
 
 // attempt runs fn, shows its error if it fails, and returns its result (undefined on failure).
 export async function attempt(fn, ok) {

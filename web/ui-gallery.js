@@ -53,6 +53,21 @@ const placed = h('div');
 const place = v => placed.replaceChildren(ui.chart(energy, { type: 'bar', x: 'day', series: [{ key: 'used', label: 'Used' }], unit: 'kWh', warn: 9, values: v === 'off' ? undefined : v, label: 'Energy used this week' }));
 place('over');
 
+// each newer demo shows its own callbacks
+const echo = () => {
+  const t = ui.text('Use it: its callback shows here.', { muted: true, size: 'sm' });
+  return [t, what => v => t.set(`${what} → ${JSON.stringify(v)}`)];
+};
+const [kSaid, kTell] = echo(), [cSaid, cTell] = echo(), [mSaid, mTell] = echo(), [pSaid, pTell] = echo(), [wSaid, wTell] = echo(), [fSaid, fTell] = echo();
+const logBox = ui.output('unidash: started\nweb: listening on :8443\nagent desk: connected', { height: 120, label: 'Log' });
+const stepNames = ['Download', 'Verify', { label: 'Install', sub: 'about 2 min' }, 'Restart'];
+let stepAt = 1;
+const progress = ui.steps(stepNames, stepAt);
+const picture = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180"><defs><linearGradient id="s" x2="0" y2="1"><stop offset="0" stop-color="#3b6cf6"/><stop offset="1" stop-color="#f5a3c7"/></linearGradient></defs><rect width="320" height="180" fill="url(#s)"/><circle cx="236" cy="62" r="24" fill="#ffe08a"/><path d="M0 140 70 80l50 44 46-36 74 52 80-40v80H0z" fill="#1f2b47"/><path d="m0 160 90-34 70 22 80-30 80 26v36H0z" fill="#121826"/></svg>');
+const slide = (ic, title, sub, hue) => h('div', { class: 'slide-demo', style: `--h: ${hue}` }, ui.icon(ic, 26), h('b', {}, title), h('small', {}, sub));
+const page = ui.browser('', { height: 220 });
+const notice = ui.alert('nas has 6 % disk space left.', { tone: 'warn', title: 'Almost full', actions: ui.button('Open', null, { small: true }), onclose: () => {} });
+
 let timer = 0, v = 23;
 function tick() {
   v = Math.max(2, Math.min(99, v + (Math.random() - 0.45) * 22));
@@ -67,6 +82,7 @@ function tick() {
   spark.push(v);
   cpuChart.push({ t: new Date(), cpu: +v.toFixed(1), low: +Math.max(0, v - 6).toFixed(1), high: +Math.min(100, v + 9).toFixed(1) });
   week.set(Array.from({ length: 7 }, () => 2 + Math.random() * 9));
+  logBox.push(`${new Date().toLocaleTimeString()} cpu ${v.toFixed(1)} %`);
 }
 
 const icons = Object.keys(ui.ICONS).map(n => h('span', {}, ui.icon(n, 20), n));
@@ -154,7 +170,88 @@ document.getElementById('main').append(
     demo('Data', "ui.keyValue({ Host: 'nas' })\nui.table(['name', { key: 'cpu', unit: '%' }], rows)",
       ui.keyValue({ Host: 'nas', System: 'Debian 13', Uptime: '3 d 4 h', Modules: ['system', 'logs', 'power'] }),
       ui.table([{ key: 'name', label: 'Machine' }, { key: 'cpu', label: 'CPU', unit: '%' }, { key: 'state', label: 'State', format: v => ui.indicator(v === 'Online' ? 'good' : v === 'Busy' ? 'warn' : 'off', { label: v }) }],
-        [{ name: 'gaming-pc', cpu: 23, state: 'Online' }, { name: 'nas', cpu: 7.5, state: 'Online' }, { name: 'raspberry', cpu: 64, state: 'Busy' }, { name: 'laptop', cpu: null, state: 'Offline' }])),
+        [{ name: 'gaming-pc', cpu: 23, state: 'Online' }, { name: 'nas', cpu: 7.5, state: 'Online' }, { name: 'raspberry', cpu: 64, state: 'Busy' }, { name: 'laptop', cpu: null, state: 'Offline' }], { sort: true })),
+    demo('Knobs', "ui.knob(40, v => …, { unit: '%', label: 'Volume' })\nui.knob(21, v => …, { look: 'dial', min: 10, max: 30,\n  step: 0.5, unit: '°C' })  // drag, arrows, wheel once focused",
+      ui.row({ gap: 28 }, ui.knob(40, kTell('knob'), { unit: '%', label: 'Volume' }), ui.knob(21, kTell('dial'), { look: 'dial', min: 10, max: 30, step: 0.5, unit: '°C', label: 'Heating' })),
+      ui.row({ gap: 20 }, ui.knob(70, kTell('small'), { size: 80, label: 'Fan', tone: 'good' }), ui.knob(3, kTell('steps'), { size: 80, look: 'dial', min: 0, max: 5, label: 'Speed' })),
+      kSaid),
+    demo('Choice buttons', "ui.choice([{ value: 'heat', label: 'Heat', icon: 'sun' }, …], 'heat', v => …)\nui.choice(options, v, fn, { round: true })\nui.toggleButton('Mute', false, on => …, { icon: 'mic',\n  on: { text: 'Unmute', icon: 'mic-off' } })",
+      ui.choice([{ value: 'heat', label: 'Heat', icon: 'sun' }, { value: 'cool', label: 'Cool', icon: 'cloud' }, { value: 'off', label: 'Off', icon: 'power' }], 'heat', cTell('choice'), { label: 'Mode' }),
+      ui.choice([{ value: 'cam', label: 'Camera', icon: 'image' }, { value: 'mic', label: 'Microphone', icon: 'mic' }, { value: 'none', label: 'Neither', icon: 'x' }], 'mic', cTell('round'), { label: 'Share', round: true }),
+      ui.row(ui.toggleButton('Mute', false, cTell('toggleButton'), { icon: 'mic', on: { text: 'Unmute', icon: 'mic-off' } }), ui.toggleButton('Notify', true, cTell('pressed'), { icon: 'bell' })),
+      ui.row({ gap: 18 }, ui.toggleButton('Mute', false, cTell('round'), { round: true, icon: 'mic', on: { text: 'Unmute', icon: 'mic-off' } }), ui.toggleButton('Lights', true, cTell('round'), { round: true, icon: 'sun' })),
+      cSaid),
+    demo('Menus', "ui.menu('Actions', [{ label: 'Restart', icon: 'refresh', onclick },\n  { label: 'Power', items: [...] }, '-', { label: 'Remove', danger: true }])\nui.splitButton('Restart', fn, items)\nui.menu('', items, { title: 'More' })  // a ⋯ button",
+      ui.row(
+        ui.menu('Actions', [{ label: 'Restart', icon: 'refresh', onclick: () => mTell('menu')('restart') },
+          { label: 'Power', icon: 'power', items: [{ label: 'Wake', onclick: () => mTell('menu')('wake') }, { label: 'Sleep', onclick: () => mTell('menu')('sleep') }, { label: 'Shut down', danger: true, onclick: () => mTell('menu')('shutdown') }] },
+          { label: 'Show in', icon: 'grid', items: [{ label: 'Kitchen', onclick: () => mTell('menu')('kitchen') }, { label: 'Office', items: [{ label: 'Desk', onclick: () => mTell('menu')('desk') }, { label: 'Shelf', onclick: () => mTell('menu')('shelf') }] }] },
+          { label: 'Notifications', checked: true, onclick: mTell('checked') }, '-',
+          { label: 'Remove', icon: 'trash', danger: true, onclick: () => mTell('menu')('remove') }, { label: 'Can’t do this', disabled: true }]),
+        ui.menu('', [{ label: 'Edit', icon: 'pencil', onclick: () => mTell('more')('edit') }, { label: 'Copy', icon: 'copy', onclick: () => mTell('more')('copy') }], { title: 'More' })),
+      ui.row(ui.splitButton('Restart', () => mTell('split')('restart'), [{ label: 'Restart in 5 min', onclick: () => mTell('split')('later') }, { label: 'Shut down', danger: true, onclick: () => mTell('split')('shutdown') }], { icon: 'refresh' }),
+        ui.splitButton('Save', () => mTell('split')('save'), [{ label: 'Save as copy', onclick: () => mTell('split')('copy') }], { kind: 'primary' })),
+      mSaid),
+    demo('Tips and tooltips', "ui.field(['Every', ui.tip('How often it checks')], control)\nui.tooltip(element, 'Restart the service')",
+      ui.field(['Check every ', ui.tip('How often the module asks the device for new values. Shorter is fresher but busier.')], ui.input(30, null, { type: 'number', unit: 's', label: 'Check every' })),
+      ui.spread(ui.text('Hover or focus these'), ui.row(...[['refresh', 'Restart the service'], ['power', 'Shut down'], ['trash', 'Remove']].map(([i, t]) => ui.tooltip(ui.button('', null, { icon: i, title: t }), t))))),
+    demo('Tabs', "ui.col(status, ui.tabs([{ label: 'Now', content },\n  { label: 'History', content: () => build() }]))  // status stays",
+      ui.indicator('good', { label: 'desk · online, shown on every page' }),
+      ui.tabs([
+        { label: 'Now', icon: 'activity', content: ui.col(ui.bar(42, { label: 'CPU', warn: 70, bad: 90 }), ui.bar(61, { label: 'Memory' })) },
+        { label: 'History', icon: 'clock', content: () => ui.chart(hour.slice(-30), { x: 't', series: [{ key: 'cpu', label: 'CPU' }], unit: '%', height: 110, label: 'CPU' }) },
+        { label: 'Settings', icon: 'sliders', content: ui.col(ui.toggle('Notify me', true), ui.field('Name', ui.input('desk', null, { label: 'Name' }))) },
+      ], { label: 'desk' })),
+    demo('Spinners', "ui.spinner()  ui.spinner('Loading', { kind: 'dots' })\nui.spinner('Loading', { kind: 'spokes', size: 32 })\nui.bar(null)  // busy bar",
+      ui.row({ gap: 24 }, ui.spinner(), ui.spinner('Loading', { kind: 'dots' }), ui.spinner('Loading', { kind: 'spokes' }),
+        ui.spinner('Loading', { size: 32 }), ui.spinner('Loading', { kind: 'dots', size: 32 }), ui.spinner('Loading', { kind: 'spokes', size: 32 })),
+      ui.bar(null, { label: 'Updating…' })),
+    demo('Color', "ui.colorPicker('#3b6cf6', c => …, { swatches })\nui.colorPicker(c, fn, { inline: true })",
+      ui.field('Light color', ui.colorPicker('#ff8a4c', pTell('color'), { label: 'Light color', swatches: ['#ff8a4c', '#ffd27a', '#ffffff', '#7c9cff', '#4ade80', '#f87171'] })),
+      ui.colorPicker('#7c9cff', pTell('inline'), { inline: true, live: true }), pSaid),
+    demo('2D pad', "ui.pad({ x: 50, y: 70 }, p => …, { x: { label: 'Warmth', unit: '%' }, y: {…} })\nui.pad(points, list => …, { curve: true,\n  x: { min: 20, max: 90, unit: '°C' } })  // drag or arrow keys",
+      ui.pad({ x: 35, y: 70 }, pTell('pad'), { x: { label: 'Warmth', unit: '%' }, y: { label: 'Brightness', unit: '%' }, height: 150, label: 'Light' }),
+      ui.text('Fan curve: temperature → fan speed', { muted: true, size: 'sm' }),
+      ui.pad([{ x: 30, y: 20 }, { x: 50, y: 30 }, { x: 65, y: 55 }, { x: 80, y: 100 }], pTell('curve'), { curve: true, x: { min: 20, max: 90, label: 'Temperature', unit: '°C' }, y: { label: 'Fan', unit: '%' }, height: 160, label: 'Fan curve' })),
+    demo('Text boxes', "ui.textarea('', text => …, { rows: 3 })\nui.output(text)  // then .push(line); read-only, copy button",
+      ui.field('Note', ui.textarea('', wTell('textarea'), { rows: 3, placeholder: 'Write something', label: 'Note' })),
+      logBox, ui.row(ui.button('Add a line', () => logBox.push(`${new Date().toLocaleTimeString()} hello`), { small: true }), ui.text('Live data adds lines too', { muted: true, size: 'sm' })), wSaid),
+    demo('Wheels and time', "ui.wheel(['Off', 'Low', 'Medium', 'High'], 'Low', v => …)\nui.timePicker('07:30', t => …, { step: 5 })\nui.timePicker(t, fn, { inline: true, seconds: true })",
+      ui.row({ gap: 20 }, ui.wheel(['Off', 'Low', 'Medium', 'High', 'Turbo'], 'Medium', wTell('wheel'), { label: 'Fan', rows: 5 }),
+        ui.timePicker('07:30:00', wTell('time'), { inline: true, seconds: true })),
+      ui.field('Wake at', ui.timePicker('07:30', wTell('timePicker'), { step: 5, label: 'Wake at' })),
+      ui.field('Birthday (wheels)', ui.datePicker('1990-04-12', wTell('date'), { wheel: true, label: 'Birthday' }))),
+    demo('Calendar', "ui.datePicker('2026-11-12', d => …)  // a field\nui.calendar(day, fn, { marks: { '2026-11-14': 'warn' } })",
+      ui.field('Run on', ui.datePicker(null, wTell('datePicker'), { label: 'Run on' })),
+      ui.calendar(new Date().toISOString().slice(0, 10), wTell('calendar'), { marks: Object.fromEntries([2, 5, 9].map((n, i) => { const d = new Date(); d.setDate(d.getDate() + n); return [d.toISOString().slice(0, 10), ['accent', 'warn', 'good'][i]]; })) })),
+    demo('Carousel', "ui.carousel([el, el, el], { auto: 6000 })  // swipe, arrows, dots, keys",
+      ui.carousel([slide('sun', 'Rome', '14° · clear', 35), slide('cloud', 'London', '9° · cloudy', 210), slide('bolt', 'Solar', '3.4 kWh today', 140), slide('server', 'nas', '6.9 of 8 TB', 260), slide('home', 'Home', 'All doors locked', 330)], { label: 'Highlights' })),
+    demo('Image', "ui.image(url, { caption, refresh: 10 })  // click to zoom",
+      ui.image(picture, { alt: 'Hills at sunset', caption: 'Camera · front garden' }),
+      ui.grid(2, ui.image('/no-such-picture.jpg', { alt: 'Missing', ratio: '4 / 3' }), ui.image('', { ratio: '4 / 3' }))),
+    demo('Files', "ui.upload(files => send(files), { accept: '.json', hint })\nui.upload(fn, { compact: true })\nui.download('Export', () => data, { filename: 'rules.json' })",
+      ui.upload(files => (fTell('upload')(files.map(f => f.name)), wait(1500)), { hint: 'JSON or YAML, up to 1 MB', accept: '.json,.yaml,.yml' }),
+      ui.upload(files => fTell('compact')(files.map(f => f.name)), { compact: true, multiple: true, label: 'Choose files' }),
+      ui.row(ui.download('Export rules', () => ({ rules: ['every 30m: press server/desk-power wake'] }), { filename: 'rules.json', type: 'application/json' }), ui.download('Save log', () => logBox.textContent, { filename: 'log.txt', small: true })),
+      fSaid),
+    demo('List', "ui.list([{ label: 'desk', sub: 'Fedora', tone: 'good', value: '23 %', onclick }])",
+      ui.list([{ label: 'desk', sub: 'Fedora 45 · agent 1.4', tone: 'good', value: '23 %', onclick: () => ui.toast('desk') },
+        { label: 'nas', sub: 'Debian 13', tone: 'warn', value: ui.badge('Disk 94 %', 'warn') },
+        { label: 'laptop', sub: 'Last seen 2 h ago', tone: false, value: 'Offline' },
+        { label: 'Backups', icon: 'disk', sub: 'Every night at 03:00', onclick: () => ui.toast('Backups') }, 'Just text'])),
+    demo('Progress steps', "ui.steps(['Download', 'Verify', 'Install'], 1)\nsteps.set(2)  steps.set(2, { failed: true })",
+      progress,
+      ui.row(ui.button('Next', () => progress.set(stepAt = Math.min(stepNames.length, stepAt + 1)), { small: true }),
+        ui.button('Fail', () => progress.set(stepAt, { failed: true }), { small: true, kind: 'danger' }),
+        ui.button('Reset', () => progress.set(stepAt = 0), { small: true, kind: 'ghost' }))),
+    demo('Toasts and alerts', "ui.toast('Saved', { tone: 'good' })\nui.toast(text, { action: { label: 'Undo', onclick } })\nui.alert(text, { tone: 'bad', title, actions, onclose })",
+      ui.row(ui.button('Toast', () => ui.toast('Dashboard saved'), { small: true }), ui.button('Good', () => ui.toast('Backup finished', { tone: 'good' }), { small: true }),
+        ui.button('Problem', () => ui.toast('desk went offline', { tone: 'bad' }), { small: true }),
+        ui.button('With undo', () => ui.toast('Widget removed', { action: { label: 'Undo', onclick: () => ui.toast('Put back', { tone: 'good' }) } }), { small: true })),
+      notice, ui.alert('The weather source can’t reach Open-Meteo.', { tone: 'bad', title: 'Weather is failing' }),
+      ui.alert('Rules run in the server’s time zone, Europe/Rome.', { tone: 'accent' })),
+    demo('Browser window', "ui.browser('http://192.168.1.1')  // many public sites refuse",
+      ui.input('', u => page.set(u), { placeholder: 'https://… then Enter', label: 'Address' }), page),
     demo('Layout and feedback', "ui.spread(a, b)  ui.row(…)  ui.col(…)  ui.grid(3, …)\nui.spinner()  ui.empty('No data yet')",
       ui.spread(ui.text('Download'), ui.text('42.1 Mb/s', { weight: 600 })),
       ui.spread(ui.text('Upload'), ui.text('3.2 Mb/s', { weight: 600 })),

@@ -76,6 +76,18 @@ export const ICONS = {
   'x-circle': '<circle cx="12" cy="12" r="10"/><path d="m15 9-6 6M9 9l6 6"/>',
   logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>',
   login: '<path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3"/>',
+  'chevron-left': '<path d="m15 18-6-6 6-6"/>',
+  more: '<circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/>',
+  help: '<circle cx="12" cy="12" r="10"/><path d="M9.1 9a3 3 0 0 1 5.8 1c0 2-3 3-3 3M12 17h.01"/>',
+  calendar: '<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>',
+  upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>',
+  download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>',
+  file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/>',
+  copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  external: '<path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
+  image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/>',
+  mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M19 10v1a7 7 0 0 1-14 0v-1M12 18v4"/>',
+  'mic-off': '<path d="m2 2 20 20M15 9.3V5a3 3 0 0 0-5.7-1.3M9 9v2a3 3 0 0 0 5.1 2.1M19 10v1a7 7 0 0 1-1.1 3.8M5 10v1a7 7 0 0 0 11.6 5.3M12 18v4"/>',
 };
 
 // icon('pencil', 14) is one of the line icons in ICONS, drawn in the current text color.
@@ -125,8 +137,8 @@ export function level(v, { warn, bad } = {}) {
 
 const setTone = (el, t) => t ? (el.dataset.tone = t) : delete el.dataset.tone;
 const isOpts = x => x && typeof x === 'object' && !(x instanceof Node) && !Array.isArray(x);
-// choices turns ['a', 'b'], [['a', 'A'], ['b', 'B']] or [{ value, label }] into [value, text] pairs.
-const choices = list => (list || []).map(o => Array.isArray(o) ? o : isOpts(o) ? [o.value, o.label ?? o.value] : [o, o]);
+// choices turns ['a', 'b'], [['a', 'A'], ['b', 'B']] or [{ value, label, icon }] into [value, text, icon].
+const choices = list => (list || []).map(o => Array.isArray(o) ? o : isOpts(o) ? [o.value, o.label ?? o.value, o.icon] : [o, o]);
 const same = (a, b) => String(a) === String(b);
 let uid = 0;
 
@@ -218,19 +230,23 @@ const check = cls => (text, checked, onchange, { disabled } = {}) => {
 export const checkbox = check(null);
 export const toggle = check('switch');
 
-// radios lets one of the options be picked; options are values, [value, text] pairs or { value, label }.
+// radios lets one of the options be picked; options are values, [value, text] pairs or { value, label, icon }.
 // inline: false stacks them. segmented is the same as one bar of buttons.
-export function radios(options, value, onchange, { label, inline = true, kind } = {}) {
-  const name = 'ui' + ++uid, seg = kind === 'segmented', inputs = [];
-  const el = h('div', { class: seg ? 'seg' : 'ui-radios' + (inline ? ' inline' : ''), role: 'radiogroup', 'aria-label': label },
-    choices(options).map(([v, t]) => {
+export function radios(options, value, onchange, { label, inline = true, kind, round } = {}) {
+  const name = 'ui' + ++uid, seg = kind === 'segmented', btn = seg || kind === 'buttons', inputs = [];
+  const el = h('div', { class: seg ? 'seg' : btn ? 'ui-choice' + (round ? ' round' : '') : 'ui-radios' + (inline ? ' inline' : ''), role: 'radiogroup', 'aria-label': label },
+    choices(options).map(([v, t, ic]) => {
       const i = h('input', { type: 'radio', name, value: v, checked: same(v, value), onchange: () => onchange?.(v) });
       inputs.push([i, v]);
-      return h('label', { class: seg ? null : 'check' }, i, seg ? h('span', {}, t) : t);
+      return h('label', { class: btn ? null : 'check' }, i,
+        !btn ? t : round ? [h('span', { class: 'face' }, ic && icon(ic, 22)), h('small', {}, t)] : h('span', {}, ic && icon(ic, 16), t));
     }));
   return wire(el, () => inputs.find(([i]) => i.checked)?.[1], v => inputs.forEach(([i, x]) => (i.checked = same(x, v))));
 }
 export const segmented = (options, value, onchange, o = {}) => radios(options, value, onchange, { ...o, kind: 'segmented' });
+// choice is the same as separate buttons, only one of them pressed, each with an icon ({ value, label, icon }).
+// round: true makes them big round buttons with the label below, like a phone's call controls.
+export const choice = (options, value, onchange, o = {}) => radios(options, value, onchange, { ...o, kind: 'buttons' });
 
 // select is a drop-down list (combobox). onchange gets the option's value as given.
 export function select(options, value, onchange, { label, placeholder, disabled } = {}) {
@@ -1030,26 +1046,1259 @@ export function keyValue(data) {
 
 // table shows rows under column headings. columns are keys, or { key, label, unit, digits, align, format }
 // where format(value, row) returns the cell. Rows are objects (or arrays, in column order). Numbers are
-// right-aligned. set(rows) updates it.
-export function table(cols, rows, { empty: none = 'Nothing yet' } = {}) {
+// right-aligned. sort: true sorts the rows by a column when its heading is clicked. set(rows) updates it.
+export function table(cols, rows, { empty: none = 'Nothing yet', sort } = {}) {
   const c = cols.map(x => typeof x === 'string' ? { key: x } : x);
-  const heads = c.map(x => h('th', { scope: 'col' }, x.label ?? x.key));
+  const cell = (r, i) => Array.isArray(r) ? r[i] : r[c[i].key];
+  let list = [], by = -1, dir = 1;
+  const heads = c.map((x, i) => h('th', { scope: 'col' }, sort ? h('button', { type: 'button', class: 'sort', onclick: () => {
+    dir = by === i ? -dir : 1;
+    by = i;
+    draw();
+  } }, x.label ?? x.key, icon('arrow-up', 12)) : x.label ?? x.key));
   const body = h('tbody');
   const el = h('table', { class: 'ui-table' }, h('thead', {}, h('tr', {}, heads)), body);
-  el.set = list => {
-    list ||= [];
-    const cell = (r, i) => Array.isArray(r) ? r[i] : r[c[i].key];
+  const blank = v => v == null || v === '';
+  const order = (a, b) => {
+    const x = cell(a, by), y = cell(b, by);
+    if (blank(x) || blank(y)) return blank(x) - blank(y); // empty cells last, either way
+    return (typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true })) * dir;
+  };
+  const draw = () => {
     const num = c.map((x, i) => x.align === 'right' || x.align !== 'left' && list.some(r => typeof cell(r, i) === 'number'));
-    heads.forEach((th, i) => th.classList.toggle('num', num[i]));
-    body.replaceChildren(...(list.length ? list.map(r => h('tr', {}, c.map((x, i) => {
+    heads.forEach((th, i) => {
+      th.classList.toggle('num', num[i]);
+      if (sort) th.setAttribute('aria-sort', by !== i ? 'none' : dir > 0 ? 'ascending' : 'descending');
+    });
+    const shown = by < 0 ? list : [...list].sort(order);
+    body.replaceChildren(...(shown.length ? shown.map(r => h('tr', {}, c.map((x, i) => {
       const v = cell(r, i);
       return h('td', { class: num[i] ? 'num' : null }, x.format ? x.format(v, r) : num[i] ? format(v, x) : v ?? '');
     }))) : [h('tr', {}, h('td', { colSpan: c.length, class: 'none' }, none))]));
+  };
+  el.set = rows => {
+    list = rows || [];
+    draw();
     return el;
   };
   return el.set(rows);
 }
 
-// spinner shows something is loading; empty is a placeholder for no data.
-export const spinner = (label = 'Loading') => h('span', { class: 'ui-spin', role: 'status', 'aria-label': label });
+// spinner shows something is loading: kind ring, dots or spokes, size in pixels. empty is a placeholder for no data.
+export function spinner(label = 'Loading', { kind = 'ring', size } = {}) {
+  const n = { dots: 3, spokes: 8 }[kind] || 0;
+  return h('span', { class: 'ui-spin' + (n ? ' ' + kind : ''), role: 'status', 'aria-label': label, style: size ? `--size: ${size}px` : null },
+    Array.from({ length: n }, (_, i) => h('i', { style: `--i: ${i}` })));
+}
 export const empty = (text, ic = 'info') => h('div', { class: 'ui-empty' }, icon(ic, 20), h('span', {}, text));
+
+// ---- more inputs
+
+const decimals = step => (String(step).split('.')[1] || '').length;
+const snapTo = (v, min, max, step) => clamp(+(Math.round((v - min) / step) * step + min).toFixed(6), min, max);
+
+// knob is a round control from min to max, turned by dragging around it, with the arrow keys, or with the mouse
+// wheel once focused. look 'arc' is a ring with the value inside; 'dial' is a raised knob with a pointer, a ring of
+// dots and − and + buttons. It calls back as it turns, or once let go with live: false.
+export function knob(value, onchange, { min = 0, max = 100, step = 1, unit = '', digits, label, size = 120, look = 'arc', tone, live = true } = {}) {
+  const dial = look === 'dial', A0 = 135, SWEEP = 270, N = 21; // 270° from the bottom left, open at the bottom
+  const at = (deg, r) => [50 + r * Math.cos(deg * Math.PI / 180), 50 + r * Math.sin(deg * Math.PI / 180)];
+  const face = svg('svg', { viewBox: '0 0 100 100', 'aria-hidden': 'true' });
+  let v = snapTo(value == null ? min : +value, min, max, step), parts;
+  if (dial) {
+    const dots = Array.from({ length: N }, (_, i) => {
+      const [cx, cy] = at(A0 + SWEEP * i / (N - 1), 46);
+      return svg('circle', { cx: cx.toFixed(2), cy: cy.toFixed(2), r: 2.4, class: 'tick' });
+    });
+    const needle = svg('line', { class: 'needle' });
+    face.append(...dots, svg('circle', { cx: 50, cy: 50, r: 34, class: 'cap' }), needle);
+    parts = p => {
+      dots.forEach((d, i) => d.classList.toggle('on', i <= Math.round(p * (N - 1))));
+      const [x1, y1] = at(A0 + SWEEP * p, 20), [x2, y2] = at(A0 + SWEEP * p, 28);
+      Object.entries({ x1, y1, x2, y2 }).forEach(([k, n]) => needle.setAttribute(k, n.toFixed(2)));
+    };
+  } else {
+    const d = 'M 21.7 78.3 A 40 40 0 1 1 78.3 78.3', val = svg('path', { d, pathLength: 100, class: 'val' }), dot = svg('circle', { r: 7, class: 'handle' });
+    face.classList.add('ui-arc');
+    face.append(svg('path', { d, pathLength: 100, class: 'track' }), val, dot);
+    parts = p => {
+      val.style.strokeDasharray = `${p * 100} 100`;
+      val.style.opacity = p > 0 ? 1 : 0;
+      const [x, y] = at(A0 + SWEEP * p, 40);
+      dot.setAttribute('cx', x.toFixed(2));
+      dot.setAttribute('cy', y.toFixed(2));
+    };
+  }
+  const num = h('b');
+  const turn = h('div', { role: 'slider', tabindex: 0, 'aria-label': label, 'aria-valuemin': min, 'aria-valuemax': max }, face,
+    h('div', { class: 'in' }, num, label != null && !dial && h('small', {}, label)));
+  const show = () => {
+    parts((v - min) / (max - min || 1));
+    num.textContent = format(v, { unit, digits: digits ?? decimals(step) });
+    turn.setAttribute('aria-valuenow', v);
+    turn.setAttribute('aria-valuetext', num.textContent);
+  };
+  const go = (n, fire = true) => {
+    n = snapTo(n, min, max, step);
+    if (n === v) return;
+    v = n;
+    show();
+    if (fire) onchange?.(v);
+  };
+  const angle = e => {
+    const r = turn.getBoundingClientRect();
+    const t = ((Math.atan2(e.clientY - r.top - r.height / 2, e.clientX - r.left - r.width / 2) * 180 / Math.PI - A0) % 360 + 360) % 360;
+    return min + (t <= SWEEP ? t : t < SWEEP + (360 - SWEEP) / 2 ? SWEEP : 0) / SWEEP * (max - min); // in the gap: the nearer end
+  };
+  let start = null;
+  turn.addEventListener('pointerdown', e => {
+    if (e.button) return;
+    start = v;
+    turn.setPointerCapture(e.pointerId);
+    turn.focus();
+    go(angle(e), live);
+    e.preventDefault();
+  });
+  turn.addEventListener('pointermove', e => {
+    if (start == null) return;
+    const n = angle(e);
+    if (Math.abs(n - v) <= (max - min) / 2) go(n, live); // not across the gap, from one end to the other
+  });
+  const end = () => {
+    if (start != null && !live && v !== start) onchange?.(v);
+    start = null;
+  };
+  turn.addEventListener('pointerup', end);
+  turn.addEventListener('pointercancel', end);
+  turn.addEventListener('keydown', e => {
+    const big = Math.max(step, (max - min) / 10);
+    const n = { ArrowUp: v + step, ArrowRight: v + step, ArrowDown: v - step, ArrowLeft: v - step, PageUp: v + big, PageDown: v - big, Home: min, End: max }[e.key];
+    if (n == null) return;
+    e.preventDefault();
+    go(n);
+  });
+  turn.addEventListener('wheel', e => {
+    if (document.activeElement !== turn) return; // not while the page scrolls past it
+    e.preventDefault();
+    go(v + (e.deltaY < 0 ? step : -step));
+  }, { passive: false });
+  const el = h('div', { class: 'ui-knob' + (dial ? ' dial' : ''), style: `--size: ${size}px` }, turn,
+    dial && [button('', () => go(v - step), { icon: 'minus', title: 'Less', small: true }), button('', () => go(v + step), { icon: 'plus', title: 'More', small: true })]);
+  setTone(el, tone);
+  show();
+  return wire(el, () => v, x => {
+    v = snapTo(x == null ? min : +x, min, max, step);
+    show();
+  });
+}
+
+const hexRgb = s => {
+  const m = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(s ?? '').trim());
+  if (!m) return null;
+  const x = m[1].length === 3 ? [...m[1]].map(c => c + c).join('') : m[1];
+  return [0, 2, 4].map(i => parseInt(x.slice(i, i + 2), 16));
+};
+const rgbHex = rgb => '#' + rgb.map(c => Math.round(c).toString(16).padStart(2, '0')).join('');
+function rgbHsv([r, g, b]) {
+  [r, g, b] = [r / 255, g / 255, b / 255];
+  const mx = Math.max(r, g, b), d = mx - Math.min(r, g, b);
+  const hue = !d ? 0 : mx === r ? ((g - b) / d + 6) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return [hue * 60, mx ? d / mx : 0, mx];
+}
+const hsvRgb = (H, S, V) => [5, 3, 1].map(n => {
+  const k = (n + H / 60) % 6;
+  return (V - V * S * Math.max(0, Math.min(k, 4 - k, 1))) * 255;
+});
+
+// colorPicker picks a color as #rrggbb: a swatch that opens a picker (saturation and brightness, hue and the hex
+// code), or the picker itself with inline: true. swatches are colors to pick with one click. It calls back when you
+// let go, or while dragging with live: true.
+export function colorPicker(value, onchange, { label = 'Color', swatches, inline, live } = {}) {
+  let [H, S, V] = rgbHsv(hexRgb(value) || [59, 108, 246]), trig;
+  const hex = () => rgbHex(hsvRgb(H, S, V));
+  let last = hex();
+  const thumb = h('i', { class: 'thumb' }), chip = h('i', { class: 'chip' }), words = h('span');
+  const area = h('div', { class: 'sv', role: 'slider', tabindex: 0, 'aria-label': 'Saturation and brightness' }, thumb);
+  const hue = h('input', { type: 'range', class: 'hue', min: 0, max: 359, step: 1, 'aria-label': 'Hue' });
+  const commit = () => {
+    const x = hex();
+    if (x !== last) onchange?.(last = x);
+  };
+  const show = () => {
+    const x = hex();
+    area.style.setProperty('--hue', H);
+    for (const e of [area, chip, trig]) e?.style.setProperty('--c', x);
+    thumb.style.left = S * 100 + '%';
+    thumb.style.top = (1 - V) * 100 + '%';
+    hue.value = H;
+    box.set(x);
+    words.textContent = x;
+    area.setAttribute('aria-valuetext', `saturation ${Math.round(S * 100)}%, brightness ${Math.round(V * 100)}%`);
+  };
+  const take = c => {
+    const rgb = hexRgb(c);
+    if (rgb) {
+      const [h2, s2, v2] = rgbHsv(rgb);
+      [H, S, V] = [s2 ? h2 : H, s2, v2]; // greys keep the hue they had
+    }
+    show();
+    commit();
+  };
+  const box = input('', take, { label: 'Hex code', placeholder: '#3b6cf6' });
+  let dragging = false;
+  const drag = e => {
+    const r = area.getBoundingClientRect();
+    S = clamp((e.clientX - r.left) / r.width, 0, 1);
+    V = 1 - clamp((e.clientY - r.top) / r.height, 0, 1);
+    show();
+    if (live) commit();
+  };
+  area.addEventListener('pointerdown', e => {
+    if (e.button) return;
+    dragging = true;
+    area.setPointerCapture(e.pointerId);
+    area.focus();
+    drag(e);
+    e.preventDefault();
+  });
+  area.addEventListener('pointermove', e => dragging && drag(e));
+  for (const ev of ['pointerup', 'pointercancel']) area.addEventListener(ev, () => dragging && (dragging = false, commit()));
+  area.addEventListener('keydown', e => {
+    const d = e.shiftKey ? 0.1 : 0.01, k = e.key;
+    if (k === 'ArrowLeft' || k === 'ArrowRight') S = clamp(S + (k === 'ArrowRight' ? d : -d), 0, 1);
+    else if (k === 'ArrowUp' || k === 'ArrowDown') V = clamp(V + (k === 'ArrowUp' ? d : -d), 0, 1);
+    else return;
+    e.preventDefault();
+    show();
+    commit();
+  });
+  hue.addEventListener('input', () => {
+    H = +hue.value;
+    show();
+    if (live) commit();
+  });
+  hue.addEventListener('change', commit);
+  const panel = h('div', { class: 'ui-color' }, area, hue, h('div', { class: 'ui-row' }, chip, box),
+    swatches?.length && h('div', { class: 'swatches' }, swatches.map(c => h('button', { type: 'button', class: 'swatch', style: `--c: ${c}`, title: c, 'aria-label': c, onclick: () => take(c) }))));
+  if (!inline) {
+    trig = h('button', { type: 'button', class: 'ui-pick', 'aria-haspopup': 'dialog', 'aria-expanded': 'false' }, h('i', { class: 'chip' }), h('span', { class: 'ui-sr' }, label + ': '), words);
+    const p = pop('ui-popcard', panel);
+    trig.addEventListener('click', toggler(trig, () => p));
+  }
+  show();
+  return wire(trig || panel, () => last, v => {
+    const rgb = hexRgb(v);
+    if (!rgb) return;
+    [H, S, V] = rgbHsv(rgb);
+    last = hex();
+    show();
+  });
+}
+
+// pad is a 2D control, the "matrix": a point moved around an area, like a light's warmth (x) and brightness (y),
+// as { x, y }. With curve: true the value is a list of points joined by a smooth line, like a fan curve (temperature
+// → fan speed). Drag a point, or focus it and use the arrow keys (Shift for steps of 10). x and y are
+// { min, max, step, unit, label }. It calls back while dragging, or once let go with live: false.
+export function pad(value, onchange, { x: xo, y: yo, height = 200, curve, live = true, label } = {}) {
+  const X = { min: 0, max: 100, step: 1, unit: '', label: 'X', ...xo }, Y = { min: 0, max: 100, step: 1, unit: '', label: 'Y', ...yo };
+  const bg = svg('rect', { class: 'bg', x: 0.5, y: 0.5, rx: 6 }), rules = svg('g'), cross = svg('path', { class: 'cross' }), line = svg('path', { class: 'line' }), dots = svg('g');
+  const plot = svg('svg', { class: 'plot' });
+  plot.append(bg, rules, cross, line, dots);
+  const box = h('div', { class: 'box', style: `height: ${height}px` }, plot), out = h('output', { 'aria-live': 'polite' });
+  const el = h('div', { class: 'ui-pad', role: 'group', 'aria-label': label }, box, out);
+  let pts = [], marks = [], W = 0, Ht = height, active = 0, held = null;
+  const px = p => [(p.x - X.min) / (X.max - X.min) * W, Ht - (p.y - Y.min) / (Y.max - Y.min) * Ht];
+  const say = p => `${X.label} ${format(p.x, { unit: X.unit, digits: X.digits ?? decimals(X.step) })} · ${Y.label} ${format(p.y, { unit: Y.unit, digits: Y.digits ?? decimals(Y.step) })}`;
+  const draw = () => {
+    if (!W) return;
+    bg.setAttribute('width', W - 1);
+    bg.setAttribute('height', Ht - 1);
+    const inner = A => ticks(A.min, A.max, Math.max(2, Math.round((A === X ? W : Ht) / 70)), true, true).out.filter(v => v > A.min && v < A.max);
+    rules.replaceChildren(
+      ...inner(X).map(v => svg('path', { class: 'rule', d: `M${Math.round(px({ x: v, y: Y.min })[0]) + 0.5} 0V${Ht}` })),
+      ...inner(Y).map(v => svg('path', { class: 'rule', d: `M0 ${Math.round(px({ x: X.min, y: v })[1]) + 0.5}H${W}` })));
+    const p = pts.map(px);
+    marks.forEach((m, i) => {
+      m.setAttribute('cx', p[i][0].toFixed(1));
+      m.setAttribute('cy', p[i][1].toFixed(1));
+      m.setAttribute('aria-valuetext', say(pts[i]));
+    });
+    cross.setAttribute('d', curve || !p.length ? '' : `M${p[0][0].toFixed(1)} 0V${Ht}M0 ${p[0][1].toFixed(1)}H${W}`);
+    line.setAttribute('d', curve && p.length > 1 ? curvePath(p, 'smooth') : '');
+    out.textContent = pts[active] ? say(pts[active]) : '';
+  };
+  const fire = () => onchange?.(curve ? pts.map(p => ({ ...p })) : { ...pts[0] });
+  const put = (i, x, y) => {
+    const lo = curve && i > 0 ? pts[i - 1].x + X.step : X.min, hi = curve && i < pts.length - 1 ? pts[i + 1].x - X.step : X.max;
+    pts[i] = { x: clamp(snapTo(x, X.min, X.max, X.step), lo, hi), y: snapTo(y, Y.min, Y.max, Y.step) }; // points stay in order
+    active = i;
+    draw();
+  };
+  const key = (e, i) => {
+    const m = { ArrowLeft: [-X.step, 0], ArrowRight: [X.step, 0], ArrowUp: [0, Y.step], ArrowDown: [0, -Y.step] }[e.key], d = e.shiftKey ? 10 : 1;
+    if (!m) return;
+    e.preventDefault();
+    put(i, pts[i].x + m[0] * d, pts[i].y + m[1] * d);
+    fire();
+  };
+  const build = v => {
+    pts = (curve ? v || [] : [v || { x: (X.min + X.max) / 2, y: (Y.min + Y.max) / 2 }]).map(p => ({ x: +p.x, y: +p.y }));
+    if (curve) pts.sort((a, b) => a.x - b.x);
+    if (marks.length !== pts.length) {
+      marks = pts.map((_, i) => {
+        const m = svg('circle', { class: 'pt', r: 7, tabindex: 0, role: 'slider', 'aria-label': curve ? `Point ${i + 1}` : label || 'Position' });
+        m.addEventListener('focus', () => {
+          active = i;
+          draw();
+        });
+        m.addEventListener('keydown', e => key(e, i));
+        return m;
+      });
+      dots.replaceChildren(...marks);
+    }
+    active = clamp(active, 0, pts.length - 1);
+    draw();
+  };
+  const where = e => {
+    const r = box.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+    return [X.min + x / W * (X.max - X.min), Y.min + (Ht - y) / Ht * (Y.max - Y.min), x, y];
+  };
+  box.addEventListener('pointerdown', e => {
+    if (e.button || !pts.length) return;
+    const [vx, vy, x, y] = where(e);
+    let i = 0;
+    if (curve) { // the nearest point, if it's close
+      const d = pts.map(px).map(q => Math.hypot(q[0] - x, q[1] - y));
+      i = d.indexOf(Math.min(...d));
+      if (!(d[i] < 24)) return;
+    }
+    held = i;
+    box.setPointerCapture(e.pointerId);
+    marks[i].focus({ preventScroll: true });
+    if (!curve) {
+      put(i, vx, vy);
+      if (live) fire();
+    }
+    e.preventDefault();
+  });
+  box.addEventListener('pointermove', e => {
+    if (held == null) return;
+    const [vx, vy] = where(e);
+    put(held, vx, vy);
+    if (live) fire();
+  });
+  const end = () => {
+    if (held != null && !live) fire();
+    held = null;
+  };
+  box.addEventListener('pointerup', end);
+  box.addEventListener('pointercancel', end);
+  new ResizeObserver(() => {
+    W = box.clientWidth;
+    Ht = box.clientHeight;
+    draw();
+  }).observe(box);
+  build(value);
+  return wire(el, () => curve ? pts.map(p => ({ ...p })) : { ...pts[0] }, build);
+}
+
+// toggleButton is a button that stays pressed until it's pressed again, like Mute. on: { text, icon } shows instead
+// while pressed (Mute → Unmute); round: true makes it a big round button with the text below. It calls back with
+// true or false.
+export function toggleButton(text, pressed, onchange, { icon: ic, on, round, title } = {}) {
+  let v = !!pressed;
+  const b = h('button', { type: 'button', class: 'ui-press' + (round ? ' round' : ''), title });
+  const show = () => {
+    const s = v && on ? { text, icon: ic, ...on } : { text, icon: ic };
+    b.replaceChildren(...(round ? [h('span', { class: 'face' }, s.icon && icon(s.icon, 22)), h('small', {}, s.text)] : [s.icon && icon(s.icon, 16), s.text].filter(Boolean)));
+    b.classList.toggle('pressed', v);
+    if (!on) b.setAttribute('aria-pressed', v); // with on, the changing text says it
+  };
+  b.addEventListener('click', () => {
+    v = !v;
+    show();
+    onchange?.(v);
+  });
+  show();
+  return wire(b, () => v, x => {
+    v = !!x;
+    show();
+  });
+}
+
+// textarea is a text box of several lines, rows tall; mono for code. It calls back when you leave it, or as you
+// type with live: true.
+export function textarea(value, onchange, { label, placeholder, rows = 4, live, mono } = {}) {
+  const t = h('textarea', { class: 'ui-textarea' + (mono ? '' : ' prose'), rows, placeholder, 'aria-label': label, value: value ?? '' });
+  t.addEventListener(live ? 'input' : 'change', () => onchange?.(t.value));
+  t.set = v => {
+    t.value = v ?? '';
+    return t;
+  };
+  return t;
+}
+
+async function copyText(s) {
+  if (navigator.clipboard && isSecureContext) return navigator.clipboard.writeText(s);
+  const t = h('textarea', { value: s, style: 'position: fixed; opacity: 0' }); // plain http has no clipboard API
+  document.body.append(t);
+  t.select();
+  document.execCommand('copy');
+  t.remove();
+}
+
+// output is text to read but not edit, like a command's output or a log: monospace unless mono: false, with a copy
+// button. set(text) replaces it; push(line) adds a line, keeping the last keep lines, and follows the end unless
+// you've scrolled up.
+export function output(text, { label, mono = true, copy = true, height = 200, keep = 500 } = {}) {
+  const pre = h('pre', { tabindex: 0, 'aria-label': label, style: `max-height: ${height}px` });
+  const copyBtn = copy && button('', async () => {
+    await copyText(pre.textContent);
+    copyBtn.replaceChildren(icon('check', 14));
+    setTimeout(() => copyBtn.replaceChildren(icon('copy', 14)), 1500);
+  }, { icon: 'copy', title: 'Copy', small: true });
+  const el = h('div', { class: 'ui-output' + (mono ? '' : ' prose') }, pre, copyBtn);
+  let lines = [];
+  const show = () => {
+    const atEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
+    pre.textContent = lines.join('\n');
+    if (atEnd) pre.scrollTop = pre.scrollHeight;
+  };
+  el.set = t => {
+    lines = String(t ?? '').split('\n').slice(-keep);
+    show();
+    return el;
+  };
+  el.push = line => {
+    lines = [...lines, ...String(line ?? '').split('\n')].slice(-keep);
+    show();
+    return el;
+  };
+  return el.set(text);
+}
+
+// ---- floating panels: menus, tips and pickers. They're popovers, so they show above everything, dialogs too, and
+// a card's edge doesn't cut them off.
+
+const pop = (cls, ...kids) => h('div', { class: 'ui-pop ' + cls, popover: 'auto' }, kids);
+
+// place puts panel by anchor: below it (or above, without room) for 'bottom', centered above for 'above', at its
+// right for 'right' (submenus) and 'tip' (bubbles, which go below without room). It keeps it on screen.
+function place(anchor, panel, side) {
+  const a = anchor.getBoundingClientRect(), p = panel.getBoundingClientRect(), m = 8, W = innerWidth, H = innerHeight, tip = side === 'tip';
+  let x, y, at = side;
+  if (side === 'right' || tip) {
+    x = a.right + (tip ? 10 : 2);
+    y = tip ? a.top + a.height / 2 - p.height / 2 : a.top - 5;
+    if (x + p.width > W - m) {
+      if (tip) at = 'bottom';
+      else x = a.left - p.width - 2;
+    }
+  }
+  if (at === 'bottom' || at === 'above') {
+    const gap = tip ? 10 : 6, down = a.bottom + gap + p.height <= H - m, up = a.top - gap - p.height >= m;
+    at = (at === 'bottom' ? down || !up : !up && down) ? 'bottom' : 'above';
+    x = side === 'bottom' ? a.left : a.left + a.width / 2 - (tip ? 20 : p.width / 2);
+    y = at === 'bottom' ? a.bottom + gap : a.top - gap - p.height;
+  }
+  x = clamp(x, m, Math.max(m, W - p.width - m));
+  y = clamp(y, m, Math.max(m, H - p.height - m));
+  Object.assign(panel.style, { left: x + 'px', top: y + 'px' });
+  panel.dataset.at = at; // bubbles point at the anchor from this side
+  panel.style.setProperty('--ax', clamp(a.left + a.width / 2 - x, 14, p.width - 14) + 'px');
+  panel.style.setProperty('--ay', clamp(a.top + a.height / 2 - y, 14, p.height - 14) + 'px');
+}
+
+// openAt shows panel by anchor and keeps it there while the page scrolls. When it closes it leaves the page (a
+// submenu stays inside its parent, so that one stays open), and the focus goes back to the anchor.
+function openAt(anchor, panel, side = 'bottom', parent = document.body) {
+  parent.append(panel);
+  panel.showPopover();
+  const go = e => e?.target instanceof Node && panel.contains(e.target) || place(anchor, panel, side);
+  go();
+  anchor.setAttribute('aria-expanded', 'true');
+  addEventListener('scroll', go, true);
+  addEventListener('resize', go);
+  panel.addEventListener('toggle', function done(e) {
+    if (e.newState !== 'closed') return;
+    panel.removeEventListener('toggle', done);
+    removeEventListener('scroll', go, true);
+    removeEventListener('resize', go);
+    anchor.setAttribute('aria-expanded', 'false');
+    const f = document.activeElement;
+    if (!f || f === document.body || panel.contains(f)) anchor.focus({ preventScroll: true });
+    panel.remove();
+  });
+}
+
+// toggler returns a click handler that opens make()'s panel by anchor, or closes it. The click that closed it by
+// landing outside it (on the anchor) doesn't open it again.
+function toggler(anchor, make, side) {
+  let panel, shut = 0;
+  return e => {
+    if (panel?.matches(':popover-open')) return void panel.hidePopover();
+    if (e?.detail !== 0 && performance.now() - shut < 300) return; // detail 0: from the keyboard
+    const p = make();
+    if (p !== panel) p.addEventListener('beforetoggle', e => e.newState === 'closed' && (shut = performance.now()));
+    panel = p;
+    openAt(anchor, panel, side);
+    return panel;
+  };
+}
+
+const firstItem = p => p.querySelector(':scope > .ui-mi:not(:disabled)');
+
+// menuPanel builds a menu; top is the menu it's a submenu of.
+function menuPanel(items, top) {
+  const panel = pop('ui-menu');
+  panel.setAttribute('role', 'menu');
+  panel.tabIndex = -1;
+  top ||= panel;
+  let sub = null, hover = 0;
+  const later = f => {
+    clearTimeout(hover);
+    hover = setTimeout(f, 120); // passing over items on the way to a submenu doesn't close it
+  };
+  const closeSub = () => sub?.matches(':popover-open') && sub.hidePopover();
+  const openSub = (b, it, focus) => {
+    clearTimeout(hover);
+    if (sub?.from !== b || !sub.matches(':popover-open')) {
+      closeSub();
+      sub = menuPanel(it.items, top);
+      sub.from = b;
+      sub.addEventListener('pointerenter', () => clearTimeout(hover));
+      openAt(b, sub, 'right', panel);
+    }
+    if (focus) firstItem(sub)?.focus();
+  };
+  for (const it of items || []) {
+    if (it === '-') {
+      panel.append(h('hr', { role: 'separator' }));
+      continue;
+    }
+    const check = it.checked != null, more = !!it.items?.length;
+    const b = h('button', {
+      type: 'button', class: 'ui-mi' + (it.danger ? ' danger' : ''), tabindex: -1, disabled: it.disabled,
+      role: check ? 'menuitemcheckbox' : 'menuitem', 'aria-checked': check ? String(!!it.checked) : null,
+      'aria-haspopup': more ? 'menu' : null, 'aria-expanded': more ? 'false' : null,
+    }, check ? h('span', { class: 'tick' }, it.checked && icon('check', 14)) : it.icon && icon(it.icon, 16), h('span', {}, it.label), more && icon('chevron-right', 14));
+    b.addEventListener('pointerenter', () => {
+      if (b.disabled) return;
+      b.focus({ preventScroll: true });
+      later(() => more ? openSub(b, it, false) : closeSub());
+    });
+    if (more) {
+      b.addEventListener('click', () => openSub(b, it, true));
+      b.addEventListener('keydown', e => e.key === 'ArrowRight' && (e.preventDefault(), openSub(b, it, true)));
+    } else b.addEventListener('click', () => {
+      if (check) it.checked = !it.checked;
+      top.hidePopover();
+      it.onclick?.(it.checked);
+    });
+    panel.append(b);
+  }
+  panel.addEventListener('keydown', e => {
+    if (e.target.closest('.ui-menu') !== panel) return; // a submenu's
+    const list = [...panel.querySelectorAll(':scope > .ui-mi:not(:disabled)')], n = list.length, i = list.indexOf(document.activeElement), k = e.key;
+    if (k === 'ArrowDown' || k === 'ArrowUp' || k === 'Home' || k === 'End') {
+      e.preventDefault();
+      if (n) list[k === 'Home' ? 0 : k === 'End' ? n - 1 : i < 0 ? (k === 'ArrowUp' ? n - 1 : 0) : (i + (k === 'ArrowDown' ? 1 : -1) + n) % n].focus();
+    } else if (k === 'ArrowLeft' && top !== panel) {
+      e.preventDefault();
+      panel.hidePopover();
+    } else if (k === 'Tab') top.hidePopover();
+  });
+  return panel;
+}
+
+function menuOn(b, items) {
+  b.setAttribute('aria-haspopup', 'menu');
+  b.setAttribute('aria-expanded', 'false');
+  const open = toggler(b, () => menuPanel(typeof items === 'function' ? items() : items));
+  b.addEventListener('click', e => {
+    const p = open(e);
+    if (p) (e.detail ? p : firstItem(p))?.focus(); // from the keyboard (detail 0), straight to the first item
+  });
+  return b;
+}
+
+// menu is a button that opens a list of items: { label, icon, onclick, checked (true or false makes it a
+// checkbox; onclick gets the new state), danger, disabled, items (a submenu) }, or '-' for a line between.
+// items can be a function, called each time it opens. Without text it's a ⋯ button (give it a title).
+export function menu(text, items, { icon: ic, kind, small, title } = {}) {
+  const b = button(text, null, { icon: ic || (text ? null : 'more'), kind, small, title: title || (text ? null : 'More') });
+  if (text) b.append(icon('chevron-down', 14));
+  return menuOn(b, items);
+}
+
+// splitButton is a button for the usual action with an arrow beside it for the others, a menu of items like menu's.
+export function splitButton(text, onclick, items, { kind, icon: ic, small, disabled } = {}) {
+  const more = button('', null, { icon: 'chevron-down', title: 'More options', small, disabled });
+  more.className = [kind, small && 'small', 'more'].filter(Boolean).join(' ');
+  return h('div', { class: 'ui-split', role: 'group' }, button(text, onclick, { kind, icon: ic, small, disabled }), menuOn(more, items));
+}
+
+// tip is a small ? button that shows text in a bubble when clicked: an explanation to put by a field's label, or
+// by anything else, like ui.field(['Every', ui.tip('How often it checks')], control).
+export function tip(text, { label = 'More information' } = {}) {
+  const b = h('button', { type: 'button', class: 'ui-tipbtn', 'aria-label': label, 'aria-expanded': 'false' }, icon('help', 15));
+  if (typeof text === 'string') b.setAttribute('aria-description', text);
+  const bubble = pop('ui-bubble', text), open = toggler(b, () => bubble, 'tip');
+  b.addEventListener('click', e => {
+    e.preventDefault();
+    open(e);
+  });
+  return b;
+}
+
+let tipBox, tipWait;
+// tooltip shows text above el while the mouse rests on it or it has keyboard focus, like what an icon button does.
+// It returns el.
+export function tooltip(el, text) {
+  if (el.getAttribute('aria-label') !== text) el.setAttribute('aria-description', text);
+  el.removeAttribute('title'); // this replaces it
+  const hide = () => {
+    clearTimeout(tipWait);
+    if (tipBox?.owner === el && tipBox.matches(':popover-open')) tipBox.hidePopover();
+  };
+  const show = () => {
+    clearTimeout(tipWait);
+    tipWait = setTimeout(() => {
+      if (!el.isConnected) return;
+      tipBox ||= h('div', { class: 'ui-tooltip', popover: 'manual', role: 'tooltip' });
+      if (!tipBox.isConnected) document.body.append(tipBox);
+      tipBox.textContent = text;
+      tipBox.owner = el;
+      if (!tipBox.matches(':popover-open')) tipBox.showPopover();
+      place(el, tipBox, 'above');
+    }, 400);
+  };
+  el.addEventListener('pointerenter', e => e.pointerType === 'mouse' && show());
+  el.addEventListener('focus', () => el.matches(':focus-visible') && show());
+  for (const ev of ['pointerleave', 'pointerdown', 'blur']) el.addEventListener(ev, hide);
+  el.addEventListener('keydown', e => e.key === 'Escape' && hide());
+  return el;
+}
+
+// pickerField is a field showing a value that opens content (a calendar, wheels…) in a floating panel.
+function pickerField(text, ic, label, content) {
+  const words = h('span', {}, text);
+  const b = h('button', { type: 'button', class: 'ui-pick', 'aria-haspopup': 'dialog', 'aria-expanded': 'false' },
+    icon(ic, 16), h('span', { class: 'ui-sr' }, label + ': '), words, icon('chevron-down', 14));
+  const panel = pop('ui-popcard', content);
+  b.addEventListener('click', toggler(b, () => panel));
+  b.show = t => (words.textContent = t);
+  b.close = () => panel.matches(':popover-open') && panel.hidePopover();
+  return b;
+}
+
+// ---- tabs
+
+// tabs shows one page at a time under a row of tabs: pages are { label, icon, content, value }, where content is an
+// element or a function that builds it the first time its tab opens. Everything outside the tabs stays as it is, so
+// a widget keeps what every page shares (a status line, a toolbar) outside: ui.col(status, ui.tabs(pages)).
+// value is the page shown first (value, or else label); onchange gets it when another tab is picked.
+export function tabs(pages, { value, onchange, label } = {}) {
+  const bar = h('div', { class: 'tabbar', role: 'tablist', 'aria-label': label }), body = h('div', { class: 'panels' });
+  const all = pages.map(p => {
+    const id = 'ui' + ++uid;
+    const tab = h('button', { type: 'button', role: 'tab', id: id + 't', 'aria-controls': id, 'aria-selected': 'false', tabindex: -1 }, p.icon && icon(p.icon, 14), p.label);
+    const panel = h('div', { role: 'tabpanel', id, 'aria-labelledby': id + 't', hidden: true });
+    bar.append(tab);
+    body.append(panel);
+    return { v: p.value ?? p.label, tab, panel, p, built: false };
+  });
+  let cur;
+  const show = (v, fire) => {
+    const t = all.find(x => same(x.v, v)) || all[0];
+    if (!t) return;
+    for (const x of all) {
+      x.tab.setAttribute('aria-selected', x === t);
+      x.tab.tabIndex = x === t ? 0 : -1;
+      x.panel.hidden = x !== t;
+    }
+    if (!t.built) {
+      const c = typeof t.p.content === 'function' ? t.p.content() : t.p.content;
+      if (c != null) t.panel.append(c);
+      t.built = true;
+    }
+    const changed = cur !== t;
+    cur = t;
+    if (fire && changed) onchange?.(t.v);
+  };
+  all.forEach(x => x.tab.addEventListener('click', () => show(x.v, true)));
+  bar.addEventListener('keydown', e => {
+    const j = stepKey(all.indexOf(cur), e.key, all.length);
+    if (j == null) return;
+    e.preventDefault();
+    show(all[j].v, true);
+    all[j].tab.focus();
+  });
+  show(value ?? all[0]?.v, false);
+  return wire(h('div', { class: 'ui-tabs' }, bar, body), () => cur?.v, v => show(v, false));
+}
+
+// ---- pickers
+
+const pad2 = n => String(n).padStart(2, '0');
+const isoDay = d => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+const dayOf = s => new Date(s + 'T00:00');
+const addDays = (s, n) => {
+  const d = dayOf(s);
+  d.setDate(d.getDate() + n);
+  return isoDay(d);
+};
+const addMonths = (s, n) => {
+  const d = dayOf(s), day = d.getDate();
+  d.setDate(1);
+  d.setMonth(d.getMonth() + n);
+  d.setDate(Math.min(day, new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate()));
+  return isoDay(d);
+};
+
+// wheel picks one of the options by scrolling them through a window, like a phone's picker, and calls back once
+// it settles. options are like radios'; rows is how many show (odd). The arrow keys, Page Up/Down, Home and End
+// turn it too.
+export function wheel(options, value, onchange, { label, rows = 5 } = {}) {
+  const list = choices(options), IH = 32; // px per row
+  let idx = Math.max(0, list.findIndex(([v]) => same(v, value))), settle, ticking = false;
+  const items = list.map(([, t], i) => h('div', { class: 'item', onclick: () => go(i, true, true) }, t));
+  const track = h('div', { class: 'track', style: `height: ${rows * IH}px; padding: ${(rows - 1) / 2 * IH}px 0` }, items);
+  const el = h('div', { class: 'ui-wheel', role: 'spinbutton', tabindex: 0, 'aria-label': label, 'aria-valuemin': 0, 'aria-valuemax': list.length - 1 }, track);
+  const paint = () => {
+    ticking = false;
+    const c = track.scrollTop / IH;
+    items.forEach((it, i) => {
+      const d = i - c;
+      it.style.opacity = 1 - Math.min(Math.abs(d), 3) * 0.28;
+      it.style.transform = `rotateX(${clamp(-d * 22, -75, 75)}deg)`;
+    });
+  };
+  const aria = () => {
+    el.setAttribute('aria-valuenow', idx);
+    el.setAttribute('aria-valuetext', list[idx]?.[1] ?? '');
+  };
+  const go = (i, fire, smooth) => {
+    i = clamp(i, 0, list.length - 1);
+    const changed = i !== idx;
+    idx = i;
+    aria();
+    track.scrollTo({ top: i * IH, behavior: smooth ? 'smooth' : 'instant' });
+    if (fire && changed) onchange?.(list[i][0]);
+  };
+  track.addEventListener('scroll', () => {
+    if (!ticking) {
+      ticking = true;
+      requestAnimationFrame(paint);
+    }
+    clearTimeout(settle);
+    settle = setTimeout(() => {
+      const i = clamp(Math.round(track.scrollTop / IH), 0, list.length - 1);
+      if (i === idx) return;
+      idx = i;
+      aria();
+      onchange?.(list[i][0]);
+    }, 150);
+  });
+  el.addEventListener('keydown', e => {
+    const n = { ArrowUp: idx - 1, ArrowDown: idx + 1, PageUp: idx - 5, PageDown: idx + 5, Home: 0, End: list.length - 1 }[e.key];
+    if (n == null) return;
+    e.preventDefault();
+    go(n, true, true);
+  });
+  // it can only scroll once it's on screen, like in a panel that just opened
+  new ResizeObserver(() => {
+    if (!track.clientHeight) return;
+    track.scrollTop = idx * IH;
+    paint();
+  }).observe(track);
+  aria();
+  return wire(el, () => list[idx]?.[0], v => go(list.findIndex(([x]) => same(x, v)), false, false));
+}
+
+// timePicker picks a time of day as HH:MM (HH:MM:SS with seconds: true) on wheels: a field that opens them, or the
+// wheels themselves with inline: true. step is the minutes between choices.
+export function timePicker(value, onchange, { step = 1, seconds, label = 'Time', inline } = {}) {
+  let hh, mm, ss, field;
+  const read = v => {
+    [hh = 0, mm = 0, ss = 0] = String(v || '00:00').split(':').map(n => +n || 0);
+    mm -= mm % step;
+  };
+  read(value);
+  const val = () => [hh, mm, ...(seconds ? [ss] : [])].map(pad2).join(':');
+  const nums = (n, by = 1) => Array.from({ length: Math.ceil(n / by) }, (_, i) => [i * by, pad2(i * by)]);
+  const fire = () => {
+    field?.show(val());
+    onchange?.(val());
+  };
+  const wh = wheel(nums(24), hh, v => (hh = v, fire()), { label: 'Hours' });
+  const wm = wheel(nums(60, step), mm, v => (mm = v, fire()), { label: 'Minutes' });
+  const ws = seconds && wheel(nums(60), ss, v => (ss = v, fire()), { label: 'Seconds' });
+  const body = h('div', { class: 'ui-wheels', role: 'group', 'aria-label': label }, wh, h('span', {}, ':'), wm, ws && [h('span', {}, ':'), ws]);
+  const set = v => {
+    read(v);
+    wh.set(hh);
+    wm.set(mm);
+    ws?.set(ss);
+    field?.show(val());
+  };
+  if (!inline) field = pickerField(val(), 'clock', label, body);
+  return wire(field || body, val, set);
+}
+
+// dateWheels picks a day on day, month and year wheels.
+function dateWheels(value, onchange, { min, max } = {}) {
+  const now = new Date();
+  let [y, m, d] = (value || isoDay(now)).split('-').map(Number);
+  const y0 = min ? +min.slice(0, 4) : now.getFullYear() - 100, y1 = max ? +max.slice(0, 4) : now.getFullYear() + 20;
+  const val = () => `${y}-${pad2(m)}-${pad2(d)}`;
+  const show = () => {
+    wd.set(d);
+    wm.set(m);
+    wy.set(y);
+  };
+  const changed = () => {
+    d = Math.min(d, new Date(y, m, 0).getDate()); // 31 February is 28 or 29
+    const v = min && val() < min ? min : max && val() > max ? max : val();
+    [y, m, d] = v.split('-').map(Number);
+    show();
+    onchange?.(val());
+  };
+  const wd = wheel(Array.from({ length: 31 }, (_, i) => i + 1), d, v => (d = v, changed()), { label: 'Day' });
+  const wm = wheel(Array.from({ length: 12 }, (_, i) => [i + 1, new Date(2000, i, 1).toLocaleDateString(undefined, { month: 'short' })]), m, v => (m = v, changed()), { label: 'Month' });
+  const wy = wheel(Array.from({ length: y1 - y0 + 1 }, (_, i) => y0 + i), y, v => (y = v, changed()), { label: 'Year' });
+  return wire(h('div', { class: 'ui-wheels', role: 'group', 'aria-label': 'Date' }, wd, wm, wy), val, v => {
+    [y, m, d] = (v || isoDay(now)).split('-').map(Number);
+    show();
+  });
+}
+
+// calendar is a month to pick a day from, as YYYY-MM-DD. Its title switches to the year's months; the arrow keys
+// move by day and week, Page Up/Down by month (with Shift, by year). min and max limit it. marks puts a dot under
+// days: a list of days, or { 'YYYY-MM-DD': tone }; mark(marks) changes them.
+export function calendar(value, onchange, { min, max, weekStart = 1, marks } = {}) {
+  let sel = value || '', focus = sel || isoDay(new Date()), months = false, dots = new Map();
+  const title = h('button', { type: 'button', class: 'title', 'aria-live': 'polite' });
+  const back = button('', () => turn(-1), { icon: 'chevron-left', title: 'Earlier' }), fwd = button('', () => turn(1), { icon: 'chevron-right', title: 'Later' });
+  const grid = h('div', { class: 'days' });
+  const el = h('div', { class: 'ui-cal' }, h('div', { class: 'head' }, title, back, fwd), grid);
+  const ok = d => (!min || d >= min) && (!max || d <= max);
+  const turn = n => {
+    focus = addMonths(focus, months ? 12 * n : n);
+    draw();
+  };
+  const name = (b, t) => {
+    b.title = t;
+    b.setAttribute('aria-label', t);
+  };
+  const draw = () => {
+    const f = dayOf(focus), Y = f.getFullYear(), M = f.getMonth();
+    name(back, months ? 'Previous year' : 'Previous month');
+    name(fwd, months ? 'Next year' : 'Next month');
+    grid.className = months ? 'months' : 'days';
+    grid.setAttribute('role', months ? 'group' : 'grid');
+    if (months) {
+      title.textContent = Y;
+      return grid.replaceChildren(...Array.from({ length: 12 }, (_, m) => h('button', {
+        type: 'button', class: 'month', 'aria-selected': sel.slice(0, 7) === `${Y}-${pad2(m + 1)}` ? 'true' : 'false',
+        onclick: () => {
+          focus = addMonths(focus, m - M);
+          months = false;
+          draw();
+          grid.querySelector('[tabindex="0"]')?.focus();
+        },
+      }, new Date(Y, m, 1).toLocaleDateString(undefined, { month: 'short' }))));
+    }
+    title.textContent = f.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+    const start = new Date(Y, M, 1 - (new Date(Y, M, 1).getDay() - weekStart + 7) % 7), today = isoDay(new Date());
+    const head = h('div', { role: 'row' }, Array.from({ length: 7 }, (_, i) => {
+      const wd = new Date(2024, 0, 7 + (weekStart + i) % 7); // 7 January 2024 was a Sunday
+      return h('abbr', { role: 'columnheader', title: wd.toLocaleDateString(undefined, { weekday: 'long' }) }, wd.toLocaleDateString(undefined, { weekday: 'narrow' }));
+    }));
+    grid.replaceChildren(head, ...Array.from({ length: 6 }, (_, w) => h('div', { role: 'row' }, Array.from({ length: 7 }, (_, i) => {
+      const d = new Date(start);
+      d.setDate(start.getDate() + w * 7 + i);
+      const s = isoDay(d), mark = dots.get(s);
+      return h('button', {
+        type: 'button', role: 'gridcell', class: 'day' + (d.getMonth() !== M ? ' out' : ''), tabindex: s === focus ? 0 : -1, 'data-d': s,
+        'aria-selected': s === sel ? 'true' : 'false', 'aria-current': s === today ? 'date' : null, 'aria-disabled': ok(s) ? null : 'true',
+        'aria-label': d.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }),
+      }, String(d.getDate()), mark && h('i', { 'data-tone': mark === true ? null : mark }));
+    }))));
+  };
+  title.addEventListener('click', () => {
+    months = !months;
+    draw();
+  });
+  grid.addEventListener('click', e => {
+    const d = e.target.closest('.day')?.dataset.d;
+    if (!d || !ok(d)) return;
+    sel = focus = d;
+    draw();
+    grid.querySelector(`[data-d="${d}"]`)?.focus();
+    onchange?.(d);
+  });
+  grid.addEventListener('keydown', e => {
+    if (months) return;
+    const k = e.key, wd = (dayOf(focus).getDay() - weekStart + 7) % 7;
+    const n = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7, Home: -wd, End: 6 - wd }[k];
+    let d;
+    if (n != null) d = addDays(focus, n);
+    else if (k === 'PageUp' || k === 'PageDown') d = addMonths(focus, (k === 'PageUp' ? -1 : 1) * (e.shiftKey ? 12 : 1));
+    else return;
+    e.preventDefault();
+    focus = d;
+    draw();
+    grid.querySelector(`[data-d="${d}"]`)?.focus();
+  });
+  el.mark = m => {
+    dots = new Map(Array.isArray(m) ? m.map(d => [d, true]) : Object.entries(m || {}));
+    draw();
+    return el;
+  };
+  el.mark(marks);
+  return wire(el, () => sel || null, v => {
+    sel = v || '';
+    if (sel) focus = sel;
+    months = false;
+    draw();
+  });
+}
+
+// datePicker picks a day as YYYY-MM-DD: a field that opens a calendar (or day, month and year wheels with
+// wheel: true), or the calendar or wheels themselves with inline: true. min and max limit it.
+export function datePicker(value, onchange, { min, max, wheel: wheels, inline, label = 'Date', weekStart = 1 } = {}) {
+  if (inline) return wheels ? dateWheels(value, onchange, { min, max }) : calendar(value, onchange, { min, max, weekStart });
+  let cur = value || '';
+  const nice = d => d ? dayOf(d).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'Pick a day';
+  const picked = close => d => {
+    cur = d;
+    field.show(nice(d));
+    if (close) field.close();
+    onchange?.(d);
+  };
+  const body = wheels ? dateWheels(cur, picked(false), { min, max }) : calendar(cur, picked(true), { min, max, weekStart });
+  const field = pickerField(nice(cur), 'calendar', label, body);
+  return wire(field, () => cur || null, v => {
+    cur = v || '';
+    field.show(nice(cur));
+    body.set(cur);
+  });
+}
+
+// ---- showing things
+
+// carousel shows items one at a time, moved by swiping, its arrows and dots, or the arrow keys. peek (default on)
+// shows a bit of the ones beside; auto moves on every that many milliseconds, pausing while it's pointed at or
+// focused. set(items) replaces them; go(i) shows one; onchange gets the index shown.
+export function carousel(items, { label = 'Slides', peek = true, auto, onchange } = {}) {
+  const track = h('div', { class: 'track' }), dots = h('div', { class: 'dots' });
+  const still = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let slides = [], idx = 0, ticking = false, seen = false;
+  const go = (i, smooth = true) => {
+    const n = slides.length;
+    if (!n) return;
+    const s = slides[(i % n + n) % n];
+    track.scrollTo({ left: s.offsetLeft - (track.clientWidth - s.offsetWidth) / 2, behavior: smooth && !still() ? 'smooth' : 'instant' });
+  };
+  const paint = () => {
+    ticking = false;
+    const mid = track.scrollLeft + track.clientWidth / 2;
+    let best = 0, bd = Infinity;
+    slides.forEach((s, i) => {
+      const d = (s.offsetLeft + s.offsetWidth / 2 - mid) / (s.offsetWidth || 1), a = Math.min(Math.abs(d), 1.5);
+      if (Math.abs(d) < bd) [best, bd] = [i, Math.abs(d)];
+      if (peek) {
+        s.style.scale = 1 - a * 0.1;
+        s.style.opacity = 1 - a * 0.45;
+      }
+    });
+    [...dots.children].forEach((b, i) => b.setAttribute('aria-current', i === best));
+    if (best !== idx) onchange?.(idx = best);
+  };
+  track.addEventListener('scroll', () => {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(paint);
+  });
+  const slideOf = t => slides.findIndex(s => s.contains(t));
+  track.addEventListener('click', e => { // a click on one beside brings it to the middle
+    const i = slideOf(e.target);
+    if (i < 0 || i === idx) return;
+    e.preventDefault();
+    e.stopPropagation();
+    go(i);
+  }, true);
+  track.addEventListener('focusin', e => {
+    const i = slideOf(e.target);
+    if (i >= 0 && i !== idx) go(i);
+  });
+  const stage = h('div', { class: 'stage' }, track,
+    button('', () => go(idx - 1), { icon: 'chevron-left', title: 'Previous' }), button('', () => go(idx + 1), { icon: 'chevron-right', title: 'Next' }));
+  const el = h('section', { class: 'ui-carousel' + (peek ? ' peek' : ''), 'aria-roledescription': 'carousel', 'aria-label': label }, stage, dots);
+  el.addEventListener('keydown', e => {
+    const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (!d || e.target.closest('input, textarea, select, [role=slider]')) return;
+    e.preventDefault();
+    go(idx + d);
+  });
+  el.set = list => {
+    list ||= [];
+    slides = list.map((c, i) => h('div', { class: 'slide', role: 'group', 'aria-roledescription': 'slide', 'aria-label': `${i + 1} of ${list.length}` }, c));
+    track.replaceChildren(...slides);
+    dots.replaceChildren(...slides.map((_, i) => h('button', { type: 'button', 'aria-label': `Slide ${i + 1}`, onclick: () => go(i) })));
+    stage.classList.toggle('one', slides.length < 2);
+    dots.hidden = slides.length < 2;
+    idx = 0;
+    requestAnimationFrame(() => {
+      go(0, false);
+      paint();
+    });
+    return el;
+  };
+  el.go = i => go(i);
+  new ResizeObserver(() => go(idx, false)).observe(track);
+  if (auto > 0) {
+    const t = setInterval(() => {
+      if (!el.isConnected) return void (seen && clearInterval(t));
+      seen = true;
+      if (!el.matches(':hover, :focus-within') && !still()) go(idx + 1);
+    }, auto);
+  }
+  return el.set(items);
+}
+
+const bytes = n => {
+  let i = 0;
+  for (; n >= 1024 && i < 4; i++) n /= 1024;
+  return format(n, { unit: ['B', 'KB', 'MB', 'GB', 'TB'][i], digits: i && n < 100 ? 1 : 0 });
+};
+
+// upload takes files, picked or dropped on it: a drop area, or a button with compact: true. onfiles gets a list of
+// File objects; while the promise it returns runs it shows it's busy, then whether it worked. accept limits the
+// kinds the file picker shows, like 'image/*' or '.json,.yaml'.
+export function upload(onfiles, { accept, multiple, label = 'Choose a file', hint, compact } = {}) {
+  const pick = h('input', { type: 'file', accept, multiple, hidden: true, onchange: () => take(pick.files) });
+  const files = h('ul', { class: 'ui-files' });
+  const el = compact
+    ? h('div', { class: 'ui-row ui-upload' }, button(label, () => pick.click(), { icon: 'upload' }), files, pick)
+    : h('div', { class: 'ui-drop' }, icon('upload', 22),
+      h('span', {}, h('button', { type: 'button', class: 'link', onclick: () => pick.click() }, label), ' or drop it here'), hint && h('small', {}, hint), files, pick);
+  let busy = false;
+  // shortcut: dropped files aren't checked against accept; onfiles checks them where it matters
+  const take = async list => {
+    list = [...list || []].slice(0, multiple ? Infinity : 1);
+    if (!list.length || busy) return;
+    const rows = list.map(f => h('li', {}, icon('file', 14), h('span', {}, f.name), h('small', {}, bytes(f.size))));
+    files.replaceChildren(...rows);
+    pick.value = '';
+    const r = onfiles?.(list);
+    if (typeof r?.then !== 'function') return;
+    busy = true;
+    el.classList.add('busy');
+    rows.forEach(li => li.firstChild.replaceWith(spinner('Uploading', { size: 14 })));
+    try {
+      await r;
+      rows.forEach(li => (li.firstChild.replaceWith(icon('check-circle', 14)), li.dataset.tone = 'good'));
+    } catch (e) {
+      rows.forEach(li => (li.firstChild.replaceWith(icon('x-circle', 14)), li.dataset.tone = 'bad'));
+      files.append(h('li', { 'data-tone': 'bad' }, e?.message || 'It didn’t work'));
+    } finally {
+      busy = false;
+      el.classList.remove('busy');
+    }
+  };
+  el.addEventListener('dragover', e => {
+    e.preventDefault();
+    el.classList.add('over');
+  });
+  el.addEventListener('dragleave', e => el.contains(e.relatedTarget) || el.classList.remove('over'));
+  el.addEventListener('drop', e => {
+    e.preventDefault();
+    el.classList.remove('over');
+    take(e.dataTransfer.files);
+  });
+  return el;
+}
+
+// download is a button that saves data as a file: text, a Blob, an object (saved as JSON), a URL, or a function
+// returning one (or a promise of one), called when it's clicked.
+export function download(text, data, { filename = 'download.txt', type = 'text/plain', kind, small, icon: ic = 'download' } = {}) {
+  return button(text, async () => {
+    const d = typeof data === 'function' ? await data() : data;
+    const a = h('a', { download: filename, hidden: true });
+    if (d instanceof URL) a.href = d.href;
+    else {
+      a.href = URL.createObjectURL(d instanceof Blob ? d : new Blob([typeof d === 'string' ? d : JSON.stringify(d, null, 2)], { type }));
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+    }
+    document.body.append(a);
+    a.click();
+    a.remove();
+  }, { icon: ic, kind, small });
+}
+
+// image shows a picture from a URL, filling its frame (fit 'cover') or whole ('contain'). ratio like '4 / 3' or a
+// height in pixels sizes the frame (default 16 / 9). refresh reloads it every that many seconds, like a camera's
+// snapshot, without flicker; zoom (default on) opens it large when clicked. set(src) changes it.
+export function image(src, { alt = '', fit = 'cover', ratio, height, caption, refresh, zoom = true } = {}) {
+  const img = h('img', { alt, decoding: 'async', style: `object-fit: ${fit}` }), state = h('div', { class: 'state' });
+  const frame = h(zoom ? 'button' : 'div', { type: zoom ? 'button' : null, class: 'frame', 'aria-label': zoom ? `Show ${alt || 'the image'} larger` : null,
+    style: height ? `height: ${height}px` : `aspect-ratio: ${ratio || '16 / 9'}` }, img, state);
+  const el = h('figure', { class: 'ui-image' }, frame, caption && h('figcaption', {}, caption));
+  let url = '', seen = false;
+  const load = quiet => {
+    if (!url) {
+      img.removeAttribute('src');
+      return state.replaceChildren(icon('image', 20), h('span', {}, 'No image'));
+    }
+    if (!quiet) state.replaceChildren(spinner('Loading the image'));
+    const u = quiet && !/^(data|blob):/.test(url) ? url + (url.includes('?') ? '&' : '?') + '_=' + Date.now() : url; // a fresh copy
+    const next = new Image();
+    next.onload = () => {
+      img.src = u;
+      state.replaceChildren();
+    };
+    next.onerror = () => quiet || state.replaceChildren(icon('image', 20), h('span', {}, 'Couldn’t load the image'));
+    next.src = u;
+  };
+  if (zoom) frame.addEventListener('click', () => {
+    if (!img.src) return;
+    const d = h('dialog', { class: 'ui-zoom', onclose: () => d.remove(), onclick: () => d.close() }, h('img', { src: img.src, alt }));
+    document.body.append(d);
+    d.showModal();
+  });
+  if (refresh > 0) {
+    const t = setInterval(() => {
+      if (!el.isConnected) return void (seen && clearInterval(t));
+      seen = true;
+      load(true);
+    }, refresh * 1000);
+  }
+  el.set = s => {
+    url = s || '';
+    load(false);
+    return el;
+  };
+  return el.set(src);
+}
+
+// list shows items as rows: text, or { label, sub, icon, tone (a status dot instead of the icon), value (text or an
+// element at the end), onclick }. onclick for the whole list gets the item clicked. set(items) updates it.
+export function list(items, { empty: none = 'Nothing yet', onclick } = {}) {
+  const el = h('ul', { class: 'ui-list' });
+  el.set = all => {
+    all ||= [];
+    el.replaceChildren(...(all.length ? all.map(it => {
+      const o = isOpts(it) ? it : { label: it };
+      const click = o.onclick || onclick && (() => onclick(it));
+      const lead = 'tone' in o ? indicator(o.tone) : o.icon ? icon(o.icon, 16) : null;
+      const kids = [lead && h('span', { class: 'lead' }, lead), h('span', { class: 'txt' }, h('span', {}, o.label), o.sub && h('small', {}, o.sub)),
+        o.value != null && h('span', { class: 'val' }, o.value instanceof Node ? o.value : String(o.value)), click && icon('chevron-right', 14)];
+      return h('li', {}, click ? h('button', { type: 'button', class: 'row', onclick: click }, kids) : h('div', { class: 'row' }, kids));
+    }) : [h('li', { class: 'none' }, none)]));
+    return el;
+  };
+  return el.set(items);
+}
+
+// steps shows how far a process has got: the steps done, the one running and the ones to come, like Download →
+// Verify → Install. Steps are text or { label, sub }; current is the running one's index (the number of steps once
+// all are done); failed: true marks it failed. It stacks the steps when it's narrow. set(current, { failed, steps })
+// updates it.
+export function steps(list, current = 0, { failed, label = 'Progress' } = {}) {
+  const ol = h('ol', { 'aria-label': label }), el = h('div', { class: 'ui-steps' }, ol);
+  const said = { done: 'done', current: 'in progress', failed: 'failed', todo: 'not started' };
+  el.set = (c, o = {}) => {
+    if (o.steps) list = o.steps;
+    ol.replaceChildren(...list.map((s, i) => {
+      const st = i < c ? 'done' : i > c ? 'todo' : o.failed ? 'failed' : 'current', x = isOpts(s) ? s : { label: s };
+      return h('li', { 'data-state': st, 'aria-current': i === c ? 'step' : null },
+        h('span', { class: 'mark', 'aria-hidden': 'true' }, st === 'done' ? icon('check', 14) : st === 'failed' ? icon('x', 14) : String(i + 1)),
+        h('span', { class: 'txt' }, h('b', {}, x.label), x.sub && h('small', {}, x.sub), h('span', { class: 'ui-sr' }, ', ' + said[st])));
+    }));
+    return el;
+  };
+  return el.set(current, { failed });
+}
+
+// ---- messages
+
+const TONE_ICON = { good: 'check-circle', warn: 'alert', bad: 'x-circle' };
+let toasts;
+
+// toast shows a short message at the bottom of the page for a few seconds (longer with tone 'bad'), above
+// everything, dialogs too: what just happened, or a problem. action is { label, onclick }, a button on it; timeout
+// 0 keeps it until it's closed. It returns the toast; close() takes it away.
+export function toast(text, { tone, icon: ic, timeout, action } = {}) {
+  toasts ||= h('div', { class: 'ui-toasts', popover: 'manual', 'aria-live': 'polite' });
+  const close = () => {
+    t.classList.add('out');
+    setTimeout(() => {
+      t.remove();
+      if (!toasts.children.length && toasts.matches(':popover-open')) toasts.hidePopover();
+    }, 200);
+  };
+  const t = h('div', { class: 'ui-toast', 'data-tone': tone || null, role: tone === 'bad' ? 'alert' : null },
+    icon(ic || TONE_ICON[tone] || 'info', 16), h('span', {}, text),
+    action && h('button', { type: 'button', class: 'small soft', onclick: () => (close(), action.onclick?.()) }, action.label),
+    h('button', { type: 'button', class: 'icon small', 'aria-label': 'Close', onclick: close }, icon('x', 14)));
+  t.close = close;
+  if (!toasts.isConnected) document.body.append(toasts);
+  toasts.append(t);
+  while (toasts.children.length > 4) toasts.firstChild.remove();
+  if (toasts.matches(':popover-open') && document.querySelector('dialog:modal')) toasts.hidePopover(); // to show it again, above the dialog
+  if (!toasts.matches(':popover-open')) toasts.showPopover();
+  const ms = timeout ?? (tone === 'bad' ? 8000 : 4000);
+  if (ms > 0) {
+    let timer = setTimeout(close, ms);
+    t.addEventListener('pointerenter', () => clearTimeout(timer));
+    t.addEventListener('pointerleave', () => (timer = setTimeout(close, 2500)));
+  }
+  return t;
+}
+
+// alert is a box with a message in a tone (warn unless set) to put at the top of a widget or a page: a problem, or
+// something to know. title is a bold first line, actions are buttons on it, and onclose adds a close button.
+// set(text, tone) changes it.
+export function alert(text, { tone = 'warn', title, icon: ic, actions: acts, onclose } = {}) {
+  const sym = h('span', { class: 'sym' }), words = h('span');
+  const el = h('div', { class: 'ui-alert' }, sym, h('div', { class: 'txt' }, title && h('b', {}, title), words), acts && h('div', { class: 'acts' }, acts),
+    onclose && button('', () => (el.remove(), onclose()), { icon: 'x', title: 'Close', small: true }));
+  el.set = (t, tn = tone) => {
+    words.textContent = t ?? '';
+    el.dataset.tone = tn;
+    el.setAttribute('role', tn === 'bad' ? 'alert' : 'status');
+    sym.replaceChildren(icon(ic || TONE_ICON[tn] || 'info', 18));
+    return el;
+  };
+  return el.set(text);
+}
+
+// browser shows a web page inside the widget, with its address and buttons to reload it and open it in a tab. Many
+// sites refuse to be shown inside other pages; devices on your network (a router, a camera, Grafana) usually don't.
+// Only http and https addresses open. set(url) goes to another page.
+export function browser(url, { title = 'Web page', height = 320 } = {}) {
+  const frame = h('iframe', { title, loading: 'lazy', referrerPolicy: 'no-referrer', sandbox: 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox' });
+  const addr = h('span', { class: 'addr' }), none = h('div', { class: 'ui-empty' }, icon('external', 20), h('span', {}, 'No page'));
+  const open = h('a', { class: 'btn', target: '_blank', rel: 'noopener noreferrer', title: 'Open in a new tab', 'aria-label': 'Open in a new tab' }, icon('external', 14));
+  const el = h('div', { class: 'ui-browser' },
+    h('div', { class: 'bar' }, button('', () => frame.src && (frame.src = frame.src), { icon: 'refresh', title: 'Reload', small: true }), addr, open),
+    h('div', { class: 'view', style: `height: ${height}px` }, frame, none));
+  el.set = u => {
+    let x = null;
+    try {
+      x = u ? new URL(u, location.href) : null;
+    } catch {
+      // not an address
+    }
+    if (!/^https?:$/.test(x?.protocol)) x = null; // never javascript: and the like
+    frame.hidden = open.hidden = !x;
+    none.hidden = !!x;
+    addr.textContent = x ? x.host + (x.pathname === '/' ? '' : x.pathname) : '';
+    if (x) frame.src = open.href = x.href;
+    else frame.removeAttribute('src');
+    return el;
+  };
+  return el.set(url);
+}
