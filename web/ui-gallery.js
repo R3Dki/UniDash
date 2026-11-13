@@ -71,7 +71,7 @@ const codes = Array.from({ length: 48 }, (_, i) => {
   return { t: new Date(now - (47 - i) * 60 * minute), 200: 46 + bump + 6 * noise(i), 403: 20 - bump / 2 + 3 * noise(i + 1), 404: 11 - bump / 3, 301: 7, 429: 3.3, 302: 2.7, Other: 3.2 };
 });
 const bots = [['OpenAI', true, true, true], ['Anthropic', true, true, true], ['Google', true, false, true], ['Perplexity', false, true, false],
-  ['Meta', true, true, true], ['Apple', true, false, true], ['ByteDance', false, false, false]].map(([name, verified, purpose, metrics]) => ({ name, verified, purpose, metrics }));
+  ['Meta', true, true, true], ['Apple', true, false, true], ['ByteDance', false, false, false]].map(([name, verified, purpose, metrics], i) => ({ name, verified, purpose, metrics, rule: ['Allowed', 'Allowed', 'Allowed', 'Challenged', 'Allowed', 'Allowed', 'Blocked'][i] }));
 const heart = day.map((t, i) => ({ t, bpm: Math.round(i < 30 ? 76 + 14 * noise(i) + (i === 18 ? 22 : 0) : i < 60 ? 56 + 6 * noise(i) : 78 + 16 * noise(i) + (i === 72 ? 26 : 0)) }));
 const stress = day.map((t, i) => ({ t, stress: Math.round(i > 30 && i < 60 ? 12 + 10 * noise(i) : 40 + 40 * noise(i + 3)), battery: Math.round(i < 30 ? 40 - i * 0.6 : i < 62 ? 22 + (i - 30) * 2.2 : 92 - (i - 62) * 1.8) }));
 const stepsDay = day.map((t, i) => ({ t, steps: i > 30 && i < 62 ? 0 : Math.round(noise(i + 9) < 0.7 ? 20 * noise(i) : noise(i) * 160 + (i === 72 ? 520 : 0)) }));
@@ -299,9 +299,9 @@ document.getElementById('main').append(
     wide('Shares over time', "ui.chart(rows, { type: 'area', stacked: 'percent', legend: 'share' })",
       ui.chart(codes, { type: 'area', x: 't', stacked: 'percent', legend: 'share', curve: 'smooth', height: 200, label: 'Response status',
         series: ['200', '403', '404', '301', '429', '302', 'Other'].map(k => ({ key: k, label: k })) })),
-    demo('Table with checks', "ui.table([{ key: 'name', href: r => url }, { key: 'verified', type: 'check' }],\n  rows, { striped: true })",
+    demo('Table with checks', "ui.table([{ key: 'name', href: r => url }, { key: 'verified', type: 'check' },\n  { key: 'rule', type: 'badge', tones: { Blocked: 'bad' } }], rows, { striped: true })",
       ui.table([{ key: 'name', label: 'Operator', href: r => 'https://www.google.com/search?q=' + encodeURIComponent(r.name + ' crawler') },
-        { key: 'verified', label: 'Verified', type: 'check' }, { key: 'purpose', label: 'Bots by purpose', type: 'check' }, { key: 'metrics', label: 'Usage metrics', type: 'check' }], bots, { striped: true })),
+        { key: 'verified', label: 'Verified', type: 'check' }, { key: 'purpose', label: 'Bots by purpose', type: 'check' }, { key: 'metrics', label: 'Usage metrics', type: 'check' }, { key: 'rule', label: 'Rule', type: 'badge', tones: { Allowed: 'good', Challenged: 'warn', Blocked: 'bad' } }], bots, { striped: true })),
     wide('Health: linked charts with zones', "{ zones: [{ to: 60, tone: 'accent' }, { from: 60, to: 70, tone: 'good' }, …], color: 'value' }\n{ key: 'battery', axis: 'right' }  // its own scale\nsync: 'health'  // the same moment in each",
       ui.label('Heart rate'),
       ui.chart(heart, { type: 'area', x: 't', unit: 'bpm', color: 'value', curve: 'smooth', min: 40, height: 140, sync: 'health', label: 'Heart rate',
@@ -344,6 +344,37 @@ document.getElementById('main').append(
       ui.chart3d(spiral, { type: 'scatter', spin: true, label: 'Spiral', detail: true })),
     wide('Log viewer', "const log = ui.logs([], { label: 'nas', numbers: true })\nlog.push('12:00:01 ERROR backup: disk full')  // or a list, or { time, level, source, text }\n// levels, search, wrap, follow, copy, download, and ⤢ for a larger live view",
       serverLog),
+    wide('Filling a card', "ui.chart(rows, { height: 'fill' })  // also worldMap, sankey, treemap, network, chart3d and logs\n// in a widget it takes the height its card leaves free, and follows the card as it's resized",
+      ui.text('Drag the card’s corner: the chart keeps filling it.', { muted: true, size: 'sm' }),
+      h('section', { class: 'card gallery-fill' }, h('div', { class: 'body' }, ui.col(
+        ui.stat(23, { label: 'CPU now', unit: '%' }),
+        ui.chart(series.map((y, i) => ({ i, cpu: +y.toFixed(1) })), { x: 'i', series: [{ key: 'cpu', label: 'CPU' }], unit: '%', curve: 'smooth', height: 'fill', label: 'CPU' }))))),
+    wide('More variants', "Options the demos above don't show, one each",
+      ui.grid(3,
+        ui.col({ gap: 4 }, ui.label('Gauge: lower is worse, custom zones'), ui.row({ gap: 12 },
+          ui.gauge(22, { label: 'Battery', warn: 30, bad: 15, size: 96 }),
+          ui.gauge(21.5, { label: 'Room', unit: '°C', min: 10, max: 32, digits: 1, size: 96, zones: [{ to: 18, tone: 'accent' }, { to: 24, tone: 'good' }, { to: 28, tone: 'warn' }, { tone: 'bad' }] }))),
+        ui.col({ gap: 4 }, ui.label('Percent bars, totals and last in a table'), ui.chart(rooms, { type: 'bar', x: 'day', stacked: 'percent', legend: 'table', stats: ['last', 'sum'], unit: 'kWh', height: 150, label: 'Share by room' })),
+        ui.col({ gap: 4 }, ui.label("Heatmap with colors: 'cool'"), ui.chart(byHour, { type: 'heatmap', x: 'hour', series: days, colors: 'cool', unit: 'kW', height: 160, label: 'Power by hour, cool' })),
+        ui.col({ gap: 4 }, ui.label("Points zoomed on a country: view: 'IT'"), ui.worldMap([
+          { lat: 45.46, lon: 9.19, value: 30, label: 'Milan' }, { lat: 41.9, lon: 12.5, value: 22, label: 'Rome' }, { lat: 40.85, lon: 14.27, value: 12, label: 'Naples' },
+          { lat: 45.07, lon: 7.69, value: 9, label: 'Turin' }, { lat: 44.49, lon: 11.34, value: 8, label: 'Bologna' }, { lat: 38.12, lon: 13.36, value: 5, label: 'Palermo' }],
+          { view: 'IT', unit: 'k', label: 'Visitors in Italy', legend: { points: 'Cities' } })),
+        ui.col({ gap: 4 }, ui.label('Map with custom colors'), ui.worldMap(traffic, { colors: ['#fde7d4', '#e8590c'], unit: 'req', label: 'Requests, orange' })),
+        ui.col({ gap: 4 }, ui.label('Sankey over three columns'), ui.sankey([
+          { from: 'Europe', to: 'Milan DC', value: 60 }, { from: 'Europe', to: 'Frankfurt DC', value: 80 }, { from: 'America', to: 'Frankfurt DC', value: 30 },
+          { from: 'America', to: 'Virginia DC', value: 90 }, { from: 'Milan DC', to: 'Web', value: 40 }, { from: 'Milan DC', to: 'API', value: 20 },
+          { from: 'Frankfurt DC', to: 'Web', value: 70 }, { from: 'Frankfurt DC', to: 'API', value: 40 }, { from: 'Virginia DC', to: 'API', value: 90 }],
+          { columns: ['Region', 'Data center', 'Service'], unit: 'Gb/s', height: 200, label: 'Traffic by hop' })),
+        ui.col({ gap: 4 }, ui.label("Treemap showing shares: values: 'share'"), ui.treemap(states, { values: 'share', unit: 'Gb/s', height: 200, label: 'Attack share by state' })),
+        ui.col({ gap: 4 }, ui.label('Network with set positions (x, y)'), ui.network({
+          nodes: [{ id: 'router', label: 'router', icon: 'wifi', x: 0.1, y: 0.5 }, { id: 'nas', label: 'nas', icon: 'disk', x: 0.55, y: 0.2, stats: { Disk: '94 %' }, tone: 'warn' },
+            { id: 'desk', label: 'desk', icon: 'cpu', x: 0.55, y: 0.8 }, { id: 'cloud', label: 'backup', icon: 'cloud', x: 0.92, y: 0.2 }],
+          links: [{ from: 'router', to: 'nas', value: 40 }, { from: 'router', to: 'desk', value: 120 }, { from: 'nas', to: 'cloud', value: 15, label: 'nightly' }] },
+          { unit: 'Mb/s', height: 220, label: 'Home network' })),
+        ui.col({ gap: 4 }, ui.label('3D: wireframe surface; bars from a matrix'), ui.chart3d((x, y) => Math.cos(x) * Math.sin(y), { type: 'surface', wire: true, xRange: [-3, 3], yRange: [-3, 3], height: 160, label: 'Waves, wireframe' }),
+          ui.chart3d([[3, 5, 2], [4, 6, 3], [6, 8, 5]], { x: ['Jan', 'Feb', 'Mar'], series: ['nas', 'desk', 'pi'], unit: 'GB', height: 160, label: 'Backups by month' })),
+        ui.col({ gap: 4 }, ui.label('Logs without the toolbar, wrapped'), ui.logs(Array.from({ length: 12 }, logLine), { toolbar: false, wrap: true, height: 160, label: 'Short log' })))),
     demo('Text and labels', "ui.label('Network')\nui.text('42.1 Mb/s', { size: 'xl' })\nui.badge('Online', 'good')",
       ui.label('Section label', 'activity'),
       ui.text('42.1 Mb/s', { size: 'xl' }), ui.text('Large text', { size: 'lg' }), ui.text('Body text, the default.'),

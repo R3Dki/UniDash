@@ -254,6 +254,42 @@ function importDashboard() {
 
 // ---- a dashboard's look
 
+// A theme is a stylesheet, made from the template /static/theme.css: CSS variables and any other rules. Importing
+// one replaces the dashboard's colors, background and style (not its grid); the style settings then adjust it.
+const GRID_KEYS = ['cols', 'row', 'gap', 'showGrid'];
+const themeName = (css, file) => css.match(/^\s*\/\*(?:(?!\*\/)[^])*?\bName:[ \t]*(.+)/i)?.[1].replace(/\*\/.*/, '').trim().slice(0, 100) ||
+  file.replace(/(\.theme)?\.css$/i, '').slice(0, 100);
+
+function importTheme(t, done) {
+  const pick = h('input', { type: 'file', accept: '.css,text/css', hidden: true });
+  pick.addEventListener('change', async () => {
+    const file = pick.files[0];
+    pick.remove();
+    if (!file) return;
+    const css = await file.text();
+    if (css.length > 100_000) return toast('That theme is too large: themes can be up to 100 KB.', true);
+    for (const k of Object.keys(t)) if (!GRID_KEYS.includes(k)) delete t[k];
+    Object.assign(t, { sheet: css, sheetName: themeName(css, file.name) });
+    done();
+  });
+  document.body.append(pick);
+  pick.click();
+}
+
+// exportTheme is the dashboard's look as a theme file: its imported theme, then its style settings as variables,
+// then its custom CSS. Uploaded backgrounds, shaders and videos stay with the dashboard.
+function exportTheme(d) {
+  const t = d.theme, vars = themeVars({ ...t, cols: '', row: '', gap: '' });
+  if (t.bg?.includes('/api/dashboards/') || t.bgType === 'shader' || t.bgType === 'video') vars['--bg'] = t.bgB || t.base;
+  const lines = Object.entries(vars).filter(([, v]) => v).map(([k, v]) => `  ${k}: ${v};`);
+  return [
+    `/* UniDash theme\n * Name: ${(t.sheetName || d.name).replace(/\*\//g, '')}\n * Exported ${new Date().toISOString().slice(0, 10)}. Import it in Dashboard settings → Style → Import theme.\n */`,
+    t.sheet?.replace(/^\s*\/\*[^]*?\*\/\s*/, m => /UniDash theme/i.test(m) ? '' : m).trim(),
+    lines.length && `/* The dashboard's style settings */\n:root {\n${lines.join('\n')}\n}`,
+    d.css?.trim() && `/* Custom CSS */\n${d.css.trim()}`,
+  ].filter(Boolean).join('\n\n') + '\n';
+}
+
 const ACCENTS = ['#7c9cff', '#5eead4', '#4ade80', '#fbbf24', '#ff8a4c', '#f472b6'];
 const FONTS = [['Inter', 'Inter, system-ui, sans-serif'], ['System', 'system-ui, -apple-system, "Segoe UI", sans-serif'],
   ['Rounded', 'ui-rounded, "SF Pro Rounded", Nunito, system-ui, sans-serif'], ['Serif', 'ui-serif, Georgia, serif'],
@@ -277,17 +313,22 @@ function bgFrom(t) {
   return t.bgType === 'image' ? t.bg : b;
 }
 
-function applyTheme(t, css) {
+// themeVars are the CSS variables a dashboard's style settings set, on top of its imported theme.
+function themeVars(t) {
   const px = v => v && v + 'px';
-  const vars = {
+  return {
     '--bg': t.bg, '--base': t.base, '--accent': t.accent, '--text': t.text, '--font': t.font,
     '--good': t.good, '--warn': t.warn, '--bad': t.bad, '--panel': t.cardColor,
     '--card': (t.cardColor || t.cardOpacity) && `rgb(${rgb(t.cardColor || '#121826').join(' ')} / ${(t.cardOpacity || 72) / 100})`,
     '--blur': px(t.blur), '--radius': px(t.radius), '--gap': px(t.gap), '--row': px(t.row), '--cols': t.cols,
     'color-scheme': t.base && (light(t.base) ? 'light' : 'dark'),
   };
+}
+
+function applyTheme(t, css) {
   const s = document.documentElement.style;
-  for (const [k, v] of Object.entries(vars)) v ? s.setProperty(k, v) : s.removeProperty(k);
+  for (const [k, v] of Object.entries(themeVars(t))) v ? s.setProperty(k, v) : s.removeProperty(k);
+  document.getElementById('theme').textContent = t.sheet || '';
   document.getElementById('custom').textContent = css || '';
   backgroundEffect(t);
 }
@@ -325,19 +366,45 @@ async function backgroundEffect(t) {
 
 // ---- a dashboard
 
-// loadWidgets imports the widget.js of each module that has one.
+// loadWidgets imports the widget.js of each module that has one, once.
+const widgetCode = new Map(); // module id → its widget.js exports, or null if it failed to load
 async function loadWidgets(mods) {
-  await Promise.all(Object.entries(mods).filter(([, m]) => m.widget).map(async ([id, m]) => {
-    const tag = 'w-' + id;
-    if (customElements.get(tag)) return;
+  await Promise.all(Object.entries(mods).filter(([id, m]) => m.widget && !widgetCode.has(id)).map(async ([id]) => {
     try {
-      const mod = await import(`/modules/${id}/widget.js`);
-      if (!customElements.get(tag)) customElements.define(tag, mod.default);
+      widgetCode.set(id, await import(`/modules/${id}/widget.js`));
     } catch (e) {
       console.error(`widget ${id}:`, e);
-      m.widget = false;
+      widgetCode.set(id, null);
     }
   }));
+}
+
+// tagFor is the custom element for one of a module's widgets: the class widget.js exports under the widget's
+// name, else its default class. Tags are w-<module> for the default class and w-<module>_<name> for the others.
+const tags = new Map(); // class → tag: a class can only be defined once
+function tagFor(id, kind) {
+  const code = widgetCode.get(id), cls = code && (kind && code[kind] || code.default);
+  if (typeof cls !== 'function') return 'w-json';
+  if (!tags.has(cls)) {
+    const tag = cls === code.default ? 'w-' + id : `w-${id}_${kind}`;
+    if (!customElements.get(tag)) customElements.define(tag, cls);
+    tags.set(cls, tag);
+  }
+  return tags.get(cls);
+}
+
+// kindOf is the module's widget that a dashboard widget shows: the one it names, else the module's first.
+const kindOf = (mod, kind) => mod?.widgets?.find(k => k.name === kind) || mod?.widgets?.[0] || {};
+// minSize is the smallest a widget may be made, in grid units, on a grid of n columns.
+function minSize(w, n = cols()) {
+  const m = kindOf(cur.d.modules[w.module], w.kind).min || [];
+  return [Math.min(m[0] || 1, n), m[1] || 1];
+}
+// resized is from made dw columns and dh rows bigger, but not below the widget's minimum (or its size, if a
+// module raised its minimum since).
+function resized(w, from, dw, dh) {
+  const [mw, mh] = minSize(w);
+  return { ...from, w: Math.max(from.w + dw, Math.min(mw, from.w)), h: Math.max(from.h + dh, Math.min(mh, from.h)) };
 }
 
 async function openDashboard(slug) {
@@ -387,14 +454,13 @@ function toolbar() {
 }
 
 function card(w) {
-  const mod = cur.d.modules[w.module] || {};
-  const name = w.title || mod.name || w.feed;
-  const tag = mod.widget && customElements.get('w-' + w.module) ? 'w-' + w.module : 'w-json';
-  const el = Object.assign(document.createElement(tag), {
-    feed: w.feed, manifest: { ...mod, actions: mod.actions?.filter(a => !a.hidden) }, canControl: cur.d.canControl, // hidden actions get no button
-    act: a => runAction(w, a), refresh: () => refreshWidget(w),
+  const mod = cur.d.modules[w.module] || {}, kind = kindOf(mod, w.kind);
+  const name = w.title || (mod.widgets?.length > 1 && kind.label) || mod.name || w.feed;
+  const el = Object.assign(document.createElement(mod.widget ? tagFor(w.module, kind.name) : 'w-json'), {
+    feed: w.feed, kind: kind.name || '', manifest: { ...mod, actions: mod.actions?.filter(a => !a.hidden) }, canControl: cur.d.canControl, // hidden actions get no button
+    act: a => runAction(w, a), refresh: () => refreshWidget(w), size: { w: w.w, h: w.h, width: 0, height: 0 },
   });
-  const status = h('p', { class: 'status' });
+  const status = h('p', { class: 'status' }), body = h('div', { class: 'body' }, el);
   const c = h('section', { class: 'card', 'aria-label': name, tabindex: cur.editing ? 0 : -1 },
     h('header', {},
       h('span', { class: 'grip edit-only' }, icon('grip', 14)),
@@ -403,16 +469,32 @@ function card(w) {
         h('button', { class: 'icon view-only', 'aria-label': 'Refresh', title: 'Refresh', onclick: () => refreshWidget(w) }, icon('refresh', 14)),
       h('button', { class: 'icon edit-only', 'aria-label': 'Edit widget', title: 'Edit', onclick: () => widgetDialog(w) }, icon('pencil', 14)),
       h('button', { class: 'icon edit-only', 'aria-label': 'Remove widget', title: 'Remove', onclick: () => removeWidget(w) }, icon('x', 14))),
-    h('div', { class: 'body' }, el),
+    body,
     status,
     h('span', { class: 'resize edit-only', title: 'Drag to resize', 'aria-hidden': 'true' }, icon('resize', 14)));
-  Object.assign(c, { w, el, status });
+  Object.assign(c, { w, el, status, kind });
+  c.classList.toggle('zoom', kind.scale === 'zoom');
   place(c);
   makeMovable(c);
+  // The widget knows its size, in grid units and in its own pixels, as this.size; resize(size) hears of changes.
+  new ResizeObserver(([e]) => {
+    const z = parseFloat(getComputedStyle(el).zoom) || 1; // not --zoom: phones don't zoom
+    el.size = { w: c.w.w, h: c.w.h, width: Math.round(e.contentRect.width / z), height: Math.round(e.contentRect.height / z) };
+    try { el.resize?.(el.size); } catch (err) { console.error(err); }
+  }).observe(body);
   return c;
 }
 
-const place = c => ['x', 'y', 'w', 'h'].forEach(k => c.style.setProperty('--' + k, c.w[k] + (k === 'x' || k === 'y' ? 1 : 0)));
+// place puts a card where its widget says. A widget with scale: 'zoom' grows and shrinks with its card, as
+// many times as its card is bigger than the size it was made for (on a default 12-column grid with 80 px rows).
+function place(c) {
+  ['x', 'y', 'w', 'h'].forEach(k => c.style.setProperty('--' + k, c.w[k] + (k === 'x' || k === 'y' ? 1 : 0)));
+  const [sw, sh] = c.kind?.size || [], t = cur.d.theme;
+  if (c.kind?.scale !== 'zoom' || !sw || !sh) return c.style.removeProperty('--zoom');
+  const row = +(t.row || 80), gap = +(t.gap || 12);
+  const z = Math.min(c.w.w * 12 / (cols() * sw), (c.w.h * (row + gap) - gap) / (sh * 92 - 12));
+  c.style.setProperty('--zoom', Math.min(3, Math.max(0.5, z)).toFixed(3));
+}
 
 function connect() {
   const es = new EventSource(`/api/dashboards/${cur.d.slug}/events`);
@@ -513,8 +595,8 @@ function setCols(n) {
   const r = n / cols();
   for (const w of cur.d.widgets) {
     const x = Math.min(Math.round(w.x * r), n - 1);
-    w.w = Math.max(1, Math.min(Math.round((w.x + w.w) * r), n) - x);
-    w.x = x;
+    w.w = Math.max(minSize(w, n)[0], Math.min(Math.round((w.x + w.w) * r), n) - x);
+    w.x = Math.min(x, n - w.w);
   }
   cur.d.theme.cols = String(n);
   const placed = []; // rounding can make neighbours overlap: those move to the first free spot
@@ -538,7 +620,7 @@ function makeMovable(c) {
     c.classList.add('moving');
     const move = ev => {
       const dx = Math.round((ev.clientX - sx) / cw), dy = Math.round((ev.clientY - sy) / rh);
-      tryPlace(c, resize ? { ...o, w: o.w + dx, h: o.h + dy } : { ...o, x: o.x + dx, y: o.y + dy });
+      tryPlace(c, resize ? resized(c.w, o, dx, dy) : { ...o, x: o.x + dx, y: o.y + dy });
     };
     const up = () => {
       c.classList.remove('moving');
@@ -555,16 +637,23 @@ function makeMovable(c) {
     if (!cur.editing || !k || e.target !== c) return;
     e.preventDefault();
     const w = c.w;
-    tryPlace(c, e.shiftKey ? { ...w, w: w.w + k[0], h: w.h + k[1] } : { ...w, x: w.x + k[0], y: w.y + k[1] });
+    tryPlace(c, e.shiftKey ? resized(w, w, k[0], k[1]) : { ...w, x: w.x + k[0], y: w.y + k[1] });
   });
 }
 
-// widgetDialog changes which data a widget shows and its title.
+// widgetDialog changes which data a widget shows, which of the module's widgets shows it, and its title.
 async function widgetDialog(w) {
   const feeds = await attempt(() => api('/feeds'));
   if (!feeds) return;
-  const sel = h('select', { required: true },
+  const kind = h('select', { 'aria-label': 'Widget' }), kindField = field('Widget', kind);
+  const kinds = () => {
+    const ks = kindsOf(feeds.find(x => x.id === sel.value) || {}), was = kind.value || w.kind || ks[0].name;
+    kind.replaceChildren(...ks.map(k => h('option', { value: k.name, selected: k.name === was }, k.label || k.name)));
+    kindField.hidden = ks.length < 2;
+  };
+  const sel = h('select', { required: true, onchange: kinds },
     feeds.map(f => h('option', { value: f.id, selected: w.feed === f.id }, f.label + (f.online ? '' : ' (offline)'))));
+  kinds();
   const title = h('input', { value: w.title || '', maxlength: 100, placeholder: 'Default: the module name' });
   const d = modal('Edit widget', h('form', {
     onsubmit: async e => {
@@ -572,11 +661,14 @@ async function widgetDialog(w) {
       const f = feeds.find(x => x.id === sel.value);
       cur.d.modules[f.module] = f.manifest || {};
       await loadWidgets({ [f.module]: cur.d.modules[f.module] });
-      Object.assign(w, { feed: f.id, module: f.module, title: title.value.trim() });
+      Object.assign(w, { feed: f.id, module: f.module, kind: kind.value, title: title.value.trim() });
+      const [mw, mh] = minSize(w), big = { ...w, w: Math.max(w.w, mw), h: Math.max(w.h, mh) };
+      if (fits(big)) Object.assign(w, big); // grown to the new widget's minimum, where there's room
       cards().find(c => c.w === w)?.replaceWith(card(w));
+      drawCells();
       d.close();
     },
-  }, field('Data', sel), field('Title', title), buttons(cancel(() => d), h('button', { class: 'primary' }, 'Apply'))));
+  }, field('Data', sel), kindField, field('Title', title), buttons(cancel(() => d), h('button', { class: 'primary' }, 'Apply'))));
 }
 
 function removeWidget(w) {
@@ -587,17 +679,19 @@ function removeWidget(w) {
 }
 
 const feedName = f => f.manifest?.name || f.module;
-const feedSize = f => {
-  const [w, hgt] = f.manifest?.size || [];
+const kindsOf = f => f.manifest?.widgets?.length ? f.manifest.widgets : [{ name: '' }];
+// kindSize is the size a new widget starts at: what the module asks for, within the grid.
+const kindSize = (f, k) => {
+  const [w, hgt] = k.size || f.manifest?.size || [];
   return [Math.min(w || 4, cols()), hgt || 2];
 };
 
-// addFeed puts a widget for feed f at spot, or in the first free spot.
-async function addFeed(f, spot) {
-  const [w, hgt] = feedSize(f);
+// addFeed puts widget k of feed f at spot, or in the first free spot.
+async function addFeed(f, k, spot) {
+  const [w, hgt] = kindSize(f, k);
   cur.d.modules[f.module] = f.manifest || {};
   await loadWidgets({ [f.module]: cur.d.modules[f.module] });
-  const nw = { id: Math.random().toString(36).slice(2, 10), feed: f.id, module: f.module, title: '', w, h: hgt, ...(spot || freeSpot(w, hgt)) };
+  const nw = { id: Math.random().toString(36).slice(2, 10), feed: f.id, module: f.module, kind: k.name || '', title: '', w, h: hgt, ...(spot || freeSpot(w, hgt)) };
   cur.d.widgets.push(nw);
   const c = card(nw);
   c.status.textContent = 'Press Done to start showing data';
@@ -608,19 +702,21 @@ async function addFeed(f, spot) {
   c.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
 
-// openPalette lists every feed as a module tile: drag one onto the grid, or press its + button.
+// openPalette lists every feed as a module tile, one per widget for modules with several: drag one onto the
+// grid, or press its + button.
 async function openPalette() {
   const feeds = await attempt(() => api('/feeds'));
   if (!feeds || !cur?.editing) return;
   const group = f => f.id.startsWith('server/') ? 'This server' : f.id.startsWith('*/') ? 'All machines' : f.id.split('/')[0];
   const rank = g => g === 'This server' ? 0 : g === 'All machines' ? 2 : 1;
-  const tiles = feeds.map(f => {
-    const t = h('div', { class: 'tile' + (f.online ? '' : ' off'), title: 'Drag onto the grid', onpointerdown: e => dragFeed(e, f, t) },
-      icon('grip'), h('span', { class: 'ini', 'aria-hidden': 'true' }, feedName(f)[0]?.toUpperCase()),
-      h('span', { class: 'txt' }, h('b', {}, feedName(f)), h('small', {}, f.id)),
-      h('button', { type: 'button', class: 'icon', 'aria-label': `Add ${feedName(f)} (${f.id})`, title: 'Put it in the first free spot', onclick: () => addFeed(f) }, icon('plus')));
-    return { t, g: group(f), name: feedName(f), text: `${feedName(f)} ${f.id} ${group(f)}`.toLowerCase() };
-  }).sort((a, b) => rank(a.g) - rank(b.g) || a.g.localeCompare(b.g) || a.name.localeCompare(b.name));
+  const tiles = feeds.flatMap(f => kindsOf(f).map((k, i, all) => {
+    const name = all.length > 1 ? k.label : feedName(f), sub = all.length > 1 ? `${feedName(f)} · ${f.id}` : f.id;
+    const t = h('div', { class: 'tile' + (f.online ? '' : ' off'), title: k.description || 'Drag onto the grid', onpointerdown: e => dragFeed(e, f, k, t) },
+      icon('grip'), h('span', { class: 'ini', 'aria-hidden': 'true' }, name[0]?.toUpperCase()),
+      h('span', { class: 'txt' }, h('b', {}, name), h('small', {}, sub)),
+      h('button', { type: 'button', class: 'icon', 'aria-label': `Add ${name} (${sub})`, title: 'Put it in the first free spot', onclick: () => addFeed(f, k) }, icon('plus')));
+    return { t, g: group(f), name: `${feedName(f)} ${f.id} ${String(i).padStart(2, '0')}`, text: `${name} ${sub} ${group(f)}`.toLowerCase() };
+  })).sort((a, b) => rank(a.g) - rank(b.g) || a.g.localeCompare(b.g) || a.name.localeCompare(b.name));
   const list = h('div', { style: 'display: contents' });
   const show = q => {
     const groups = new Map();
@@ -636,11 +732,11 @@ async function openPalette() {
 }
 
 // dragFeed drags a module tile over the grid, showing where it would land, and adds it there on release.
-function dragFeed(e, f, tile) {
+function dragFeed(e, f, k, tile) {
   if (e.button !== 0 || e.target.closest('button') || matchMedia('(max-width: 700px)').matches) return;
   e.preventDefault();
-  const [w, hgt] = feedSize(f);
-  const float = h('div', { class: 'drag-float' }, h('b', {}, feedName(f)), h('small', {}, f.id));
+  const [w, hgt] = kindSize(f, k);
+  const float = h('div', { class: 'drag-float' }, h('b', {}, tile.querySelector('b').textContent), h('small', {}, f.id));
   const ghost = h('div', { class: 'drop-ghost' });
   const sx = e.clientX, sy = e.clientY;
   let spot = null, started = false;
@@ -677,7 +773,7 @@ function dragFeed(e, f, tile) {
     ghost.remove();
     tile.classList.remove('dragging');
     document.body.classList.remove('dropping');
-    if (started && spot && ev.type === 'pointerup') addFeed(f, spot);
+    if (started && spot && ev.type === 'pointerup') addFeed(f, k, spot);
   };
   addEventListener('pointermove', move);
   addEventListener('pointerup', end);
@@ -746,7 +842,8 @@ function settingsPanel() {
     if (BG.has(k)) t.bg = bgFrom(t);
     changed();
   };
-  let type = t.bgType || (t.bg?.includes('url(') ? 'image' : t.bg && !t.bg.includes('gradient') ? 'solid' : 'gradient');
+  const bgKind = () => t.bgType || (t.bg?.includes('url(') ? 'image' : t.bg && !t.bg.includes('gradient') ? 'solid' : !t.bg && t.sheet ? 'theme' : 'gradient');
+  let type = bgKind();
   const pv = h('div', { class: 'bg-preview' });
   const preview = () => {
     pv.hidden = type === 'shader' || type === 'video';
@@ -755,6 +852,7 @@ function settingsPanel() {
 
   const row = (label, ...ctl) => h('div', { class: 'row' }, h('span', {}, label), ...ctl);
   const sec = (title, ...kids) => h('section', { class: 'sec' }, h('h3', { class: 'label' }, title), ...kids);
+  const themePx = v => parseFloat(getComputedStyle(document.documentElement).getPropertyValue(v)) || 16; // the theme's, when not set here
   const slider = (label, k, min, max, def, unit, step = 1) => row(label, ui.slider(+(t[k] || def), v => set(k, v), { min, max, step, unit, label }));
   let presetButtons = [];
   const custom = () => { // a hand-picked color: no preset any more
@@ -774,6 +872,8 @@ function settingsPanel() {
   };
   const applyPreset = name => {
     const p = PRESETS[name];
+    delete t.sheet;
+    delete t.sheetName;
     Object.assign(t, { preset: name, base: p.base, cardColor: p.cardColor, text: p.text, accent: p.accent, good: p.good, warn: p.warn, bad: p.bad, bgA: p.glow, bgB: p.base });
     if (type === 'solid' || type === 'gradient') {
       t.bgType = type;
@@ -838,18 +938,19 @@ function settingsPanel() {
     }
   };
   const hints = {
+    theme: 'The theme sets the background. Pick one above to use your own instead.',
     shader: 'Shaders draw a moving background with the graphics card, from the two colors and the accent.',
     image: 'The image covers the screen. An upload is stored right away, up to 20 MB.',
     video: 'The video covers the screen, stays muted, loops and pauses while the tab is hidden. An upload is stored right away, up to 20 MB.',
   };
 
   const sections = () => {
-    const active = t.preset || (['base', 'accent', 'text', 'cardColor'].some(k => t[k]) ? '' : 'Midnight'); // no colors set: the default look
+    const active = t.preset || (t.sheet || ['base', 'accent', 'text', 'cardColor'].some(k => t[k]) ? '' : 'Midnight'); // no colors set: the default look
     presetButtons = Object.entries(PRESETS).map(([name, p]) => h('button', { type: 'button', class: 'preset', 'aria-pressed': String(active === name), onclick: () => applyPreset(name) },
       h('span', { class: 'pv', style: `background: radial-gradient(circle at 20% 0%, ${p.glow}, ${p.base} 90%)` },
         h('i', { style: 'background: ' + p.cardColor }), h('i', { style: 'background: ' + p.cardColor }), h('b', { style: 'background: ' + p.accent })), name));
     const swatches = ACCENTS.map(c => h('button', {
-      type: 'button', class: 'swatch', style: '--c: ' + c, title: c, 'aria-label': 'Accent ' + c, 'aria-pressed': String((t.accent || ACCENTS[0]).toLowerCase() === c),
+      type: 'button', class: 'swatch', style: '--c: ' + c, title: c, 'aria-label': 'Accent ' + c, 'aria-pressed': String((t.accent || (t.sheet ? '' : ACCENTS[0])).toLowerCase() === c),
       onclick: () => {
         custom();
         set('accent', c);
@@ -881,6 +982,12 @@ function settingsPanel() {
         pv, background(), hints[type] && h('p', { class: 'hint' }, hints[type])),
       sec('Style',
         h('div', { class: 'presets', role: 'group', 'aria-label': 'Presets' }, presetButtons),
+        t.sheet && h('div', { class: 'row' }, h('span', {}, 'Theme ', h('b', {}, t.sheetName || 'imported')),
+          h('button', { type: 'button', class: 'ghost', onclick: () => { delete t.sheet; delete t.sheetName; changed(); render(); } }, 'Remove')),
+        h('div', { class: 'row' }, h('span', {}, 'Theme file'), h('div', { class: 'ui-row' },
+          ui.button('Import…', () => importTheme(t, () => { type = bgKind(); changed(); render(); }), { icon: 'upload', small: true }),
+          ui.download('Export', () => exportTheme(d), { filename: `${d.slug}.theme.css`, type: 'text/css', small: true }),
+          ui.download('Template', new URL('/static/theme.css', location.href), { filename: 'unidash-theme.css', small: true, kind: 'ghost' }))),
         row('Accent', h('div', { class: 'swatches' }, swatches,
           h('label', { class: 'plus', title: 'Any color' }, icon('plus', 14), h('input', {
             type: 'color', value: t.accent || ACCENTS[0], 'aria-label': 'Any accent color',
@@ -891,10 +998,11 @@ function settingsPanel() {
             },
           })))),
         slider('Card opacity', 'cardOpacity', 0, 100, 72, '%'),
-        slider('Corner radius', 'radius', 0, 32, 16, 'px'),
-        slider('Card blur', 'blur', 0, 40, 16, 'px'),
-        row('Font', ui.select([...FONTS.map(([name, v]) => [v, name]), ...(t.font && !FONTS.some(([, v]) => v === t.font) ? [[t.font, 'Custom']] : [])],
-          t.font || FONTS[0][1], v => set('font', v), { label: 'Font' }))),
+        slider('Corner radius', 'radius', 0, 32, themePx('--radius'), 'px'),
+        slider('Card blur', 'blur', 0, 40, themePx('--blur'), 'px'),
+        row('Font', ui.select([...t.sheet ? [['', 'From the theme']] : [], ...FONTS.map(([name, v]) => [v, name]),
+          ...(t.font && !FONTS.some(([, v]) => v === t.font) ? [[t.font, 'Custom']] : [])],
+        t.font || (t.sheet ? '' : FONTS[0][1]), v => set('font', v), { label: 'Font' }))),
       sec('Advanced',
         row('Text', chip('Text color', 'text', '#e9edf5')),
         row('Cards', chip('Card color', 'cardColor', '#121826')),

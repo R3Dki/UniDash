@@ -117,6 +117,7 @@ type Widget struct {
 	Y      int    `json:"y"`
 	W      int    `json:"w"`
 	H      int    `json:"h"`
+	Kind   string `json:"kind,omitempty"`   // which of the module's widgets; "" is its first
 	Module string `json:"module,omitempty"` // filled in for the browser, not saved
 }
 

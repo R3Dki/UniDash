@@ -1,0 +1,152 @@
+# Themes
+
+A theme is the look of a dashboard: its colors, background, cards, corners and fonts. It's a plain CSS file, so a
+theme can be as small as one color or restyle everything.
+
+- [Using themes](#using-themes)
+- [Making a theme](#making-a-theme)
+- [The variables](#the-variables)
+- [How the look is put together](#how-the-look-is-put-together)
+- [Tips](#tips)
+
+## Using themes
+
+In **Dashboard settings → Style**:
+
+- **Import…** loads a theme file (`.css`) into this dashboard. It replaces the dashboard's colors, background and
+  style; the grid (columns, row height, gap) stays as it is. The theme's name shows above the buttons, with
+  **Remove** to go back to UniDash's own look.
+- **Export** saves the dashboard's look as a theme file: its imported theme if it has one, its style settings, and
+  its custom CSS, all in one file you can import into any dashboard, on this server or another.
+- **Template** saves UniDash's own look, with every variable explained: the starting point for a new theme.
+
+Changes preview at once and are saved with **Done**, like the other settings. After importing, the style settings
+still work on top of the theme: picking an accent color or a corner radius changes just that. Picking one of the
+presets (Midnight, Daylight…) replaces the theme.
+
+A theme belongs to the dashboard it was imported into. To use one theme on several dashboards, import it into each.
+A dashboard's export (*Menu → Export this dashboard*) carries its theme along.
+
+## Making a theme
+
+1. In *Dashboard settings → Style*, press **Template**. You get `unidash-theme.css`, UniDash's own look. It's the
+   same file as `web/theme.css` in the source.
+2. Rename it, open it in any text editor and set the name in the comment at the top:
+
+   ```css
+   /* UniDash theme
+    * Name: Sunset
+    */
+   ```
+
+   Without a `Name:` line, the theme is named after the file.
+3. Change the variables you want and delete the lines you don't change: anything you leave out keeps UniDash's
+   default. A complete theme can be this short:
+
+   ```css
+   /* UniDash theme
+    * Name: Sunset
+    */
+   :root {
+     color-scheme: dark;
+     --base: #1a0f14;
+     --text: #fbe9e2;
+     --accent: #ff7a59;
+     --panel: #2a1820;
+     --bg: linear-gradient(160deg, #3b1b2a, #1a0f14 70%);
+     --card: rgb(42 24 32 / 0.78);
+     --radius: 22px;
+     --font: Georgia, serif;
+   }
+   .card > header h2 { letter-spacing: 0.12em; color: var(--accent); }
+   ```
+
+4. Import it in *Dashboard settings → Style → Import…* and look at it. To change it, edit the file and import it
+   again.
+
+Themes can be up to 100 KB.
+
+## The variables
+
+The template lists all of these with their defaults. The first group goes the furthest: most of the others are mixed
+from them.
+
+| Variable | What it colors |
+|---|---|
+| `color-scheme` | `dark` or `light`: the browser's own controls (scrollbars, date fields), and which of each pair of chart colors is used. Set it to match `--base` |
+| `--base` | the page behind everything, and text on accent-colored buttons |
+| `--text` | text; most borders and controls are mixed from it |
+| `--accent` | buttons, links, focus rings, selected items, the first series of a chart |
+| `--panel` | menus, dialogs and side panels |
+| `--bg` | the page background: any CSS background, such as a color, gradients, or `url(…)` of an image |
+| `--card` | cards. Keep some transparency so the blur shows what's behind |
+| `--blur` | how much cards blur what's behind them, like `16px` (`0` for none) |
+| `--good`, `--warn`, `--bad` | values that are fine, high and critical: bars, gauges, badges, indicators, errors |
+| `--weekend` | Saturdays and Sundays in calendars |
+| `--radius` | cards and dialogs |
+| `--radius-control` | buttons and fields |
+| `--radius-pill` | badges, the menu button and other pills |
+| `--radius-nav` | the menu drawer and its items |
+| `--font` | all text |
+| `--mono` | text boxes, code, logs and output boxes |
+
+Mixed from those, and worth setting yourself only for finer control:
+
+| Variable | |
+|---|---|
+| `--muted` | secondary text (60 % of `--text`) |
+| `--line` | borders and gridlines (10 % of `--text`) |
+| `--control`, `--control-hover` | buttons, and buttons under the pointer |
+| `--field` | text fields, tracks of sliders and bars |
+| `--raised` | the picked option of a segmented control, the map's buttons |
+| `--accent-soft` | the background of selected items |
+| `--on-accent` | text on accent-colored buttons (default `--base`) |
+| `--scrim` | the shade behind dialogs |
+| `--shadow` | the shadow of the menu drawer, side panels and dialogs |
+| `--s1` … `--s8` | chart series, in this order. Each is `light-dark(for light themes, for dark themes)`, chosen to stay apart with color blindness |
+
+Some elements have colors of their own, set the same way on the element, such as the log viewer's levels:
+
+```css
+.ui-logs { --lv-error: var(--bad); --lv-warn: var(--warn); --lv-info: var(--accent); --lv-debug: var(--muted); }
+```
+
+The grid's own variables, `--cols`, `--row` and `--gap`, belong to each dashboard's *Grid* settings, not to themes.
+
+## How the look is put together
+
+From the bottom up, each layer winning over the ones below it:
+
+1. **UniDash's own look**, `web/theme.css` (the template) for the variables and `web/style.css` for everything else.
+2. **The imported theme**, if the dashboard has one.
+3. **The style settings** in *Dashboard settings*: the preset, accent, card opacity, corners, blur, font, background,
+   and the text and card colors. Each only applies once you set it, and is set on the page itself, so it wins over a
+   theme's `:root` variables.
+4. **Custom CSS**, in *Dashboard settings → Advanced*, for one dashboard's tweaks. Its rules win over the theme's.
+   (Variables set in custom CSS on `:root` still lose to the style settings, like a theme's.)
+
+So a theme sets the look, the style settings adjust it, and custom CSS has the last word on everything except the
+style settings' variables.
+
+## Tips
+
+- **Light themes**: set `color-scheme: light`, a light `--base` and `--panel`, a dark `--text`, and a `--card` that's
+  light with some transparency. Pick `--good`, `--warn` and `--bad` dark enough to read on white.
+- **Fonts**: a theme can load a web font, then use it:
+
+  ```css
+  @import url(https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;600&display=swap);
+  :root { --font: "Space Grotesk", system-ui, sans-serif; }
+  ```
+
+  `@import` must come before everything else in the file but comments. The browser fetches the font, so it needs
+  internet access.
+- **Backgrounds**: `--bg` takes anything CSS's `background` does, including several gradients on top of each other
+  and images by address. The animated backgrounds (shaders and videos) and uploaded images belong to the dashboard,
+  not to themes: export leaves them out and uses the plain background color instead. A dashboard's own export keeps
+  them.
+- **Styling more**: after the variables, a theme can style anything, like `.card` (widgets' cards), `.card > header
+  h2` (their titles), `button.primary`, or a module's widget by its tag (`w-system`). The class names aren't
+  promised to stay the same between versions, while the variables are; prefer variables where they do the job.
+- **Checking a theme**: open `/static/ui.html` on your server to see every standard element at once. It doesn't load
+  imported themes, but you can paste your `:root` block into your browser's developer tools there.

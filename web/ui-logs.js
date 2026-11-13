@@ -103,8 +103,7 @@ function view(S, o, height, more) {
 
   const win = h('div', { class: 'win' }), sizer = h('div', { class: numbers ? 'sizer numbered' : 'sizer' }, win);
   // not announced as lines arrive: scrolling rewrites the rows in sight, and that would be read out too
-  const scroll = h('div', { class: 'scroll', tabIndex: 0, role: 'log', 'aria-live': 'off', 'aria-label': o.label ?? 'Log', style: `height: ${height}px` },
-    sizer);
+  const scroll = _.tall(h('div', { class: 'scroll', tabIndex: 0, role: 'log', 'aria-live': 'off', 'aria-label': o.label ?? 'Log' }, sizer), height, 240);
   const news = h('b'), pill = h('button', { type: 'button', class: 'pill', hidden: true, onclick: () => toEnd() },
     icon('arrow-down', 14), 'Jump to latest', news);
   const el = h('div', { class: 'ui-logs' + (wrap ? ' wrap' : '') });

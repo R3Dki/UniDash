@@ -83,7 +83,7 @@ export function chart3d(data, o = {}) {
   const type = o.type || 'bars', { clamp, ticks, tickText, paint, num } = _;
   const cv = h('canvas', { role: 'img' }), probe = h('i', { hidden: true });
   const tip = h('div', { class: 'ui-tip', hidden: true, 'aria-live': 'polite' });
-  const box = h('div', { class: 'box', style: `height: ${o.height ?? 240}px`, tabIndex: 0 }, cv, tip, probe);
+  const box = _.tall(h('div', { class: 'box', tabIndex: 0 }, cv, tip, probe), o.height, 240);
   const keys = h('div', { class: 'ui-legend', hidden: true }), el = h('div', { class: 'ui-chart3d' }, box, keys);
   const off = new Set(), pts = new Map(), ramp = o.colors || RAMP;
   let cam = { ...VIEW }, M = null, src, T = null, cur = null, hits = [];

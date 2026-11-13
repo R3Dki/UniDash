@@ -1,0 +1,66 @@
+/* UniDash theme
+ * Name: Midnight
+ *
+ * This is UniDash's own look, and the template for making a theme. Save it under a new name, change the values
+ * you want, set the Name above, and import it in Dashboard settings → Style → Import theme. You can delete every
+ * line you don't change: the rest keeps these defaults.
+ *
+ * A theme is plain CSS. After the variables you can add any rules, like `.card { border-width: 2px; }`.
+ * Fonts can come from anywhere, for example with @import url(https://fonts.googleapis.com/css2?family=...).
+ * The dashboard's grid (columns, row height, gap) isn't part of a theme: each dashboard keeps its own.
+ * docs/themes.md describes every variable and how themes, the style settings and custom CSS combine.
+ */
+:root {
+  /* Light or dark: decides the browser's own controls and which of each chart color pair below is used. */
+  color-scheme: dark;
+
+  /* The main colors. Most others below are mixed from these, so changing these four goes a long way. */
+  --base: #0a0d14;   /* the page behind everything */
+  --text: #e9edf5;
+  --accent: #7c9cff; /* buttons, links, focus rings, the main series of a chart */
+  --panel: #121826;  /* menus, dialogs and side panels */
+
+  /* The page background: any CSS background, such as a color, gradients or url(...) of an image. */
+  --bg: radial-gradient(circle at 100% 0%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 45%),
+    radial-gradient(circle at 20% 0%, #1f2b47, #0a0d14 65%);
+
+  /* Cards: their color (keep some transparency for the blur to show) and how much they blur what's behind. */
+  --card: rgb(18 24 38 / 0.72);
+  --blur: 16px;
+
+  /* Tones: values that are fine, high and critical, and the weekend in calendars. */
+  --good: #4ade80;
+  --warn: #fbbf24;
+  --bad: #f87171;
+  --weekend: color-mix(in srgb, var(--bad) 80%, var(--text));
+
+  /* Shapes */
+  --radius: 16px;         /* cards and dialogs */
+  --radius-control: 9px;  /* buttons and fields */
+  --radius-pill: 14px;    /* badges, the menu button and other pills */
+  --radius-nav: 10px;     /* the menu drawer and its items */
+
+  /* Fonts */
+  --font: Inter, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "Roboto Mono", ui-monospace, monospace;
+
+  /* Mixed from the main colors. Set them yourself for finer control. */
+  --muted: color-mix(in srgb, var(--text) 60%, transparent);           /* secondary text */
+  --line: color-mix(in srgb, var(--text) 10%, transparent);            /* borders and gridlines */
+  --control: color-mix(in srgb, var(--text) 6%, transparent);          /* buttons */
+  --control-hover: color-mix(in srgb, var(--text) 12%, transparent);
+  --field: color-mix(in srgb, var(--base) 55%, transparent);           /* text fields and tracks */
+  --raised: color-mix(in srgb, var(--panel), var(--text) 7%);          /* the picked option of a segmented control */
+  --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);   /* selected items */
+  --on-accent: var(--base);                                            /* text on the accent color */
+  --scrim: rgb(5 7 11 / 0.55);                                         /* behind dialogs */
+  --shadow: 0 16px 48px rgb(0 0 0 / 0.5);
+
+  /* Chart series, in this order. Chosen to stay apart with color blindness: light-dark(for light, for dark). */
+  --s1: light-dark(#2a78d6, #3987e5); --s2: light-dark(#eb6834, #d95926); --s3: light-dark(#1baf7a, #199e70); --s4: light-dark(#eda100, #c98500);
+  --s5: light-dark(#e87ba4, #d55181); --s6: #008300; --s7: light-dark(#6250d6, #9085e9); --s8: light-dark(#e34948, #e66767);
+}
+
+/* Elements have a few colors of their own, set the same way. For example, the log viewer's levels:
+.ui-logs { --lv-error: var(--bad); --lv-warn: var(--warn); --lv-info: var(--accent); --lv-debug: var(--muted); }
+*/

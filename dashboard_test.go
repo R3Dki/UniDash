@@ -195,6 +195,32 @@ while :; do i=$((i+1)); echo "{\"n\":$i}"; echo "not json"; sleep 0.05; done
 }
 
 // TestCheckDashboardGrid checks that widgets must fit the dashboard's own column count, and the theme's limits.
+func TestWidgetKinds(t *testing.T) {
+	m := &Manifest{Name: "Sys", Size: [2]int{4, 3}, Min: [2]int{2, 2}, Scale: "zoom"}
+	if err := m.check("sys"); err != nil || len(m.Widgets) != 1 || m.Widgets[0] != (WidgetKind{Label: "Sys", Size: [2]int{4, 3}, Min: [2]int{2, 2}, Scale: "zoom"}) {
+		t.Fatalf("one widget from size and min: %v %+v", err, m.Widgets)
+	}
+	if err := m.check("sys"); err != nil || len(m.Widgets) != 1 { // agents' manifests are checked twice
+		t.Fatalf("checked again: %v %+v", err, m.Widgets)
+	}
+	m = &Manifest{Size: [2]int{4, 3}, Widgets: []WidgetKind{{Name: "overview"}, {Name: "chart", Size: [2]int{6, 2}, Min: [2]int{3, 4}}}}
+	if err := m.check("sys"); err != nil {
+		t.Fatal(err)
+	}
+	if a, b := m.Widgets[0], m.Widgets[1]; a.Size != [2]int{4, 3} || a.Min != [2]int{1, 1} || a.Label != "overview" || b.Size != [2]int{6, 4} || b.Min != [2]int{3, 4} {
+		t.Fatalf("defaults and a size raised to its minimum: %+v", m.Widgets)
+	}
+	for _, bad := range [][]WidgetKind{{{Name: ""}, {Name: "b"}}, {{Name: "a"}, {Name: "a"}}, {{Name: "Big"}}, {{Name: "a-b"}}, {{Name: "a", Scale: "fit"}}} {
+		if err := (&Manifest{Widgets: bad}).check("x"); err == nil {
+			t.Errorf("accepted widgets %+v", bad)
+		}
+	}
+	d := &Dashboard{Name: "t", Widgets: []*Widget{{ID: "a", Feed: "server/x", W: 1, H: 1, Kind: "Chart"}}}
+	if checkDashboard(d) == nil {
+		t.Error("accepted a bad widget kind")
+	}
+}
+
 func TestCheckDashboardGrid(t *testing.T) {
 	for _, c := range []struct {
 		theme map[string]string
@@ -211,6 +237,8 @@ func TestCheckDashboardGrid(t *testing.T) {
 		{map[string]string{"shader": strings.Repeat("x", 5000)}, 0, 1, true},
 		{map[string]string{"bg": strings.Repeat("x", 5000)}, 0, 1, false},
 		{map[string]string{"nope": "1"}, 0, 1, false},
+		{map[string]string{"sheet": strings.Repeat("x", 90_000), "sheetName": "Mine"}, 0, 1, true},
+		{map[string]string{"sheet": strings.Repeat("x", 100_001)}, 0, 1, false},
 	} {
 		d := &Dashboard{Name: "t", Theme: c.theme, Widgets: []*Widget{{ID: "a", Feed: "server/x", X: c.x, W: c.w, H: 1}}}
 		if err := checkDashboard(d); (err == nil) != c.ok {

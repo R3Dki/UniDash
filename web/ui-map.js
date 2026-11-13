@@ -1,11 +1,10 @@
 // ui-map.js: ui.worldMap, a world map for widgets. ui.js passes it on, so widgets use it as ui.worldMap.
 //
-// Country borders: the map loads them from /static/world.json when that file is there. To add it, take
-// countries-110m.json from the world-atlas package (npm install world-atlas@2, or its GitHub releases), which Mike
-// Bostock makes from Natural Earth's public domain data, and save it as web/world.json (about 100 kB). Any other
-// TopoJSON with a countries object, or a GeoJSON FeatureCollection, works too: features match countries by their
-// ISO 3166-1 numeric or alpha-2 id, or their name. Without the file the map is a simplified world drawn by hand
-// (ui-map-lite.js, loaded only then), where regions are continents.
+// Country borders: the map loads them from /static/world.json, which is countries-110m.json from the world-atlas
+// package (Mike Bostock, from Natural Earth's public domain data). Any other TopoJSON with a countries object, or a
+// GeoJSON FeatureCollection, works too: features match countries by their ISO 3166-1 numeric or alpha-2 id, or their
+// name. Without the file the map is a simplified world drawn by hand (ui-map-lite.js, loaded only then), where regions
+// are continents.
 
 import { h, button, format, expand, moreButton, _ } from './ui.js';
 
@@ -348,12 +347,38 @@ function geoRegions(fc) {
   });
 }
 
+// cut splits a ring that wraps across the date line (±180°) into a piece on each side, each closed along the edge, so
+// the flat map doesn't draw a band across the world. Natural Earth cuts most rings there, but in world-atlas a few,
+// like Russia's and Fiji's, still wrap. A ring crossing an odd number of times goes round a pole and stays as it is.
+function cut(ring) {
+  const jump = i => Math.abs(ring[i + 1][0] - ring[i][0]) > 180;
+  let n = 0;
+  for (let i = 0; i < ring.length - 1; i++) n += jump(i);
+  if (!n || n % 2) return [ring];
+  const pieces = [];
+  let cur = [];
+  for (let i = 0; i < ring.length - 1; i++) {
+    const p = ring[i], q = ring[i + 1];
+    cur.push(p);
+    if (!jump(i)) continue;
+    const e = p[0] > 0 ? 180 : -180, dx = q[0] + 2 * e - p[0], lat = dx ? p[1] + (e - p[0]) / dx * (q[1] - p[1]) : p[1]; // dx 0: both on the edge
+    cur.push([e, lat]);
+    pieces.push(cur);
+    cur = [[-e, lat]];
+  }
+  pieces[0] = [...cur, ...pieces[0]]; // the last stretch runs on into the first
+  return pieces.map(g => { // back along the edge to where the piece started, following its curve
+    const e = g[0][0], a = g.at(-1)[1], b = g[0][1], steps = Math.ceil(Math.abs(b - a) / 2);
+    return [...g, ...Array.from({ length: steps }, (_, k) => [e, a + (b - a) * (k + 1) / steps])];
+  });
+}
+
 // prepare projects regions once for every map: their path, boxes and middle, in projected units.
 function prepare(list, lite) {
   return {
     lite, regions: list.map(r => {
       const c = lite ? null : country(r.id) ?? country(r.name);
-      const P = r.rings.filter(g => g.length > 2).map(g => g.map(p => project(p[0], p[1]))), boxes = P.map(bounds);
+      const P = r.rings.filter(g => g.length > 2).flatMap(cut).map(g => g.map(p => project(p[0], p[1]))), boxes = P.map(bounds);
       const big = boxes.reduce((a, b) => (b[2] - b[0]) * (b[3] - b[1]) > (a[2] - a[0]) * (a[3] - a[1]) ? b : a, [0, 0, 0, 0]);
       return {
         key: lite ? r.id : c?.a2 ?? String(r.id ?? r.name), name: lite ? CONTINENTS[r.id][0] : c?.name ?? r.name ?? String(r.id),
@@ -438,8 +463,8 @@ export function worldMap(data, o = {}) {
     button('', () => zoomAt(1.6, W / 2, H / 2, true), { icon: 'plus', title: 'Zoom in', small: true }),
     button('', () => zoomAt(1 / 1.6, W / 2, H / 2, true), { icon: 'minus', title: 'Zoom out', small: true }),
     button('', () => go(home()), { icon: 'home', title: 'Whole world', small: true }));
-  const shape = o.height ? `height: ${o.height}px` : `aspect-ratio: ${((X1 - X0) / (Y1 - Y0)).toFixed(3)}`;
-  const box = h('div', { class: 'box', tabIndex: 0, style: shape }, plot, tip, tools, note);
+  const box = h('div', { class: 'box', tabIndex: 0, style: o.height ? null : `aspect-ratio: ${((X1 - X0) / (Y1 - Y0)).toFixed(3)}` }, plot, tip, tools, note);
+  if (o.height) _.tall(box, o.height, 300);
   const keys = h('div', { class: 'ui-legend', hidden: true });
   const el = h('div', { class: 'ui-map' }, box, keys);
 
@@ -522,12 +547,12 @@ export function worldMap(data, o = {}) {
   // place puts everything where the view says: the land by a transform, points and links by their screen positions.
   const place = () => {
     if (!view || !W) return;
-    const s = f * view.k, grow = view.k ** 0.3;
+    const s = f * view.k;
     world.setAttribute('transform', `translate(${(W / 2 - view.x * s).toFixed(2)} ${(H / 2 - view.y * s).toFixed(2)}) scale(${s.toFixed(5)})`);
     box.classList.toggle('zoomed', view.k > 1.01);
     for (const p of P) {
       [p.sx, p.sy] = screen(p.xy);
-      p.r = (5 + 13 * Math.sqrt(p.s)) * grow;
+      p.r = 5 + 13 * Math.sqrt(p.s); // screen pixels: zooming in pulls nearby places apart instead of growing them
       set(p.glow, { cx: p.sx, cy: p.sy, r: p.r });
       set(p.dot, { cx: p.sx, cy: p.sy, r: 1.5 + 1.5 * p.s });
     }

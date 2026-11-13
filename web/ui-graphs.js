@@ -21,7 +21,7 @@ const pct = x => format(Number.isFinite(x) ? +(x * 100).toFixed(x < 0.1 ? 1 : 0)
 // Under the pointer, or with the arrow keys once focused, items show in the readout; Esc hides it.
 function frame(cls, o, height, copy) {
   const plot = _.svg('svg', { class: 'plot', role: 'img' }), tip = h('div', { class: 'ui-tip', hidden: true, 'aria-live': 'polite' });
-  const box = h('div', { class: 'box', tabIndex: 0, style: `height: ${o.height ?? height}px` }, plot, tip);
+  const box = _.tall(h('div', { class: 'box', tabIndex: 0 }, plot, tip), o.height, height);
   const f = { el: h('div', { class: 'ui-graph ' + cls }, box), box, plot, n: 0, cur: null, busy: false, clear() {} };
   f.hide = () => {
     f.cur = null;

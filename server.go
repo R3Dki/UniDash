@@ -317,7 +317,8 @@ var (
 	themeKeys = map[string]bool{"bg": true, "accent": true, "text": true, "cardColor": true, "cardOpacity": true,
 		"blur": true, "radius": true, "gap": true, "row": true, "font": true,
 		"preset": true, "base": true, "good": true, "warn": true, "bad": true, "cols": true, "showGrid": true,
-		"bgType": true, "bgShape": true, "bgA": true, "bgB": true, "bgPos": true, "shader": true, "video": true}
+		"bgType": true, "bgShape": true, "bgA": true, "bgB": true, "bgPos": true, "shader": true, "video": true,
+		"sheet": true, "sheetName": true} // an imported theme: its stylesheet and name
 	backgroundTypes = map[string]bool{"image/png": true, "image/jpeg": true, "image/gif": true, "image/webp": true,
 		"video/mp4": true, "video/webm": true}
 )
@@ -448,7 +449,8 @@ func checkDashboard(d *Dashboard) error {
 		d.Theme = map[string]string{}
 	}
 	for k, v := range d.Theme {
-		if !themeKeys[k] || len(v) > 500 && k != "shader" || len(v) > 20_000 {
+		limit := map[string]int{"shader": 20_000, "sheet": 100_000}[k]
+		if !themeKeys[k] || len(v) > max(limit, 500) {
 			return fmt.Errorf("bad theme setting %q", k)
 		}
 	}
@@ -475,6 +477,9 @@ func checkDashboard(d *Dashboard) error {
 		}
 		if len(wd.Title) > 100 {
 			return errors.New("widget title too long")
+		}
+		if wd.Kind != "" && !kindRe.MatchString(wd.Kind) {
+			return fmt.Errorf("widget %s has a bad kind", wd.ID)
 		}
 		if wd.X < 0 || wd.W < 1 || wd.X+wd.W > cols || wd.Y < 0 || wd.Y > 1000 || wd.H < 1 || wd.H > 50 {
 			return fmt.Errorf("widget %s is outside the grid", wd.ID)

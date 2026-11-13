@@ -23,6 +23,7 @@ import (
 var (
 	nameRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
 	keyRe     = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
+	kindRe    = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`) // a widget's name: also a JS export and part of a tag
 	programRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`)
 
 	errNotFound  = errors.New("not found")
@@ -32,15 +33,18 @@ var (
 
 // Manifest is a module's module.json.
 type Manifest struct {
-	Name        string    `json:"name"`
-	Version     string    `json:"version,omitempty"`
-	Description string    `json:"description,omitempty"`
-	Interval    float64   `json:"interval,omitempty"` // seconds between runs, for scripts that exit
-	Keep        int       `json:"keep,omitempty"`     // recent messages kept for new viewers
-	Size        [2]int    `json:"size,omitempty"`     // default widget width and height
-	Settings    []Setting `json:"settings,omitempty"`
-	Actions     []Action  `json:"actions,omitempty"`
-	Widget      bool      `json:"widget,omitempty"` // has a widget.js; set when loading
+	Name        string       `json:"name"`
+	Version     string       `json:"version,omitempty"`
+	Description string       `json:"description,omitempty"`
+	Interval    float64      `json:"interval,omitempty"` // seconds between runs, for scripts that exit
+	Keep        int          `json:"keep,omitempty"`     // recent messages kept for new viewers
+	Size        [2]int       `json:"size,omitempty"`     // default widget width and height
+	Min         [2]int       `json:"min,omitempty"`      // smallest widget width and height
+	Scale       string       `json:"scale,omitempty"`    // "zoom": the widget grows and shrinks with its card, like a picture
+	Widgets     []WidgetKind `json:"widgets,omitempty"`  // the widgets it offers; one from size, min and scale when it lists none
+	Settings    []Setting    `json:"settings,omitempty"`
+	Actions     []Action     `json:"actions,omitempty"`
+	Widget      bool         `json:"widget,omitempty"` // has a widget.js; set when loading
 
 	Runs         []string `json:"runs,omitempty"`         // "server" and/or "agent": where it runs; none = both
 	Capabilities []string `json:"capabilities,omitempty"` // what it can do, from the capabilities table
@@ -88,6 +92,16 @@ var capabilities = []capability{
 	{"remote-desktop", "critical", "sees the screen or sends keyboard and mouse input"},
 }
 
+// WidgetKind is one of the widgets a module offers. Sizes are in grid units: columns and rows.
+type WidgetKind struct {
+	Name        string `json:"name"` // its class's export name in widget.js; "" is the default export
+	Label       string `json:"label,omitempty"`
+	Description string `json:"description,omitempty"`
+	Size        [2]int `json:"size,omitempty"`
+	Min         [2]int `json:"min,omitempty"`
+	Scale       string `json:"scale,omitempty"`
+}
+
 type Setting struct {
 	Key      string   `json:"key"`
 	Label    string   `json:"label"`
@@ -115,11 +129,40 @@ func (m *Manifest) check(id string) error {
 	m.Version, m.Description = clip(m.Version, 50), clip(m.Description, 500)
 	m.Keep = min(max(m.Keep, 1), 100_000)
 	m.Interval = max(m.Interval, 0)
-	if m.Size[0] < 1 || m.Size[0] > 12 {
-		m.Size[0] = 4
+	fixSizes(&m.Size, &m.Min, [2]int{4, 2})
+	if m.Scale != "" && m.Scale != "zoom" {
+		return fmt.Errorf("scale must be zoom or left out, not %q", m.Scale)
 	}
-	if m.Size[1] < 1 || m.Size[1] > 50 {
-		m.Size[1] = 2
+	if len(m.Widgets) == 0 {
+		m.Widgets = []WidgetKind{{Label: m.Name, Size: m.Size, Min: m.Min, Scale: m.Scale}}
+	}
+	if len(m.Widgets) > 20 {
+		return errors.New("more than 20 widgets")
+	}
+	kinds := map[string]bool{}
+	for i := range m.Widgets {
+		k := &m.Widgets[i]
+		if !kindRe.MatchString(k.Name) && (k.Name != "" || len(m.Widgets) > 1) || kinds[k.Name] {
+			return fmt.Errorf("bad or repeated widget name %q: lowercase letters, digits and _, starting with a letter", k.Name)
+		}
+		kinds[k.Name] = true
+		k.Label, k.Description = clip(k.Label, 100), clip(k.Description, 300)
+		if k.Label == "" {
+			k.Label = k.Name
+		}
+		if k.Size == [2]int{} {
+			k.Size = m.Size
+		}
+		if k.Min == [2]int{} {
+			k.Min = m.Min
+		}
+		fixSizes(&k.Size, &k.Min, m.Size)
+		if k.Scale == "" {
+			k.Scale = m.Scale
+		}
+		if k.Scale != "zoom" && k.Scale != "" {
+			return fmt.Errorf("widget %q: scale must be zoom or left out, not %q", k.Name, k.Scale)
+		}
 	}
 	if len(m.Settings) > 50 || len(m.Actions) > 20 || len(m.Capabilities) > len(capabilities) || len(m.Requires) > 20 || len(m.Depends) > 20 {
 		return errors.New("too many settings, actions, capabilities, requirements or dependencies")
@@ -192,6 +235,18 @@ func (m *Manifest) check(id string) error {
 		a.Label = clip(a.Label, 50)
 	}
 	return nil
+}
+
+// fixSizes keeps a widget's size and minimum on a grid of up to 12 columns and 50 rows, with the size at
+// least the minimum. A missing size is def.
+func fixSizes(size, least *[2]int, def [2]int) {
+	for i, top := range [2]int{12, 50} {
+		if size[i] < 1 || size[i] > top {
+			size[i] = def[i]
+		}
+		least[i] = min(max(least[i], 1), top)
+		size[i] = max(size[i], least[i])
+	}
 }
 
 func clip(s string, n int) string {

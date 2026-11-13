@@ -1,0 +1,461 @@
+# Making modules
+
+Everything a dashboard shows comes from a module: a small program that prints JSON, with an optional widget that
+draws it. This guide covers how modules work, how to write one, and how to give it widgets.
+
+- [How a module works](#how-a-module-works)
+- [A first module](#a-first-module)
+- [The run script](#the-run-script)
+- [module.json](#modulejson)
+- [Widgets](#widgets)
+- [Sizes and scaling](#sizes-and-scaling)
+- [Standard UI elements](#standard-ui-elements)
+- [Talking to UniDash](#talking-to-unidash)
+- [History tables](#history-tables)
+- [Installing, approving and publishing](#installing-approving-and-publishing)
+
+## How a module works
+
+A module is a folder. Its name is the module's id: lowercase letters, digits and dashes (`disk-health`). `agent` is
+reserved for the agent's built-in module.
+
+```
+modules/disk-health/
+  module.json   what it is: name, settings, actions, widgets, what to save
+  run           any executable: prints one JSON message per line
+  widget.js     optional: how to draw it on a dashboard
+```
+
+The same module can run in two places:
+
+- **On the server**, as a *server source*: *Server settings → Server sources → Add* runs it with its own settings,
+  under a name you choose (`server/weather`). One module can be added several times, like two weather sources for two
+  cities.
+- **On an agent**: every agent with the module installed runs it once (`desk/system`). Its settings are under
+  *Server settings → Agents → Configure*.
+
+Each running copy is a **feed**: `server/<source>` or `<agent>/<module>`. `*/<module>` is every machine's copy
+merged, for widgets like the logs that show all machines together.
+
+What happens to a message:
+
+1. `run` prints a line of JSON.
+2. The agent (or the server, for a server source) sends it to the server at once.
+3. The server keeps the last few (`keep`) for widgets that open later, saves it to the module's history table if it
+   declares one, and sends it to every open dashboard with a widget for that feed.
+4. In the browser, the widget's `push(data, feed)` draws it.
+
+Buttons go the other way: a widget calls `this.act('shutdown')`, the server checks the viewer may press it, and runs
+`run shutdown` where the feed lives. What it prints comes back as a notice.
+
+Each machine only runs modules that root approved there (see
+[Installing](#installing-approving-and-publishing)), so nothing in the web interface can add or change a script.
+
+## A first module
+
+A module that reports the load average every few seconds, with a widget that shows it as a gauge.
+
+`modules/load/run` (make it executable with `chmod +x run`):
+
+```sh
+#!/bin/sh
+while :; do
+	echo "{\"load\": $(cut -d' ' -f1 /proc/loadavg)}"
+	sleep "${SETTING_EVERY:-5}"
+done
+```
+
+`modules/load/module.json`:
+
+```json
+{
+  "name": "Load",
+  "version": "1.0.0",
+  "capabilities": ["read"],
+  "size": [3, 2],
+  "min": [2, 2],
+  "scale": "zoom",
+  "settings": [{ "key": "every", "label": "Seconds between updates", "hint": "Default 5" }],
+  "table": { "load": "real" }
+}
+```
+
+`modules/load/widget.js`:
+
+```js
+import * as ui from '/static/ui.js';
+
+export default class extends HTMLElement {
+  connectedCallback() {
+    this.gauge ||= ui.gauge(null, { label: 'Load', max: 8, warn: 4, bad: 6 });
+    this.replaceChildren(this.gauge);
+  }
+  push(data) {
+    this.gauge.set(data.load);
+  }
+}
+```
+
+To try it, point a local server at the folder that holds it. Without a policy file, modules aren't checked:
+
+```bash
+echo 'a-password' | unidash passwd -data ./data
+```
+
+```bash
+unidash serve -data ./data -modules ./modules -policy ./no-policy.json -tls=false
+```
+
+Open it, log in as `admin`, add a server source with the Load module, then put its widget on a dashboard. Changes to
+`widget.js` show when you reload the page; changes to `run` or `module.json` need the server restarted (or the agent,
+for an agent's modules).
+
+## The run script
+
+`run` can be any executable: a shell script, Python, a Go binary. It runs in its own folder.
+
+- **Messages**: every line it prints on standard output is one message, sent on at once. Lines that aren't JSON
+  become JSON strings. Keep messages small; the largest allowed is set in *Server settings → Rules*.
+- **Running forever or not**: a script can loop forever, or print and exit. One that exits is run again after
+  `interval` seconds, and at once when someone presses its widget's refresh button.
+- **Errors**: if it exits with an error, the last lines it wrote to standard error show on its widgets, and it's
+  started again after a pause.
+- **Settings** arrive as environment variables: `SETTING_<KEY>`, like `SETTING_EVERY`. An empty setting means "use your
+  default".
+- **Actions**: `run <action>`, like `run shutdown`, should do it and exit within a minute. Data sent with it arrives as
+  `ARG_<KEY>` variables. What it prints goes back to the person who pressed the button.
+- **Where it runs**: `$UNIDASH_ROLE` is `server` or `agent`, so one script can behave differently in each place, as
+  the power module does:
+
+```sh
+case $UNIDASH_ROLE in
+server) ... ;;
+agent) ... ;;
+esac
+```
+
+It also gets `$UNIDASH_URL`, `$UNIDASH_TOKEN` and `$UNIDASH_BIN` to talk to UniDash, and on the server
+`$UNIDASH_STATE`, a folder to keep things in (see [Talking to UniDash](#talking-to-unidash)).
+
+## module.json
+
+```json
+{
+  "name": "Load",
+  "version": "1.0.0",
+  "capabilities": ["read"],
+  "requires": ["awk"],
+  "depends": ["system"],
+  "interval": 0,
+  "keep": 1,
+  "size": [3, 2],
+  "settings": [
+    { "key": "every", "label": "Seconds", "hint": "Default 5", "required": false, "secret": false },
+    { "key": "mode", "label": "Mode", "options": ["fast", "quiet"] },
+    { "key": "target", "label": "Target", "role": "server" }
+  ],
+  "actions": [
+    { "name": "reset", "label": "Reset", "confirm": true },
+    { "name": "probe", "label": "Probe", "hidden": true }
+  ],
+  "table": { "load": "real", "status": "text", "temps.cpu": "real" },
+  "tables": { "disks": { "name": "text", "used": "int" } }
+}
+```
+
+| Field | |
+|---|---|
+| `name`, `version`, `description` | shown when installing and in the widget list |
+| `capabilities` | what it does, shown before installing (below) |
+| `requires` | programs it needs on the PATH; missing ones block it, saying which |
+| `depends` | modules it needs on the same machine |
+| `runs` | `["server"]` or `["agent"]` to run in one place only; without it, both |
+| `interval` | seconds between runs, for scripts that exit |
+| `keep` | how many recent messages a widget gets when it opens: 1 for a status, hundreds for logs |
+| `size`, `min`, `scale` | its widget's size and minimum in grid units, and how it scales (see [Sizes and scaling](#sizes-and-scaling)) |
+| `widgets` | several widgets instead of one (see [Several widgets](#several-widgets)) |
+| `settings` | what users fill in (below) |
+| `actions` | its buttons (below) |
+| `table`, `tables` | what its history saves (see [History tables](#history-tables)) |
+
+`capabilities` says what the module does, from this list: `read` (only reports data), `network` (contacts other hosts), `power` (wakes, shuts down or restarts machines), `control` (changes the machine: services, files, settings), `shell` (runs any command or opens a terminal) and `remote-desktop` (sees the screen or sends input). People see them before installing. Without the field, a module counts as `read`, or `control` if it has actions. `requires` lists programs it needs on the PATH; if one is missing, the module is blocked and says which. `depends` lists modules it needs on the same machine (see [Installing](#installing-approving-and-publishing)).
+
+`keep`: after a restart, the kept messages come back from the module's history table, so keys that aren't columns
+are missing until the next message.
+
+**Settings**: `key` (lowercase letters, digits and `_`), `label`, `hint`, `required`, and `secret` (never sent back
+to the browser), `options` (a list to choose from; empty means the first), `role` (`server` or `agent`: only shown,
+and only passed to the script, in that place) and `lines` (a box for several lines).
+
+**Actions**: `name`, `label`, `confirm` (asks first) and `hidden` (no button; for other modules to call through the
+API). Users can be allowed or denied each action one by one under *Server settings → Users*.
+
+## Widgets
+
+`widget.js` exports a [custom element](https://developer.mozilla.org/docs/Web/API/Web_components/Using_custom_elements)
+class. UniDash defines it as a tag (`w-<module>`) and puts one in each card that shows the module. Without a
+`widget.js`, the card shows the latest message as a table.
+
+### What a widget gets
+
+UniDash sets these before the element is added to the page, so they're ready in `connectedCallback`:
+
+| Property | |
+|---|---|
+| `this.feed` | the feed it shows: `server/weather`, `desk/system`, or `*/logs` for all machines |
+| `this.kind` | which of the module's widgets it is (see [Several widgets](#several-widgets)) |
+| `this.manifest` | the module's `module.json`, with only the actions this viewer may press |
+| `this.canControl` | whether the viewer may press buttons at all |
+| `this.size` | its size: `{ w, h }` in grid units and `{ width, height }` in pixels (0 until it's laid out) |
+| `this.act(name)` | presses one of the module's buttons; asks first if the action has `confirm` |
+| `this.refresh()` | asks for a fresh reading (runs a script that exits again, now) |
+
+And calls these, if the class has them:
+
+| Method | |
+|---|---|
+| `push(data, feed)` | a message arrived. When it opens, it gets the last `keep` messages first. `feed` says which machine for `*/` feeds |
+| `resize(size)` | its card changed size, or was laid out for the first time; `size` is the same as `this.size` |
+
+A card shows *Offline* and dims the widget when its feed is offline, and shows the script's error under it when it
+fails, so widgets don't need to.
+
+```js
+import * as ui from '/static/ui.js';
+
+export default class extends HTMLElement {
+  connectedCallback() {
+    if (this.cpu) return; // it can be moved, and so connected again
+    this.cpu = ui.bar(null, { label: 'CPU', warn: 70, bad: 90 });
+    this.state = ui.indicator(null, { label: 'Unknown' });
+    this.append(ui.col(this.state, this.cpu, ui.actions(this))); // a button per action the viewer may press
+  }
+  push(data) {
+    this.cpu.set(data.cpu);
+    this.state.set(data.online, data.online ? 'Online' : 'Offline');
+  }
+}
+```
+
+**Styling**: build widgets from the [standard UI elements](#standard-ui-elements) and they follow the dashboard's
+theme. For your own CSS, `addStyle(css)` from `/static/app.js` adds a stylesheet once; scope it with the widget's tag
+(`w-load .big { … }`) and use the theme's variables (`var(--accent)`, `var(--muted)`; see [Themes](themes.md))
+instead of fixed colors, so it works in light and dark themes. A widget is a block unless its CSS says otherwise.
+
+### Several widgets
+
+A module can offer several widgets for the same data, like the system module's overview and CPU chart. List them in
+`module.json`:
+
+```json
+"size": [4, 3],
+"widgets": [
+  { "name": "overview", "label": "Overview", "description": "CPU, memory, disk and temperatures", "min": [3, 3], "scale": "zoom" },
+  { "name": "history", "label": "CPU and memory", "description": "A live chart that fills its card", "size": [6, 3], "min": [3, 2] }
+]
+```
+
+and export a class for each from `widget.js`, under its name:
+
+```js
+export default class extends HTMLElement { … }  // overview: it has no class of its own, so it uses this one
+export class history extends HTMLElement { … }
+```
+
+- `name`: lowercase letters, digits and `_`, starting with a letter. It's the export's name. Up to 20 widgets.
+- `label` and `description` show in *Add widget*, where each widget is a tile of its own, and in a card's *Edit*
+  dialog, which can switch the card to another widget of the same module.
+- `size`, `min` and `scale` default to the module's own.
+- A widget without an export of its own uses the `default` class, which can tell them apart by `this.kind`. So one
+  class can draw several widgets, and a module that adds a `widgets` list keeps working with its old class.
+- Cards that don't name a widget (made before the module had several) show the first one, so list your original
+  widget first.
+- Tags are `w-<module>` for the default class and `w-<module>_<name>` for the others, like `w-system_history`. Use
+  them to scope CSS.
+
+## Sizes and scaling
+
+A dashboard is a grid of columns (12 by default) and rows (80 pixels by default). Widget sizes are in those units:
+`[3, 2]` is 3 columns wide and 2 rows tall.
+
+- `size` is the size a widget starts at when it's added: up to 12 columns and 50 rows.
+- `min` is the smallest it can be resized to. On a grid with fewer columns than its minimum, it can still be as
+  narrow as the grid. Without it, the minimum is 1 × 1. A card made smaller before its module raised its minimum
+  keeps its size, but can't be made smaller still.
+
+Cards can be resized to anything from the minimum up, so widgets should look right at every size. There are three
+ways, and a widget can mix them.
+
+**Zoom** (`"scale": "zoom"`): the whole widget grows and shrinks with its card, text and all, like a picture. It's
+drawn at its normal size when its card is its `size` (on a 12-column grid with 80-pixel rows), and zoomed by how much
+bigger or smaller the card is, in whichever direction is tighter, from half to three times. Good for widgets with a
+fixed layout, like a status, a gauge or a clock. Zoom is off on phones, where cards are always full width.
+
+**Fill**: charts and graphs made with `height: 'fill'` take the height their card leaves free, and follow it as the
+card is resized. The rest of the widget keeps its height. Several filling elements in one widget share the space,
+and none gets less than 60 pixels. It works with `chart`, `worldMap`, `sankey`, `treemap`, `network`, `chart3d` and
+`logs`. Outside a widget, `'fill'` is the element's usual height.
+
+```js
+this.chart = ui.chart([], { x: 't', series: ['cpu', 'mem'], unit: '%', height: 'fill' });
+```
+
+**Your own layout**: each card's body is a CSS size container named `widget`, so a widget's CSS can change with the
+space it has, and size things in container units (`cqw`, `cqh` and `cqmin`: percent of the card's width, height, or
+the smaller of the two):
+
+```css
+w-load .value { font-size: clamp(20px, 18cqmin, 72px); }
+@container widget (max-width: 260px) { w-load .details { display: none; } }
+```
+
+Or in JavaScript, with `this.size` and `resize(size)`:
+
+```js
+resize({ w, h }) {
+  this.details.hidden = w < 4; // no details on narrow cards
+}
+```
+
+On phones the cards stack in one column and grow with their content, so only the width is known there: container
+queries on the width work, and `cqh` follows the screen.
+
+## Standard UI elements
+
+Every function in `/static/ui.js` returns a plain element that follows the dashboard's style, so all widgets look and work alike. Open `/static/ui.html` on your server to see them all, in every preset, with live data. Outputs have `set()` to update them in place as data arrives; inputs call back with the new value, and have `set()` and `value` too (`set()` doesn't call back). Colors come in tones: `accent`, `good`, `warn`, `bad`, `neutral` and `off`. `warn` and `bad` are levels: past them, a value takes that tone (higher is worse, unless `bad` is below `warn`, like a battery).
+
+| | |
+|---|---|
+| Inputs | `button(text, onclick, { kind, icon, small, confirm })` (kind `primary`, `danger`, `soft`, `ghost`; busy while a returned promise runs) · `actions(widget)` (buttons for the module's actions, when the viewer may use them) · `toggle(text, on, cb)` · `checkbox(text, on, cb)` · `toggleButton(text, pressed, cb, { icon, on, round })` (stays pressed, like Mute; `on: { text, icon }` shows while pressed) · `radios(options, value, cb)` · `segmented(options, value, cb)` · `choice(options, value, cb, { round })` (separate buttons with icons, one pressed) · `select(options, value, cb)` · `input(value, cb, { type, unit, suggestions, live })` · `textarea(value, cb, { rows, mono, live })` · `slider(value, cb, { min, max, step, unit })` · `stepper(value, cb, { min, max, step, unit })` · `knob(value, cb, { min, max, step, unit, look })` (look `arc` or `dial`; steppers and knobs also turn with the mouse wheel, one step a notch) · `pad({ x, y }, cb, { x, y })` (a 2D area split in four, each axis with its own range, like `x: { min: -100, max: 100 }`; `curve: true` takes a list of points, like a fan curve) · `colorPicker('#rrggbb', cb, { swatches, inline })` · `upload(files => …, { accept, multiple, compact })` · `download(text, data, { filename })` |
+| Pickers | `wheel(options, value, cb)` (like a phone's: swipe, drag, or one option a notch of the mouse wheel) · `timePicker('07:30', cb, { format, step })` (format `h:m`, `h:m:s` or `h`) · `datePicker('2026-11-12', cb)` · `weekPicker('2026-W46', cb)` (ISO weeks, Monday to Sunday) · `monthPicker('2026-11', cb)` · `yearPicker('2026', cb)` · `calendar(day, cb, { marks })` (laid out like a phone's date picker: the date picked on top, the month and the year with ‹ › and a list each, the days, and Today; `marks` puts dots under days) · `weekdays(['mon', 'fri'], cb, { format, multiple })` (format `narrow` M T W, `short` Mon Tue Wed, `long` Monday…) · `monthDays([1, 15, 'last'], cb)` (days of the month) |
+| Menus and help | `menu(text, items)` (items `{ label, icon, onclick, checked, danger, disabled, items }`, `items` being a submenu, or `'-'`; no text makes a ⋯ button) · `splitButton(text, onclick, items)` · `tip(text)` (a ? button with an explanation, to put by a label: `field(['Every', tip('…')], control)`) · `tooltip(element, text)` (shown on hover and keyboard focus) |
+| Outputs | `bar(value, { label, max, unit, detail, warn, bad })` (`null` shows it busy) · `stackedBar(parts, { size, vertical, share })` (thick with `size`, standing up with `vertical`, shares in the legend) · `gauge(value, { label, max, unit, warn, bad, zones })` (a thin ring shows the levels: fine, high, critical) · `indicator(state, { shape, icon, label, pulse })` (shape `dot`, `square`, `ring`, `led`, `bar` or `icon`; state a tone, or `true`/`false`) · `badge(text, tone, { icon })` · `stat(value, { label, unit, sub, trend })` · `sparkline(values)` (and `.push(v)`) · `columns(values, { labels })` · `chart(rows, options)` (below) · `keyValue(object)` · `table(columns, rows, { sort, striped })` (column `type: 'check'` shows ✓ Yes and ✕ No badges, `type: 'badge'` a badge, `href(row)` a link) · `list(items)` (rows of `{ label, sub, icon, tone, value, onclick }`) · `output(text)` (read-only text with copy and open-larger buttons; `.push(line)` adds a line) · `steps(names, current, { failed, running })` (how far a process has got; `set(i)` moves it on one step after another, and `running` turns a ring around the current step) · `image(url, { caption, ratio, refresh })` (a click opens it over the page, to zoom and move around) · `carousel(elements, { auto })` (goes round, after the last comes the first) · `browser(url)` (a web page inside the widget; many public sites refuse it, devices on your network usually don't) · `spinner(label, { kind, size })` (kind `ring`, `dots`, `spokes`) · `empty(text)` |
+| Maps and graphs | `worldMap(data, { links, scale, colors, view, detail })` (countries lit up by value, or points at `{ lat, lon }`, with animated links between countries or points; zoom with the wheel, pinch or `zoomTo('europe' \| 'IT' \| [lon0, lat0, lon1, lat1])`; hover shows the value and its share of the total) · `sankey(links, { nodes, columns })` (flows from sources to targets) · `treemap(items, { color, other })` (parts of a whole, nested in groups, or colored by value; click a group to open it) · `network({ nodes, links })` (services and the calls between them, with stats and flowing dots) · `chart3d(data, { type })` (3D `bars`, `surface` or `scatter`; drag to turn) · `logs(lines, { numbers, wrap })` (a log viewer: colors by level, filters, search, follow, download, and a larger live view) |
+| Messages | `toast(text, { tone, action })` (a few seconds at the bottom of the page, above everything) · `alert(text, { tone, title, actions, onclose })` (a box at the top of a widget or page) |
+| Text and layout | `label(text, icon)` · `text(text, { size, tone, muted, mono })` · `field(label, control, hint)` · `tabs([{ label, icon, content }])` (one page at a time; anything outside the tabs stays on every page) · `col(...)` · `row(...)` · `spread(...)` (to both ends) · `grid(n, ...)` · `divider()` · `icon(name, size)` (names in `ICONS`) · `format(value, { unit, digits })` · `level(value, { warn, bad })` · `h(tag, attrs, ...children)` |
+
+Each picker is a field that opens a grid, with `wheel: true` it opens wheels instead, and `inline: true` shows the grid or wheels themselves. Date, week, month and year pickers pick a period with `range: true`: the value is then `{ from, to }`, picked by clicking where it starts and where it ends (or on From and To wheels). `min` and `max` limit them; `header: false` and `today: false` leave out the top and the Today button. Saturdays and Sundays show in the weekend color (`--weekend`) in every calendar and in `weekdays`.
+
+Options are values, `[value, text]` pairs or `{ value, label, icon }`. Widgets that build their own HTML still match: plain buttons, inputs, selects, checkboxes and radio buttons are styled already, and the colors are CSS variables (`--text`, `--muted`, `--accent`, `--good`, `--warn`, `--bad`, `--line`, `--control`, `--field`, and `--tone` under any `data-tone`). `h` and `addStyle` are also still exported from `/static/app.js`.
+
+Menus, tips and pickers open in floating panels that show above everything, so a card's edge never cuts them off. Panels, dialogs and alerts fade in and out; `leave(element)` takes your own element away the same way.
+
+### Charts
+
+`chart(data, options)` draws a `line`, `area`, `bar`, `hbar` (sideways bars), `scatter`, `pie`, `donut`, `radar` or `heatmap` chart. `data` is a list of numbers, or of rows with an x value and one value per series; `set(data)` redraws it and `push(row)` adds a row.
+
+```js
+ui.chart(rows, { type: 'bar', x: 'day', series: ['solar', 'grid'], unit: 'kWh', values: 'over' })
+ui.chart(rows, { x: 'time', series: [{ key: 'cpu', label: 'CPU', band: ['low', 'high'] }], unit: '%', curve: 'smooth',
+  detail: () => loadWeek() })   // the larger view can show other data, like a longer history
+```
+
+| Option | |
+|---|---|
+| `x` | the rows' key for x: a label, a number or a `Date` (lines, areas and scatter charts space those by value) |
+| `series` | keys, or `{ key, label, tone, unit, type, curve, band, below, axis, color }`; default every number in the rows. `type` mixes kinds (bars with a line); `band: [low, high]` shades a range around a line; `below: true` draws it mirrored under the axis, like traffic sent under traffic received; `axis: 'right'` gives a line or area its own scale on the right (set it with `right: { min, max, unit }`) |
+| `curve` | `linear`, `smooth` or `step` |
+| `stacked` | stacks bars and areas; negative values stack downwards, so ups and downs make centered bars. `'percent'` stacks each row as shares of its total, filling the chart |
+| `zones` | bands behind the data, `[{ from, to, tone }]`, like heart-rate zones; `true` makes them from `warn` and `bad` |
+| `color` | `'value'` colors bars by their value and lines and areas along it: by `zones`, else `warn` and `bad`, else `colors` (tones or CSS colors from low to high, or `'heat'`, `'traffic'`, `'cool'`). Heatmaps take `colors` and `log: true` too |
+| `sync` | a name: charts sharing it show the same moment when one is pointed at, like panels of one dashboard |
+| `values` | each value `over` the bar or point, `inside` the bar near its end, or `under` the chart; `true` on pies and heatmaps. Values that don't fit drop their unit, then are left to the hover readout |
+| `grid` | gridlines at round values that follow the data's range and the chart's height (on by default) |
+| `hover` | a crosshair (lines) or a highlight (bars, slices, cells) with every series' value under the pointer, or with the arrow keys once the chart is focused (on by default) |
+| `detail` | a button that opens a larger view with a table of the data; a function returns other data for it, or a promise of it |
+| `legend` | shown for two or more series or slices; clicking a key hides or shows its series. `'table'` lists the series with stats (`stats: ['mean', 'max', 'min']`, also `'last'` and `'sum'`); `'share'` shows each one's share of the total in big figures |
+| others | `min`, `max`, `unit`, `digits`, `warn` and `bad` (bars past them take those tones), `height` (pixels, default 160, or `'fill'`), `label` (for screen readers and the larger view), `xFormat(x)`, `keep` (rows kept, default 1000) |
+
+A chart has one value axis, plus one on the right for series with `axis: 'right'`; for more units, use separate charts with the same `sync`. One series is drawn in the accent color; several take eight chart colors in a fixed order chosen to stay distinguishable with color blindness.
+
+### World map borders
+
+`web/world.json` is `countries-110m.json` from the [world-atlas](https://github.com/topojson/world-atlas) package, made from [Natural Earth](https://www.naturalearthdata.com)'s public domain data. Replace it with any TopoJSON or GeoJSON of countries with ISO ids for more detail. Without it, `worldMap` falls back to a simplified hand-drawn world where regions are continents.
+
+## Talking to UniDash
+
+A module can fetch any feed's latest data, or trigger a fresh reading, through the API. It gets `$UNIDASH_URL` and `$UNIDASH_TOKEN` for this:
+
+```sh
+curl -H "Authorization: Bearer $UNIDASH_TOKEN" "$UNIDASH_URL/api/feeds/gaming-pc/system"
+curl -X POST -H "Authorization: Bearer $UNIDASH_TOKEN" "$UNIDASH_URL/api/feeds/server/weather/refresh"
+```
+
+`GET $UNIDASH_URL/api/feeds` lists every feed. To run another module's action with data, send it as JSON; it arrives as `ARG_MAC` and so on:
+
+```sh
+curl -X POST -H "Authorization: Bearer $UNIDASH_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"args":{"mac":"aa:bb:cc:dd:ee:ff"}}' "$UNIDASH_URL/api/feeds/desk/power/actions/check"
+```
+
+### Following feeds live
+
+instead of asking again and again, a module can follow feeds as they change. `$UNIDASH_BIN watch desk/system */logs` prints one JSON line per message (`{"f":"desk/system","m":"system","d":{...}}`), starting with each feed's current data, and reconnects by itself:
+
+```sh
+"$UNIDASH_BIN" watch desk/system | while read -r line; do
+	# react to each reading here
+done
+```
+
+It's the same as reading `$UNIDASH_URL/api/stream?feeds=desk/system,*/logs` with the token. Lines like `{"f":...,"off":true,"e":"..."}` say a feed went offline or started failing.
+
+### Keeping things
+
+A server source gets `$UNIDASH_STATE`, a private folder of its own in the server's data directory, for whatever it keeps between runs (the scheduler keeps its last runs there). It lasts through restarts of the source and the server, and goes when the source is removed.
+
+### Reading history
+
+`GET $UNIDASH_URL/api/history?feed=desk/system&from=<unix time>&to=<unix time>&points=300&fields=cpu` returns the feed's numbers in about that many points, each field as `[average, lowest, highest, readings]`.
+
+### What a module may do
+
+each server source gets its own `$UNIDASH_TOKEN`. With *Runs as* set to a user in the source's settings, it may read and press only what that user may; without it, it has full access. Either way, what it presses is recorded in the audit log. Agents' modules can read and refresh feeds as long as the *Rules* allow it, but not press buttons.
+
+## History tables
+
+A module that declares a `table` has every message saved, so it survives restarts and can be charted. Each column is a
+key of its messages, or a path into them (`temps.cpu`, `load.0` for the first of a list), with its type: `int` (whole
+numbers), `real` (decimals), `text` or `bool`. The time and the feed are added on their own.
+
+- Every column can be empty: a message without that key leaves it so.
+- Types are enforced: a message with `"load": "n/a"` is still shown but not saved, and the widget says why until a
+  message is saved again.
+- Keys that aren't columns are shown but not saved, so a module can send more than it keeps, like the weather forecast.
+- A module without a table isn't saved at all.
+- `tables` adds more tables, named `<module>/<name>` (`load/disks`); a message goes to one by naming it in its `"table"`
+  key, and to `table` otherwise.
+- A new version can add columns; columns it no longer declares keep their data. A column whose type changes loses its
+  saved values (a migrator is planned), so update every machine together when a type changes.
+
+How long history is kept, and how it's compressed as it ages, is set in *Server settings → History* (see the
+[README](../README.md#history-and-backups)).
+
+## Installing, approving and publishing
+
+On each machine that should run it, as root:
+
+```bash
+sudo unidash module install ./load
+```
+
+It shows what the module can do and needs, asks, copies it into `/usr/local/lib/unidash/modules`, approves it and
+restarts UniDash there. The approval records a hash of the module's files: a module whose files change afterwards is
+blocked until it's installed again (or approved again with `sudo unidash policy update`). The README's
+[Installing modules](../README.md#installing-modules) has the details.
+
+`widget.js` is served by the server, from its own copy of the module. So a module that only runs on agents still needs
+installing on the server for its widget to show; without it, its cards show the latest message as a table.
+
+Before publishing a module:
+
+- Declare honest `capabilities`: people decide whether to install it from them.
+- List every program it needs in `requires`.
+- Give each setting a hint that says what an empty value means.
+- Give buttons that are hard to undo `"confirm": true`.
+- Check its widgets at their `min` size, at a large size, on a phone, and in a light theme (Daylight).
+- Bump `version` when anything changes.
+
+The [UniDash-Modules](http://192.168.1.51:3000/tony/UniDash-Modules) repository has complete examples: `system` (two
+widgets, zoom and fill), `power` (actions), `logs` (all machines in one widget), `weather` (a script that exits) and
+`scheduler` (an editor in the widget).

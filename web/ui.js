@@ -641,7 +641,7 @@ const stepKey = (c, k, n) => {
 export function chart(data, o = {}) {
   const type = o.type || 'line', round = type === 'pie' || type === 'donut', X = o.x;
   const plot = svg('svg', { class: 'plot', role: 'img' }), tip = h('div', { class: 'ui-tip', hidden: true, 'aria-live': 'polite' });
-  const box = h('div', { class: 'box', style: `height: ${o.height ?? 160}px` }, plot, tip), keys = h('div', { class: 'ui-legend' });
+  const box = tall(h('div', { class: 'box' }, plot, tip), o.height, 160), keys = h('div', { class: 'ui-legend' });
   const el = h('div', { class: 'ui-chart' }, box, keys);
   let rows = [], S = [], G = null, cur = null, hov = null, span = 0;
   const off = new Set();
@@ -651,7 +651,8 @@ export function chart(data, o = {}) {
   const pct = o.stacked === 'percent';
   const xText = v => o.xFormat ? o.xFormat(v) : v instanceof Date
     ? span > 3 * 365 * 864e5 ? String(v.getFullYear()) : span > 300 * 864e5 ? v.toLocaleDateString([], { month: 'short', year: '2-digit' })
-      : span > 2 * 864e5 ? v.toLocaleDateString([], { month: 'short', day: 'numeric' }) : v.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      : span > 2 * 864e5 ? v.toLocaleDateString([], { month: 'short', day: 'numeric' })
+        : v.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: span < 15 * 6e4 ? '2-digit' : undefined }) // seconds over a few minutes
     : typeof v === 'number' ? format(v) : String(v ?? '');
   const lab = i => X != null ? xText(rows[i][X]) : String(i + 1);
   const put = (parent, tag, attrs, text) => {
@@ -3081,7 +3082,34 @@ export function moreButton(onclick) {
 }
 
 // _ holds helpers the element files share with charts: the same colors, ticks, number and text handling.
-export const _ = { svg, paint, ticks, tickText, textW, num, clamp, curvePath, segments, TONES, isOpts, setTone, still, wheelSteps, stepKey, compact, level };
+// tall gives a chart's or graph's box its height: pixels, or 'fill' for the height left free in the widget's card
+// (shared by the boxes filling one card, at least 60 px), which follows the card as it's resized. Outside a
+// widget, 'fill' is def pixels.
+function tall(box, height, def) {
+  box.style.height = (+height || def) + 'px';
+  if (height === 'fill') {
+    box.classList.add('ui-fill');
+    fills.observe(box);
+  }
+  return box;
+}
+let fitting = 0;
+const fills = new ResizeObserver(() => (fitting ||= requestAnimationFrame(fitFills))), watched = new WeakSet();
+function fitFills() {
+  fitting = 0;
+  for (const body of document.querySelectorAll('.card > .body:has(.ui-fill)')) {
+    for (const el of [body, ...body.children]) if (!watched.has(el)) watched.add(el), fills.observe(el); // the card or the widget changed size
+    const boxes = [...body.querySelectorAll('.ui-fill')].filter(b => b.getClientRects().length); // not in a hidden tab
+    const used = [...body.children].reduce((n, c) => n + c.getBoundingClientRect().height, 0);
+    const spare = (body.clientHeight - used) / new Set(boxes.map(b => Math.round(b.getBoundingClientRect().top))).size; // shared by rows of boxes
+    if (Math.abs(spare) >= 1) for (const b of boxes) {
+      const r = b.getBoundingClientRect(), z = r.height / b.offsetHeight || 1; // a zoomed widget's pixels are bigger
+      b.style.height = Math.max(60, Math.floor((r.height + spare) / z)) + 'px';
+    }
+  }
+}
+
+export const _ = { tall, svg, paint, ticks, tickText, textW, num, clamp, curvePath, segments, TONES, isOpts, setTone, still, wheelSteps, stepKey, compact, level };
 
 export * from './ui-map.js';
 export * from './ui-graphs.js';
