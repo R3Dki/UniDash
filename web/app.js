@@ -43,7 +43,7 @@ export async function attempt(fn, ok) {
 }
 
 export function modal(title, ...content) {
-  const d = h('dialog', { class: 'modal', onclose: () => d.remove() }, h('h2', {}, title), ...content);
+  const d = h('dialog', { class: 'modal', onclose: () => ui.leave(d) }, h('h2', {}, title), ...content); // leave: once it has faded out
   document.body.append(d);
   d.showModal();
   return d;
@@ -157,9 +157,9 @@ function wake() {
 for (const ev of ['pointermove', 'pointerdown', 'keydown']) addEventListener(ev, wake, { passive: true });
 
 async function openDrawer() {
-  if (document.querySelector('dialog.drawer')) return;
+  if (document.querySelector('dialog.drawer[open]')) return;
   const list = await api('/dashboards').catch(() => []);
-  const d = h('dialog', { class: 'drawer', 'aria-label': 'Menu', onclose: () => d.remove(), onclick: e => e.target === d && d.close() });
+  const d = h('dialog', { class: 'drawer', 'aria-label': 'Menu', onclose: () => ui.leave(d), onclick: e => e.target === d && d.close() });
   const then = fn => () => {
     d.close();
     fn();
@@ -168,6 +168,7 @@ async function openDrawer() {
   const dash = cur?.d;
   const tools = [dash?.edit && !cur.editing && item('pencil', 'Edit this dashboard', () => setEditing(true)),
     dash?.edit && item('sliders', 'Dashboard settings', settingsPanel),
+    dash && me.user && item('download', 'Export this dashboard', () => exportDashboard(dash.slug)),
     me.admin && item('server', 'Server settings', settingsDialog)].filter(Boolean);
   d.append(h('div', {},
     h('div', { class: 'drawer-head' }, h('span', { class: 'logo' }, icon('grid')), h('b', {}, 'UniDash'),
@@ -179,6 +180,7 @@ async function openDrawer() {
     }, icon('grid'), h('span', {}, b.name), !b.public && h('small', {}, 'private'))),
     !list.length && h('p', { class: 'hint', style: 'padding: 0 12px' }, 'No dashboards yet.'),
     me.create && item('plus', 'New dashboard', newDashboard),
+    me.create && item('upload', 'Import a dashboard', importDashboard),
     h('div', { class: 'spacer' }),
     tools.length > 0 && [h('hr'), tools],
     !me.noLogin && [h('hr'), me.user
@@ -205,7 +207,8 @@ async function showHome() {
     h('div', { class: 'boards' },
       list.map(d => h('a', { class: 'board', href: '/d/' + d.slug, onclick: link }, d.name,
         h('small', {}, [d.owner && (d.owner === me.user ? 'Yours' : d.owner + "'s"), !d.public && 'private'].filter(Boolean).join(' · ') || 'Shared'))),
-      me.create && h('button', { class: 'board add', onclick: newDashboard }, icon('plus'), 'New dashboard')));
+      me.create && h('button', { class: 'board add', onclick: newDashboard }, icon('plus'), 'New dashboard'),
+      me.create && h('button', { class: 'board add', onclick: importDashboard }, icon('upload'), 'Import a dashboard')));
   if (!list.length && !me.create) main.append(h('p', { class: 'empty' }, me.user ? 'No dashboards to show yet.' : 'No public dashboards. Log in to see the rest.'));
 }
 
@@ -220,6 +223,33 @@ function newDashboard() {
       go('/d/' + b.slug);
     },
   }, field('Name', name), buttons(cancel(() => d), h('button', { class: 'primary' }, 'Create'))));
+}
+
+// exportDashboard saves the dashboard as a file (its look, widgets and background) to keep or to bring to another
+// server; importDashboard makes a new dashboard from such a file.
+function exportDashboard(slug) {
+  const a = h('a', { href: `/api/dashboards/${encodeURIComponent(slug)}/export`, download: '', hidden: true });
+  document.body.append(a);
+  a.click();
+  a.remove();
+}
+function importDashboard() {
+  const pick = h('input', { type: 'file', accept: '.json,application/json', hidden: true });
+  pick.addEventListener('change', async () => {
+    const file = pick.files[0];
+    pick.remove();
+    if (!file) return;
+    let body;
+    try {
+      body = JSON.parse(await file.text());
+    } catch {
+      return toast('That file isn’t a dashboard file.', true);
+    }
+    const b = await attempt(() => api('/dashboards/import', { method: 'POST', body }), 'Dashboard imported');
+    if (b) go('/d/' + b.slug);
+  });
+  document.body.append(pick);
+  pick.click();
 }
 
 // ---- a dashboard's look
@@ -681,7 +711,7 @@ function closePanel(how) {
   const p = panel;
   if (!p) return;
   panel = null;
-  p.el.remove();
+  ui.leave(p.el); // slides out
   p.onclose?.(how);
 }
 addEventListener('keydown', e => {

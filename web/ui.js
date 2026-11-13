@@ -152,6 +152,42 @@ function wire(el, get, set) {
   return el;
 }
 
+// wheelSteps calls fn(1) for each notch of the mouse wheel rolled up over el and fn(-1) for each one down (a
+// touchpad: every 100px of scrolling). While the page scrolls under the mouse it leaves the wheel to the page,
+// so a control passing under the pointer doesn't stop the page.
+let pageScrolled = 0;
+addEventListener('scroll', e => e.target.closest?.('.ui-wheel, .ui-carousel') || (pageScrolled = performance.now()), { capture: true, passive: true });
+function wheelSteps(el, fn) {
+  let sum = 0, last = 0;
+  el.addEventListener('wheel', e => {
+    const now = performance.now();
+    if (e.ctrlKey || now - pageScrolled < 400 && now - last > 400) return; // ctrl: zooming the page
+    let d = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+    if (!d) return;
+    e.preventDefault();
+    if (e.deltaMode) d *= e.deltaMode === 1 ? 40 : 400; // lines or pages
+    if (now - last > 250) sum = 0;
+    last = now;
+    if (Math.abs(d) >= 40) return void fn(d < 0 ? 1 : -1); // a notch
+    sum += d;
+    if (Math.abs(sum) < 100) return;
+    fn(sum < 0 ? 1 : -1);
+    sum = 0;
+  }, { passive: false });
+}
+
+const still = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// leave takes el off the page once it has finished going: a closed dialog or popover fades out (style.css), and
+// anything else gets the class leaving for its way out.
+export function leave(el, ms = 220) {
+  if (!el) return;
+  if (still()) ms = 0;
+  const open = () => el.open || el.matches?.(':popover-open');
+  if (!(el instanceof HTMLDialogElement) && el.popover == null) el.classList.add('leaving');
+  setTimeout(() => open() || el.remove(), ms);
+}
+
 // ---- layout and text
 
 // col(...kids) stacks them, row(...kids) puts them side by side (wrapping), spread(...kids) pushes them to
@@ -309,7 +345,9 @@ export function stepper(value, onchange, { min = -Infinity, max = Infinity, step
     more.disabled = v + step > max;
   };
   show();
-  return wire(h('div', { class: 'ui-stepper', role: 'group', 'aria-label': label }, less, out, more), () => v, x => {
+  const el = h('div', { class: 'ui-stepper', role: 'group', 'aria-label': label }, less, out, more);
+  wheelSteps(el, s => (s < 0 ? !less.disabled : !more.disabled) && go(s));
+  return wire(el, () => v, x => {
     v = +x || 0;
     show();
   });
@@ -369,27 +407,51 @@ export function bar(value, { min = 0, max = 100, label, detail, unit = '%', digi
 
 const SERIES = ['accent', 'good', 'warn', 'bad', 'neutral'];
 
-// stackedBar shows parts of a whole side by side in one bar, like disk space by kind, with a legend.
-// parts are { label, value, tone }; max defaults to their sum. set(parts) updates it.
-export function stackedBar(parts, { max, unit = '', digits, legend = true } = {}) {
-  const track = h('div', { class: 'meter ui-stack' }), keys = h('div', { class: 'ui-legend' });
-  const el = h('div', { class: 'ui-bar' }, track, legend && keys);
+// stackedBar shows parts of a whole side by side in one bar, like memory by use or disk space by kind, with a legend.
+// parts are { label, value, tone }; max defaults to their sum (the rest stays empty). size is the bar's thickness in
+// pixels; vertical: true stands it up (height in pixels, the legend beside it); share: true adds each part's share
+// of the whole to the legend. set(parts) updates it.
+export function stackedBar(parts, { max, unit = '', digits, legend = true, size, vertical, height = 160, share } = {}) {
+  const track = h('div', { class: 'meter ui-stack' + (vertical ? ' vertical' : ''), style: vertical ? `width: ${size ?? 22}px; height: ${height}px` : size ? `height: ${size}px` : null });
+  const keys = h('div', { class: 'ui-legend' + (vertical ? ' rows' : '') });
+  const el = h('div', { class: 'ui-bar' + (vertical ? ' ui-vbar' : '') }, track, legend && keys);
   el.set = list => {
     list ||= [];
-    const total = max ?? (list.reduce((s, p) => s + (+p.value || 0), 0) || 1);
+    const sum = list.reduce((a, p) => a + (+p.value || 0), 0), total = max ?? (sum || 1);
     const tone = (p, i) => p.tone || SERIES[i % SERIES.length];
-    track.replaceChildren(...list.map((p, i) => h('i', { 'data-tone': tone(p, i), style: `width: ${Math.max(0, (+p.value || 0) / total * 100)}%`, title: `${p.label}: ${format(p.value, { unit, digits })}` })));
-    keys.replaceChildren(...list.map((p, i) => h('span', { 'data-tone': tone(p, i) }, h('i'), p.label, h('b', {}, format(p.value, { unit, digits })))));
+    const pct = p => format((+p.value || 0) / total * 100, { unit: '%', digits: 1 });
+    track.replaceChildren(...list.map((p, i) => h('i', {
+      'data-tone': tone(p, i), title: `${p.label}: ${format(p.value, { unit, digits })} (${pct(p)})`,
+      style: `${vertical ? 'height' : 'width'}: ${Math.max(0, (+p.value || 0) / total * 100)}%`,
+    })));
+    keys.replaceChildren(...list.map((p, i) => h('span', { 'data-tone': tone(p, i) }, h('i'), p.label,
+      h('b', {}, format(p.value, { unit, digits })), share && h('small', {}, pct(p)))));
     return el;
   };
   return el.set(parts);
 }
 
-// gauge is a round dial from min to max with the value in the middle. set(value) updates it.
-export function gauge(value, { min = 0, max = 100, label, unit = '%', digits, tone, warn, bad, size = 120 } = {}) {
+// gauge is a round dial from min to max with the value in the middle. With warn and bad (or zones) a thin outer ring
+// shows the levels, fine up to warn, then high, then critical, like a car's rev counter; zones are { to, tone } from
+// the lowest up (the last one runs to max), and ring: false hides it. set(value) updates it.
+export function gauge(value, { min = 0, max = 100, label, unit = '%', digits, tone, warn, bad, zones, ring = true, size = 120 } = {}) {
   const d = 'M 21.7 78.3 A 40 40 0 1 1 78.3 78.3'; // 270°, open at the bottom
   const val = svg('path', { d, pathLength: 100, class: 'val' }), dial = svg('svg', { viewBox: '0 0 100 100', class: 'ui-arc', 'aria-hidden': 'true' });
   dial.append(svg('path', { d, pathLength: 100, class: 'track' }), val);
+  if (!zones && (warn != null || bad != null)) { // from warn and bad, which can also run downwards (lower is worse)
+    const up = !(warn != null && bad != null && bad < warn), w = warn ?? bad, b = bad ?? max;
+    zones = up ? [{ to: w, tone: 'good' }, ...warn != null ? [{ to: b, tone: 'warn' }] : [], { tone: 'bad' }]
+      : [{ to: b, tone: 'bad' }, { to: w, tone: 'warn' }, { tone: 'good' }];
+  }
+  if (ring && zones?.length) {
+    const outer = 'M 16.8 83.2 A 47 47 0 1 1 83.2 83.2', at = v => clamp((v - min) / (max - min) * 100, 0, 100);
+    let from = 0;
+    for (const z of zones) {
+      const to = z.to == null ? 100 : at(z.to);
+      if (to > from) dial.append(svg('path', { d: outer, pathLength: 100, class: 'zone', style: `--c: ${TONES[z.tone] || z.tone}; stroke-dasharray: 0 ${from} ${to - from - 0.6} 100` }));
+      from = Math.max(from, to);
+    }
+  }
   const num = h('b');
   const el = h('div', { class: 'ui-gauge', role: 'meter', 'aria-label': label, 'aria-valuemin': min, 'aria-valuemax': max, style: `--size: ${size}px` },
     dial, h('div', { class: 'in' }, num, label != null && h('small', {}, label)));
@@ -524,6 +586,18 @@ function arc(cx, cy, R, r, a0, a1) {
   return `M${p(R, a0)}A${R} ${R} 0 ${big} 1 ${p(R, a1)}` + (r ? `L${p(r, a1)}A${r} ${r} 0 ${big} 0 ${p(r, a0)}Z` : `L${cx} ${cy}Z`);
 }
 
+// ramp is the color at t (0 to 1) along stops (tones or CSS colors), mixed between the two around it.
+const RAMPS = { heat: ['#2c7bb6', '#abd9e9', '#ffffbf', '#fdae61', '#d7191c'], traffic: ['good', 'warn', 'bad'], cool: ['#e0f3db', '#43a2ca', '#0868ac'] };
+function ramp(stops, t) {
+  stops = (RAMPS[stops] || stops).map(c => TONES[c] || c);
+  if (stops.length < 2) return stops[0];
+  t = clamp(Number.isFinite(t) ? t : 0, 0, 1) * (stops.length - 1);
+  const k = Math.min(Math.floor(t), stops.length - 2), p = Math.round((t - k) * 100);
+  return p <= 0 ? stops[k] : p >= 100 ? stops[k + 1] : `color-mix(in srgb, ${stops[k + 1]} ${p}%, ${stops[k]})`;
+}
+const rampCSS = stops => `linear-gradient(90deg, ${(RAMPS[stops] || stops).map(c => TONES[c] || c).join(', ')})`;
+const linked = new Map(); // sync name → the charts that show the same moment together
+
 const stepKey = (c, k, n) => {
   const d = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[k];
   if (d) return c == null ? (d > 0 ? 0 : n - 1) : clamp(c + d, 0, n - 1);
@@ -538,7 +612,18 @@ const stepKey = (c, k, n) => {
 //   series   keys, or { key, label, tone, unit, type, curve, band: [lowKey, highKey] }; default every number in the
 //            rows. type mixes kinds (bars with a line); band shades the range around a line, like lowest to highest
 //   curve    linear, smooth or step, for lines and areas
-//   stacked  stacks bars and areas
+//   stacked  stacks bars and areas (negative values stack downwards, so ups and downs make centered bars);
+//            'percent' stacks them as shares of each row's total, filling the chart (0 to 100 %)
+//   below    on a series: draws it under the axis, mirrored, like traffic sent under traffic received; the
+//            readout and labels keep its real values
+//   axis     'right' on a line or area series gives it its own scale on the right, like a percentage next to watts;
+//            right: { min, max, unit } sets that scale
+//   zones    bands behind the data: [{ from, to, tone, label }], like heart rate zones; true makes them from warn
+//            and bad
+//   color    'value' colors bars by their value, and lines and areas along it: by zones, else warn and bad, else
+//            colors (a list of tones or CSS colors from low to high, or 'heat', 'traffic', 'cool'). On a series it
+//            applies to that one only
+//   sync     a name: charts with the same one show the same moment together when one is pointed at
 //   values   shows each value: 'over' the bar or point, 'inside' the bar near its end, or 'under' the chart; pies and
 //            heatmaps take true. A value that doesn't fit is left to the hover readout
 //   grid     gridlines at round values that follow the data's range and the chart's size (default true)
@@ -546,7 +631,10 @@ const stepKey = (c, k, n) => {
 //            value there (default true)
 //   detail   a button that opens a larger view, with a table of the data; a function returns other data for it,
 //            like a longer history, or a promise of it
-//   legend   shown for two or more series (or pie slices); clicking a key hides or shows that series
+//   legend   shown for two or more series (or pie slices); clicking a key hides or shows that series. 'table' lists
+//            them with stats (stats: ['mean', 'max', 'min'], also 'last' and 'sum'); 'share' shows each one's
+//            share of the total in big figures
+//   heatmap  colors (as above) and log: true for its scale; many narrow cells draw without gaps, empty ones blank
 //   min, max, unit, digits, warn and bad (bars past them take those tones), height (px, default 160), label (what
 //   it shows, for screen readers and the detail view), xFormat(x) for x labels, keep (rows kept, default 1000)
 // set(data) redraws it; push(row) adds a row.
@@ -559,8 +647,11 @@ export function chart(data, o = {}) {
   const off = new Set();
   const shown = () => S.filter(s => !off.has(s.key));
   const fv = (v, s) => format(v, { unit: s?.unit ?? o.unit ?? '', digits: o.digits });
+  const sv = (s, r) => num(r[s.key]) * (s.below ? -1 : 1); // where it's drawn: mirrored under the axis with below
+  const pct = o.stacked === 'percent';
   const xText = v => o.xFormat ? o.xFormat(v) : v instanceof Date
-    ? span > 2 * 864e5 ? v.toLocaleDateString([], { month: 'short', day: 'numeric' }) : v.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    ? span > 3 * 365 * 864e5 ? String(v.getFullYear()) : span > 300 * 864e5 ? v.toLocaleDateString([], { month: 'short', year: '2-digit' })
+      : span > 2 * 864e5 ? v.toLocaleDateString([], { month: 'short', day: 'numeric' }) : v.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     : typeof v === 'number' ? format(v) : String(v ?? '');
   const lab = i => X != null ? xText(rows[i][X]) : String(i + 1);
   const put = (parent, tag, attrs, text) => {
@@ -590,19 +681,34 @@ export function chart(data, o = {}) {
   // fit is the value with its unit if that fits in w pixels, else without it, else null.
   const fit = (v, s, w) => [fv(v, s), format(v, { digits: o.digits })].find(t => textW(t) <= w) ?? null;
   // stack gives each series its [from, to] per row: from is the stack under it, NaN when it isn't stacked.
+  // Positive values stack upwards and negative ones downwards; with stacked: 'percent' each is its share of the row.
   const stack = (vis, stacks) => {
-    const runs = {};
+    const runs = {}, total = pct && rows.map(r => vis.reduce((a, s) => a + (stacks(s) && Math.abs(sv(s, r)) || 0), 0));
     return new Map(vis.map(s => {
-      const k = stacks(s), st = k && (runs[k] ||= rows.map(() => 0));
+      const k = stacks(s), st = k && (runs[k] ||= rows.map(() => [0, 0]));
       return [s, rows.map((r, i) => {
-        const v = num(r[s.key]);
+        let v = sv(s, r);
         if (!st) return [NaN, v];
-        const b = st[i];
-        st[i] += Number.isFinite(v) ? v : 0;
-        return [b, st[i]];
+        if (pct) v = total[i] ? v / total[i] * 100 : NaN;
+        const side = v < 0 ? 1 : 0, b = st[i][side];
+        st[i][side] += Number.isFinite(v) ? v : 0;
+        return [b, st[i][side]];
       })];
     }));
   };
+  // zones as bands from low to high; tint is a value's color with color: 'value'
+  const zoneList = () => (o.zones === true ? [
+    ...o.warn != null ? [{ from: o.warn, to: o.bad, tone: 'warn' }] : [], ...o.bad != null ? [{ from: o.bad, tone: 'bad' }] : [],
+  ].map(z => o.bad != null && o.warn != null && o.bad < o.warn ? { from: z.to ?? -Infinity, to: z.from, tone: z.tone } : z) : o.zones || [])
+    .map(z => ({ ...z, from: z.from ?? -Infinity, to: z.to ?? Infinity }));
+  const byValue = s => (s?.color ?? o.color) === 'value';
+  const tint = (v, lo, hi) => {
+    const z = zoneList();
+    if (z.length) return z.find(q => v >= q.from && v < q.to)?.tone;
+    if (o.colors) return ramp(o.colors, (v - lo) / (hi - lo || 1));
+    return level(v, o);
+  };
+  const colorOf = c => TONES[c] || c;
 
   function cartesian(W, H) {
     const vis = shown(), n = rows.length, V = o.values;
@@ -610,42 +716,71 @@ export function chart(data, o = {}) {
     const xs = rows.map((r, i) => X != null ? r[X] : i);
     const cat = vis.some(s => kind(s) === 'bar') || !xs.every(v => typeof v === 'number' || v instanceof Date);
     const ends = stack(vis, s => o.stacked && (kind(s) === 'bar' || kind(s) === 'area') && kind(s));
-    const vals = [...ends.values()].flat(2);
-    for (const s of vis) if (s.band) for (const r of rows) vals.push(num(r[s.band[0]]), num(r[s.band[1]]));
-    const zero = vis.some(s => kind(s) === 'bar' || kind(s) === 'area'), fin = vals.filter(Number.isFinite).concat(zero ? [0] : []);
-    let lo = o.min ?? (fin.length ? Math.min(...fin) : 0), hi = o.max ?? (fin.length ? Math.max(...fin) : 1);
-    if (hi <= lo) {
-      if (o.max == null) hi = lo + 1;
-      if (o.min == null && !zero) lo -= 1;
-      if (hi <= lo) hi = lo + 1;
-    }
-    const top = V === 'over' ? 22 : 8, bottom = H - (X != null ? 20 : 4) - (V === 'under' ? 16 : 0);
-    const tk = ticks(lo, hi, Math.max(1, Math.floor((bottom - top) / 34)), o.min != null, o.max != null);
-    lo = tk.lo;
-    hi = tk.hi;
-    const unit = o.unit ?? vis[0]?.unit ?? '', grid = o.grid !== false;
-    const labels = tk.out.map((v, i) => tickText(v, tk.step, i === tk.out.length - 1 ? unit : ''));
-    const left = grid ? 6 + Math.max(...labels.map(textW)) : 4, right = W - 6;
+    const onRight = s => s.axis === 'right' && kind(s) !== 'bar', mains = vis.filter(s => !onRight(s)), sides = vis.filter(onRight);
+    const top = V === 'over' ? 22 : 8, bottom = H - (X != null ? 20 : 4) - (V === 'under' ? 16 : 0), count = Math.max(1, Math.floor((bottom - top) / 34));
+    // scale works out an axis for some series: its ticks, ends and labels
+    const scale = (list, fixed) => {
+      const vals = list.flatMap(s => ends.get(s).flat());
+      for (const s of list) if (s.band) for (const r of rows) vals.push(num(r[s.band[0]]), num(r[s.band[1]]));
+      const zero = list.some(s => kind(s) === 'bar' || kind(s) === 'area'), fin = vals.filter(Number.isFinite).concat(zero ? [0] : []);
+      let lo = fixed.min ?? (pct ? 0 : fin.length ? Math.min(...fin) : 0), hi = fixed.max ?? (pct ? 100 : fin.length ? Math.max(...fin) : 1);
+      if (hi <= lo) {
+        if (fixed.max == null) hi = lo + 1;
+        if (fixed.min == null && !zero) lo -= 1;
+        if (hi <= lo) hi = lo + 1;
+      }
+      const tk = ticks(lo, hi, count, fixed.min != null || pct, fixed.max != null || pct);
+      const unit = pct && fixed === o ? '%' : fixed.unit ?? list[0]?.unit ?? '', mirror = list.some(s => s.below);
+      return { ...tk, zero, labels: tk.out.map((v, i) => tickText(mirror ? Math.abs(v) : v, tk.step, i === tk.out.length - 1 ? unit : '')) };
+    };
+    const A = scale(mains, o), B = sides.length ? scale(sides, o.right || {}) : null;
+    let { lo, hi } = A;
+    const tk = A, zero = A.zero, grid = o.grid !== false, labels = A.labels;
+    const left = grid ? 6 + Math.max(...labels.map(textW)) : 4, right = W - 6 - (B ? 6 + Math.max(...B.labels.map(textW)) : 0);
     const y = v => bottom - (v - lo) / (hi - lo) * (bottom - top);
+    const yB = B && (v => bottom - (v - B.lo) / (B.hi - B.lo) * (bottom - top));
+    const Y = s => onRight(s) ? yB : y; // the scale a series is drawn on
     const xn = xs.map(Number), x0 = Math.min(...xn), x1 = Math.max(...xn), band = (right - left) / n;
     const P = xn.map((v, i) => cat ? left + band * (i + 0.5) : x1 === x0 ? (left + right) / 2 : left + (v - x0) / (x1 - x0) * (right - left));
     const base = y(clamp(0, lo, hi));
+    for (const z of zoneList()) { // bands behind everything
+      const a = y(clamp(Math.min(z.to, hi), lo, hi)), b = y(clamp(Math.max(z.from, lo), lo, hi));
+      if (b - a > 0.5) add('rect', { class: 'zone', style: `--c: ${colorOf(z.tone)}`, x: left, y: a, width: right - left, height: b - a });
+    }
     if (grid) tk.out.forEach((v, i) => {
       add('line', { class: 'rule', x1: left, x2: right, y1: y(v), y2: y(v) });
       add('text', { class: 'tick', x: left - 6, y: y(v) + 4, 'text-anchor': 'end' }, labels[i]);
     });
+    if (B) B.out.forEach((v, i) => add('text', { class: 'tick', x: right + 6, y: yB(v) + 4, 'text-anchor': 'start' }, B.labels[i]));
     if (zero) add('line', { class: 'axis', x1: left, x2: right, y1: base, y2: base });
     if (X != null) xLabels(P, left, right, H - 6);
+    // fill makes a line or area colored along its values: a gradient from the bottom of the chart to the top
+    const defs = add('defs');
+    const fill = (s, faint) => {
+      const id = 'ui' + ++uid, yy = Y(s), [a, b] = onRight(s) ? [B.lo, B.hi] : [lo, hi], stops = [];
+      const at = v => clamp((v - a) / (b - a), 0, 1), colorAt = v => colorOf(tint(v, a, b) || s.paint[0]);
+      if (o.colors && !zoneList().length) (RAMPS[o.colors] || o.colors).forEach((c, i, all) => stops.push([i / (all.length - 1), colorOf(c)]));
+      else { // hard steps where the color changes: zone edges, or warn and bad
+        const edges = [...new Set([...zoneList().flatMap(q => [q.from, q.to]), o.warn, o.bad])].filter(v => Number.isFinite(v) && v > a && v < b).sort((m, n) => m - n);
+        stops.push([0, colorAt(a)]);
+        for (const e of edges) stops.push([at(e), colorAt(e - (b - a) * 1e-6)], [at(e), colorAt(e)]);
+        stops.push([1, colorAt(b)]);
+      }
+      const g = put(defs, 'linearGradient', { id, gradientUnits: 'userSpaceOnUse', x1: 0, x2: 0, y1: yy(a), y2: yy(b) });
+      for (const [off, c] of stops) put(g, 'stop', { offset: off, style: `stop-color: ${c}; stop-opacity: ${faint ? 0.3 : 1}` });
+      return `url(#${id})`;
+    };
 
     for (const s of vis) {
-      const E = ends.get(s), k = kind(s), c = `--c: ${s.paint[0]}`, curve = s.curve ?? o.curve;
+      const E = ends.get(s), k = kind(s), c = `--c: ${s.paint[0]}`, curve = s.curve ?? o.curve, yy = Y(s), base2 = onRight(s) ? yB(clamp(0, B.lo, B.hi)) : base;
       if (s.band) {
-        const up = rows.map((r, i) => [P[i], y(num(r[s.band[1]]))]), down = rows.map((r, i) => [P[i], y(num(r[s.band[0]]))]);
+        const up = rows.map((r, i) => [P[i], yy(num(r[s.band[1]]))]), down = rows.map((r, i) => [P[i], yy(num(r[s.band[0]]))]);
         for (const run of segments(up, down)) add('path', { class: 'band', style: c, d: curvePath(run.map(q => q[0]), curve) + curvePath(run.map(q => q[1]).reverse(), curve, 'L', true) + 'Z' });
       }
       if (k === 'area') {
-        const up = E.map((e, i) => [P[i], y(e[1])]), down = E.map((e, i) => [P[i], o.stacked ? y(e[0]) : base]);
-        for (const run of segments(up, down)) add('path', { class: 'area', style: c, d: curvePath(run.map(q => q[0]), curve) + curvePath(run.map(q => q[1]).reverse(), curve, 'L', true) + 'Z' });
+        const up = E.map((e, i) => [P[i], yy(e[1])]), down = E.map((e, i) => [P[i], o.stacked ? yy(e[0]) : base2]);
+        const style = byValue(s) ? `${c}; fill: ${fill(s, true)}` : c;
+        for (const run of segments(up, down)) add('path', { class: 'area', style, d: curvePath(run.map(q => q[0]), curve) + curvePath(run.map(q => q[1]).reverse(), curve, 'L', true) + 'Z' });
       }
     }
 
@@ -653,19 +788,20 @@ export function chart(data, o = {}) {
     const inside = V === 'inside' ? Math.max(0, ...bars.flatMap(s => rows.map(r => textW(fv(num(r[s.key]), s))))) + 8 : 0;
     const bw = Math.max(1, Math.min(Math.max(24, inside), (band * 0.8 - 2 * (groups - 1)) / (groups || 1)));
     const room = groups > 1 ? bw + 2 : band;
-    const topBar = rows.map(r => bars.findLast(s => num(r[s.key])));
+    const edge = rows.map(r => [bars.findLast(s => sv(s, r) > 0), bars.findLast(s => sv(s, r) < 0)]); // the stacks' rounded ends
     bars.forEach((s, j) => {
       const E = ends.get(s), shift = o.stacked ? 0 : (j - (groups - 1) / 2) * (bw + 2);
       rows.forEach((r, i) => {
-        const v = num(r[s.key]);
-        if (!Number.isFinite(v)) return;
-        const [b, t] = E[i], y0 = o.stacked ? y(b) - (b > 0 ? 2 : 0) : base, y1 = y(o.stacked ? t : v);
-        if (o.stacked && y0 - y1 < 0.5) return;
-        const tone = bars.length === 1 && level(v, o), [fill, ink] = tone ? paint(tone) : s.paint, cx = P[i] + shift;
-        add('path', { class: 'bar', style: `--c: ${fill}`, d: barPath(cx - bw / 2, y0, y1, bw, !o.stacked || topBar[i] === s ? 4 : 0) });
+        const v = num(r[s.key]), d = sv(s, r);
+        if (!Number.isFinite(d)) return;
+        const [b, t] = E[i], y0 = o.stacked ? y(b) + (b > 0 ? -2 : b < 0 ? 2 : 0) : base, y1 = y(o.stacked ? t : d);
+        if (o.stacked && Math.abs(y0 - y1) < 0.5) return;
+        const tone = byValue(s) ? tint(v, lo, hi) : bars.length === 1 && level(v, o);
+        const [fill, ink] = tone ? paint(tone) : s.paint, cx = P[i] + shift;
+        add('path', { class: 'bar', style: `--c: ${fill}`, d: barPath(cx - bw / 2, y0, y1, bw, !o.stacked || edge[i].includes(s) ? 4 : 0) });
         if (!V) return;
-        const total = o.stacked && V !== 'inside', amount = total ? t : v, up = y1 <= y0;
-        if (total && topBar[i] !== s) return;
+        const total = o.stacked && V !== 'inside' && !pct, amount = total ? t : v, up = y1 <= y0;
+        if (o.stacked && V !== 'inside' && (pct || !edge[i].includes(s))) return;
         const inner = V === 'inside' && Math.abs(y0 - y1) >= 18 && fit(amount, s, bw - 2), outer = fit(amount, s, room);
         if (inner) val(cx, up ? y1 + 13 : y1 - 5, inner, 'middle', ink);
         else if (V === 'under') outer && val(cx, bottom + 14, outer);
@@ -675,11 +811,11 @@ export function chart(data, o = {}) {
 
     const every = stride(left, right);
     for (const s of vis) {
-      const E = ends.get(s), k = kind(s), c = `--c: ${s.paint[0]}`;
+      const E = ends.get(s), k = kind(s), c = `--c: ${s.paint[0]}`, yy = Y(s);
       if (k === 'bar') continue;
-      const pts = E.map((e, i) => [P[i], y(e[1])]);
+      const pts = E.map((e, i) => [P[i], yy(e[1])]), stroke = byValue(s) && k !== 'scatter' ? `${c}; stroke: ${fill(s)}` : c;
       if (k !== 'scatter') for (const run of segments(pts)) {
-        add('path', { class: 'line', style: c, d: curvePath(run.map(q => q[0]), s.curve ?? o.curve) });
+        add('path', { class: 'line', style: stroke, d: curvePath(run.map(q => q[0]), s.curve ?? o.curve) });
         if (run.length === 1) add('circle', { class: 'pt', style: c, cx: run[0][0][0], cy: run[0][0][1], r: 3 });
       }
       else pts.forEach(p => Number.isFinite(p[1]) && add('circle', { class: 'pt', style: c, cx: p[0], cy: p[1], r: 4 }));
@@ -691,7 +827,7 @@ export function chart(data, o = {}) {
       pick(mx, my) {
         let best = 0, d = Infinity;
         P.forEach((p, i) => {
-          const e = type === 'scatter' ? Math.min(...vis.map(s => (p - mx) ** 2 + (y(num(rows[i][s.key])) - my) ** 2).filter(Number.isFinite)) : Math.abs(p - mx);
+          const e = type === 'scatter' ? Math.min(...vis.map(s => (p - mx) ** 2 + (Y(s)(sv(s, rows[i])) - my) ** 2).filter(Number.isFinite)) : Math.abs(p - mx);
           if (e < d) [best, d] = [i, e];
         });
         return best;
@@ -703,13 +839,14 @@ export function chart(data, o = {}) {
         for (const s of vis) {
           const v = ends.get(s)[i][1];
           if (kind(s) === 'bar' || !Number.isFinite(v)) continue;
-          put(hov, 'circle', { class: 'pt', style: `--c: ${s.paint[0]}`, cx: P[i], cy: y(v), r: 4 });
-          at = Math.min(at, y(v));
+          put(hov, 'circle', { class: 'pt', style: `--c: ${s.paint[0]}`, cx: P[i], cy: Y(s)(v), r: 4 });
+          at = Math.min(at, Y(s)(v));
         }
+        const share = s => pct && Number.isFinite(ends.get(s)[i][1]) ? ` · ${Math.round(Math.abs(ends.get(s)[i][1] - ends.get(s)[i][0]))}%` : '';
         return {
-          x: P[i], y: at, title: X != null ? lab(i) : null,
+          x: P[i], y: at, title: X != null ? lab(i) : null, at: i,
           lines: vis.map(s => [s.paint[0], fv(num(rows[i][s.key]), s),
-            s.label + (s.band ? ` (${fv(num(rows[i][s.band[0]]), s)} – ${fv(num(rows[i][s.band[1]]), s)})` : '')]),
+            s.label + share(s) + (s.band ? ` (${fv(num(rows[i][s.band[0]]), s)} – ${fv(num(rows[i][s.band[1]]), s)})` : '')]),
         };
       },
     };
@@ -850,13 +987,19 @@ export function chart(data, o = {}) {
     const lo = o.min ?? Math.min(...vals), hi = o.max ?? Math.max(...vals), range = hi - lo || 1;
     const left = Math.min(W * 0.35, Math.max(...vis.map(s => textW(s.label))) + 8), right = W - 2, top = 2, bottom = H - (X != null ? 20 : 2);
     const cw = (right - left) / n, ch = (bottom - top) / m, P = rows.map((_, i) => left + cw * (i + 0.5));
-    const cell = (i, j, cls, style) => put(cls === 'heat lift' ? hov : plot, 'rect', { class: cls, style, x: left + i * cw + 1, y: top + j * ch + 1, width: Math.max(0, cw - 2), height: Math.max(0, ch - 2), rx: Math.min(3, cw / 4) });
-    const share = v => clamp((v - lo) / range, 0, 1);
+    const thin = cw < 5, gap = thin ? 0 : 1; // many narrow cells (a long time line) draw edge to edge
+    const cell = (i, j, cls, style) => put(cls === 'heat lift' ? hov : plot, 'rect', {
+      class: cls, style, x: left + i * cw + gap, y: top + j * ch + 1, width: Math.max(0, cw - 2 * gap + (thin ? 0.6 : 0)), height: Math.max(0, ch - 2), rx: thin ? 0 : Math.min(3, cw / 4),
+    });
+    const pos = Math.min(...vals.filter(v => v > 0), Infinity), l0 = Math.log(Math.max(lo, pos === Infinity ? 1 : pos, 1e-9)), l1 = Math.log(Math.max(hi, 1e-9));
+    const share = v => o.log ? clamp((Math.log(Math.max(v, 1e-9)) - l0) / (l1 - l0 || 1), 0, 1) : clamp((v - lo) / range, 0, 1);
+    const color = v => o.colors ? ramp(o.colors, share(v)) : `color-mix(in srgb, var(--accent) ${Math.round(12 + 88 * share(v))}%, var(--panel))`;
     vis.forEach((s, j) => {
       add('text', { class: 'tick', x: left - 6, y: top + ch * (j + 0.5) + 4, 'text-anchor': 'end' }, s.label);
       rows.forEach((r, i) => {
         const v = num(r[s.key]), ok = Number.isFinite(v);
-        cell(i, j, ok ? 'heat v' : 'heat', ok ? `--p: ${Math.round(12 + 88 * share(v))}%` : null);
+        if (!ok && thin) return;
+        cell(i, j, ok ? 'heat v' : 'heat', ok ? (o.colors ? `fill: ${color(v)}` : `--p: ${Math.round(12 + 88 * share(v))}%`) : null);
         const t = ok && o.values && fv(v, s);
         if (t && textW(t) <= cw - 4 && ch >= 14) val(P[i], top + ch * (j + 0.5) + 4, t, 'middle', share(v) > 0.6 ? 'var(--on-accent)' : 'var(--text)');
       });
@@ -872,27 +1015,46 @@ export function chart(data, o = {}) {
       mark([i, j]) {
         cell(i, j, 'heat lift');
         const s = vis[j], v = num(rows[i][s.key]);
-        return { x: P[i] + cw / 2, y: top + ch * (j + 0.5), title: lab(i), lines: [[`color-mix(in srgb, var(--accent) ${Math.round(12 + 88 * share(v))}%, var(--panel))`, fv(v, s), s.label]] };
+        return { x: P[i] + cw / 2, y: top + ch * (j + 0.5), title: lab(i), lines: [[Number.isFinite(v) ? color(v) : 'var(--control)', fv(v, s), s.label]] };
       },
     };
   }
 
   const legend = () => {
+    keys.className = 'ui-legend';
     if (type === 'heatmap') {
       keys.hidden = !G;
-      return G && keys.replaceChildren(h('span', { class: 'scale' }, fv(G.lo), h('i'), fv(G.hi)));
+      return G && keys.replaceChildren(h('span', { class: 'scale' }, fv(G.lo), h('i', { style: o.colors ? `background: ${rampCSS(o.colors)}` : null }), fv(G.hi)));
     }
-    const s0 = shown()[0] || S[0];
-    const items = round ? rows.map((r, i) => ['#' + i, lab(i), paint(null, i, rows.length)[0], fv(num(r[s0?.key]), s0), false])
-      : S.map(s => [s.key, s.label, s.paint[0], null, type === 'radar' || !/bar|area|scatter/.test(s.type || type)]);
-    keys.hidden = !(o.legend ?? items.length > 1);
-    keys.replaceChildren(...items.map(([k, t, c, v, line]) => h('button', {
+    const key = (k, t, c, line, v) => h('button', {
       type: 'button', class: 'key', 'aria-pressed': String(!off.has(k)), style: `--c: ${c}`,
       onclick: () => {
         off.has(k) ? off.delete(k) : off.add(k);
         draw();
       },
-    }, h('i', { class: line ? 'ln' : null }), t, v != null && h('b', {}, v))));
+    }, h('i', { class: line ? 'ln' : null }), t, v != null && h('b', {}, v));
+    const line = s => type === 'radar' || !/bar|area|scatter/.test(s.type || type);
+    const vals = s => rows.map(r => num(r[s.key])).filter(Number.isFinite);
+    if (!round && o.legend === 'table') { // each series with its stats, like mean, max and min
+      const stats = o.stats || ['mean', 'max', 'min'], NAMES = { mean: 'Mean', max: 'Max', min: 'Min', last: 'Last', sum: 'Total' };
+      const calc = (s, k) => {
+        const v = vals(s), sum = v.reduce((a, b) => a + b, 0);
+        return !v.length ? null : k === 'mean' ? sum / v.length : k === 'max' ? Math.max(...v) : k === 'min' ? Math.min(...v) : k === 'sum' ? sum : v.at(-1);
+      };
+      keys.className = 'ui-legend table';
+      return keys.replaceChildren(h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Name'), stats.map(k => h('th', {}, NAMES[k] || k)))),
+        h('tbody', {}, S.map(s => h('tr', {}, h('td', {}, key(s.key, s.label, s.paint[0], line(s))), stats.map(k => h('td', {}, fv(calc(s, k), s))))))));
+    }
+    if (!round && o.legend === 'share') { // each series' share of everything shown, in big figures
+      const sums = S.map(s => vals(s).reduce((a, b) => a + Math.abs(b), 0)), all = S.reduce((a, s, i) => a + (off.has(s.key) ? 0 : sums[i]), 0);
+      keys.className = 'ui-legend share';
+      return keys.replaceChildren(...S.map((s, i) => key(s.key, s.label, s.paint[0], line(s), off.has(s.key) || !all ? '–' : format(sums[i] / all * 100, { unit: '%', digits: 1 }))));
+    }
+    const s0 = shown()[0] || S[0];
+    const items = round ? rows.map((r, i) => ['#' + i, lab(i), paint(null, i, rows.length)[0], fv(num(r[s0?.key]), s0), false])
+      : S.map(s => [s.key, s.label, s.paint[0], null, line(s)]);
+    keys.hidden = !(o.legend ?? items.length > 1);
+    keys.replaceChildren(...items.map(([k, t, c, v, ln]) => key(k, t, c, ln, v)));
   };
 
   const summary = () => {
@@ -905,13 +1067,23 @@ export function chart(data, o = {}) {
     }).join('; ');
   };
 
-  const hide = () => {
+  // tell makes the charts synced with this one show the same moment (or nothing, with null)
+  const tell = i => {
+    if (!o.sync) return;
+    for (const ref of linked.get(o.sync) || []) {
+      const c = ref.deref();
+      if (!c) linked.get(o.sync).delete(ref);
+      else if (c !== el && c.isConnected) c.follow(i == null || !rows[i] ? null : X != null ? rows[i][X] : i);
+    }
+  };
+  const hide = quiet => {
+    if (cur != null && quiet !== true) tell(null);
     cur = null;
     tip.hidden = true;
     hov?.replaceChildren();
   };
-  const show = c => {
-    if (!G || c == null) return hide();
+  const show = (c, quiet) => {
+    if (!G || c == null) return hide(quiet);
     cur = Array.isArray(c) ? [Math.min(c[0], G.n - 1), Math.min(c[1], G.m - 1)] : Math.min(c, G.n - 1);
     hov.replaceChildren();
     const m = G.mark(cur);
@@ -921,7 +1093,20 @@ export function chart(data, o = {}) {
     const w = tip.offsetWidth, th = tip.offsetHeight;
     tip.style.left = Math.max(0, m.x + 14 + w > box.clientWidth ? m.x - 14 - w : m.x + 14) + 'px';
     tip.style.top = clamp(m.y - th / 2, 0, Math.max(0, box.clientHeight - th)) + 'px';
+    if (quiet !== true && m.at != null) tell(m.at);
   };
+  // follow shows the row nearest x (from a synced chart), or hides the readout
+  el.follow = x => {
+    if (!G || round || type === 'heatmap' || type === 'radar') return;
+    if (x == null) return hide(true);
+    let best = null, d = Infinity;
+    rows.forEach((r, i) => {
+      const v = X != null ? r[X] : i, e = v instanceof Date || typeof v === 'number' ? Math.abs(Number(v) - Number(x)) : String(v) === String(x) ? 0 : Infinity;
+      if (e < d) [best, d] = [i, e];
+    });
+    best == null ? hide(true) : show(best, true);
+  };
+  if (o.sync) (linked.get(o.sync) || linked.set(o.sync, new Set()).get(o.sync)).add(new WeakRef(el));
 
   const draw = () => {
     const W = box.clientWidth, H = box.clientHeight;
@@ -933,7 +1118,7 @@ export function chart(data, o = {}) {
     plot.append(hov = svg('g', { class: 'hov' }));
     legend();
     plot.setAttribute('aria-label', summary());
-    cur != null && G ? show(cur) : hide();
+    cur != null && G ? show(cur, true) : hide(true); // a redraw doesn't move the synced charts
   };
   new ResizeObserver(draw).observe(box);
 
@@ -965,7 +1150,7 @@ export function chart(data, o = {}) {
   const openDetail = async () => {
     const title = o.label ?? 'Chart', big = chart([], { ...o, detail: false, height: Math.round(clamp(innerHeight * 0.55, 200, 460)) });
     const list = h('div', { class: 'ui-detail-table', hidden: true });
-    const d = h('dialog', { class: 'modal ui-detail', 'aria-label': title, onclose: () => d.remove(), onclick: e => e.target === d && d.close() },
+    const d = h('dialog', { class: 'modal ui-detail', 'aria-label': title, onclose: () => leave(d), onclick: e => e.target === d && d.close() },
       h('div', { class: 'ui-spread' }, h('h2', {}, title), row(
         segmented(['Chart', 'Table'], 'Chart', v => {
           big.hidden = v === 'Table';
@@ -1044,10 +1229,12 @@ export function keyValue(data) {
   return el.set(data);
 }
 
-// table shows rows under column headings. columns are keys, or { key, label, unit, digits, align, format }
-// where format(value, row) returns the cell. Rows are objects (or arrays, in column order). Numbers are
-// right-aligned. sort: true sorts the rows by a column when its heading is clicked. set(rows) updates it.
-export function table(cols, rows, { empty: none = 'Nothing yet', sort } = {}) {
+// table shows rows under column headings. columns are keys, or { key, label, unit, digits, align, format, type, href }
+// where format(value, row) returns the cell. type 'check' shows true and false as ✓ Yes and ✕ No badges (yes and no
+// change the words); type 'badge' shows the value as a badge, toned by tones: { Online: 'good' }. href(row) makes the
+// cell a link. Rows are objects (or arrays, in column order). Numbers are right-aligned. sort: true sorts the rows by
+// a column when its heading is clicked; striped: true shades every other row. set(rows) updates it.
+export function table(cols, rows, { empty: none = 'Nothing yet', sort, striped } = {}) {
   const c = cols.map(x => typeof x === 'string' ? { key: x } : x);
   const cell = (r, i) => Array.isArray(r) ? r[i] : r[c[i].key];
   let list = [], by = -1, dir = 1;
@@ -1057,7 +1244,13 @@ export function table(cols, rows, { empty: none = 'Nothing yet', sort } = {}) {
     draw();
   } }, x.label ?? x.key, icon('arrow-up', 12)) : x.label ?? x.key));
   const body = h('tbody');
-  const el = h('table', { class: 'ui-table' }, h('thead', {}, h('tr', {}, heads)), body);
+  const el = h('table', { class: 'ui-table' + (striped ? ' striped' : '') }, h('thead', {}, h('tr', {}, heads)), body);
+  const show = (x, v, r, n) => { // a cell's content, by the column's type
+    const t = x.format ? x.format(v, r) : x.type === 'check' ? (v == null || v === '' ? '—' : badge(v ? x.yes ?? 'Yes' : x.no ?? 'No', v ? 'good' : 'bad', { icon: v ? 'check' : 'x' }))
+      : x.type === 'badge' ? (v == null || v === '' ? '' : badge(v, x.tones?.[v] ?? 'neutral')) : n ? format(v, x) : v ?? '';
+    const url = x.href?.(r);
+    return url ? h('a', { href: url, target: /^https?:/.test(url) ? '_blank' : null, rel: 'noopener' }, t) : t;
+  };
   const blank = v => v == null || v === '';
   const order = (a, b) => {
     const x = cell(a, by), y = cell(b, by);
@@ -1065,7 +1258,7 @@ export function table(cols, rows, { empty: none = 'Nothing yet', sort } = {}) {
     return (typeof x === 'number' && typeof y === 'number' ? x - y : String(x).localeCompare(String(y), undefined, { numeric: true })) * dir;
   };
   const draw = () => {
-    const num = c.map((x, i) => x.align === 'right' || x.align !== 'left' && list.some(r => typeof cell(r, i) === 'number'));
+    const num = c.map((x, i) => x.align === 'right' || x.align !== 'left' && !x.type && list.some(r => typeof cell(r, i) === 'number'));
     heads.forEach((th, i) => {
       th.classList.toggle('num', num[i]);
       if (sort) th.setAttribute('aria-sort', by !== i ? 'none' : dir > 0 ? 'ascending' : 'descending');
@@ -1073,7 +1266,7 @@ export function table(cols, rows, { empty: none = 'Nothing yet', sort } = {}) {
     const shown = by < 0 ? list : [...list].sort(order);
     body.replaceChildren(...(shown.length ? shown.map(r => h('tr', {}, c.map((x, i) => {
       const v = cell(r, i);
-      return h('td', { class: num[i] ? 'num' : null }, x.format ? x.format(v, r) : num[i] ? format(v, x) : v ?? '');
+      return h('td', { class: num[i] ? 'num' : null }, show(x, v, r, num[i]));
     }))) : [h('tr', {}, h('td', { colSpan: c.length, class: 'none' }, none))]));
   };
   el.set = rows => {
@@ -1098,7 +1291,7 @@ const decimals = step => (String(step).split('.')[1] || '').length;
 const snapTo = (v, min, max, step) => clamp(+(Math.round((v - min) / step) * step + min).toFixed(6), min, max);
 
 // knob is a round control from min to max, turned by dragging around it, with the arrow keys, or with the mouse
-// wheel once focused. look 'arc' is a ring with the value inside; 'dial' is a raised knob with a pointer, a ring of
+// wheel over it. look 'arc' is a ring with the value inside; 'dial' is a raised knob with a pointer, a ring of
 // dots and − and + buttons. It calls back as it turns, or once let go with live: false.
 export function knob(value, onchange, { min = 0, max = 100, step = 1, unit = '', digits, label, size = 120, look = 'arc', tone, live = true } = {}) {
   const dial = look === 'dial', A0 = 135, SWEEP = 270, N = 21; // 270° from the bottom left, open at the bottom
@@ -1177,11 +1370,7 @@ export function knob(value, onchange, { min = 0, max = 100, step = 1, unit = '',
     e.preventDefault();
     go(n);
   });
-  turn.addEventListener('wheel', e => {
-    if (document.activeElement !== turn) return; // not while the page scrolls past it
-    e.preventDefault();
-    go(v + (e.deltaY < 0 ? step : -step));
-  }, { passive: false });
+  wheelSteps(turn, s => go(v + s * step));
   const el = h('div', { class: 'ui-knob' + (dial ? ' dial' : ''), style: `--size: ${size}px` }, turn,
     dial && [button('', () => go(v - step), { icon: 'minus', title: 'Less', small: true }), button('', () => go(v + step), { icon: 'plus', title: 'More', small: true })]);
   setTone(el, tone);
@@ -1296,9 +1485,11 @@ export function colorPicker(value, onchange, { label = 'Color', swatches, inline
 }
 
 // pad is a 2D control, the "matrix": a point moved around an area, like a light's warmth (x) and brightness (y),
-// as { x, y }. With curve: true the value is a list of points joined by a smooth line, like a fan curve (temperature
-// → fan speed). Drag a point, or focus it and use the arrow keys (Shift for steps of 10). x and y are
-// { min, max, step, unit, label }. It calls back while dragging, or once let go with live: false.
+// as { x, y }. Lines through the middle split it into four quarters, with each range's ends at their ends. x and y
+// are { min, max, step, unit, label }, each with its own range, like x from -100 to 100 and y from 0 to 100. With
+// curve: true the value is a list of points joined by a smooth line, like a fan curve (temperature → fan speed),
+// over a grid. Drag a point, or focus it and use the arrow keys (Shift for steps of 10). It calls back while
+// dragging, or once let go with live: false.
 export function pad(value, onchange, { x: xo, y: yo, height = 200, curve, live = true, label } = {}) {
   const X = { min: 0, max: 100, step: 1, unit: '', label: 'X', ...xo }, Y = { min: 0, max: 100, step: 1, unit: '', label: 'Y', ...yo };
   const bg = svg('rect', { class: 'bg', x: 0.5, y: 0.5, rx: 6 }), rules = svg('g'), cross = svg('path', { class: 'cross' }), line = svg('path', { class: 'line' }), dots = svg('g');
@@ -1313,10 +1504,22 @@ export function pad(value, onchange, { x: xo, y: yo, height = 200, curve, live =
     if (!W) return;
     bg.setAttribute('width', W - 1);
     bg.setAttribute('height', Ht - 1);
-    const inner = A => ticks(A.min, A.max, Math.max(2, Math.round((A === X ? W : Ht) / 70)), true, true).out.filter(v => v > A.min && v < A.max);
-    rules.replaceChildren(
-      ...inner(X).map(v => svg('path', { class: 'rule', d: `M${Math.round(px({ x: v, y: Y.min })[0]) + 0.5} 0V${Ht}` })),
-      ...inner(Y).map(v => svg('path', { class: 'rule', d: `M0 ${Math.round(px({ x: X.min, y: v })[1]) + 0.5}H${W}` })));
+    if (curve) { // a graph: rules to read it by
+      const inner = A => ticks(A.min, A.max, Math.max(2, Math.round((A === X ? W : Ht) / 70)), true, true).out.filter(v => v > A.min && v < A.max);
+      rules.replaceChildren(
+        ...inner(X).map(v => svg('path', { class: 'rule', d: `M${Math.round(px({ x: v, y: Y.min })[0]) + 0.5} 0V${Ht}` })),
+        ...inner(Y).map(v => svg('path', { class: 'rule', d: `M0 ${Math.round(px({ x: X.min, y: v })[1]) + 0.5}H${W}` })));
+    } else { // two values: a line through the middle of each, making four quarters, with the ends of each range
+      const cx = Math.round(W / 2) + 0.5, cy = Math.round(Ht / 2) + 0.5, f = (v, A) => format(v, { unit: A.unit, digits: A.digits ?? decimals(A.step) });
+      const end = (t, x, y, anchor) => {
+        const e = svg('text', { class: 'lim', x, y, 'text-anchor': anchor });
+        e.textContent = t;
+        return e;
+      };
+      rules.replaceChildren(svg('path', { class: 'rule mid', d: `M${cx} 0V${Ht}M0 ${cy}H${W}` }),
+        end(f(X.min, X), 6, cy - 5, 'start'), end(f(X.max, X), W - 6, cy - 5, 'end'),
+        end(f(Y.max, Y), cx + 5, 13, 'start'), end(f(Y.min, Y), cx + 5, Ht - 6, 'start'));
+    }
     const p = pts.map(px);
     marks.forEach((m, i) => {
       m.setAttribute('cx', p[i][0].toFixed(1));
@@ -1447,22 +1650,32 @@ async function copyText(s) {
   t.remove();
 }
 
-// output is text to read but not edit, like a command's output or a log: monospace unless mono: false, with a copy
-// button. set(text) replaces it; push(line) adds a line, keeping the last keep lines, and follows the end unless
-// you've scrolled up.
-export function output(text, { label, mono = true, copy = true, height = 200, keep = 500 } = {}) {
+// output is text to read but not edit, like a command's output or a log: monospace unless mono: false, with copy and
+// "open larger" buttons (larger: false leaves that out; the larger view keeps up with new lines). set(text) replaces
+// it; push(line) adds a line, keeping the last keep lines, and follows the end unless you've scrolled up.
+export function output(text, { label, mono = true, copy = true, height = 200, keep = 500, larger = true } = {}) {
   const pre = h('pre', { tabindex: 0, 'aria-label': label, style: `max-height: ${height}px` });
   const copyBtn = copy && button('', async () => {
     await copyText(pre.textContent);
     copyBtn.replaceChildren(icon('check', 14));
     setTimeout(() => copyBtn.replaceChildren(icon('copy', 14)), 1500);
   }, { icon: 'copy', title: 'Copy', small: true });
-  const el = h('div', { class: 'ui-output' + (mono ? '' : ' prose') }, pre, copyBtn);
+  const views = new Set([pre]); // this one, and the larger view while it's open
+  const bigBtn = larger && button('', () => {
+    const big = h('pre', { tabindex: 0, 'aria-label': label, class: 'big' });
+    views.add(big);
+    show();
+    big.scrollTop = big.scrollHeight;
+    expand(label || 'Text', h('div', { class: 'ui-output' + (mono ? '' : ' prose') }, big)).addEventListener('close', () => views.delete(big));
+  }, { icon: 'maximize', title: 'Open larger', small: true });
+  const el = h('div', { class: 'ui-output' + (mono ? '' : ' prose') }, pre, h('div', { class: 'tools' }, bigBtn, copyBtn));
   let lines = [];
   const show = () => {
-    const atEnd = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
-    pre.textContent = lines.join('\n');
-    if (atEnd) pre.scrollTop = pre.scrollHeight;
+    for (const p of views) {
+      const atEnd = p.scrollHeight - p.scrollTop - p.clientHeight < 24;
+      p.textContent = lines.join('\n');
+      if (atEnd) p.scrollTop = p.scrollHeight;
+    }
   };
   el.set = t => {
     lines = String(t ?? '').split('\n').slice(-keep);
@@ -1509,9 +1722,10 @@ function place(anchor, panel, side) {
   panel.style.setProperty('--ay', clamp(a.top + a.height / 2 - y, 14, p.height - 14) + 'px');
 }
 
-// openAt shows panel by anchor and keeps it there while the page scrolls. When it closes it leaves the page (a
-// submenu stays inside its parent, so that one stays open), and the focus goes back to the anchor.
-function openAt(anchor, panel, side = 'bottom', parent = document.body) {
+// openAt shows panel by anchor and keeps it there while the page scrolls. It goes inside the modal dialog the anchor
+// is in, if any, since a modal dialog makes everything outside it unclickable (a submenu goes inside its menu, so
+// that one stays open). When it closes it leaves the page, and the focus goes back to the anchor.
+function openAt(anchor, panel, side = 'bottom', parent = anchor.closest('dialog:modal') || document.body) {
   parent.append(panel);
   panel.showPopover();
   const go = e => e?.target instanceof Node && panel.contains(e.target) || place(anchor, panel, side);
@@ -1527,7 +1741,7 @@ function openAt(anchor, panel, side = 'bottom', parent = document.body) {
     anchor.setAttribute('aria-expanded', 'false');
     const f = document.activeElement;
     if (!f || f === document.body || panel.contains(f)) anchor.focus({ preventScroll: true });
-    panel.remove();
+    leave(panel); // once it has faded out
   });
 }
 
@@ -1757,34 +1971,48 @@ const addMonths = (s, n) => {
 };
 
 // wheel picks one of the options by scrolling them through a window, like a phone's picker, and calls back once
-// it settles. options are like radios'; rows is how many show (odd). The arrow keys, Page Up/Down, Home and End
-// turn it too.
+// it settles. options are like radios'; rows is how many show (odd). Each notch of the mouse wheel turns it by one;
+// it can be dragged (with the mouse too) or swiped, an option clicked, and the arrow keys, Page Up/Down, Home and
+// End turn it.
 export function wheel(options, value, onchange, { label, rows = 5 } = {}) {
   const list = choices(options), IH = 32; // px per row
-  let idx = Math.max(0, list.findIndex(([v]) => same(v, value))), settle, ticking = false;
-  const items = list.map(([, t], i) => h('div', { class: 'item', onclick: () => go(i, true, true) }, t));
+  let idx = Math.max(0, list.findIndex(([v]) => same(v, value))), told = idx, settle, ticking = false, drag = null;
+  const faces = list.map(([, t]) => h('span', {}, t)); // they tilt; the rows they're in stay put, for scroll snapping
+  const items = faces.map((f, i) => h('div', { class: 'item', onclick: () => drag?.moved || go(i) }, f));
   const track = h('div', { class: 'track', style: `height: ${rows * IH}px; padding: ${(rows - 1) / 2 * IH}px 0` }, items);
   const el = h('div', { class: 'ui-wheel', role: 'spinbutton', tabindex: 0, 'aria-label': label, 'aria-valuemin': 0, 'aria-valuemax': list.length - 1 }, track);
   const paint = () => {
     ticking = false;
     const c = track.scrollTop / IH;
-    items.forEach((it, i) => {
+    faces.forEach((f, i) => {
       const d = i - c;
-      it.style.opacity = 1 - Math.min(Math.abs(d), 3) * 0.28;
-      it.style.transform = `rotateX(${clamp(-d * 22, -75, 75)}deg)`;
+      f.style.opacity = 1 - Math.min(Math.abs(d), 3) * 0.28;
+      f.style.transform = `rotateX(${clamp(-d * 22, -75, 75)}deg)`;
     });
   };
   const aria = () => {
     el.setAttribute('aria-valuenow', idx);
     el.setAttribute('aria-valuetext', list[idx]?.[1] ?? '');
   };
-  const go = (i, fire, smooth) => {
-    i = clamp(i, 0, list.length - 1);
-    const changed = i !== idx;
+  const report = () => {
+    if (told === idx || !list[idx]) return;
+    told = idx;
+    onchange?.(list[idx][0]);
+  };
+  // go turns it to option i, and calls back once it's there
+  const go = (i, smooth = true) => {
+    idx = clamp(i, 0, list.length - 1);
+    aria();
+    if (Math.abs(track.scrollTop - idx * IH) < 1) return report();
+    track.scrollTo({ top: idx * IH, behavior: smooth && !still() ? 'smooth' : 'instant' });
+  };
+  // land settles it once it stops: on the option nearest the middle, right in the middle
+  const land = () => {
+    const i = clamp(Math.round(track.scrollTop / IH), 0, list.length - 1);
+    if (Math.abs(track.scrollTop - i * IH) >= 1) return go(i);
     idx = i;
     aria();
-    track.scrollTo({ top: i * IH, behavior: smooth ? 'smooth' : 'instant' });
-    if (fire && changed) onchange?.(list[i][0]);
+    report();
   };
   track.addEventListener('scroll', () => {
     if (!ticking) {
@@ -1792,19 +2020,36 @@ export function wheel(options, value, onchange, { label, rows = 5 } = {}) {
       requestAnimationFrame(paint);
     }
     clearTimeout(settle);
-    settle = setTimeout(() => {
-      const i = clamp(Math.round(track.scrollTop / IH), 0, list.length - 1);
-      if (i === idx) return;
-      idx = i;
-      aria();
-      onchange?.(list[i][0]);
-    }, 150);
+    if (!drag?.moved) settle = setTimeout(land, 120);
   });
+  wheelSteps(el, s => go(idx - s));
+  // a finger scrolls it natively; the mouse drags it
+  track.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' && !e.button) drag = { y: e.clientY, top: track.scrollTop, id: e.pointerId, moved: false };
+  });
+  track.addEventListener('pointermove', e => {
+    if (!drag) return;
+    const dy = e.clientY - drag.y;
+    if (!drag.moved) {
+      if (Math.abs(dy) < 4) return;
+      drag.moved = true;
+      track.setPointerCapture(drag.id);
+      el.classList.add('dragging'); // no snapping while it's held
+    }
+    track.scrollTop = drag.top - dy;
+  });
+  const drop = () => {
+    if (!drag) return;
+    el.classList.remove('dragging');
+    if (drag.moved) go(Math.round(track.scrollTop / IH));
+    setTimeout(() => (drag = null)); // after the click that ends it
+  };
+  for (const ev of ['pointerup', 'pointercancel']) track.addEventListener(ev, drop);
   el.addEventListener('keydown', e => {
     const n = { ArrowUp: idx - 1, ArrowDown: idx + 1, PageUp: idx - 5, PageDown: idx + 5, Home: 0, End: list.length - 1 }[e.key];
     if (n == null) return;
     e.preventDefault();
-    go(n, true, true);
+    go(n);
   });
   // it can only scroll once it's on screen, like in a panel that just opened
   new ResizeObserver(() => {
@@ -1813,143 +2058,329 @@ export function wheel(options, value, onchange, { label, rows = 5 } = {}) {
     paint();
   }).observe(track);
   aria();
-  return wire(el, () => list[idx]?.[0], v => go(list.findIndex(([x]) => same(x, v)), false, false));
+  return wire(el, () => list[idx]?.[0], v => {
+    told = idx = Math.max(0, list.findIndex(([x]) => same(x, v)));
+    go(idx, false);
+  });
 }
 
-// timePicker picks a time of day as HH:MM (HH:MM:SS with seconds: true) on wheels: a field that opens them, or the
-// wheels themselves with inline: true. step is the minutes between choices.
-export function timePicker(value, onchange, { step = 1, seconds, label = 'Time', inline } = {}) {
-  let hh, mm, ss, field;
+// gridKeys moves the focus between box's buttons with the arrow keys, cols() of them to a row.
+function gridKeys(box, cols) {
+  box.addEventListener('keydown', e => {
+    const all = [...box.querySelectorAll('button')], i = all.indexOf(document.activeElement);
+    const d = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -cols(), ArrowDown: cols() }[e.key];
+    if (i < 0 || !d || !all[i + d]) return;
+    e.preventDefault();
+    all[i].tabIndex = -1;
+    all[i + d].tabIndex = 0;
+    all[i + d].focus();
+  });
+}
+
+// timePicker picks a time of day: format 'h:m' (HH:MM, the default), 'h:m:s' (HH:MM:SS) or 'h' (HH). It shows the
+// hours, then the minutes and seconds, as a grid, or on wheels with wheel: true: a field that opens them, or the
+// grid or wheels themselves with inline: true. step is the minutes (and seconds) between choices.
+export function timePicker(value, onchange, { format = 'h:m', step = 1, wheel: wheels, inline, label = 'Time' } = {}) {
+  const parts = format.split(':').slice(0, 3), names = { h: 'Hours', m: 'Minutes', s: 'Seconds' };
+  let t, field, show;
   const read = v => {
-    [hh = 0, mm = 0, ss = 0] = String(v || '00:00').split(':').map(n => +n || 0);
-    mm -= mm % step;
+    const n = String(v || '00').split(':').map(x => +x || 0);
+    t = parts.map((p, i) => p === 'h' ? clamp(n[i] || 0, 0, 23) : clamp(n[i] || 0, 0, 59) - (n[i] || 0) % step);
   };
   read(value);
-  const val = () => [hh, mm, ...(seconds ? [ss] : [])].map(pad2).join(':');
-  const nums = (n, by = 1) => Array.from({ length: Math.ceil(n / by) }, (_, i) => [i * by, pad2(i * by)]);
-  const fire = () => {
+  const val = () => t.map(pad2).join(':');
+  const nums = p => p === 'h' ? Array.from({ length: 24 }, (_, i) => i) : Array.from({ length: Math.ceil(60 / step) }, (_, i) => i * step);
+  const fire = done => {
     field?.show(val());
+    if (done) field?.close();
     onchange?.(val());
   };
-  const wh = wheel(nums(24), hh, v => (hh = v, fire()), { label: 'Hours' });
-  const wm = wheel(nums(60, step), mm, v => (mm = v, fire()), { label: 'Minutes' });
-  const ws = seconds && wheel(nums(60), ss, v => (ss = v, fire()), { label: 'Seconds' });
-  const body = h('div', { class: 'ui-wheels', role: 'group', 'aria-label': label }, wh, h('span', {}, ':'), wm, ws && [h('span', {}, ':'), ws]);
-  const set = v => {
-    read(v);
-    wh.set(hh);
-    wm.set(mm);
-    ws?.set(ss);
-    field?.show(val());
-  };
-  if (!inline) field = pickerField(val(), 'clock', label, body);
-  return wire(field || body, val, set);
-}
-
-// dateWheels picks a day on day, month and year wheels.
-function dateWheels(value, onchange, { min, max } = {}) {
-  const now = new Date();
-  let [y, m, d] = (value || isoDay(now)).split('-').map(Number);
-  const y0 = min ? +min.slice(0, 4) : now.getFullYear() - 100, y1 = max ? +max.slice(0, 4) : now.getFullYear() + 20;
-  const val = () => `${y}-${pad2(m)}-${pad2(d)}`;
-  const show = () => {
-    wd.set(d);
-    wm.set(m);
-    wy.set(y);
-  };
-  const changed = () => {
-    d = Math.min(d, new Date(y, m, 0).getDate()); // 31 February is 28 or 29
-    const v = min && val() < min ? min : max && val() > max ? max : val();
-    [y, m, d] = v.split('-').map(Number);
-    show();
-    onchange?.(val());
-  };
-  const wd = wheel(Array.from({ length: 31 }, (_, i) => i + 1), d, v => (d = v, changed()), { label: 'Day' });
-  const wm = wheel(Array.from({ length: 12 }, (_, i) => [i + 1, new Date(2000, i, 1).toLocaleDateString(undefined, { month: 'short' })]), m, v => (m = v, changed()), { label: 'Month' });
-  const wy = wheel(Array.from({ length: y1 - y0 + 1 }, (_, i) => y0 + i), y, v => (y = v, changed()), { label: 'Year' });
-  return wire(h('div', { class: 'ui-wheels', role: 'group', 'aria-label': 'Date' }, wd, wm, wy), val, v => {
-    [y, m, d] = (v || isoDay(now)).split('-').map(Number);
-    show();
-  });
-}
-
-// calendar is a month to pick a day from, as YYYY-MM-DD. Its title switches to the year's months; the arrow keys
-// move by day and week, Page Up/Down by month (with Shift, by year). min and max limit it. marks puts a dot under
-// days: a list of days, or { 'YYYY-MM-DD': tone }; mark(marks) changes them.
-export function calendar(value, onchange, { min, max, weekStart = 1, marks } = {}) {
-  let sel = value || '', focus = sel || isoDay(new Date()), months = false, dots = new Map();
-  const title = h('button', { type: 'button', class: 'title', 'aria-live': 'polite' });
-  const back = button('', () => turn(-1), { icon: 'chevron-left', title: 'Earlier' }), fwd = button('', () => turn(1), { icon: 'chevron-right', title: 'Later' });
-  const grid = h('div', { class: 'days' });
-  const el = h('div', { class: 'ui-cal' }, h('div', { class: 'head' }, title, back, fwd), grid);
-  const ok = d => (!min || d >= min) && (!max || d <= max);
-  const turn = n => {
-    focus = addMonths(focus, months ? 12 * n : n);
-    draw();
-  };
-  const name = (b, t) => {
-    b.title = t;
-    b.setAttribute('aria-label', t);
-  };
-  const draw = () => {
-    const f = dayOf(focus), Y = f.getFullYear(), M = f.getMonth();
-    name(back, months ? 'Previous year' : 'Previous month');
-    name(fwd, months ? 'Next year' : 'Next month');
-    grid.className = months ? 'months' : 'days';
-    grid.setAttribute('role', months ? 'group' : 'grid');
-    if (months) {
-      title.textContent = Y;
-      return grid.replaceChildren(...Array.from({ length: 12 }, (_, m) => h('button', {
-        type: 'button', class: 'month', 'aria-selected': sel.slice(0, 7) === `${Y}-${pad2(m + 1)}` ? 'true' : 'false',
+  let body;
+  if (wheels) {
+    const ws = parts.map((p, i) => wheel(nums(p).map(n => [n, pad2(n)]), t[i], v => (t[i] = v, fire()), { label: names[p] }));
+    body = h('div', { class: 'ui-wheels', role: 'group', 'aria-label': label }, ws.flatMap((w, i) => i ? [h('span', {}, ':'), w] : [w]));
+    show = () => ws.forEach((w, i) => w.set(t[i]));
+  } else {
+    let at = 0; // the part being picked
+    const segs = parts.map((p, i) => h('button', { type: 'button', class: 'seg', 'aria-label': names[p], onclick: () => (at = i, draw()) }));
+    const cells = h('div', { class: 'cells', role: 'group' });
+    const draw = () => {
+      segs.forEach((s, i) => {
+        s.textContent = pad2(t[i]);
+        s.setAttribute('aria-pressed', i === at);
+      });
+      const list = nums(parts[at]);
+      cells.className = 'cells' + (list.length > 24 ? ' c10' : '');
+      cells.setAttribute('aria-label', names[parts[at]]);
+      cells.replaceChildren(...list.map(n => h('button', {
+        type: 'button', class: 'num', 'aria-pressed': String(n === t[at]), tabindex: n === t[at] ? 0 : -1,
         onclick: () => {
-          focus = addMonths(focus, m - M);
-          months = false;
+          t[at] = n;
+          const last = at === parts.length - 1;
+          at = last ? field ? 0 : at : at + 1; // on to the minutes, then the seconds
           draw();
-          grid.querySelector('[tabindex="0"]')?.focus();
+          if (!last) cells.querySelector('[tabindex="0"]')?.focus();
+          fire(last);
         },
-      }, new Date(Y, m, 1).toLocaleDateString(undefined, { month: 'short' }))));
-    }
-    title.textContent = f.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
-    const start = new Date(Y, M, 1 - (new Date(Y, M, 1).getDay() - weekStart + 7) % 7), today = isoDay(new Date());
-    const head = h('div', { role: 'row' }, Array.from({ length: 7 }, (_, i) => {
-      const wd = new Date(2024, 0, 7 + (weekStart + i) % 7); // 7 January 2024 was a Sunday
-      return h('abbr', { role: 'columnheader', title: wd.toLocaleDateString(undefined, { weekday: 'long' }) }, wd.toLocaleDateString(undefined, { weekday: 'narrow' }));
-    }));
-    grid.replaceChildren(head, ...Array.from({ length: 6 }, (_, w) => h('div', { role: 'row' }, Array.from({ length: 7 }, (_, i) => {
-      const d = new Date(start);
-      d.setDate(start.getDate() + w * 7 + i);
-      const s = isoDay(d), mark = dots.get(s);
-      return h('button', {
-        type: 'button', role: 'gridcell', class: 'day' + (d.getMonth() !== M ? ' out' : ''), tabindex: s === focus ? 0 : -1, 'data-d': s,
-        'aria-selected': s === sel ? 'true' : 'false', 'aria-current': s === today ? 'date' : null, 'aria-disabled': ok(s) ? null : 'true',
-        'aria-label': d.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }),
-      }, String(d.getDate()), mark && h('i', { 'data-tone': mark === true ? null : mark }));
-    }))));
+      }, pad2(n))));
+      if (!cells.querySelector('[tabindex="0"]')) cells.firstChild.tabIndex = 0;
+    };
+    gridKeys(cells, () => cells.classList.contains('c10') ? 10 : 6);
+    body = h('div', { class: 'ui-clock', role: 'group', 'aria-label': label }, h('div', { class: 'segs' }, segs.flatMap((s, i) => i ? [h('span', {}, ':'), s] : [s])), cells);
+    show = () => {
+      at = 0;
+      draw();
+    };
+    draw();
+  }
+  if (!inline) field = pickerField(val(), 'clock', label, body);
+  return wire(field || body, val, v => {
+    read(v);
+    show();
+    field?.show(val());
+  });
+}
+
+// ---- days, weeks, months and years. Each is a key that sorts in time order: a day YYYY-MM-DD, an ISO week YYYY-Www
+// (Monday to Sunday), a month YYYY-MM, a year YYYY. A period is { from, to }.
+
+const DAY_KEYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+const isWeekend = wd => wd === 0 || wd === 6; // getDay()
+const dayName = (wd, format) => new Date(2024, 0, 7 + wd).toLocaleDateString(undefined, { weekday: format }); // 7 January 2024 was a Sunday
+function isoWeek(day) {
+  const d = dayOf(day), t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+  t.setUTCDate(t.getUTCDate() + 4 - (t.getUTCDay() || 7)); // a week belongs to the year its Thursday is in
+  const y = t.getUTCFullYear();
+  return `${y}-W${pad2(Math.ceil(((t - Date.UTC(y, 0, 1)) / 864e5 + 1) / 7))}`;
+}
+function weekMonday(key) {
+  const t = new Date(Date.UTC(+key.slice(0, 4), 0, 4)); // 4 January is always in week 1
+  t.setUTCDate(t.getUTCDate() - (t.getUTCDay() || 7) + 1 + (key.slice(6) - 1) * 7);
+  return `${t.getUTCFullYear()}-${pad2(t.getUTCMonth() + 1)}-${pad2(t.getUTCDate())}`;
+}
+const weeksIn = y => +isoWeek(`${y}-12-28`).slice(6); // 28 December is always in the last week
+const keyOf = (unit, day) => unit === 'week' ? isoWeek(day) : unit === 'month' ? day.slice(0, 7) : unit === 'year' ? day.slice(0, 4) : day;
+const dayOfKey = (unit, k) => unit === 'week' ? weekMonday(k) : unit === 'month' ? k + '-01' : unit === 'year' ? k + '-01-01' : k;
+const span = v => Array.isArray(v) ? { from: v[0] || '', to: v[1] || '' } : { from: v?.from || '', to: v?.to || '' };
+const dateText = (d, o) => dayOf(d).toLocaleDateString(undefined, o);
+function keyText(unit, k) {
+  if (unit === 'year') return k;
+  if (unit === 'month') return dateText(k + '-01', { month: 'long', year: 'numeric' });
+  if (unit === 'week') return `Week ${+k.slice(6)}, ${dateText(weekMonday(k), { day: 'numeric', month: 'short' })} – ${dateText(addDays(weekMonday(k), 6), { day: 'numeric', month: 'short', year: 'numeric' })}`;
+  return dateText(k, { day: 'numeric', month: 'short', year: 'numeric' });
+}
+const chunk = (list, n) => Array.from({ length: Math.ceil(list.length / n) }, (_, i) => list.slice(i * n, i * n + n));
+const WORD = { day: 'date', week: 'week', month: 'month', year: 'year' };
+const NOW_WORD = { day: 'Today', week: 'This week', month: 'This month', year: 'This year' };
+const SLIDE = { fwd: [{ opacity: 0, translate: '18px 0' }, {}], back: [{ opacity: 0, translate: '-18px 0' }, {}], view: [{ opacity: 0, scale: 0.96 }, {}] };
+
+// gridPicker is calendar, and the grids of datePicker, weekPicker, monthPicker and yearPicker, laid out like a phone's
+// date picker. On top, what's picked, in words (header: false leaves it out). Under it the month and the year, each
+// with ‹ › and a button that opens the list of them to jump to. Then the days (or weeks, months or years) to pick one
+// from, or a period with range: true: first where it starts, then where it ends. At the bottom, Today (today: false
+// leaves it out) and, for a period, Clear.
+function gridPicker(unit, value, onchange, { range, min, max, marks, weekStart = 1, label, header = true, today: todayButton = true } = {}) {
+  if (unit === 'week') weekStart = 1; // ISO weeks start on Monday
+  const today = () => isoDay(new Date()), Y0 = new Date().getFullYear();
+  const base = unit === 'year' ? 'years' : unit === 'month' ? 'months' : 'days'; // where it's picked; the others are lists
+  let sel, focus, view, hover = '', dots = new Map();
+  const read = v => {
+    sel = range ? span(v) : v || '';
+    focus = dayOfKey(unit, (range ? sel.from : sel) || keyOf(unit, today()));
+    view = base;
   };
-  title.addEventListener('click', () => {
-    months = !months;
+  read(value);
+  const cellUnit = () => view === 'days' ? unit : view === 'months' ? 'month' : 'year';
+  const ok = k => (!min || k >= min) && (!max || k <= max);
+
+  const what = h('small'), big = h('b', { 'aria-live': 'polite' });
+  const drop = (v, name) => h('button', { type: 'button', class: 'drop', 'aria-expanded': 'false', title: 'Choose the ' + name, onclick: () => {
+    view = view === v ? base : v;
+    draw('view');
+    focusCell();
+  } });
+  const mDrop = drop('months', 'month'), yDrop = drop('years', 'year');
+  const arrow = (d, months, name) => button('', () => turn(d * months), { icon: d < 0 ? 'chevron-left' : 'chevron-right', title: (d < 0 ? 'Previous ' : 'Next ') + name });
+  const mNav = h('div', { class: 'nav' }, arrow(-1, 1, 'month'), mDrop, arrow(1, 1, 'month'));
+  const yNav = h('div', { class: 'nav' }, arrow(-1, 12, 'year'), yDrop, arrow(1, 12, 'year'));
+  const grid = h('div', { role: 'grid' }), area = h('div', { class: 'area' }, grid);
+  const clear = range && button('Clear', () => {
+    sel = { from: '', to: '' };
+    hover = '';
     draw();
-  });
+    onchange?.(null);
+  }, { kind: 'ghost', small: true });
+  const el = h('div', { class: 'ui-cal u-' + unit, role: 'group', 'aria-label': label },
+    header && h('div', { class: 'top' }, what, big),
+    base !== 'years' && h('div', { class: 'bar' }, base === 'days' && mNav, yNav),
+    area,
+    (todayButton || range) && h('div', { class: 'foot' }, todayButton && button(NOW_WORD[unit], () => {
+      const k = keyOf(unit, today());
+      view = base;
+      if (!range && ok(k)) return pick(k); // picks it
+      focus = today(); // shows it
+      draw('view');
+      focusCell();
+    }, { kind: 'ghost', small: true }), clear));
+  const turn = n => {
+    focus = addMonths(focus, n);
+    draw(n < 0 ? 'back' : 'fwd');
+  };
+  const name = k => { // a short name for the header
+    const other = k.slice(0, 4) !== String(Y0);
+    if (unit === 'day') return dateText(k, { weekday: range ? undefined : 'short', day: 'numeric', month: 'short', year: other ? 'numeric' : undefined });
+    if (unit === 'week') return `Week ${+k.slice(6)}${other ? ', ' + k.slice(0, 4) : ''}`;
+    if (unit === 'month') return dateText(k + '-01', { month: range ? 'short' : 'long', year: 'numeric' });
+    return k;
+  };
+  const row = kids => h('div', { role: 'row' }, kids);
+  const draw = how => {
+    const f = dayOf(focus), Y = f.getFullYear(), M = f.getMonth(), now = today(), fk = keyOf(cellUnit(), focus);
+    el.dataset.view = view;
+    mDrop.replaceChildren(h('span', {}, f.toLocaleDateString(undefined, { month: 'short' })), icon('chevron-down', 14));
+    yDrop.replaceChildren(h('span', {}, String(Y)), icon('chevron-down', 14));
+    mDrop.setAttribute('aria-label', 'Month: ' + f.toLocaleDateString(undefined, { month: 'long' }));
+    yDrop.setAttribute('aria-label', 'Year: ' + Y);
+    mDrop.setAttribute('aria-expanded', String(view === 'months' && base !== 'months'));
+    yDrop.setAttribute('aria-expanded', String(view === 'years'));
+    mNav.hidden = view === 'years'; // with a list open, only its button shows
+    yNav.hidden = view === 'months' && base === 'days';
+    mNav.querySelectorAll('button:not(.drop)').forEach(b => (b.hidden = view !== 'days'));
+    yNav.querySelectorAll('button:not(.drop)').forEach(b => (b.hidden = view === 'years'));
+    grid.className = 'cells ' + view + (view === 'days' && unit === 'week' ? ' weeks' : '');
+    const cell = (k, kids, cls, attrs = {}) => h('button', {
+      type: 'button', role: 'gridcell', class: cls, 'data-k': k, tabindex: k === fk ? 0 : -1,
+      'aria-disabled': view === base && !ok(k) ? 'true' : null, ...attrs,
+    }, kids);
+    if (view === 'years') {
+      const fy = +focus.slice(0, 4), a = min ? +min.slice(0, 4) : Math.min(Y0 - 100, fy), b = max ? +max.slice(0, 4) : Math.max(Y0 + 50, fy);
+      const all = Array.from({ length: b - a + 1 }, (_, i) => cell(String(a + i), h('span', { class: 'n' }, a + i), 'year', { 'aria-current': a + i === Y0 ? 'date' : null }));
+      grid.replaceChildren(...chunk(all, 3).map(row));
+    } else if (view === 'months') {
+      const all = Array.from({ length: 12 }, (_, i) => {
+        const k = `${Y}-${pad2(i + 1)}`, d = new Date(Y, i, 1);
+        return cell(k, h('span', { class: 'n' }, d.toLocaleDateString(undefined, { month: 'short' })), 'month',
+          { 'aria-label': d.toLocaleDateString(undefined, { month: 'long', year: 'numeric' }), 'aria-current': k === now.slice(0, 7) ? 'date' : null });
+      });
+      grid.replaceChildren(...chunk(all, 3).map(row));
+    } else {
+      const lead = (new Date(Y, M, 1).getDay() - weekStart + 7) % 7; // days shown from the month before
+      const head = row([unit === 'week' && h('span', { class: 'wn', 'aria-hidden': 'true' }), ...Array.from({ length: 7 }, (_, i) => {
+        const wd = (weekStart + i) % 7;
+        return h('abbr', { role: 'columnheader', class: isWeekend(wd) ? 'we' : null, title: dayName(wd, 'long') }, dayName(wd, 'narrow'));
+      })]);
+      const weeks = Array.from({ length: 6 }, (_, w) => Array.from({ length: 7 }, (_, i) => new Date(Y, M, 1 - lead + w * 7 + i)));
+      const cls = d => (d.getMonth() !== M ? ' out' : '') + (isWeekend(d.getDay()) ? ' we' : '');
+      grid.replaceChildren(head, ...weeks.map(days => {
+        if (unit === 'week') {
+          const k = isoWeek(isoDay(days[0]));
+          return row(cell(k, [h('span', { class: 'wn' }, 'W' + +k.slice(6)), ...days.map(d => h('span', { class: 'n' + cls(d) + (isoDay(d) === now ? ' now' : '') }, d.getDate()))],
+            'week', { 'aria-label': keyText('week', k) }));
+        }
+        return row(days.map(d => {
+          const k = isoDay(d);
+          return cell(k, [h('span', { class: 'n' }, d.getDate()), view === base && dots.has(k) && h('i', { 'data-tone': dots.get(k) === true ? null : dots.get(k) })],
+            'day' + cls(d), { 'aria-current': k === now ? 'date' : null, 'aria-label': dateText(k, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }) });
+        }));
+      }));
+    }
+    paint();
+    if (view === 'years') { // the list opens at the year shown
+      const c = grid.querySelector('[tabindex="0"]');
+      if (c) area.scrollTop = c.offsetTop - area.clientHeight / 2 + c.offsetHeight / 2;
+    } else area.scrollTop = 0;
+    if (how && !still()) grid.animate(SLIDE[how], { duration: 180, easing: 'ease-out' });
+  };
+  // paint shows what's picked: in the header, and on the day (or week…), or the period's ends and the days between,
+  // while it's being picked too
+  const paint = () => {
+    const ph = t => h('span', { class: 'ph' }, t), w = WORD[unit];
+    if (!range) {
+      what.textContent = 'Select ' + w;
+      big.replaceChildren(sel ? name(sel) : ph('None'), unit === 'week' && sel ? h('small', {}, keyText('week', sel).replace(/^[^,]*, /, '')) : '');
+    } else {
+      what.textContent = !sel.from ? `Pick the first ${w}` : !sel.to ? `Now pick the last ${w}` : 'Selected period';
+      const ends = !sel.from ? [ph('Start'), ph('End')] // what the mouse points at shows dimmed, as it would be
+        : sel.to ? [name(sel.from), name(sel.to)]
+          : !hover || hover === sel.from ? [name(sel.from), ph('End')]
+            : hover < sel.from ? [ph(name(hover)), name(sel.from)] : [name(sel.from), ph(name(hover))];
+      big.replaceChildren(ends[0], ' – ', ends[1]);
+      if (clear) clear.hidden = !sel.from;
+    }
+    el.classList.toggle('picking', !!range && !!sel.from && !sel.to);
+    if (view !== base) { // a list opened from the bar: it shows which month or year is shown
+      const k = keyOf(cellUnit(), focus);
+      return grid.querySelectorAll('[data-k]').forEach(c => c.setAttribute('aria-selected', String(c.dataset.k === k)));
+    }
+    const [a, b] = !range ? [sel, sel] : sel.to ? [sel.from, sel.to] : sel.from && hover ? [sel.from, hover].sort() : [sel.from, sel.from];
+    for (const c of grid.querySelectorAll('[data-k]')) {
+      const k = c.dataset.k, two = range && a && b !== a;
+      c.setAttribute('aria-selected', String(!!a && (k === a || k === b)));
+      c.classList.toggle('in', !!two && k > a && k < b);
+      c.classList.toggle('from', !!two && k === a);
+      c.classList.toggle('to', !!two && k === b);
+    }
+  };
+  const focusCell = () => grid.querySelector(`[data-k="${keyOf(cellUnit(), focus)}"]`)?.focus({ preventScroll: true });
+  const pick = k => {
+    if (view !== base) { // from a list: to that month or year, back where it's picked
+      const f = dayOf(focus);
+      focus = addMonths(focus, view === 'years' ? (+k - f.getFullYear()) * 12 : (+k.slice(0, 4) - f.getFullYear()) * 12 + +k.slice(5) - 1 - f.getMonth());
+      view = base;
+      draw('view');
+      return focusCell();
+    }
+    if (!ok(k)) return;
+    focus = dayOfKey(unit, k);
+    if (!range) sel = k;
+    else if (!sel.from || sel.to) sel = { from: k, to: '' };
+    else sel = k < sel.from ? { from: k, to: sel.from } : { from: sel.from, to: k };
+    hover = '';
+    draw();
+    focusCell();
+    if (!range) onchange?.(k);
+    else if (sel.to) onchange?.({ ...sel });
+  };
   grid.addEventListener('click', e => {
-    const d = e.target.closest('.day')?.dataset.d;
-    if (!d || !ok(d)) return;
-    sel = focus = d;
-    draw();
-    grid.querySelector(`[data-d="${d}"]`)?.focus();
-    onchange?.(d);
+    const k = e.target.closest('[data-k]')?.dataset.k;
+    if (k) pick(k);
   });
+  grid.addEventListener('pointerover', e => {
+    const k = e.target.closest('[data-k]')?.dataset.k;
+    if (!range || !sel.from || sel.to || view !== base || !k || k === hover) return;
+    hover = k;
+    paint();
+  });
+  grid.addEventListener('pointerleave', () => {
+    hover = '';
+    paint();
+  });
+  const MOVES = { // [days, months]
+    day: { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [-7, 0], ArrowDown: [7, 0], PageUp: [0, -1], PageDown: [0, 1] },
+    week: { ArrowUp: [-7, 0], ArrowDown: [7, 0], PageUp: [0, -1], PageDown: [0, 1] },
+    months: { ArrowLeft: [0, -1], ArrowRight: [0, 1], ArrowUp: [0, -3], ArrowDown: [0, 3], PageUp: [0, -12], PageDown: [0, 12] },
+    years: { ArrowLeft: [0, -12], ArrowRight: [0, 12], ArrowUp: [0, -36], ArrowDown: [0, 36], PageUp: [0, -144], PageDown: [0, 144] },
+  };
   grid.addEventListener('keydown', e => {
-    if (months) return;
-    const k = e.key, wd = (dayOf(focus).getDay() - weekStart + 7) % 7;
-    const n = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -7, ArrowDown: 7, Home: -wd, End: 6 - wd }[k];
-    let d;
-    if (n != null) d = addDays(focus, n);
-    else if (k === 'PageUp' || k === 'PageDown') d = addMonths(focus, (k === 'PageUp' ? -1 : 1) * (e.shiftKey ? 12 : 1));
-    else return;
+    if (e.key === 'Escape' && view !== base) { // closes the list, not the panel it's in
+      e.preventDefault();
+      e.stopPropagation();
+      view = base;
+      draw('view');
+      return focusCell();
+    }
+    let m = MOVES[view === 'days' ? unit : view][e.key];
+    if (view === 'days' && unit === 'day' && (e.key === 'Home' || e.key === 'End')) {
+      const wd = (dayOf(focus).getDay() - weekStart + 7) % 7;
+      m = [e.key === 'Home' ? -wd : 6 - wd, 0];
+    }
+    if (!m) return;
     e.preventDefault();
-    focus = d;
-    draw();
-    grid.querySelector(`[data-d="${d}"]`)?.focus();
+    const was = focus.slice(0, 7);
+    focus = addMonths(addDays(focus, m[0]), m[1] * (e.shiftKey && view === 'days' && e.key.startsWith('Page') ? 12 : 1));
+    if (range && sel.from && !sel.to && view === base) hover = keyOf(unit, focus);
+    draw(view === 'days' && focus.slice(0, 7) !== was ? (focus < was ? 'back' : 'fwd') : undefined);
+    focusCell();
   });
   el.mark = m => {
     dots = new Map(Array.isArray(m) ? m.map(d => [d, true]) : Object.entries(m || {}));
@@ -1957,112 +2388,294 @@ export function calendar(value, onchange, { min, max, weekStart = 1, marks } = {
     return el;
   };
   el.mark(marks);
-  return wire(el, () => sel || null, v => {
-    sel = v || '';
-    if (sel) focus = sel;
-    months = false;
+  return wire(el, () => range ? (sel.from && sel.to ? { ...sel } : null) : sel || null, v => {
+    read(v);
     draw();
   });
 }
 
-// datePicker picks a day as YYYY-MM-DD: a field that opens a calendar (or day, month and year wheels with
-// wheel: true), or the calendar or wheels themselves with inline: true. min and max limit it.
-export function datePicker(value, onchange, { min, max, wheel: wheels, inline, label = 'Date', weekStart = 1 } = {}) {
-  if (inline) return wheels ? dateWheels(value, onchange, { min, max }) : calendar(value, onchange, { min, max, weekStart });
-  let cur = value || '';
-  const nice = d => d ? dayOf(d).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : 'Pick a day';
-  const picked = close => d => {
-    cur = d;
-    field.show(nice(d));
-    if (close) field.close();
-    onchange?.(d);
+// unitWheels picks a day (day, month and year wheels), a week (week and year), a month (month and year) or a year.
+function unitWheels(unit, value, onchange, { min, max } = {}) {
+  const now = new Date(), Y = now.getFullYear();
+  const y0 = min ? +min.slice(0, 4) : Y - 100, y1 = max ? +max.slice(0, 4) : Y + 20;
+  let y, a, b; // the year; the month or week; the day
+  const read = k => {
+    k ||= keyOf(unit, isoDay(now));
+    y = +k.slice(0, 4);
+    a = unit === 'week' ? +k.slice(6) : unit === 'year' ? 0 : +k.slice(5, 7);
+    b = unit === 'day' ? +k.slice(8, 10) : 0;
   };
-  const body = wheels ? dateWheels(cur, picked(false), { min, max }) : calendar(cur, picked(true), { min, max, weekStart });
-  const field = pickerField(nice(cur), 'calendar', label, body);
-  return wire(field, () => cur || null, v => {
-    cur = v || '';
-    field.show(nice(cur));
-    body.set(cur);
+  read(value);
+  const val = () => unit === 'year' ? String(y) : unit === 'week' ? `${y}-W${pad2(a)}` : unit === 'month' ? `${y}-${pad2(a)}` : `${y}-${pad2(a)}-${pad2(b)}`;
+  const wheels = [];
+  const show = () => wheels.forEach(([w, get]) => w.set(get()));
+  const changed = () => {
+    if (unit === 'day') b = Math.min(b, new Date(y, a, 0).getDate()); // 31 February is 28 or 29
+    if (unit === 'week') a = Math.min(a, weeksIn(y));
+    read(min && val() < min ? min : max && val() > max ? max : val());
+    show();
+    onchange?.(val());
+  };
+  const add = (list, get, put, label) => wheels.push([wheel(list, get(), v => (put(v), changed()), { label }), get]);
+  if (unit === 'day') add(Array.from({ length: 31 }, (_, i) => i + 1), () => b, v => (b = v), 'Day');
+  if (unit === 'week') add(Array.from({ length: 53 }, (_, i) => [i + 1, 'W' + pad2(i + 1)]), () => a, v => (a = v), 'Week');
+  if (unit === 'day' || unit === 'month') {
+    add(Array.from({ length: 12 }, (_, i) => [i + 1, new Date(2000, i, 1).toLocaleDateString(undefined, { month: unit === 'day' ? 'short' : 'long' })]), () => a, v => (a = v), 'Month');
+  }
+  add(Array.from({ length: y1 - y0 + 1 }, (_, i) => y0 + i), () => y, v => (y = v), 'Year');
+  return wire(h('div', { class: 'ui-wheels', role: 'group', 'aria-label': unit === 'day' ? 'Date' : unit[0].toUpperCase() + unit.slice(1) }, wheels.map(([w]) => w)), val, v => {
+    read(v);
+    show();
+  });
+}
+
+// rangeWheels picks a period on two sets of wheels, From and To; the other end follows so it never ends before it starts.
+function rangeWheels(unit, value, onchange, o) {
+  const now = keyOf(unit, isoDay(new Date()));
+  let from, to;
+  const read = v => {
+    ({ from, to } = span(v));
+    from ||= now;
+    to ||= from;
+  };
+  read(value);
+  const fire = () => onchange?.({ from, to });
+  const a = unitWheels(unit, from, v => {
+    from = v;
+    if (to < from) b.set(to = from);
+    fire();
+  }, o);
+  const b = unitWheels(unit, to, v => {
+    to = v;
+    if (to < from) a.set(from = to);
+    fire();
+  }, o);
+  return wire(h('div', { class: 'ui-range-wheels' }, h('div', {}, label('From'), a), h('div', {}, label('To'), b)), () => ({ from, to }), v => {
+    read(v);
+    a.set(from);
+    b.set(to);
+  });
+}
+
+// unitPicker is datePicker, weekPicker, monthPicker and yearPicker: a field that opens a grid (or wheels with
+// wheel: true), or the grid or wheels themselves with inline: true. With range: true it picks a period.
+function unitPicker(unit, value, onchange, o = {}) {
+  const { range, wheel: wheels, inline, label = { day: 'Date', week: 'Week', month: 'Month', year: 'Year' }[unit] } = o;
+  const make = (v, cb) => wheels ? (range ? rangeWheels : unitWheels)(unit, v, cb, o) : gridPicker(unit, v, cb, { ...o, label });
+  if (inline) return make(value, onchange);
+  let cur = range ? span(value) : value || '';
+  const text = () => range ? (cur.from && cur.to ? `${keyText(unit, cur.from)} – ${keyText(unit, cur.to)}` : 'Pick a period') : cur ? keyText(unit, cur) : `Pick a ${unit}`;
+  const body = make(value, v => {
+    cur = range ? span(v) : v;
+    field.show(text());
+    if (!wheels && v) field.close(); // not when a period was cleared
+    onchange?.(v);
+  });
+  const field = pickerField(text(), 'calendar', label, body);
+  return wire(field, () => range ? (cur.from && cur.to ? { ...cur } : null) : cur || null, v => {
+    cur = range ? span(v) : v || '';
+    field.show(text());
+    body.set(v);
+  });
+}
+
+// calendar is a month to pick a day from, as YYYY-MM-DD, or a period ({ from, to }) with range: true, laid out like a
+// phone's date picker: the date picked on top, the month and the year to change (‹ › or a list), the days, and Today.
+// The arrow keys move by day and week, Page Up/Down by month (with Shift, by year). min and max limit it. marks puts a
+// dot under days: a list of days, or { 'YYYY-MM-DD': tone }; mark(marks) changes them. header: false and today: false
+// leave out the top and the Today button. Saturdays and Sundays show in the weekend color.
+export const calendar = (value, onchange, o = {}) => gridPicker('day', value, onchange, o);
+
+// datePicker picks a day (YYYY-MM-DD) or, with range: true, a period ({ from, to }); weekPicker picks an ISO week
+// (YYYY-Www, Monday to Sunday), monthPicker a month (YYYY-MM) and yearPicker a year (YYYY), each a period with range
+// too. Each is a field that opens a grid, or wheels with wheel: true; inline: true shows the grid or wheels
+// themselves. min and max limit them, in the same form as the value.
+export const datePicker = (value, onchange, o) => unitPicker('day', value, onchange, o);
+export const weekPicker = (value, onchange, o) => unitPicker('week', value, onchange, o);
+export const monthPicker = (value, onchange, o) => unitPicker('month', value, onchange, o);
+export const yearPicker = (value, onchange, o) => unitPicker('year', value, onchange, o);
+
+// weekdays picks days of the week as 'mon', 'tue' and so on: several, or one with multiple: false. format is
+// 'narrow' (M T W), 'short' (Mon Tue Wed, the default) or 'long' (Monday Tuesday Wednesday). Saturday and Sunday show
+// in the weekend color.
+export function weekdays(value, onchange, { format = 'short', multiple = true, weekStart = 1, label = 'Days' } = {}) {
+  const group = 'ui' + ++uid, inputs = [];
+  const get = () => multiple ? inputs.filter(i => i.checked).map(i => i.value) : inputs.find(i => i.checked)?.value ?? null;
+  const el = h('div', { class: 'ui-choice ui-weekdays ' + format, role: multiple ? 'group' : 'radiogroup', 'aria-label': label },
+    Array.from({ length: 7 }, (_, i) => {
+      const wd = (weekStart + i) % 7, full = dayName(wd, 'long');
+      const input = h('input', { type: multiple ? 'checkbox' : 'radio', name: group, value: DAY_KEYS[wd], 'aria-label': format === 'long' ? null : full, onchange: () => onchange?.(get()) });
+      inputs.push(input);
+      return h('label', { class: isWeekend(wd) ? 'we' : null, title: format === 'long' ? null : full }, input, h('span', {}, dayName(wd, format)));
+    }));
+  const set = v => {
+    const on = new Set(multiple ? v || [] : [v]);
+    inputs.forEach(i => (i.checked = on.has(i.value)));
+  };
+  set(value);
+  return wire(el, get, set);
+}
+
+// monthDays picks days of the month, 1 to 31, and 'last' (the last day, however long the month is): several, like the
+// 1st and the 15th, or one with multiple: false. last: false leaves 'last' out.
+export function monthDays(value, onchange, { multiple = true, last = true, label = 'Days of the month' } = {}) {
+  const keys = [...Array.from({ length: 31 }, (_, i) => i + 1), ...(last ? ['last'] : [])];
+  let sel;
+  const read = v => (sel = new Set(multiple ? v || [] : v != null ? [v] : []));
+  const get = () => multiple ? keys.filter(k => sel.has(k)) : [...sel][0] ?? null;
+  const btns = keys.map((k, i) => h('button', {
+    type: 'button', class: 'num' + (k === 'last' ? ' last' : ''), tabindex: i ? -1 : 0,
+    onclick: () => {
+      if (!multiple) sel = new Set([k]);
+      else if (sel.has(k)) sel.delete(k);
+      else sel.add(k);
+      show();
+      onchange?.(get());
+    },
+  }, k === 'last' ? 'Last day' : String(k)));
+  const show = () => btns.forEach((b, i) => b.setAttribute('aria-pressed', sel.has(keys[i])));
+  const el = h('div', { class: 'ui-mdays', role: 'group', 'aria-label': label }, btns);
+  gridKeys(el, () => 7);
+  read(value);
+  show();
+  return wire(el, get, v => {
+    read(v);
+    show();
   });
 }
 
 // ---- showing things
 
-// carousel shows items one at a time, moved by swiping, its arrows and dots, or the arrow keys. peek (default on)
-// shows a bit of the ones beside; auto moves on every that many milliseconds, pausing while it's pointed at or
-// focused. set(items) replaces them; go(i) shows one; onchange gets the index shown.
+// carousel shows items one at a time, moved by swiping, its arrows and dots, or the arrow keys. It goes round: after
+// the last item comes the first. peek (default on) shows a bit of the ones beside; auto moves on every that many
+// milliseconds, pausing while it's pointed at or focused. set(items) replaces them; go(i) shows one; onchange gets
+// the index shown.
 export function carousel(items, { label = 'Slides', peek = true, auto, onchange } = {}) {
   const track = h('div', { class: 'track' }), dots = h('div', { class: 'dots' });
-  const still = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
-  let slides = [], idx = 0, ticking = false, seen = false;
-  const go = (i, smooth = true) => {
-    const n = slides.length;
-    if (!n) return;
-    const s = slides[(i % n + n) % n];
-    track.scrollTo({ left: s.offsetLeft - (track.clientWidth - s.offsetWidth) / 2, behavior: smooth && !still() ? 'smooth' : 'instant' });
+  // The track has a copy of the last slide before the first and of the first after the last. Past the last slide it
+  // moves on to the copy of the first, then jumps to the real one, which looks the same. Positions run from -1 (the
+  // copy before) to n (the copy after).
+  let slides = [], all = [], idx = 0, at = 0, ticking = false, seen = false, settle;
+  const n = () => slides.length, wrap = i => (i % n() + n()) % n();
+  const box = i => all[n() > 1 ? i + 1 : 0];
+  const left = i => box(i).offsetLeft - (track.clientWidth - box(i).offsetWidth) / 2;
+  const nearest = () => {
+    const mid = track.scrollLeft + track.clientWidth / 2;
+    let best = 0, bd = Infinity;
+    all.forEach((s, j) => {
+      const d = Math.abs(s.offsetLeft + s.offsetWidth / 2 - mid);
+      if (d < bd) [best, bd] = [j, d];
+    });
+    return n() > 1 ? best - 1 : 0;
   };
+  const shown = i => {
+    if (i === idx) return;
+    idx = i;
+    [...dots.children].forEach((b, j) => b.setAttribute('aria-current', j === idx));
+    onchange?.(idx);
+  };
+  // moving: it scrolls by itself, without snapping on the way
+  const jump = i => {
+    el.classList.add('moving');
+    track.scrollTo({ left: left(i), behavior: 'instant' });
+    at = i;
+  };
+  const land = () => {
+    clearTimeout(settle);
+    el.classList.remove('moving');
+    if (!n()) return;
+    const i = nearest();
+    if (i < 0 || i >= n()) {
+      jump(wrap(i)); // from the copy to the real one
+      requestAnimationFrame(() => el.classList.remove('moving'));
+    } else at = i;
+    shown(wrap(at));
+  };
+  const go = (i, smooth = true) => {
+    if (!n()) return;
+    if (at < 0 || at >= n()) jump(wrap(at)); // on its way to a copy: from the real one instead
+    at = n() > 1 ? clamp(i, -1, n()) : 0;
+    shown(wrap(at));
+    if (Math.abs(track.scrollLeft - left(at)) < 1) return land();
+    el.classList.add('moving');
+    track.scrollTo({ left: left(at), behavior: smooth && !still() ? 'smooth' : 'instant' });
+    clearTimeout(settle);
+    settle = setTimeout(land, 700); // in case it can't move
+  };
+  const step = d => go(wrap(at) + d);
   const paint = () => {
     ticking = false;
     const mid = track.scrollLeft + track.clientWidth / 2;
-    let best = 0, bd = Infinity;
-    slides.forEach((s, i) => {
-      const d = (s.offsetLeft + s.offsetWidth / 2 - mid) / (s.offsetWidth || 1), a = Math.min(Math.abs(d), 1.5);
-      if (Math.abs(d) < bd) [best, bd] = [i, Math.abs(d)];
-      if (peek) {
-        s.style.scale = 1 - a * 0.1;
-        s.style.opacity = 1 - a * 0.45;
-      }
+    if (peek) all.forEach(s => {
+      const a = Math.min(Math.abs((s.offsetLeft + s.offsetWidth / 2 - mid) / (s.offsetWidth || 1)), 1.5);
+      s.style.scale = 1 - a * 0.1;
+      s.style.opacity = 1 - a * 0.45;
     });
-    [...dots.children].forEach((b, i) => b.setAttribute('aria-current', i === best));
-    if (best !== idx) onchange?.(idx = best);
+    if (!el.classList.contains('moving') && n()) shown(wrap(nearest())); // swiped: the dots follow
   };
   track.addEventListener('scroll', () => {
-    if (ticking) return;
-    ticking = true;
-    requestAnimationFrame(paint);
+    if (!ticking) {
+      ticking = true;
+      requestAnimationFrame(paint);
+    }
+    clearTimeout(settle);
+    settle = setTimeout(land, 120);
   });
-  const slideOf = t => slides.findIndex(s => s.contains(t));
   track.addEventListener('click', e => { // a click on one beside brings it to the middle
-    const i = slideOf(e.target);
-    if (i < 0 || i === idx) return;
+    const j = all.findIndex(s => s.contains(e.target)), i = n() > 1 ? j - 1 : 0;
+    if (j < 0 || i === at) return;
     e.preventDefault();
     e.stopPropagation();
-    go(i);
+    step(i - at);
   }, true);
   track.addEventListener('focusin', e => {
-    const i = slideOf(e.target);
-    if (i >= 0 && i !== idx) go(i);
+    const i = slides.findIndex(s => s.contains(e.target));
+    if (i >= 0 && i !== wrap(at)) go(i);
   });
   const stage = h('div', { class: 'stage' }, track,
-    button('', () => go(idx - 1), { icon: 'chevron-left', title: 'Previous' }), button('', () => go(idx + 1), { icon: 'chevron-right', title: 'Next' }));
+    button('', () => step(-1), { icon: 'chevron-left', title: 'Previous' }), button('', () => step(1), { icon: 'chevron-right', title: 'Next' }));
   const el = h('section', { class: 'ui-carousel' + (peek ? ' peek' : ''), 'aria-roledescription': 'carousel', 'aria-label': label }, stage, dots);
   el.addEventListener('keydown', e => {
     const d = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
     if (!d || e.target.closest('input, textarea, select, [role=slider]')) return;
     e.preventDefault();
-    go(idx + d);
+    step(d);
   });
   el.set = list => {
     list ||= [];
     slides = list.map((c, i) => h('div', { class: 'slide', role: 'group', 'aria-roledescription': 'slide', 'aria-label': `${i + 1} of ${list.length}` }, c));
-    track.replaceChildren(...slides);
-    dots.replaceChildren(...slides.map((_, i) => h('button', { type: 'button', 'aria-label': `Slide ${i + 1}`, onclick: () => go(i) })));
+    // shortcut: the copies are clones, so they don't follow later changes to a slide; they only show for a moment
+    const copy = s => {
+      const c = s.cloneNode(true);
+      c.inert = true;
+      c.setAttribute('aria-hidden', 'true');
+      return c;
+    };
+    all = slides.length > 1 ? [copy(slides.at(-1)), ...slides, copy(slides[0])] : slides;
+    track.replaceChildren(...all);
+    dots.replaceChildren(...slides.map((_, i) => h('button', { type: 'button', 'aria-label': `Slide ${i + 1}`, 'aria-current': String(!i), onclick: () => go(i) })));
     stage.classList.toggle('one', slides.length < 2);
     dots.hidden = slides.length < 2;
-    idx = 0;
+    idx = at = 0;
     requestAnimationFrame(() => {
-      go(0, false);
+      if (!n()) return;
+      jump(0);
       paint();
+      requestAnimationFrame(() => el.classList.remove('moving'));
     });
     return el;
   };
   el.go = i => go(i);
-  new ResizeObserver(() => go(idx, false)).observe(track);
+  new ResizeObserver(() => {
+    if (!n() || !track.clientWidth) return;
+    jump(wrap(at));
+    requestAnimationFrame(() => el.classList.remove('moving'));
+  }).observe(track);
   if (auto > 0) {
     const t = setInterval(() => {
       if (!el.isConnected) return void (seen && clearInterval(t));
       seen = true;
-      if (!el.matches(':hover, :focus-within') && !still()) go(idx + 1);
+      if (!el.matches(':hover, :focus-within') && !still()) step(1);
     }, auto);
   }
   return el.set(items);
@@ -2138,9 +2751,128 @@ export function download(text, data, { filename = 'download.txt', type = 'text/p
   }, { icon: ic, kind, small });
 }
 
+// viewer shows a picture over the whole page, to zoom (the mouse wheel, pinching, a double click, + and −) and move
+// around (dragging, the arrow keys). Esc, the × or a click beside the picture closes it.
+function viewer(src, alt) {
+  const img = h('img', { src, alt, draggable: 'false' }), stage = h('div', { class: 'stage' }, img);
+  const pct = h('button', { type: 'button', class: 'pct', title: 'Fit to the screen', onclick: () => fit(true) });
+  const d = h('dialog', { class: 'ui-viewer', 'aria-label': alt || 'Picture', onclose: () => (removeEventListener('resize', size), leave(d)) },
+    stage, alt && h('div', { class: 'name' }, alt),
+    h('div', { class: 'tools' }, button('', () => zoom(1 / 1.5, 0, 0, true), { icon: 'minus', title: 'Zoom out' }), pct,
+      button('', () => zoom(1.5, 0, 0, true), { icon: 'plus', title: 'Zoom in' })),
+    button('', () => d.close(), { icon: 'x', title: 'Close' }));
+  d.lastChild.classList.add('close');
+  let s = 1, x = 0, y = 0, fw = 0, fh = 0; // zoom, how far the middle has moved, the size that fits the screen
+  const show = () => {
+    img.style.transform = `translate(-50%, -50%) translate(${x}px, ${y}px) scale(${s})`;
+    pct.textContent = Math.round(s * 100) + '%';
+    d.classList.toggle('zoomed', s > 1);
+  };
+  const keep = () => { // the picture covers the screen as far as it can
+    const mx = Math.max(0, (fw * s - stage.clientWidth) / 2), my = Math.max(0, (fh * s - stage.clientHeight) / 2);
+    x = clamp(x, -mx, mx);
+    y = clamp(y, -my, my);
+  };
+  const glide = on => d.classList.toggle('anim', !!on);
+  const zoom = (f, px, py, smooth) => { // by f, keeping the point px, py (from the middle) where it is
+    const n = clamp(s * f, 1, 10), r = n / s;
+    x = px - (px - x) * r;
+    y = py - (py - y) * r;
+    s = n;
+    glide(smooth);
+    keep();
+    show();
+  };
+  const fit = smooth => {
+    s = 1;
+    x = y = 0;
+    glide(smooth);
+    show();
+  };
+  const size = () => {
+    const W = stage.clientWidth, H = stage.clientHeight, nw = img.naturalWidth || 16, nh = img.naturalHeight || 9;
+    const k = Math.min((W - 32) / nw, (H - 140) / nh);
+    fw = nw * k;
+    fh = nh * k;
+    Object.assign(img.style, { width: fw + 'px', height: fh + 'px' });
+    keep();
+    show();
+  };
+  const from = e => { // a point, from the middle of the screen
+    const r = stage.getBoundingClientRect();
+    return [e.clientX - r.left - r.width / 2, e.clientY - r.top - r.height / 2];
+  };
+  stage.addEventListener('wheel', e => {
+    e.preventDefault();
+    const dy = e.deltaY * (e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 400 : 1);
+    zoom(Math.exp(-dy * (e.ctrlKey ? 0.01 : 0.0015)), ...from(e)); // ctrl: a touchpad pinch
+  }, { passive: false });
+  stage.addEventListener('dblclick', e => s > 1 ? fit(true) : zoom(2.5, ...from(e), true));
+  const held = new Map(); // pointers down: where each was last
+  let pinch = 0, moved = false, onImg = false;
+  stage.addEventListener('pointerdown', e => {
+    if (e.button) return;
+    stage.setPointerCapture(e.pointerId);
+    held.set(e.pointerId, [e.clientX, e.clientY]);
+    if (held.size === 1) {
+      moved = false;
+      onImg = e.target === img;
+    }
+    const [a, b] = [...held.values()];
+    pinch = b ? Math.hypot(a[0] - b[0], a[1] - b[1]) : 0;
+    glide(false);
+    d.classList.add('held');
+  });
+  stage.addEventListener('pointermove', e => {
+    const p = held.get(e.pointerId);
+    if (!p) return;
+    const dx = e.clientX - p[0], dy = e.clientY - p[1];
+    held.set(e.pointerId, [e.clientX, e.clientY]);
+    if (Math.abs(dx) + Math.abs(dy) > 1) moved = true;
+    if (held.size === 1) {
+      x += dx;
+      y += dy;
+      keep();
+      return show();
+    }
+    const [a, b] = [...held.values()], dist = Math.hypot(a[0] - b[0], a[1] - b[1]);
+    if (pinch) zoom(dist / pinch, ...from({ clientX: (a[0] + b[0]) / 2, clientY: (a[1] + b[1]) / 2 }));
+    pinch = dist;
+  });
+  const up = e => {
+    if (!held.delete(e.pointerId)) return;
+    pinch = 0;
+    if (held.size) return;
+    d.classList.remove('held');
+    if (!moved && !onImg && e.type === 'pointerup') d.close(); // a click beside the picture
+  };
+  stage.addEventListener('pointerup', up);
+  stage.addEventListener('pointercancel', up);
+  d.addEventListener('keydown', e => {
+    const k = e.key, pan = { ArrowLeft: [80, 0], ArrowRight: [-80, 0], ArrowUp: [0, 80], ArrowDown: [0, -80] }[k];
+    if (k === '+' || k === '=') zoom(1.5, 0, 0, true);
+    else if (k === '-') zoom(1 / 1.5, 0, 0, true);
+    else if (k === '0') fit(true);
+    else if (pan && s > 1) {
+      x += pan[0];
+      y += pan[1];
+      glide(true);
+      keep();
+      show();
+    } else return;
+    e.preventDefault();
+  });
+  document.body.append(d);
+  d.showModal();
+  addEventListener('resize', size);
+  if (img.complete) size();
+  else img.addEventListener('load', size, { once: true });
+}
+
 // image shows a picture from a URL, filling its frame (fit 'cover') or whole ('contain'). ratio like '4 / 3' or a
 // height in pixels sizes the frame (default 16 / 9). refresh reloads it every that many seconds, like a camera's
-// snapshot, without flicker; zoom (default on) opens it large when clicked. set(src) changes it.
+// snapshot, without flicker; zoom (default on) opens it over the whole page when clicked, to zoom into and move
+// around. set(src) changes it.
 export function image(src, { alt = '', fit = 'cover', ratio, height, caption, refresh, zoom = true } = {}) {
   const img = h('img', { alt, decoding: 'async', style: `object-fit: ${fit}` }), state = h('div', { class: 'state' });
   const frame = h(zoom ? 'button' : 'div', { type: zoom ? 'button' : null, class: 'frame', 'aria-label': zoom ? `Show ${alt || 'the image'} larger` : null,
@@ -2162,12 +2894,7 @@ export function image(src, { alt = '', fit = 'cover', ratio, height, caption, re
     next.onerror = () => quiet || state.replaceChildren(icon('image', 20), h('span', {}, 'Couldn’t load the image'));
     next.src = u;
   };
-  if (zoom) frame.addEventListener('click', () => {
-    if (!img.src) return;
-    const d = h('dialog', { class: 'ui-zoom', onclose: () => d.remove(), onclick: () => d.close() }, h('img', { src: img.src, alt }));
-    document.body.append(d);
-    d.showModal();
-  });
+  if (zoom) frame.addEventListener('click', () => img.src && viewer(img.src, alt));
   if (refresh > 0) {
     const t = setInterval(() => {
       if (!el.isConnected) return void (seen && clearInterval(t));
@@ -2204,22 +2931,52 @@ export function list(items, { empty: none = 'Nothing yet', onclick } = {}) {
 
 // steps shows how far a process has got: the steps done, the one running and the ones to come, like Download →
 // Verify → Install. Steps are text or { label, sub }; current is the running one's index (the number of steps once
-// all are done); failed: true marks it failed. It stacks the steps when it's narrow. set(current, { failed, steps })
-// updates it.
-export function steps(list, current = 0, { failed, label = 'Progress' } = {}) {
+// all are done). failed: true marks it failed; running: true shows it's being worked on, with a turning ring. It
+// stacks the steps when it's narrow. set(current, { failed, running, steps }) moves it, one step after another.
+export function steps(list, current = 0, { failed, running, label = 'Progress' } = {}) {
   const ol = h('ol', { 'aria-label': label }), el = h('div', { class: 'ui-steps' }, ol);
   const said = { done: 'done', current: 'in progress', failed: 'failed', todo: 'not started' };
+  let lis = [], at = null, timers = [];
+  const build = () => {
+    lis = list.map(st => {
+      const x = isOpts(st) ? st : { label: st };
+      return h('li', {}, h('span', { class: 'mark', 'aria-hidden': 'true' }),
+        h('span', { class: 'txt' }, h('b', {}, x.label), x.sub && h('small', {}, x.sub), h('span', { class: 'ui-sr' })));
+    });
+    ol.replaceChildren(...lis);
+    at = null;
+  };
   el.set = (c, o = {}) => {
     if (o.steps) list = o.steps;
-    ol.replaceChildren(...list.map((s, i) => {
-      const st = i < c ? 'done' : i > c ? 'todo' : o.failed ? 'failed' : 'current', x = isOpts(s) ? s : { label: s };
-      return h('li', { 'data-state': st, 'aria-current': i === c ? 'step' : null },
-        h('span', { class: 'mark', 'aria-hidden': 'true' }, st === 'done' ? icon('check', 14) : st === 'failed' ? icon('x', 14) : String(i + 1)),
-        h('span', { class: 'txt' }, h('b', {}, x.label), x.sub && h('small', {}, x.sub), h('span', { class: 'ui-sr' }, ', ' + said[st])));
-    }));
+    if (o.steps || !lis.length) build();
+    timers.forEach(clearTimeout);
+    timers = [];
+    const first = at == null, ahead = !first && c >= at && !still();
+    let wait = 0;
+    lis.forEach((li, i) => {
+      const st = i < c ? 'done' : i > c ? 'todo' : o.failed ? 'failed' : 'current', busy = st === 'current' && !!o.running;
+      const apply = () => {
+        const was = li.dataset.state;
+        li.classList.toggle('running', busy);
+        li.querySelector('.ui-sr').textContent = ', ' + (busy ? 'running' : said[st]);
+        if (i === c) li.setAttribute('aria-current', 'step');
+        else li.removeAttribute('aria-current');
+        if (was === st) return;
+        li.dataset.state = st;
+        li.querySelector('.mark').replaceChildren(st === 'done' ? icon('check', 14) : st === 'failed' ? icon('x', 14) : String(i + 1));
+        if (!first && st !== 'todo') { // it pops in (a failure shakes), and the line on to the next one fills
+          li.classList.remove('pop');
+          void li.offsetWidth;
+          li.classList.add('pop');
+        }
+      };
+      if (ahead && li.dataset.state !== st) timers.push(setTimeout(apply, 300 * wait++)); // moving on: one after another
+      else apply();
+    });
+    at = c;
     return el;
   };
-  return el.set(current, { failed });
+  return el.set(current, { failed, running });
 }
 
 // ---- messages
@@ -2264,7 +3021,7 @@ export function toast(text, { tone, icon: ic, timeout, action } = {}) {
 export function alert(text, { tone = 'warn', title, icon: ic, actions: acts, onclose } = {}) {
   const sym = h('span', { class: 'sym' }), words = h('span');
   const el = h('div', { class: 'ui-alert' }, sym, h('div', { class: 'txt' }, title && h('b', {}, title), words), acts && h('div', { class: 'acts' }, acts),
-    onclose && button('', () => (el.remove(), onclose()), { icon: 'x', title: 'Close', small: true }));
+    onclose && button('', () => (leave(el), onclose()), { icon: 'x', title: 'Close', small: true }));
   el.set = (t, tn = tone) => {
     words.textContent = t ?? '';
     el.dataset.tone = tn;
@@ -2302,3 +3059,31 @@ export function browser(url, { title = 'Web page', height = 320 } = {}) {
   };
   return el.set(url);
 }
+
+// ---- shared with the element files below (ui-graphs.js, ui-map.js, ui-3d.js, ui-logs.js), which ui.js passes on
+
+// expand opens content over the page in a large dialog with a title and a ×: the "open larger" view of graphs, maps
+// and logs. tools are elements put by the ×. Closing it takes it away. It returns the dialog.
+export function expand(title, content, { tools } = {}) {
+  const d = h('dialog', { class: 'modal ui-detail ui-expand', 'aria-label': title, onclose: () => leave(d), onclick: e => e.target === d && d.close() },
+    h('div', { class: 'ui-spread' }, h('h2', {}, title), row(tools, button('', () => d.close(), { icon: 'x', title: 'Close' }))), content);
+  document.body.append(d);
+  d.showModal();
+  return d;
+}
+
+// moreButton is the small "open larger" button in an element's top right corner (put it in a box with
+// position: relative); onclick usually calls expand.
+export function moreButton(onclick) {
+  const b = button('', onclick, { icon: 'maximize', title: 'Open larger', small: true });
+  b.classList.add('ui-more');
+  return b;
+}
+
+// _ holds helpers the element files share with charts: the same colors, ticks, number and text handling.
+export const _ = { svg, paint, ticks, tickText, textW, num, clamp, curvePath, segments, TONES, isOpts, setTone, still, wheelSteps, stepKey, compact, level };
+
+export * from './ui-map.js';
+export * from './ui-graphs.js';
+export * from './ui-3d.js';
+export * from './ui-logs.js';

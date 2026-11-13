@@ -139,7 +139,7 @@ func (s *Server) startRunner(name string, inst *Instance) {
 		log.Printf("source %s: module %s can't run: %s", name, m.ID, m.Blocked)
 		return
 	}
-	r := newRunner(m, m.env(baseEnv(s.url, s.sourceKey(name), "server"), inst.Settings), func() int { return s.rule().MaxMessage },
+	r := newRunner(m, m.env(s.sourceEnv(name), inst.Settings), func() int { return s.rule().MaxMessage },
 		func(line []byte) { s.hub.publish(f, line) },
 		func(msg string) { s.hub.setStatus(f, false, msg) })
 	ctx, stop := context.WithCancel(s.ctx)
@@ -190,6 +190,8 @@ func (s *Server) handler() http.Handler {
 
 	mux.HandleFunc("GET /api/dashboards", s.listDashboards)
 	mux.HandleFunc("POST /api/dashboards", s.need(func(u *User) bool { return u.Admin || u.Edit }, s.createDashboard))
+	mux.HandleFunc("POST /api/dashboards/import", s.need(func(u *User) bool { return u.Admin || u.Edit }, s.importDashboard))
+	mux.HandleFunc("GET /api/dashboards/{slug}/export", s.exportDashboard)
 	mux.HandleFunc("GET /api/dashboards/{slug}", s.getDashboard)
 	mux.HandleFunc("PUT /api/dashboards/{slug}", s.putDashboard)
 	mux.HandleFunc("DELETE /api/dashboards/{slug}", s.deleteDashboard)
@@ -984,7 +986,7 @@ func (s *Server) act(ctx context.Context, id, action string, args map[string]str
 			return "", errNotFound
 		}
 		m := s.mods[inst.Module]
-		return m.act(ctx, m.env(baseEnv(s.url, s.sourceKey(name), "server"), inst.Settings), action, args)
+		return m.act(ctx, m.env(s.sourceEnv(name), inst.Settings), action, args)
 	}
 	s.mu.Lock()
 	a := s.agents[src]
@@ -1130,6 +1132,18 @@ func (s *Server) putInstance(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// sourceEnv is a server source's environment: the API with the source's key, and UNIDASH_STATE, a private folder of
+// its own in the data directory for what it keeps between runs. It lasts through restarts of the source and the server.
+func (s *Server) sourceEnv(name string) []string {
+	env := baseEnv(s.url, s.sourceKey(name), "server")
+	if dir := s.stateDir(name); nameRe.MatchString(name) && os.MkdirAll(dir, 0o700) == nil {
+		env = append(env, "UNIDASH_STATE="+dir)
+	}
+	return env
+}
+
+func (s *Server) stateDir(name string) string { return filepath.Join(s.st.dir, "modules", name) }
+
 func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	s.st.update(func(st *State) error {
@@ -1138,6 +1152,17 @@ func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request) {
 	})
 	s.stopRunner(name)
 	s.dropKey(name)
+	if nameRe.MatchString(name) { // what it kept goes with it, also what it saves while stopping
+		gone := func() {
+			var back bool // a source with the same name was added again meanwhile
+			s.st.view(func(st *State) { back = st.Instances[name] != nil })
+			if !back {
+				os.RemoveAll(s.stateDir(name))
+			}
+		}
+		gone()
+		time.AfterFunc(6*time.Second, gone)
+	}
 	if f := s.hub.lookup("server/" + name); f != nil {
 		s.hub.setStatus(f, true, "removed")
 	}

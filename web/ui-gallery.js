@@ -4,6 +4,11 @@ import * as ui from '/static/ui.js';
 const { h } = ui;
 const wait = ms => new Promise(r => setTimeout(r, ms));
 const demo = (title, code, ...kids) => h('section', { class: 'demo' }, ui.label(title), ui.col(...kids), code && h('code', {}, code));
+const wide = (title, code, ...kids) => { // a demo across the page
+  const d = demo(title, code, ...kids);
+  d.classList.add('wide');
+  return d;
+};
 const said = ui.text('Use a control: its callback shows here.', { muted: true, size: 'sm' });
 const tell = what => v => said.set(`${what} → ${JSON.stringify(v)}`);
 
@@ -48,6 +53,111 @@ const cores = Array.from({ length: 8 }, (_, i) => ({ core: 'CPU ' + i, desk: [62
 const byHour = Array.from({ length: 24 }, (_, hr) => Object.fromEntries([['hour', String(hr).padStart(2, '0')],
   ...days.map((d, j) => [d, +(0.2 + (hr > 6 && hr < 23 ? 0.5 : 0) + (hr > 17 && hr < 22 ? 0.9 : 0) + (j < 5 && hr > 8 && hr < 18 ? 0.6 : 0) + 0.15 * Math.sin(hr * j)).toFixed(2)])]));
 
+// more charts: a server's day (like a node dashboard), status codes, health, code activity
+const noise = i => Math.abs(Math.sin(i * 12.9898) * 43758.5453) % 1; // the same "random" every time
+const day = Array.from({ length: 96 }, (_, i) => new Date(now - (95 - i) * 15 * minute));
+const sysCpu = day.map((t, i) => {
+  const system = 0.8 + Math.abs(Math.sin(i / 9)), user = 1.2 + 1.6 * Math.abs(Math.sin(i / 7)) + (i === 80 ? 28 : 0), iowait = 0.3 + (i === 80 ? 14 : i === 81 ? 4 : 0), irq = 0.2;
+  return { t, system: +system.toFixed(1), user: +user.toFixed(1), iowait: +iowait.toFixed(1), irq, idle: +(100 - system - user - iowait - irq).toFixed(1) };
+});
+const sysMem = day.map((t, i) => {
+  const used = 0.24 + 0.02 * noise(i), cache = Math.min(1.7, 1.1 + i * 0.005 + (i > 84 ? 0.2 : 0));
+  return { t, used: +used.toFixed(2), cache: +cache.toFixed(2), free: +(2.1 - used - cache).toFixed(2) };
+});
+const sysNet = day.map((t, i) => ({ t, recv: +(8 + 10 * noise(i) + (i % 23 === 0 ? 80 : 0)).toFixed(1), sent: +(5 + 6 * noise(i + 7) + (i === 74 ? 160 : 0)).toFixed(1) }));
+const sysDisk = day.map((t, i) => ({ t, boot: 6, root: +(7 + i * 0.02).toFixed(2), run: 1.2 }));
+const codes = Array.from({ length: 48 }, (_, i) => {
+  const bump = [5, 14, 28, 39].some(k => Math.abs(i - k) < 2) ? 22 : 0;
+  return { t: new Date(now - (47 - i) * 60 * minute), 200: 46 + bump + 6 * noise(i), 403: 20 - bump / 2 + 3 * noise(i + 1), 404: 11 - bump / 3, 301: 7, 429: 3.3, 302: 2.7, Other: 3.2 };
+});
+const bots = [['OpenAI', true, true, true], ['Anthropic', true, true, true], ['Google', true, false, true], ['Perplexity', false, true, false],
+  ['Meta', true, true, true], ['Apple', true, false, true], ['ByteDance', false, false, false]].map(([name, verified, purpose, metrics]) => ({ name, verified, purpose, metrics }));
+const heart = day.map((t, i) => ({ t, bpm: Math.round(i < 30 ? 76 + 14 * noise(i) + (i === 18 ? 22 : 0) : i < 60 ? 56 + 6 * noise(i) : 78 + 16 * noise(i) + (i === 72 ? 26 : 0)) }));
+const stress = day.map((t, i) => ({ t, stress: Math.round(i > 30 && i < 60 ? 12 + 10 * noise(i) : 40 + 40 * noise(i + 3)), battery: Math.round(i < 30 ? 40 - i * 0.6 : i < 62 ? 22 + (i - 30) * 2.2 : 92 - (i - 62) * 1.8) }));
+const stepsDay = day.map((t, i) => ({ t, steps: i > 30 && i < 62 ? 0 : Math.round(noise(i + 9) < 0.7 ? 20 * noise(i) : noise(i) * 160 + (i === 72 ? 520 : 0)) }));
+const temps = day.map((t, i) => ({ t, cpu: +(52 + 22 * Math.sin(i / 11) ** 2 + 8 * noise(i)).toFixed(1) }));
+const battery = Array.from({ length: 28 }, (_, i) => ({ day: new Date(now - (27 - i) * 864e5).toLocaleDateString([], { month: 'short', day: 'numeric' }), charged: Math.round(30 + 65 * noise(i)), drained: -Math.round(25 + 70 * noise(i + 4)) }));
+const weeks = Array.from({ length: 520 }, (_, i) => new Date(now - (519 - i) * 7 * 864e5));
+const activity = weeks.map((t, i) => ({ t, deleted: Math.round(Math.exp(Math.log(1000) * Math.min(1, i / 320 + 0.6 * noise(i)))), added: Math.round(Math.exp(Math.log(1000) * Math.min(1, i / 300 + 0.6 * noise(i + 2)))) }));
+const people = ['Ana', 'Bruno', 'Chiara', 'Dario', 'Elena', 'Fabio', 'Giulia', 'Hugo'];
+const commits = weeks.slice(-260).map((t, i) => Object.fromEntries([['t', t], ...people.map((p, j) => {
+  const from = j * 26, to = from + 90 + (j % 3) * 60;
+  return [p, i >= from && i <= to && noise(i * (j + 3)) > 0.35 ? Math.round(1 + 40 * noise(i + j * 31)) : null];
+})]));
+
+// flows, parts and services: attack traffic between countries, by state and by network, services behind a gateway
+const srcs = ['US', 'CN', 'RU', 'BR', 'NL', 'IN', 'VN'], dsts = ['US', 'DE', 'GB', 'SG', 'JP'];
+const attacks = [['US', 'DE', 412], ['US', 'GB', 198], ['US', 'JP', 64], ['CN', 'US', 380], ['CN', 'DE', 120], ['CN', 'SG', 88], ['RU', 'US', 260], ['RU', 'GB', 90],
+  ['BR', 'US', 150], ['BR', 'DE', 40], ['NL', 'US', 110], ['NL', 'DE', 70], ['IN', 'SG', 140], ['IN', 'US', 52], ['VN', 'JP', 46], ['VN', 'SG', 30]]
+  .map(([from, to, value]) => ({ from: 'from ' + from, to: 'to ' + to, value }));
+const countries = [...srcs.map(c => ({ id: 'from ' + c, label: c })), ...dsts.map(c => ({ id: 'to ' + c, label: c }))];
+const states = [
+  { label: 'California', children: [{ label: 'Los Angeles', value: 42, sub: 'AS16509' }, { label: 'San Francisco', value: 31 }, { label: 'San Jose', value: 18 }, { label: 'San Diego', value: 9 }, { label: 'Fresno', value: 0.6 }, { label: 'Bakersfield', value: 0.4 }] },
+  { label: 'Texas', children: [{ label: 'Dallas', value: 28 }, { label: 'Houston', value: 21 }, { label: 'Austin', value: 12 }, { label: 'San Antonio', value: 6 }] },
+  { label: 'Virginia', children: [{ label: 'Ashburn', value: 52, sub: 'data centers' }, { label: 'Reston', value: 8 }] },
+  { label: 'New York', children: [{ label: 'New York City', value: 33 }, { label: 'Buffalo', value: 3 }] },
+  { label: 'Washington', children: [{ label: 'Seattle', value: 19 }, { label: 'Quincy', value: 7 }] },
+  { label: 'Illinois', children: [{ label: 'Chicago', value: 14 }] },
+  { label: 'Florida', children: [{ label: 'Miami', value: 9 }, { label: 'Tampa', value: 3 }] },
+  { label: 'Oregon', value: 5 },
+];
+const networks = [['AS13335', 'Cloudflare', 9.4], ['AS16509', 'Amazon', 8.1], ['AS15169', 'Google', 6.6], ['AS8075', 'Microsoft', 5.2], ['AS14061', 'DigitalOcean', 4.8],
+  ['AS24940', 'Hetzner', 4.1], ['AS16276', 'OVH', 3.7], ['AS4134', 'Chinanet', 3.2], ['AS9009', 'M247', 2.4], ['AS63949', 'Akamai Linode', 2.1], ['AS45102', 'Alibaba', 1.6],
+  ['AS20473', 'Vultr', 1.4], ['AS51167', 'Contabo', 1.1], ['AS7922', 'Comcast', 0.6], ['AS3320', 'Deutsche Telekom', 0.5], ['AS701', 'Verizon', 0.4], ['AS6939', 'Hurricane', 0.3]]
+  .map(([label, sub, value]) => ({ label, sub, value }));
+const services = {
+  nodes: [
+    { id: 'gw', label: 'api-gateway', icon: 'cloud', stats: { Requests: 288, Errors: 0, p95: '42 ms' } },
+    { id: 'auth', label: 'auth', icon: 'lock', stats: { Requests: 120, Errors: 0 } },
+    { id: 'orders', label: 'orders', icon: 'file', stats: { Requests: 96, Errors: 3 } },
+    { id: 'catalog', label: 'catalog', icon: 'grid', stats: { Requests: 72, Errors: 0 } },
+    { id: 'pg', label: 'postgres', icon: 'disk', stats: { Queries: 410, Errors: 0 } },
+    { id: 'redis', label: 'redis', icon: 'bolt', stats: { Hits: 930, Misses: 41 } },
+  ],
+  links: [
+    { from: 'gw', to: 'auth', value: 120 }, { from: 'gw', to: 'orders', value: 96 }, { from: 'gw', to: 'catalog', value: 72 }, { from: 'auth', to: 'redis', value: 120 },
+    { from: 'orders', to: 'pg', value: 96, tone: 'bad', label: '3 err/s' }, { from: 'catalog', to: 'pg', value: 40 }, { from: 'catalog', to: 'redis', value: 32 },
+  ],
+};
+
+// 3D: a week of energy, a ripple surface, a spiral of points; and a server log that keeps growing
+const energy3d = days.map((day, i) => ({ day, solar: [2.1, 3.4, 1.2, 4.2, 3.8, 4.9, 5.2][i], grid: [5.1, 4.7, 5.2, 5.4, 5, 1.2, 0.8][i], battery: [1, 1.4, 0.6, 2, 1.7, 2.2, 2.5][i] }));
+const spiral = Array.from({ length: 120 }, (_, i) => ({ x: +((1 + i / 40) * Math.cos(i / 7)).toFixed(2), y: +((1 + i / 40) * Math.sin(i / 7)).toFixed(2), z: +(i / 10).toFixed(1), label: 'Sample ' + i, tone: i % 17 ? undefined : 'bad' }));
+const LOG = [
+  ['INFO', 'web', () => `GET /api/widgets 200 ${5 + Math.round(Math.random() * 40)}ms from 192.168.1.${20 + Math.round(Math.random() * 30)}`],
+  ['INFO', 'agent', () => `desk connected, latency=${1 + Math.round(Math.random() * 9)}ms version="1.8.2"`],
+  ['INFO', 'backup', () => `backup of /srv/photos finished: ${(Math.random() * 3).toFixed(1)} GB in ${20 + Math.round(Math.random() * 60)}s`],
+  ['DEBUG', 'db', () => `cache hit key=user:${Math.round(Math.random() * 99)} took=0.${Math.round(Math.random() * 9)}ms`],
+  ['DEBUG', 'kernel', () => 'tick 0x1f queue=0'],
+  ['WARN', 'nas', () => `disk /dev/sda1 is ${88 + Math.round(Math.random() * 8)}% full`],
+  ['WARN', 'db', () => `slow query took ${1200 + Math.round(Math.random() * 2000)}ms: "SELECT * FROM events"`],
+  ['ERROR', 'db', () => 'connection refused to 10.0.0.5:5432 after 3 retries'],
+  ['ERROR', 'agent', () => 'pi: panic: runtime error\n    at main.go:42\n    at server.go:118'],
+];
+const logLine = () => { // mostly info, some debug, a few warnings and errors
+  const r = Math.random(), [lv, src, text] = LOG[r < 0.6 ? Math.floor(r / 0.2) : r < 0.8 ? 3 + Math.floor((r - 0.6) / 0.1) : r < 0.93 ? 5 + Math.floor((r - 0.8) / 0.065) : 7 + Math.floor((r - 0.93) / 0.035)];
+  return `${new Date().toISOString().slice(11, 23)} ${lv.padEnd(5)} ${src}: ${text()}`;
+};
+const serverLog = ui.logs(Array.from({ length: 80 }, logLine), { label: 'Server log', numbers: true });
+setInterval(() => serverLog.push(logLine()), 1500);
+
+// world maps: requests by country with routes between them, cities as points, a fixed and an auto scale
+const traffic = { US: 920, DE: 310, GB: 280, FR: 260, IN: 220, JP: 190, BR: 140, IT: 120, CA: 110, AU: 60 };
+const routes = [
+  { from: 'US', to: 'DE', value: 90 }, { from: 'IN', to: 'GB', value: 60 }, { from: 'BR', to: 'US', value: 25 },
+  { from: 'JP', to: 'AU', value: 15 }, { from: 'CN', to: 'IT', value: 40, tone: 'bad', label: 'Attacks' },
+];
+const worldRegions = ui.worldMap(traffic, { label: 'Requests by country', unit: 'req', links: routes, detail: true, onclick: tell('worldMap') });
+const worldPoints = ui.worldMap([
+  { lat: 45.46, lon: 9.19, value: 30, label: 'Milan' }, { lat: 41.9, lon: 12.5, value: 22, label: 'Rome' },
+  { lat: 48.86, lon: 2.35, value: 50, label: 'Paris' }, { lat: 51.51, lon: -0.13, value: 70, label: 'London' },
+  { lat: 52.52, lon: 13.4, value: 40, label: 'Berlin' }, { lat: 40.71, lon: -74.0, value: 80, label: 'New York' },
+], {
+  label: 'Visitors', unit: 'k', view: 'europe', legend: { points: 'Cities', links: 'Calls' },
+  links: [{ from: [51.51, -0.13], to: [40.71, -74.0], value: 8 }, { from: [48.86, 2.35], to: [45.46, 9.19], value: 3 }],
+});
+const regionLoad = { US: 45, BR: 30, IN: 72, ZA: 12, AU: 20 };
+
 const cpuChart = ui.chart(hour, { x: 't', series: [{ key: 'cpu', label: 'CPU', band: ['low', 'high'] }], unit: '%', min: 0, max: 100, curve: 'smooth', label: 'CPU, last hour', keep: 60, detail: true });
 const placed = h('div');
 const place = v => placed.replaceChildren(ui.chart(energy, { type: 'bar', x: 'day', series: [{ key: 'used', label: 'Used' }], unit: 'kWh', warn: 9, values: v === 'off' ? undefined : v, label: 'Energy used this week' }));
@@ -58,11 +168,19 @@ const echo = () => {
   const t = ui.text('Use it: its callback shows here.', { muted: true, size: 'sm' });
   return [t, what => v => t.set(`${what} → ${JSON.stringify(v)}`)];
 };
+const [tSaid, tTell] = echo(), [dSaid, dTell] = echo(), [rSaid, rTell] = echo(), [uSaid, uTell] = echo();
 const [kSaid, kTell] = echo(), [cSaid, cTell] = echo(), [mSaid, mTell] = echo(), [pSaid, pTell] = echo(), [wSaid, wTell] = echo(), [fSaid, fTell] = echo();
 const logBox = ui.output('unidash: started\nweb: listening on :8443\nagent desk: connected', { height: 120, label: 'Log' });
 const stepNames = ['Download', 'Verify', { label: 'Install', sub: 'about 2 min' }, 'Restart'];
 let stepAt = 1;
-const progress = ui.steps(stepNames, stepAt);
+const progress = ui.steps(stepNames, stepAt, { running: true });
+const runSteps = async () => { // each step runs for a while, then the next
+  for (stepAt = 0; stepAt < stepNames.length; stepAt++) {
+    progress.set(stepAt, { running: true });
+    await wait(1400);
+  }
+  progress.set(stepAt);
+};
 const picture = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 180"><defs><linearGradient id="s" x2="0" y2="1"><stop offset="0" stop-color="#3b6cf6"/><stop offset="1" stop-color="#f5a3c7"/></linearGradient></defs><rect width="320" height="180" fill="url(#s)"/><circle cx="236" cy="62" r="24" fill="#ffe08a"/><path d="M0 140 70 80l50 44 46-36 74 52 80-40v80H0z" fill="#1f2b47"/><path d="m0 160 90-34 70 22 80-30 80 26v36H0z" fill="#121826"/></svg>');
 const slide = (ic, title, sub, hue) => h('div', { class: 'slide-demo', style: `--h: ${hue}` }, ui.icon(ic, 26), h('b', {}, title), h('small', {}, sub));
 const page = ui.browser('', { height: 220 });
@@ -110,7 +228,7 @@ document.getElementById('main').append(
       ui.radios([['heat', 'Heat'], ['cool', 'Cool'], ['auto', 'Automatic']], 'auto', tell('radios'), { label: 'Mode', inline: false }),
       ui.segmented(['1 h', '24 h', '7 d'], '1 h', tell('segmented'), { label: 'Range' }),
       said),
-    demo('Inputs', "ui.select(['Kitchen', 'Bedroom'], 'Kitchen', v => …)\nui.input(30, v => …, { type: 'number', unit: 's' })\nui.slider(60, v => …, { unit: '%' })\nui.stepper(21.5, v => …, { step: 0.5, unit: '°C' })",
+    demo('Inputs', "ui.select(['Kitchen', 'Bedroom'], 'Kitchen', v => …)\nui.input(30, v => …, { type: 'number', unit: 's' })\nui.slider(60, v => …, { unit: '%' })\nui.stepper(21.5, v => …, { step: 0.5, unit: '°C' })  // also the mouse wheel",
       ui.field('Room (combobox)', ui.select(['Living room', 'Kitchen', 'Bedroom'], 'Kitchen', tell('select'), { label: 'Room' })),
       ui.field('Machine', ui.input('', tell('input'), { placeholder: 'gaming-pc', suggestions: ['gaming-pc', 'nas', 'raspberry'], label: 'Machine' }), 'Suggests as you type'),
       ui.field('Every', ui.input(30, tell('number'), { type: 'number', unit: 's', min: 5, label: 'Every' })),
@@ -122,14 +240,21 @@ document.getElementById('main').append(
       ui.bar(12, { label: 'Battery (low is bad)', warn: 30, bad: 15 }),
       ui.bar(64, { thin: true, detail: false }),
       ui.bar(null, { label: 'Updating…' }),
-      ui.stackedBar([{ label: 'Media', value: 4.1 }, { label: 'Backups', value: 1.8 }, { label: 'Photos', value: 0.9 }, { label: 'Free', value: 1.2, tone: 'off' }], { unit: 'TB' })),
+      ui.stackedBar([{ label: 'Media', value: 4.1 }, { label: 'Backups', value: 1.8 }, { label: 'Photos', value: 0.9 }, { label: 'Free', value: 1.2, tone: 'off' }], { unit: 'TB' }),
+      ui.text('Memory by use: thick, with shares; and standing up', { muted: true, size: 'sm' }),
+      ui.stackedBar([{ label: 'Active', value: 9.1 }, { label: 'Standby', value: 5.2 }, { label: 'Modified', value: 0.6 }, { label: 'Free', value: 1.1, tone: 'off' }], { unit: 'GB', size: 22, share: true }),
+      ui.stackedBar([{ label: 'Process', value: 5.3 }, { label: 'Mapped file', value: 3.1 }, { label: 'Driver', value: 0.7 }, { label: 'Paged pool', value: 0.4 }, { label: 'Free', value: 2.5, tone: 'off' }],
+        { unit: 'GB', vertical: true, height: 150, share: true })),
     demo('Indicators', "ui.indicator(true, { label: 'Online' })\nui.indicator('warn', { shape: 'icon', icon: 'alert' })\nind.set('bad', 'Offline')",
       ...['dot', 'square', 'ring', 'led', 'bar'].map(shape => ui.spread(ui.text(shape, { muted: true, size: 'sm' }), ui.row(...tones.map(t => ui.indicator(t, { shape, size: 12 }))))),
       ui.spread(ui.text('icon', { muted: true, size: 'sm' }), ui.row(...[['good', 'check-circle'], ['warn', 'alert'], ['bad', 'x-circle'], ['accent', 'info'], ['neutral', 'clock'], ['off', 'power']].map(([t, i]) => ui.indicator(t, { shape: 'icon', icon: i })))),
       ui.divider(),
       ui.row(ui.indicator(true, { label: 'Online' }), ui.indicator(false, { shape: 'square', label: 'Offline' }), live),
       ui.indicator('good', { shape: 'icon', icon: 'power', size: 28, label: ui.text('On', { size: 'xl' }) })),
-    demo('Gauges', "ui.gauge(23, { label: 'CPU', warn: 70, bad: 90 })", ui.row({ gap: 16 }, ...gauges)),
+    demo('Gauges', "ui.gauge(23, { label: 'CPU', warn: 70, bad: 90 })\n// warn and bad (or zones) draw the levels around it",
+      ui.row({ gap: 16 }, ...gauges),
+      ui.row({ gap: 16 }, ui.gauge(20, { label: 'RAM used', warn: 75, bad: 90, size: 96 }), ui.gauge(0.087, { label: 'Swap used', digits: 3, warn: 25, bad: 50, size: 96 }),
+        ui.gauge(7, { label: 'Root FS', warn: 80, bad: 95, size: 96 }))),
     demo('Stats', "ui.stat(23, { label: 'CPU', unit: '%', trend: 4, sub: '8 cores' })", ui.grid(2, load, down),
       ui.grid(3, ui.stat(14, { label: 'Rome', icon: 'sun', unit: '°', size: 'md' }), ui.stat(3, { label: 'Agents', icon: 'server', size: 'md' }), ui.stat(2, { label: 'Alerts', icon: 'bell', size: 'md', tone: 'bad' }))),
     demo('Small charts', "ui.sparkline(values)  // then .push(v)\nui.columns(values, { labels })",
@@ -161,6 +286,64 @@ document.getElementById('main').append(
     demo('Heatmap', "ui.chart(rows, { type: 'heatmap', x: 'hour', series: days })",
       ui.text('Power by hour and day', { muted: true, size: 'sm' }),
       ui.chart(byHour, { type: 'heatmap', x: 'hour', series: days, unit: 'kW', height: 200, label: 'Power by hour' })),
+    wide('A server’s day', "ui.chart(rows, { type: 'area', stacked: 'percent' })  // CPU, filling the chart\n{ key: 'sent', below: true }  // mirrored under the axis\nui.chart(rows, { …, sync: 'server' })  // point at one, all follow",
+      ui.grid(2,
+        ui.col({ gap: 4 }, ui.label('CPU'), ui.chart(sysCpu, { type: 'area', x: 't', stacked: 'percent', curve: 'smooth', height: 170, sync: 'server', label: 'CPU',
+          series: [{ key: 'system', label: 'System' }, { key: 'user', label: 'User' }, { key: 'iowait', label: 'I/O wait' }, { key: 'irq', label: 'IRQs' }, { key: 'idle', label: 'Idle' }] })),
+        ui.col({ gap: 4 }, ui.label('Memory'), ui.chart(sysMem, { type: 'area', x: 't', stacked: true, unit: 'GB', digits: 2, height: 170, sync: 'server', label: 'Memory',
+          series: [{ key: 'used', label: 'Used' }, { key: 'cache', label: 'Cache and buffers' }, { key: 'free', label: 'Free', tone: 'off' }] })),
+        ui.col({ gap: 4 }, ui.label('Network'), ui.chart(sysNet, { type: 'area', x: 't', unit: 'kb/s', height: 170, sync: 'server', label: 'Network',
+          series: [{ key: 'recv', label: 'Received' }, { key: 'sent', label: 'Sent', below: true }] })),
+        ui.col({ gap: 4 }, ui.label('Disk space used'), ui.chart(sysDisk, { x: 't', unit: '%', min: 0, max: 100, height: 170, sync: 'server', label: 'Disk space',
+          series: [{ key: 'boot', label: '/boot/efi' }, { key: 'root', label: '/' }, { key: 'run', label: '/run' }] })))),
+    wide('Shares over time', "ui.chart(rows, { type: 'area', stacked: 'percent', legend: 'share' })",
+      ui.chart(codes, { type: 'area', x: 't', stacked: 'percent', legend: 'share', curve: 'smooth', height: 200, label: 'Response status',
+        series: ['200', '403', '404', '301', '429', '302', 'Other'].map(k => ({ key: k, label: k })) })),
+    demo('Table with checks', "ui.table([{ key: 'name', href: r => url }, { key: 'verified', type: 'check' }],\n  rows, { striped: true })",
+      ui.table([{ key: 'name', label: 'Operator', href: r => 'https://www.google.com/search?q=' + encodeURIComponent(r.name + ' crawler') },
+        { key: 'verified', label: 'Verified', type: 'check' }, { key: 'purpose', label: 'Bots by purpose', type: 'check' }, { key: 'metrics', label: 'Usage metrics', type: 'check' }], bots, { striped: true })),
+    wide('Health: linked charts with zones', "{ zones: [{ to: 60, tone: 'accent' }, { from: 60, to: 70, tone: 'good' }, …], color: 'value' }\n{ key: 'battery', axis: 'right' }  // its own scale\nsync: 'health'  // the same moment in each",
+      ui.label('Heart rate'),
+      ui.chart(heart, { type: 'area', x: 't', unit: 'bpm', color: 'value', curve: 'smooth', min: 40, height: 140, sync: 'health', label: 'Heart rate',
+        zones: [{ to: 60, tone: 'accent' }, { from: 60, to: 70, tone: 'good' }, { from: 70, to: 100, tone: 'warn' }, { from: 100, tone: 'bad' }], series: [{ key: 'bpm', label: 'Heart rate' }] }),
+      ui.label('Stress and body battery'),
+      ui.chart(stress, { type: 'area', x: 't', curve: 'smooth', height: 140, sync: 'health', label: 'Stress', max: 100, right: { min: 0, max: 100, unit: '%' },
+        zones: [{ to: 25, tone: 'good' }, { from: 25, to: 50, tone: 'accent' }, { from: 50, to: 75, tone: 'warn' }, { from: 75, tone: 'bad' }],
+        series: [{ key: 'stress', label: 'Stress', color: 'value' }, { key: 'battery', label: 'Body battery', type: 'line', axis: 'right', tone: 'good' }] }),
+      ui.label('Steps'),
+      ui.chart(stepsDay, { type: 'bar', x: 't', color: 'value', height: 110, sync: 'health', label: 'Steps', zones: [{ to: 100, tone: 'good' }, { from: 100, to: 400, tone: 'warn' }, { from: 400, tone: 'bad' }],
+        series: [{ key: 'steps', label: 'Steps' }] })),
+    demo('Colored by value', "ui.chart(rows, { color: 'value', warn: 70, bad: 80 })  // the line changes color\nui.chart(rows, { type: 'bar', color: 'value', colors: 'heat' })",
+      ui.chart(temps, { x: 't', unit: '°C', color: 'value', warn: 70, bad: 80, zones: true, curve: 'smooth', height: 150, label: 'CPU temperature', series: [{ key: 'cpu', label: 'CPU' }] }),
+      ui.chart(energy, { type: 'bar', x: 'day', unit: 'kWh', color: 'value', colors: 'heat', height: 130, label: 'Energy used', series: [{ key: 'used', label: 'Used' }] })),
+    demo('Centered bars', "ui.chart(rows, { type: 'bar', stacked: true, legend: 'table' })  // ups and downs\nstats: ['mean', 'max', 'min']",
+      ui.chart(battery, { type: 'bar', x: 'day', stacked: true, unit: '%', legend: 'table', height: 180, label: 'Body battery',
+        series: [{ key: 'charged', label: 'Charged', tone: 'good' }, { key: 'drained', label: 'Drained', tone: 'bad' }] })),
+    wide('Activity over the years', "ui.chart(rows, { type: 'heatmap', x: 't', colors: 'heat', log: true })\nui.chart(rows, { type: 'heatmap', colors: 'traffic' })  // empty weeks stay blank",
+      ui.label('Code change activity'),
+      ui.chart(activity, { type: 'heatmap', x: 't', colors: 'heat', log: true, height: 110, label: 'Code change activity', series: [{ key: 'deleted', label: 'Lines deleted' }, { key: 'added', label: 'Lines added' }] }),
+      ui.label('Top committers'),
+      ui.chart(commits, { type: 'heatmap', x: 't', colors: ['good', 'warn', 'bad'], height: 200, label: 'Commits', series: people })),
+    wide('World map: regions and links', "ui.worldMap({ US: 920, IT: 120 }, { unit: 'req', detail: true,\n  links: [{ from: 'US', to: 'DE', value: 90 }] })  // animated links\nmap.zoomTo('europe')  // a continent, a country code or [lon0, lat0, lon1, lat1]",
+      ui.row(...['europe', 'asia', 'north-america', 'IT', 'world'].map(t => ui.button(t, () => worldRegions.zoomTo(t), { small: true }))), worldRegions),
+    wide('World map: points', "ui.worldMap([{ lat: 45.46, lon: 9.19, value: 30, label: 'Milan' }, …],\n  { view: 'europe', legend: { points: 'Cities' } })", worldPoints),
+    demo('Map scales', "ui.worldMap(data, { scale: { min: 0, max: 100 }, tone: 'warn' })  // fixed\nui.worldMap(data)  // auto: 0 to the highest value",
+      ui.label('Fixed 0–100 %'), ui.worldMap(regionLoad, { scale: { min: 0, max: 100 }, tone: 'warn', unit: '%', label: 'Load, fixed 0–100%' }),
+      ui.label('Auto'), ui.worldMap(regionLoad, { unit: '%', label: 'Load, auto scale' })),
+    demo('Sankey', "ui.sankey([{ from: 'US', to: 'DE', value: 412 }, …],\n  { columns: ['Source', 'Target'], unit: 'Gb/s', detail: true })\n// a name on both sides: nodes: [{ id: 'from US', label: 'US' }, …]",
+      ui.sankey(attacks, { nodes: countries, columns: ['Source', 'Target'], unit: 'Gb/s', label: 'Attack traffic by country', detail: true })),
+    demo('Treemap', "ui.treemap([{ label: 'Texas', children: [{ label: 'Dallas', value: 28 }, …] }, …],\n  { unit: 'Gb/s', other: 0.02 })  // click a group to open it",
+      ui.treemap(states, { unit: 'Gb/s', other: 0.02, label: 'Attack traffic by state', detail: true })),
+    demo('Treemap by value', "ui.treemap(networks, { color: 'value', unit: '%', min: 0, max: 10,\n  other: 0.01 })",
+      ui.treemap(networks, { color: 'value', unit: '%', min: 0, max: 10, other: 0.01, label: 'DDoS attack share by network', detail: true })),
+    wide('Network', "ui.network({ nodes: [{ id: 'gw', label: 'api-gateway', icon: 'cloud',\n  stats: { Requests: 288, Errors: 0 } }, …],\n  links: [{ from: 'gw', to: 'auth', value: 120 }, …] }, { unit: 'req/s' })\n// wheel or +/− to zoom, drag to pan or move a node",
+      ui.network(services, { unit: 'req/s', label: 'Services', detail: true, height: 340 })),
+    demo('3D charts', "ui.chart3d(rows, { x: 'day', unit: 'kWh', detail: true })  // drag to turn, wheel or pinch to zoom\nui.chart3d((x, y) => …, { type: 'surface', xRange: [-5, 5], yRange: [-5, 5] })\nui.chart3d(points, { type: 'scatter', spin: true })  // points: { x, y, z, label, tone }",
+      ui.chart3d(energy3d, { x: 'day', unit: 'kWh', label: 'Energy this week', detail: true }),
+      ui.chart3d((x, y) => Math.sin(Math.hypot(x, y) * 1.4) / (1 + Math.hypot(x, y) * 0.3), { type: 'surface', xRange: [-5, 5], yRange: [-5, 5], unit: 'm', label: 'Ripple', detail: true }),
+      ui.chart3d(spiral, { type: 'scatter', spin: true, label: 'Spiral', detail: true })),
+    wide('Log viewer', "const log = ui.logs([], { label: 'nas', numbers: true })\nlog.push('12:00:01 ERROR backup: disk full')  // or a list, or { time, level, source, text }\n// levels, search, wrap, follow, copy, download, and ⤢ for a larger live view",
+      serverLog),
     demo('Text and labels', "ui.label('Network')\nui.text('42.1 Mb/s', { size: 'xl' })\nui.badge('Online', 'good')",
       ui.label('Section label', 'activity'),
       ui.text('42.1 Mb/s', { size: 'xl' }), ui.text('Large text', { size: 'lg' }), ui.text('Body text, the default.'),
@@ -171,7 +354,7 @@ document.getElementById('main').append(
       ui.keyValue({ Host: 'nas', System: 'Debian 13', Uptime: '3 d 4 h', Modules: ['system', 'logs', 'power'] }),
       ui.table([{ key: 'name', label: 'Machine' }, { key: 'cpu', label: 'CPU', unit: '%' }, { key: 'state', label: 'State', format: v => ui.indicator(v === 'Online' ? 'good' : v === 'Busy' ? 'warn' : 'off', { label: v }) }],
         [{ name: 'gaming-pc', cpu: 23, state: 'Online' }, { name: 'nas', cpu: 7.5, state: 'Online' }, { name: 'raspberry', cpu: 64, state: 'Busy' }, { name: 'laptop', cpu: null, state: 'Offline' }], { sort: true })),
-    demo('Knobs', "ui.knob(40, v => …, { unit: '%', label: 'Volume' })\nui.knob(21, v => …, { look: 'dial', min: 10, max: 30,\n  step: 0.5, unit: '°C' })  // drag, arrows, wheel once focused",
+    demo('Knobs', "ui.knob(40, v => …, { unit: '%', label: 'Volume' })\nui.knob(21, v => …, { look: 'dial', min: 10, max: 30,\n  step: 0.5, unit: '°C' })  // drag, arrow keys, mouse wheel",
       ui.row({ gap: 28 }, ui.knob(40, kTell('knob'), { unit: '%', label: 'Volume' }), ui.knob(21, kTell('dial'), { look: 'dial', min: 10, max: 30, step: 0.5, unit: '°C', label: 'Heating' })),
       ui.row({ gap: 20 }, ui.knob(70, kTell('small'), { size: 80, label: 'Fan', tone: 'good' }), ui.knob(3, kTell('steps'), { size: 80, look: 'dial', min: 0, max: 5, label: 'Speed' })),
       kSaid),
@@ -209,24 +392,40 @@ document.getElementById('main').append(
     demo('Color', "ui.colorPicker('#3b6cf6', c => …, { swatches })\nui.colorPicker(c, fn, { inline: true })",
       ui.field('Light color', ui.colorPicker('#ff8a4c', pTell('color'), { label: 'Light color', swatches: ['#ff8a4c', '#ffd27a', '#ffffff', '#7c9cff', '#4ade80', '#f87171'] })),
       ui.colorPicker('#7c9cff', pTell('inline'), { inline: true, live: true }), pSaid),
-    demo('2D pad', "ui.pad({ x: 50, y: 70 }, p => …, { x: { label: 'Warmth', unit: '%' }, y: {…} })\nui.pad(points, list => …, { curve: true,\n  x: { min: 20, max: 90, unit: '°C' } })  // drag or arrow keys",
-      ui.pad({ x: 35, y: 70 }, pTell('pad'), { x: { label: 'Warmth', unit: '%' }, y: { label: 'Brightness', unit: '%' }, height: 150, label: 'Light' }),
+    demo('2D pad', "ui.pad({ x: 0, y: 70 }, p => …, { x: { min: -100, max: 100, label: 'Balance' },\n  y: { label: 'Volume', unit: '%' } })  // each axis its own range\nui.pad(points, list => …, { curve: true,\n  x: { min: 20, max: 90, unit: '°C' } })  // drag or arrow keys",
+      ui.pad({ x: 0, y: 70 }, pTell('pad'), { x: { min: -100, max: 100, label: 'Balance' }, y: { label: 'Volume', unit: '%' }, height: 150, label: 'Sound' }),
       ui.text('Fan curve: temperature → fan speed', { muted: true, size: 'sm' }),
       ui.pad([{ x: 30, y: 20 }, { x: 50, y: 30 }, { x: 65, y: 55 }, { x: 80, y: 100 }], pTell('curve'), { curve: true, x: { min: 20, max: 90, label: 'Temperature', unit: '°C' }, y: { label: 'Fan', unit: '%' }, height: 160, label: 'Fan curve' })),
     demo('Text boxes', "ui.textarea('', text => …, { rows: 3 })\nui.output(text)  // then .push(line); read-only, copy button",
       ui.field('Note', ui.textarea('', wTell('textarea'), { rows: 3, placeholder: 'Write something', label: 'Note' })),
       logBox, ui.row(ui.button('Add a line', () => logBox.push(`${new Date().toLocaleTimeString()} hello`), { small: true }), ui.text('Live data adds lines too', { muted: true, size: 'sm' })), wSaid),
-    demo('Wheels and time', "ui.wheel(['Off', 'Low', 'Medium', 'High'], 'Low', v => …)\nui.timePicker('07:30', t => …, { step: 5 })\nui.timePicker(t, fn, { inline: true, seconds: true })",
-      ui.row({ gap: 20 }, ui.wheel(['Off', 'Low', 'Medium', 'High', 'Turbo'], 'Medium', wTell('wheel'), { label: 'Fan', rows: 5 }),
-        ui.timePicker('07:30:00', wTell('time'), { inline: true, seconds: true })),
-      ui.field('Wake at', ui.timePicker('07:30', wTell('timePicker'), { step: 5, label: 'Wake at' })),
-      ui.field('Birthday (wheels)', ui.datePicker('1990-04-12', wTell('date'), { wheel: true, label: 'Birthday' }))),
-    demo('Calendar', "ui.datePicker('2026-11-12', d => …)  // a field\nui.calendar(day, fn, { marks: { '2026-11-14': 'warn' } })",
-      ui.field('Run on', ui.datePicker(null, wTell('datePicker'), { label: 'Run on' })),
-      ui.calendar(new Date().toISOString().slice(0, 10), wTell('calendar'), { marks: Object.fromEntries([2, 5, 9].map((n, i) => { const d = new Date(); d.setDate(d.getDate() + n); return [d.toISOString().slice(0, 10), ['accent', 'warn', 'good'][i]]; })) })),
+    demo('Time of day', "ui.timePicker('07:30', t => …, { step: 5 })  // format 'h:m', the default\nui.timePicker('07:30:15', fn, { format: 'h:m:s' })\nui.timePicker('07', fn, { format: 'h', wheel: true })",
+      ui.grid(2, ui.field('Hour', ui.timePicker('07', tTell('h'), { format: 'h', label: 'Hour' })), ui.field('Wake at', ui.timePicker('07:30', tTell('h:m'), { step: 5, label: 'Wake at' }))),
+      ui.grid(2, ui.field('To the second', ui.timePicker('07:30:15', tTell('h:m:s'), { format: 'h:m:s', label: 'To the second' })), ui.field('On wheels', ui.timePicker('22:45', tTell('wheel'), { wheel: true, step: 5, label: 'On wheels' }))),
+      ui.timePicker('18:00', tTell('inline'), { inline: true, step: 5, label: 'Lights on' }), tSaid),
+    demo('Wheels', "ui.wheel(['Off', 'Low', 'Medium', 'High'], 'Low', v => …)\nui.timePicker(t, fn, { inline: true, wheel: true, format: 'h:m:s' })",
+      ui.row({ gap: 20 }, ui.wheel(['Off', 'Low', 'Medium', 'High', 'Turbo'], 'Medium', tTell('wheel'), { label: 'Fan', rows: 5 }),
+        ui.timePicker('07:30:00', tTell('time wheels'), { inline: true, wheel: true, format: 'h:m:s' })),
+      ui.field('Birthday', ui.datePicker('1990-04-12', tTell('date wheels'), { wheel: true, label: 'Birthday' }))),
+    demo('Days of the week and month', "ui.weekdays(['mon', 'wed'], days => …, { format: 'narrow' })  // or 'short', 'long'\nui.weekdays('sat', fn, { multiple: false })\nui.monthDays([1, 15], days => …)  // 1…31 and 'last'",
+      ui.weekdays(['mon', 'tue', 'wed', 'thu', 'fri'], dTell('narrow'), { format: 'narrow' }),
+      ui.weekdays(['sat', 'sun'], dTell('short')),
+      ui.weekdays('wed', dTell('one, long'), { format: 'long', multiple: false }),
+      ui.monthDays([1, 15, 'last'], dTell('monthDays')), dSaid),
+    demo('Calendar and periods', "ui.datePicker(day, fn)  // a field that opens the calendar\nui.calendar(null, ({ from, to }) => …, { range: true, marks })\nui.datePicker(null, fn, { range: true, wheel: true })\n// header: false, today: false leave those out",
+      ui.grid(2, ui.field('Run on', ui.datePicker(null, rTell('day'), { label: 'Run on' })), ui.field('Holiday', ui.datePicker({ from: '2026-12-21', to: '2027-01-06' }, rTell('period'), { range: true, label: 'Holiday' }))),
+      ui.field('Period on wheels', ui.datePicker(null, rTell('period wheels'), { range: true, wheel: true, label: 'Period on wheels' })),
+      ui.calendar(null, rTell('calendar range'), { range: true, label: 'Away', marks: Object.fromEntries([2, 5, 9].map((n, i) => { const d = new Date(); d.setDate(d.getDate() + n); return [d.toISOString().slice(0, 10), ['accent', 'warn', 'good'][i]]; })) }),
+      rSaid),
+    demo('Weeks, months and years', "ui.weekPicker(null, w => …, { inline: true })  // '2026-W46'\nui.monthPicker('2026-11', fn, { range: true })  // also wheel: true\nui.yearPicker('2026', fn)",
+      ui.weekPicker(null, uTell('week'), { inline: true }),
+      ui.grid(2, ui.field('Month', ui.monthPicker('2026-11', uTell('month'), { label: 'Month' })), ui.field('Year', ui.yearPicker('2026', uTell('year'), { label: 'Year' }))),
+      ui.grid(2, ui.field('Months', ui.monthPicker({ from: '2026-06', to: '2026-09' }, uTell('months'), { range: true, label: 'Months' })), ui.field('Week (wheels)', ui.weekPicker('2026-W46', uTell('week wheels'), { wheel: true, label: 'Week' }))),
+      ui.monthPicker({ from: '2026-11', to: '2027-02' }, uTell('month grid'), { inline: true, range: true }),
+      uSaid),
     demo('Carousel', "ui.carousel([el, el, el], { auto: 6000 })  // swipe, arrows, dots, keys",
       ui.carousel([slide('sun', 'Rome', '14° · clear', 35), slide('cloud', 'London', '9° · cloudy', 210), slide('bolt', 'Solar', '3.4 kWh today', 140), slide('server', 'nas', '6.9 of 8 TB', 260), slide('home', 'Home', 'All doors locked', 330)], { label: 'Highlights' })),
-    demo('Image', "ui.image(url, { caption, refresh: 10 })  // click to zoom",
+    demo('Image', "ui.image(url, { caption, refresh: 10 })\n// click: wheel or pinch to zoom, drag to move, Esc",
       ui.image(picture, { alt: 'Hills at sunset', caption: 'Camera · front garden' }),
       ui.grid(2, ui.image('/no-such-picture.jpg', { alt: 'Missing', ratio: '4 / 3' }), ui.image('', { ratio: '4 / 3' }))),
     demo('Files', "ui.upload(files => send(files), { accept: '.json', hint })\nui.upload(fn, { compact: true })\nui.download('Export', () => data, { filename: 'rules.json' })",
@@ -239,9 +438,10 @@ document.getElementById('main').append(
         { label: 'nas', sub: 'Debian 13', tone: 'warn', value: ui.badge('Disk 94 %', 'warn') },
         { label: 'laptop', sub: 'Last seen 2 h ago', tone: false, value: 'Offline' },
         { label: 'Backups', icon: 'disk', sub: 'Every night at 03:00', onclick: () => ui.toast('Backups') }, 'Just text'])),
-    demo('Progress steps', "ui.steps(['Download', 'Verify', 'Install'], 1)\nsteps.set(2)  steps.set(2, { failed: true })",
+    demo('Progress steps', "ui.steps(['Download', 'Verify', 'Install'], 1, { running: true })\nsteps.set(2, { running: true })  steps.set(2, { failed: true })",
       progress,
-      ui.row(ui.button('Next', () => progress.set(stepAt = Math.min(stepNames.length, stepAt + 1)), { small: true }),
+      ui.row(ui.button('Run', runSteps, { small: true, kind: 'primary', icon: 'play' }),
+        ui.button('Next', () => progress.set(stepAt = Math.min(stepNames.length, stepAt + 1), { running: true }), { small: true }),
         ui.button('Fail', () => progress.set(stepAt, { failed: true }), { small: true, kind: 'danger' }),
         ui.button('Reset', () => progress.set(stepAt = 0), { small: true, kind: 'ghost' }))),
     demo('Toasts and alerts', "ui.toast('Saved', { tone: 'good' })\nui.toast(text, { action: { label: 'Undo', onclick } })\nui.alert(text, { tone: 'bad', title, actions, onclose })",

@@ -1,31 +1,100 @@
 package main
 
-// "unidash schedule" is the scheduler module's engine. It reads rules from $SETTING_RULES, one
-// per line, and presses buttons of other server sources through the API:
+// "unidash schedule" is the scheduler module's rules engine. Each rule is WHEN (a trigger), IF (an
+// optional condition) and DO (actions, in order). $SETTING_RULES holds them as a JSON list, which
+// the widget's editor writes:
+//
+//	[{ "id": "r1", "name": "Shut down desk at night", "enabled": true,
+//	   "when": { "every": { "n": 1, "unit": "day", "at": ["23:30"], "days": ["mon", "tue", "wed", "thu", "fri"] } },
+//	   "if": { "all": [ { "value": "desk/system cpu", "below": 10 }, { "value": "nas/backup running", "isNot": true } ] },
+//	   "do": [ { "press": "server/desk-power", "button": "shutdown", "args": { "mode": "soft" }, "retry": 2 },
+//	           { "notify": "Desk shut down", "tone": "warn" } ],
+//	   "cooldown": "1h", "catchUp": "1h" }]
+//
+// id is letters, digits, - and _ (default r1, r2… by position); enabled defaults to true.
+//
+// when is one of:
+//
+//	{"once": "2026-11-20T08:00"}
+//	{"once": {"from": "2026-12-21", "to": "2027-01-06", "at": ["08:00", "20:00"]}}   each day of the period
+//	{"every": {"n": 30, "unit": "minute"}}             unit: minute, hour, day, week, month or year
+//	  "at": ["07:00", "19:00"]   times of day, for days and longer; for hours the minutes past: [":15"]
+//	  "days": ["mon", "fri"]     only on these days; for weeks, the days of each week it runs on
+//	  "monthDays": [1, 15, "last"]   for months; a month without a 31st has no run on the 31st
+//	  "from": "2026-03-01"       or "2026-03-01T07:00": when it starts, and what n counts from (every 2
+//	                             weeks: from's week, then every other one). It also gives the defaults:
+//	                             its time for at, its weekday for weeks, its day for months, and for years
+//	                             the date, so years need it. Without from, n counts from 1 Jan 2024.
+//	  "until": "2027-01-06"      the last day (or a date and time); "for": {"n": 2, "unit": "year"} how
+//	                             long after from; "count": 10 runs from from. for and count need from.
+//	{"week": {"mon": ["07:00", "18:30"], "sat": ["09:00"]}}   a weekly plan
+//	{"data": "desk/system", "for": "5m", "again": "15m"}
+//	  fires when its condition becomes true, checked on each message of the feed (and every second, for
+//	  conditions on time). "for" makes it wait until the condition has held that long, or that many
+//	  messages in a row with {"readings": 3}. It then fires again only after the condition was false in
+//	  between, or every "again" while it stays true. Without "if" it fires on every message.
+//
+// if, nested to any depth: {"all": [...]}, {"any": [...]}, {"not": {...}}, and
+//
+//	{"value": "desk/system temps.cpu", "above": 90}   or atLeast, below, atMost, between [a, b], is, isNot,
+//	                                                  and "changed": true (since the feed's last message);
+//	                                                  several together must all hold; a missing value fails
+//	{"stale": "desk/system", "for": "5m"}             no data from the feed for that long: it's offline
+//	{"time": {"from": "22:00", "to": "06:00"}}        may wrap past midnight; to is left out
+//	{"days": ["sat", "sun"]}
+//	{"dates": {"from": "2026-12-21", "to": "2027-01-06"}}
+//
+// A rule with a time trigger checks its condition when it's due, on the latest message of each feed
+// the condition names; the engine follows those feeds live.
+//
+// do: {"press": "server/desk-power", "button": "shutdown", "args": {"mode": "soft"}, "retry": 2},
+// {"wait": "30s"}, {"notify": "Desk shut down", "tone": "warn"} (shown in the widget; tone info, good,
+// warn or bad). A failed step ends the run.
+//
+// cooldown: it runs at most once that often. catchUp: a time rule's run missed while the engine
+// wasn't running is made up when it starts again, once, if it was due within that long. And no rule
+// starts more than 10 times a minute, whatever its rules say.
+//
+// Times are the server's local time. A time the clock skips in spring (02:30) runs when it jumps
+// (03:00); a time that happens twice in autumn runs once. Minutes and seconds count real time.
+//
+// Anything not starting with [ is the old format, one rule per line, read into the same rules:
 //
 //	every 30m: press server/desk-power wake
 //	at 23:30 mon-fri: press server/desk-power shutdown
-//	when desk/system temps.cpu > 95: press server/desk-power shutdown
-//	when desk/system load < 0.2 for 10, wait 1h: press server/desk-power shutdown mode=soft
+//	when desk/system temps.cpu > 95 for 3, wait 1h: press server/desk-power shutdown mode=soft
 //
-// A "when" rule is checked each time the feed sends a message, so it reacts as fast as the data
-// comes. "for N" needs the condition in N messages in a row; it then fires once and fires again
-// only after the condition was false in between, and not before "wait" has passed. It prints its
-// state as one JSON message whenever something changes, for its widget.
+// The widget's Run now, Pause, Resume and Skip next buttons are the module's actions, with the
+// rule's id as ARG_RULE: "unidash schedule run" and so on tell the running engine through a Unix
+// socket in its folder in /tmp, named after a hash of the module's API key, which the engine and its
+// actions share. That folder also keeps the engine's state (last runs, pauses, skips, history,
+// notices), so it survives the engine restarting when the rules are saved. It doesn't survive the
+// server restarting: modules have no folder of their own, and their keys change then, so after
+// that catch-up has nothing to go by and makes nothing up.
+//
+// It prints its state as one JSON message whenever something changes, for its widget:
+// {rules: [{id, name, enabled, paused, kind, sentence, state, next, skip, last, result, ok, problem, def}],
+// history: [{t, rule, name, why, ok, steps: [{step, ok, result}]}], notices: [{t, rule, name, text, tone}], problem}.
 
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -35,65 +104,867 @@ import (
 	"time"
 )
 
-type rule struct {
-	Text string `json:"rule"`
+const (
+	maxRunsPerMinute = 10
+	keepHistory      = 50
+	keepNotices      = 20
+)
 
-	kind  string        // "every", "at" or "when"
-	every time.Duration // every
-	hour  int           // at
-	min   int
-	days  [7]bool  // at: by time.Weekday
-	feed  string   // when
-	field []string // when: path into the message
-	op    string
-	num   float64 // the value, when it's a number
-	str   string  // the value as written
-	isNum bool
-	times int           // "for N"
-	wait  time.Duration // "wait D"
+// ---- rules as written
 
-	target, action string
-	args           map[string]string
-
-	// state, shown by the widget
-	State  string    `json:"state"`             // "waiting", "watching", "met" or "fired"
-	Value  any       `json:"value,omitempty"`   // when: the field's last value
-	Next   time.Time `json:"next,omitzero"`     // every and at: the next run
-	Last   time.Time `json:"last,omitzero"`     // when it last pressed
-	Result string    `json:"result,omitempty"`  // what pressing said
-	Issue  string    `json:"problem,omitempty"` // when: why its feed can't be followed right now
-	count  int
-	armed  bool
+type ruleDef struct {
+	ID       string  `json:"id"`
+	Name     string  `json:"name,omitempty"`
+	Enabled  *bool   `json:"enabled,omitempty"`
+	When     trigger `json:"when"`
+	If       *cond   `json:"if,omitempty"`
+	Do       []step  `json:"do"`
+	Cooldown string  `json:"cooldown,omitempty"`
+	CatchUp  string  `json:"catchUp,omitempty"`
 }
+
+type trigger struct {
+	Once  *once               `json:"once,omitempty"`
+	Every *every              `json:"every,omitempty"`
+	Week  map[string][]string `json:"week,omitempty"`
+	Data  string              `json:"data,omitempty"`
+	For   *hold               `json:"for,omitempty"`
+	Again string              `json:"again,omitempty"`
+}
+
+// once is a date and time, or a period with times for each of its days.
+type once struct {
+	When string   `json:"-"`
+	From string   `json:"from,omitempty"`
+	To   string   `json:"to,omitempty"`
+	At   []string `json:"at,omitempty"`
+}
+
+func (o *once) UnmarshalJSON(b []byte) error {
+	if len(b) > 0 && b[0] == '"' {
+		return json.Unmarshal(b, &o.When)
+	}
+	type plain once
+	return json.Unmarshal(b, (*plain)(o))
+}
+
+func (o once) MarshalJSON() ([]byte, error) {
+	if o.When != "" {
+		return json.Marshal(o.When)
+	}
+	type plain once
+	return json.Marshal(plain(o))
+}
+
+type every struct {
+	N         int      `json:"n"`
+	Unit      string   `json:"unit"`
+	At        []string `json:"at,omitempty"`
+	Days      []string `json:"days,omitempty"`
+	MonthDays []any    `json:"monthDays,omitempty"`
+	From      string   `json:"from,omitempty"`
+	Until     string   `json:"until,omitempty"`
+	For       *span    `json:"for,omitempty"`
+	Count     int      `json:"count,omitempty"`
+}
+
+type span struct {
+	N    int    `json:"n"`
+	Unit string `json:"unit"`
+}
+
+// hold is how long a data rule's condition must hold: a duration, or {"readings": n}.
+type hold struct {
+	D        string `json:"-"`
+	Readings int    `json:"readings,omitempty"`
+}
+
+func (h *hold) UnmarshalJSON(b []byte) error {
+	if len(b) > 0 && b[0] == '"' {
+		return json.Unmarshal(b, &h.D)
+	}
+	type plain hold
+	return json.Unmarshal(b, (*plain)(h))
+}
+
+func (h hold) MarshalJSON() ([]byte, error) {
+	if h.D != "" {
+		return json.Marshal(h.D)
+	}
+	type plain hold
+	return json.Marshal(plain(h))
+}
+
+type cond struct {
+	All []*cond `json:"all,omitempty"`
+	Any []*cond `json:"any,omitempty"`
+	Not *cond   `json:"not,omitempty"`
+
+	Value   string    `json:"value,omitempty"` // "feed path.to.field"
+	Above   *float64  `json:"above,omitempty"`
+	AtLeast *float64  `json:"atLeast,omitempty"`
+	Below   *float64  `json:"below,omitempty"`
+	AtMost  *float64  `json:"atMost,omitempty"`
+	Between []float64 `json:"between,omitempty"`
+	Is      any       `json:"is,omitempty"`
+	IsNot   any       `json:"isNot,omitempty"`
+	Changed bool      `json:"changed,omitempty"`
+
+	Stale string `json:"stale,omitempty"`
+	For   string `json:"for,omitempty"`
+
+	Time  *period  `json:"time,omitempty"`
+	Days  []string `json:"days,omitempty"`
+	Dates *period  `json:"dates,omitempty"`
+
+	kind     string // all, any, not, value, stale, time, days or dates
+	feed     string
+	path     []string
+	forD     time.Duration
+	from, to int     // time: minutes of the day; dates: days since 1970
+	days     [7]bool // days
+}
+
+type period struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+type step struct {
+	Press  string            `json:"press,omitempty"`
+	Button string            `json:"button,omitempty"`
+	Args   map[string]string `json:"args,omitempty"`
+	Retry  int               `json:"retry,omitempty"`
+	Wait   string            `json:"wait,omitempty"`
+	Notify string            `json:"notify,omitempty"`
+	Tone   string            `json:"tone,omitempty"`
+	wait   time.Duration
+}
+
+// ---- rules ready to run
+
+type rule struct {
+	ruleDef
+	enabled                           bool
+	kind                              string    // once, every, week or data
+	sched                             *schedule // when it runs; nil for data rules
+	cooldown, catchUp, again, holdFor time.Duration
+	readings                          int // data: messages in a row the condition must hold for
+	feeds                             []string
+	sentence                          string
+	problem                           string // why it can't run at all
+
+	st        ruleState
+	next      time.Time // time rules: the next time it's due
+	running   bool
+	met       bool // data: the condition holds
+	caughtUp  bool // a missed run was looked for
+	trueSince time.Time
+	seen      int         // data: messages in a row that met the condition
+	recent    []time.Time // its starts in the last minute, for the loop guard
+	held      time.Time   // when the loop guard last held it back
+}
+
+// ruleState is what the engine keeps of a rule when it restarts.
+type ruleState struct {
+	Last     time.Time `json:"last,omitzero"`
+	Result   string    `json:"result,omitempty"`
+	OK       bool      `json:"ok,omitempty"`
+	Paused   bool      `json:"paused,omitempty"`
+	Skip     time.Time `json:"skip,omitzero"`      // time rules: the run to leave out
+	SkipOnce bool      `json:"skipOnce,omitempty"` // data rules: leave out the next time it fires
+	Fired    bool      `json:"fired,omitempty"`    // data rules: fired since the condition became true
+}
+
+// title is the rule's name, or the start of its sentence.
+func (r *rule) title() string {
+	if r.Name != "" || len(r.sentence) <= 80 {
+		return cmp.Or(r.Name, r.sentence)
+	}
+	if i := strings.LastIndex(r.sentence[:80], " "); i > 0 {
+		return r.sentence[:i] + "…"
+	}
+	return r.sentence
+}
+
+var idRuleRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,40}$`)
+
+// parseRules reads the rules: JSON when the text starts with [, the old format otherwise. A rule
+// that's wrong comes back with its problem and doesn't run; the error is for the text as a whole.
+func parseRules(text string, loc *time.Location) ([]*rule, error) {
+	text = strings.TrimSpace(text)
+	var defs []ruleDef
+	var bad []error
+	if strings.HasPrefix(text, "[") {
+		var raw []json.RawMessage
+		if err := json.Unmarshal([]byte(text), &raw); err != nil {
+			return nil, fmt.Errorf("the rules aren't valid JSON: %v", err)
+		}
+		for i, b := range raw {
+			d := ruleDef{ID: fmt.Sprintf("r%d", i+1)}
+			dec := json.NewDecoder(bytes.NewReader(b))
+			dec.DisallowUnknownFields()
+			err := dec.Decode(&d)
+			if err != nil {
+				json.Unmarshal(b, &struct { // keep its id and name to show the problem against
+					ID, Name *string
+				}{&d.ID, &d.Name})
+			}
+			defs, bad = append(defs, d), append(bad, err)
+		}
+	} else {
+		for _, line := range strings.Split(text, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			d, err := textRule(line)
+			if err != nil {
+				d.Name = line
+			}
+			defs, bad = append(defs, d), append(bad, err)
+		}
+	}
+	if len(defs) > 200 {
+		return nil, errors.New("more than 200 rules")
+	}
+	rules, ids := []*rule{}, map[string]bool{}
+	for i, d := range defs {
+		r, err := compile(d, loc)
+		if bad[i] != nil {
+			err = bad[i]
+		} else if ids[d.ID] {
+			err = fmt.Errorf("another rule has the id %q", d.ID)
+		}
+		if err != nil {
+			r.problem = clip(err.Error(), 300)
+			if r.sentence == "" {
+				r.sentence = d.Name
+			}
+		}
+		ids[d.ID] = true
+		rules = append(rules, r)
+	}
+	return rules, nil
+}
+
+// compile checks a rule and works out what it needs to run. It always returns the rule, to show.
+func compile(d ruleDef, loc *time.Location) (*rule, error) {
+	r := &rule{ruleDef: d, enabled: d.Enabled == nil || *d.Enabled}
+	if !idRuleRe.MatchString(d.ID) {
+		return r, fmt.Errorf("bad id %q: use letters, digits, - and _", d.ID)
+	}
+	if len(d.Name) > 100 {
+		return r, errors.New("the name is longer than 100 characters")
+	}
+	var err error
+	if r.cooldown, err = optDuration(d.Cooldown, "cooldown"); err != nil {
+		return r, err
+	}
+	if r.catchUp, err = optDuration(d.CatchUp, "catchUp"); err != nil {
+		return r, err
+	}
+	w := d.When
+	kinds := 0
+	for _, set := range []bool{w.Once != nil, w.Every != nil, w.Week != nil, w.Data != ""} {
+		if set {
+			kinds++
+		}
+	}
+	if kinds != 1 {
+		return r, errors.New("when needs one of once, every, week or data")
+	}
+	if w.Data == "" && (w.For != nil || w.Again != "") {
+		return r, errors.New("for and again (in when) are for data rules")
+	}
+	switch {
+	case w.Once != nil:
+		r.kind, r.sched, err = "once", onceSchedule(w.Once, loc), nil
+		if r.sched == nil {
+			err = errors.New(`once needs a date and time, like "2026-11-20T08:00", or from, to and at`)
+		}
+	case w.Every != nil:
+		r.kind = "every"
+		r.sched, err = everySchedule(w.Every, loc)
+	case w.Week != nil:
+		r.kind = "week"
+		r.sched, err = weekSchedule(w.Week, loc)
+	default:
+		r.kind = "data"
+		if !serverOrAgentFeed(w.Data) {
+			return r, fmt.Errorf("data: bad feed %q, it looks like desk/system or server/weather", w.Data)
+		}
+		r.feeds = []string{w.Data}
+		if w.For != nil {
+			if w.For.D != "" {
+				if r.holdFor, err = optDuration(w.For.D, "for"); err != nil {
+					return r, err
+				}
+			} else if r.readings = w.For.Readings; r.readings < 1 || r.readings > 100_000 {
+				return r, errors.New(`for is a time like "5m", or {"readings": n} with n from 1`)
+			}
+		}
+		if r.again, err = optDuration(w.Again, "again"); err != nil {
+			return r, err
+		}
+		if r.catchUp > 0 {
+			return r, errors.New("catchUp is for rules that run at set times")
+		}
+	}
+	if err != nil {
+		return r, err
+	}
+	if d.If != nil {
+		if err := d.If.compile(loc, 0); err != nil {
+			return r, fmt.Errorf("if: %v", err)
+		}
+		d.If.feedsTo(&r.feeds)
+	}
+	if len(d.Do) == 0 || len(d.Do) > 20 {
+		return r, errors.New("do needs 1 to 20 actions")
+	}
+	for i := range r.Do {
+		if err := r.Do[i].check(); err != nil {
+			return r, fmt.Errorf("action %d: %v", i+1, err)
+		}
+	}
+	r.sentence = r.describe()
+	return r, nil
+}
+
+// serverOrAgentFeed accepts one feed, not "*/<module>".
+func serverOrAgentFeed(id string) bool { return validFeed(id) && !strings.HasPrefix(id, "*/") }
+
+func optDuration(s, what string) (time.Duration, error) {
+	if s == "" {
+		return 0, nil
+	}
+	d, err := parseDuration(s)
+	if err != nil || d <= 0 || d > 400*24*time.Hour {
+		return 0, fmt.Errorf("%s: %q isn't a time like 30s, 15m, 2h or 1d", what, s)
+	}
+	return d, nil
+}
+
+func (c *cond) compile(loc *time.Location, depth int) error {
+	if depth > 10 {
+		return errors.New("conditions nested more than 10 deep")
+	}
+	set := 0
+	for _, k := range []struct {
+		on   bool
+		kind string
+	}{{c.All != nil, "all"}, {c.Any != nil, "any"}, {c.Not != nil, "not"}, {c.Value != "", "value"},
+		{c.Stale != "", "stale"}, {c.Time != nil, "time"}, {c.Days != nil, "days"}, {c.Dates != nil, "dates"}} {
+		if k.on {
+			c.kind = k.kind
+			set++
+		}
+	}
+	if set != 1 {
+		return errors.New("each condition needs one of all, any, not, value, stale, time, days or dates")
+	}
+	if c.kind != "stale" && c.For != "" {
+		return errors.New("for (in a condition) goes with stale")
+	}
+	if c.kind != "value" && (c.Above != nil || c.AtLeast != nil || c.Below != nil || c.AtMost != nil || c.Between != nil || c.Is != nil || c.IsNot != nil || c.Changed) {
+		return errors.New("comparisons go with value")
+	}
+	switch c.kind {
+	case "all", "any":
+		list := c.All
+		if c.kind == "any" {
+			list = c.Any
+		}
+		if len(list) == 0 || len(list) > 50 {
+			return fmt.Errorf("%s needs 1 to 50 conditions", c.kind)
+		}
+		for _, x := range list {
+			if x == nil {
+				return errors.New("an empty condition")
+			}
+			if err := x.compile(loc, depth+1); err != nil {
+				return err
+			}
+		}
+	case "not":
+		return c.Not.compile(loc, depth+1)
+	case "value":
+		feed, path, _ := strings.Cut(strings.TrimSpace(c.Value), " ")
+		if !serverOrAgentFeed(feed) {
+			return fmt.Errorf(`value: write the feed, a space and the field, like "desk/system temps.cpu", not %q`, c.Value)
+		}
+		c.feed = feed
+		if path = strings.TrimSpace(path); path != "" {
+			c.path = strings.Split(path, ".")
+		}
+		if c.Above == nil && c.AtLeast == nil && c.Below == nil && c.AtMost == nil && c.Between == nil && c.Is == nil && c.IsNot == nil && !c.Changed {
+			return errors.New("value needs a comparison: above, atLeast, below, atMost, between, is, isNot or changed")
+		}
+		if c.Between != nil && (len(c.Between) != 2 || c.Between[0] > c.Between[1]) {
+			return errors.New("between needs [low, high]")
+		}
+	case "stale":
+		if !serverOrAgentFeed(c.Stale) {
+			return fmt.Errorf("stale: bad feed %q", c.Stale)
+		}
+		d, err := optDuration(c.For, "for")
+		if err != nil || d == 0 {
+			return errors.New(`stale needs "for": how long without data, like "5m"`)
+		}
+		c.forD = d
+	case "time":
+		a, err1 := clockOf(c.Time.From)
+		b, err2 := clockOf(c.Time.To)
+		if err1 != nil || err2 != nil || a == b {
+			return errors.New(`time needs from and to, like "22:00" and "06:00"`)
+		}
+		c.from, c.to = a.h*60+a.m, b.h*60+b.m
+	case "days":
+		var err error
+		if c.days, err = weekdaySet(c.Days); err != nil || len(c.Days) == 0 {
+			return errors.New("days needs some of mon, tue, wed, thu, fri, sat and sun")
+		}
+	case "dates":
+		a, err1 := time.Parse(time.DateOnly, c.Dates.From)
+		b, err2 := time.Parse(time.DateOnly, c.Dates.To)
+		if err1 != nil || err2 != nil || b.Before(a) {
+			return errors.New(`dates needs from and to, like "2026-12-21" and "2027-01-06"`)
+		}
+		c.from, c.to = int(a.Unix()/86400), int(b.Unix()/86400)
+	}
+	return nil
+}
+
+// feedsTo adds the feeds the condition reads.
+func (c *cond) feedsTo(feeds *[]string) {
+	for _, x := range append(append(slices.Clone(c.All), c.Any...), c.Not) {
+		if x != nil {
+			x.feedsTo(feeds)
+		}
+	}
+	for _, f := range []string{c.feed, c.Stale} {
+		if f != "" && !slices.Contains(*feeds, f) {
+			*feeds = append(*feeds, f)
+		}
+	}
+}
+
+var buttonRe = regexp.MustCompile(`^server/[a-z0-9][a-z0-9-]{0,63}$`)
+
+func (s *step) check() error {
+	n := 0
+	for _, set := range []bool{s.Press != "", s.Wait != "", s.Notify != ""} {
+		if set {
+			n++
+		}
+	}
+	switch {
+	case n != 1:
+		return errors.New("each action is one of press, wait or notify")
+	case s.Press != "":
+		if !buttonRe.MatchString(s.Press) || !nameRe.MatchString(s.Button) {
+			return errors.New(`press needs a server source, like "server/desk-power", and a button, like "shutdown"`)
+		}
+		if s.Retry < 0 || s.Retry > 5 {
+			return errors.New("retry is 0 to 5")
+		}
+		return checkArgs(s.Args)
+	case s.Wait != "":
+		d, err := optDuration(s.Wait, "wait")
+		if err != nil || d > 24*time.Hour {
+			return errors.New(`wait needs a time up to a day, like "30s" or "5m"`)
+		}
+		s.wait = d
+	default:
+		if len(s.Notify) > 300 {
+			return errors.New("notify: at most 300 characters")
+		}
+		if !slices.Contains([]string{"", "info", "good", "warn", "bad"}, s.Tone) {
+			return errors.New("tone is info, good, warn or bad")
+		}
+	}
+	if s.Button != "" || s.Args != nil || s.Retry != 0 || s.Tone != "" && s.Notify == "" {
+		return errors.New("button, args and retry go with press, tone with notify")
+	}
+	return nil
+}
+
+// ---- when time rules run
+
+// schedule says when a time rule runs: every step from anchor (seconds and minutes, which count
+// real time), or at the times of day that on returns for each day (a date at midnight UTC).
+type schedule struct {
+	loc        *time.Location
+	step       time.Duration
+	anchor     time.Time
+	weekdays   [7]bool // step: the days it runs on
+	on         func(day time.Time) []clock
+	start, end time.Time // no runs before start or after end; zero is no limit
+}
+
+type clock struct{ h, m int }
+
+// next returns the first run after the time given, or zero if there's none.
+func (s *schedule) next(after time.Time) time.Time {
+	if after.Before(s.start) {
+		after = s.start.Add(-time.Nanosecond)
+	}
+	if !s.end.IsZero() && !after.Before(s.end) {
+		return time.Time{}
+	}
+	var t time.Time
+	if s.step > 0 {
+		for range 10 {
+			t = s.anchor
+			if !after.Before(t) {
+				t = t.Add((after.Sub(t)/s.step + 1) * s.step)
+			}
+			if s.weekdays[t.In(s.loc).Weekday()] {
+				break
+			}
+			after, t = wall(dateOf(t.In(s.loc)).AddDate(0, 0, 1), clock{}, s.loc).Add(-time.Nanosecond), time.Time{} // on to the next day
+		}
+	} else {
+		d := dateOf(after.In(s.loc))
+	days:
+		for range 40_000 { // over a hundred years
+			for _, c := range s.on(d) {
+				if t = wall(d, c, s.loc); t.After(after) {
+					break days
+				}
+			}
+			t, d = time.Time{}, d.AddDate(0, 0, 1)
+			if !s.end.IsZero() && wall(d, clock{}, s.loc).After(s.end) {
+				break
+			}
+		}
+	}
+	if !s.end.IsZero() && t.After(s.end) {
+		return time.Time{}
+	}
+	return t
+}
+
+// last returns the latest run in (now-window, now], or zero.
+func (s *schedule) last(now time.Time, window time.Duration) (p time.Time) {
+	for t, i := s.next(now.Add(-window)), 0; !t.IsZero() && !t.After(now) && i < 100_000; t, i = s.next(t), i+1 {
+		p = t
+	}
+	return p
+}
+
+// wall is a time of day on a date. One the clock skips going forward is when it jumps.
+func wall(day time.Time, c clock, loc *time.Location) time.Time {
+	t := time.Date(day.Year(), day.Month(), day.Day(), c.h, c.m, 0, 0, loc)
+	if t.Hour() != c.h || t.Minute() != c.m {
+		t, _ = t.ZoneBounds()
+	}
+	return t
+}
+
+// dateOf is t's date as midnight UTC, for counting days.
+func dateOf(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+}
+
+func daysBetween(a, b time.Time) int { return int(b.Sub(a) / (24 * time.Hour)) }
+
+func mod(a, n int) int { return (a%n + n) % n }
+
+func lastDay(d time.Time) bool { return d.AddDate(0, 0, 1).Day() == 1 }
+
+// localParts reads "2026-11-20" or "2026-11-20T08:00" (or with a space) as a date and a time of day.
+func localParts(s string) (day time.Time, c clock, hasTime bool, err error) {
+	if d, err := time.Parse(time.DateOnly, s); err == nil {
+		return d, clock{}, false, nil
+	}
+	if d, err := time.Parse("2006-01-02T15:04", strings.Replace(s, " ", "T", 1)); err == nil {
+		return dateOf(d), clock{d.Hour(), d.Minute()}, true, nil
+	}
+	return day, c, false, fmt.Errorf("%q isn't a date like 2026-11-20 or a date and time like 2026-11-20T08:00", s)
+}
+
+// whenOf reads a date, or a date and time, as a time in loc; hasTime says which it was.
+func whenOf(s string, loc *time.Location) (time.Time, bool, error) {
+	day, c, hasTime, err := localParts(s)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	return wall(day, c, loc), hasTime, nil
+}
+
+var clockRe = regexp.MustCompile(`^(\d{1,2}):(\d{2})(?::\d{2})?$`)
+
+func clockOf(s string) (clock, error) {
+	m := clockRe.FindStringSubmatch(strings.TrimSpace(s))
+	if m == nil {
+		return clock{}, fmt.Errorf("%q isn't a time of day like 07:30", s)
+	}
+	h, _ := strconv.Atoi(m[1])
+	mi, _ := strconv.Atoi(m[2])
+	if h > 23 || mi > 59 {
+		return clock{}, fmt.Errorf("there's no time of day %s", s)
+	}
+	return clock{h, mi}, nil
+}
+
+func clocksOf(list []string) ([]clock, error) {
+	var out []clock
+	for _, s := range list {
+		c, err := clockOf(s)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(out, c) {
+			out = append(out, c)
+		}
+	}
+	slices.SortFunc(out, func(a, b clock) int { return (a.h*60 + a.m) - (b.h*60 + b.m) })
+	return out, nil
+}
+
+var dayKeys = [7]string{"sun", "mon", "tue", "wed", "thu", "fri", "sat"}
+
+func weekdaySet(list []string) (set [7]bool, err error) {
+	for _, s := range list {
+		i := slices.Index(dayKeys[:], strings.ToLower(s))
+		if i < 0 {
+			return set, fmt.Errorf("unknown day %q: use mon, tue, wed, thu, fri, sat or sun", s)
+		}
+		set[i] = true
+	}
+	return set, nil
+}
+
+func onceSchedule(o *once, loc *time.Location) *schedule {
+	if o.When != "" {
+		day, c, hasTime, err := localParts(o.When)
+		if err != nil || !hasTime || o.From != "" || o.At != nil {
+			return nil
+		}
+		t := wall(day, c, loc)
+		return &schedule{loc: loc, start: t, end: t, on: func(d time.Time) []clock {
+			if d.Equal(day) {
+				return []clock{c}
+			}
+			return nil
+		}}
+	}
+	from, ft, err1 := whenOf(o.From, loc)
+	to, tt, err2 := whenOf(o.To, loc)
+	times, err3 := clocksOf(o.At)
+	if err1 != nil || err2 != nil || err3 != nil || ft || tt || to.Before(from) || len(times) == 0 {
+		return nil
+	}
+	return &schedule{loc: loc, start: from, end: endOfDay(to, loc), on: func(time.Time) []clock { return times }}
+}
+
+func endOfDay(t time.Time, loc *time.Location) time.Time {
+	return wall(dateOf(t.In(loc)).AddDate(0, 0, 1), clock{}, loc).Add(-time.Nanosecond)
+}
+
+func weekSchedule(plan map[string][]string, loc *time.Location) (*schedule, error) {
+	var byDay [7][]clock
+	any := false
+	for day, list := range plan {
+		i := slices.Index(dayKeys[:], day)
+		if i < 0 {
+			return nil, fmt.Errorf("week: unknown day %q: use mon, tue, wed, thu, fri, sat or sun", day)
+		}
+		c, err := clocksOf(list)
+		if err != nil {
+			return nil, fmt.Errorf("week: %v", err)
+		}
+		byDay[i], any = c, any || len(c) > 0
+	}
+	if !any {
+		return nil, errors.New("week needs a time on at least one day")
+	}
+	return &schedule{loc: loc, on: func(d time.Time) []clock { return byDay[d.Weekday()] }}, nil
+}
+
+var units = map[string]time.Duration{"second": time.Second, "minute": time.Minute, "hour": time.Hour,
+	"day": 24 * time.Hour, "week": 7 * 24 * time.Hour, "month": 0, "year": 0}
+
+// addSpan adds n units to t on the calendar (days, months and years) or the clock (the rest).
+func addSpan(t time.Time, n int, unit string) time.Time {
+	switch unit {
+	case "day":
+		return t.AddDate(0, 0, n)
+	case "week":
+		return t.AddDate(0, 0, 7*n)
+	case "month":
+		return t.AddDate(0, n, 0)
+	case "year":
+		return t.AddDate(n, 0, 0)
+	}
+	return t.Add(time.Duration(n) * units[unit])
+}
+
+func everySchedule(e *every, loc *time.Location) (*schedule, error) {
+	if _, ok := units[e.Unit]; !ok {
+		return nil, fmt.Errorf("every: unknown unit %q: use minute, hour, day, week, month or year", e.Unit)
+	}
+	if e.N < 1 || e.N > 1000 || e.Unit == "year" && e.N > 100 {
+		return nil, errors.New("every: n is 1 to 1000 (100 for years)")
+	}
+	s := &schedule{loc: loc}
+	anchor := time.Date(2024, 1, 1, 0, 0, 0, 0, loc) // a Monday
+	if e.From != "" {
+		var err error
+		if anchor, _, err = whenOf(e.From, loc); err != nil {
+			return nil, fmt.Errorf("from: %v", err)
+		}
+		s.start = anchor
+	}
+	days, err := weekdaySet(e.Days)
+	if err != nil {
+		return nil, err
+	}
+	anyDays := len(e.Days) > 0
+	allowed := func(d time.Time) bool { return !anyDays || days[d.Weekday()] }
+	la := anchor.In(loc)
+	ad := dateOf(la)
+	if len(e.MonthDays) > 0 && e.Unit != "month" {
+		return nil, errors.New("monthDays go with every month")
+	}
+	switch e.Unit {
+	case "second", "minute":
+		if len(e.At) > 0 {
+			return nil, errors.New("at goes with hours and longer")
+		}
+		s.step, s.anchor = time.Duration(e.N)*units[e.Unit], anchor
+		for i := range s.weekdays {
+			s.weekdays[i] = !anyDays || days[i]
+		}
+	case "hour":
+		mins := []int{la.Minute()}
+		if len(e.At) > 0 {
+			mins = nil
+			for _, a := range e.At {
+				m, err := strconv.Atoi(strings.TrimPrefix(a, ":"))
+				if !strings.HasPrefix(a, ":") || err != nil || m < 0 || m > 59 {
+					return nil, fmt.Errorf(`every hour: at is minutes past the hour, like ":15", not %q`, a)
+				}
+				if !slices.Contains(mins, m) {
+					mins = append(mins, m)
+				}
+			}
+			slices.Sort(mins)
+		}
+		s.on = func(d time.Time) (out []clock) {
+			if !allowed(d) {
+				return nil
+			}
+			base := daysBetween(ad, d)*24 - la.Hour()
+			for h := range 24 {
+				if mod(base+h, e.N) == 0 {
+					for _, m := range mins {
+						out = append(out, clock{h, m})
+					}
+				}
+			}
+			return out
+		}
+	default:
+		times := []clock{{la.Hour(), la.Minute()}}
+		if len(e.At) > 0 {
+			if times, err = clocksOf(e.At); err != nil {
+				return nil, err
+			}
+		}
+		var ok func(d time.Time) bool
+		switch e.Unit {
+		case "day":
+			ok = func(d time.Time) bool { return mod(daysBetween(ad, d), e.N) == 0 && allowed(d) }
+		case "week":
+			if !anyDays {
+				days[ad.Weekday()] = true
+			}
+			monday := func(d time.Time) time.Time { return d.AddDate(0, 0, -mod(int(d.Weekday())-1, 7)) }
+			ok = func(d time.Time) bool {
+				return mod(daysBetween(monday(ad), monday(d))/7, e.N) == 0 && days[d.Weekday()]
+			}
+		case "month":
+			mdays := []any{float64(ad.Day())}
+			if len(e.MonthDays) > 0 {
+				mdays = e.MonthDays
+			}
+			for _, md := range mdays {
+				if n, isNum := md.(float64); md != "last" && (!isNum || n < 1 || n > 31 || n != float64(int(n))) {
+					return nil, fmt.Errorf(`monthDays are 1 to 31 or "last", not %v`, md)
+				}
+			}
+			ok = func(d time.Time) bool {
+				if mod((d.Year()-ad.Year())*12+int(d.Month()-ad.Month()), e.N) != 0 || !allowed(d) {
+					return false
+				}
+				return slices.ContainsFunc(mdays, func(md any) bool { return md == float64(d.Day()) || md == "last" && lastDay(d) })
+			}
+		case "year":
+			if e.From == "" {
+				return nil, errors.New("every year needs from: the date it runs on")
+			}
+			ok = func(d time.Time) bool {
+				return mod(d.Year()-ad.Year(), e.N) == 0 && d.Month() == ad.Month() && d.Day() == ad.Day() && allowed(d)
+			}
+		}
+		s.on = func(d time.Time) []clock {
+			if ok(d) {
+				return times
+			}
+			return nil
+		}
+	}
+	if e.Until != "" {
+		t, hasTime, err := whenOf(e.Until, loc)
+		if err != nil {
+			return nil, fmt.Errorf("until: %v", err)
+		}
+		if !hasTime {
+			t = endOfDay(t, loc)
+		}
+		s.end = t
+	}
+	if (e.For != nil || e.Count != 0) && e.From == "" {
+		return nil, errors.New("for and count need from: when it starts")
+	}
+	if e.For != nil {
+		if _, ok := units[e.For.Unit]; !ok || e.For.N < 1 || e.For.N > 1000 {
+			return nil, errors.New(`for is like {"n": 2, "unit": "year"}`)
+		}
+		if end := addSpan(anchor, e.For.N, e.For.Unit).Add(-time.Nanosecond); s.end.IsZero() || end.Before(s.end) {
+			s.end = end
+		}
+	}
+	if e.Count < 0 || e.Count > 10_000 {
+		return nil, errors.New("count is 1 to 10000")
+	}
+	if e.Count > 0 { // the end is the last of its runs
+		t := s.start.Add(-time.Nanosecond)
+		for i := 0; i < e.Count && (i == 0 || !t.IsZero()); i++ {
+			t = s.next(t)
+		}
+		if !t.IsZero() && (s.end.IsZero() || t.Before(s.end)) {
+			s.end = t
+		}
+	}
+	return s, nil
+}
+
+// ---- the old text format
 
 var (
 	pressRe = regexp.MustCompile(`^press\s+(server/[a-z0-9][a-z0-9-]*)\s+([a-z0-9][a-z0-9-]*)((?:\s+[a-z0-9_]+=\S*)*)$`)
 	atRe    = regexp.MustCompile(`^at\s+(\d{1,2}):(\d{2})(?:\s+(.+))?$`)
 	whenRe  = regexp.MustCompile(`^when\s+(\S+)\s+(\S+)\s*(>=|<=|!=|>|<|=)\s*(.+?)(?:\s+for\s+(\d+))?(?:\s*,\s*wait\s+(\S+))?$`)
-	dayIdx  = map[string]int{"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
 )
 
-// parseRules reads the rules; blank lines and lines starting with # don't count.
-func parseRules(text string) ([]*rule, error) {
-	var rules []*rule
-	for i, line := range strings.Split(text, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		r, err := parseRule(line)
-		if err != nil {
-			return nil, fmt.Errorf("rule on line %d (%q): %v", i+1, line, err)
-		}
-		rules = append(rules, r)
-	}
-	if len(rules) == 0 {
-		return nil, errors.New("no rules: add one per line, like: every 1h: press server/desk-power wake")
-	}
-	return rules, nil
-}
-
-func parseRule(line string) (*rule, error) {
+// textRule reads a rule in the old format into the JSON one.
+func textRule(line string) (ruleDef, error) {
+	sum := sha256.Sum256([]byte(line))
+	d := ruleDef{ID: "t" + hex.EncodeToString(sum[:4])} // stays with the rule when lines move
 	trigger, do, ok := strings.Cut(line, ":")
 	if strings.HasPrefix(line, "at ") { // the time has a colon too
 		if i := strings.Index(line, ": "); i >= 0 {
@@ -101,89 +972,121 @@ func parseRule(line string) (*rule, error) {
 		}
 	}
 	if !ok {
-		return nil, errors.New("write the trigger, a colon, then what to press")
+		return d, errors.New("write the trigger, a colon, then what to press")
 	}
-	r := &rule{Text: line, armed: true, State: "waiting"}
 	m := pressRe.FindStringSubmatch(strings.TrimSpace(do))
 	if m == nil {
-		return nil, errors.New("after the colon write: press server/<source> <button> [name=value ...]")
+		return d, errors.New("after the colon write: press server/<source> <button> [name=value ...]")
 	}
-	r.target, r.action, r.args = m[1], m[2], map[string]string{}
+	press := step{Press: m[1], Button: m[2]}
 	for _, kv := range strings.Fields(m[3]) {
 		k, v, _ := strings.Cut(kv, "=")
-		r.args[k] = v
+		if press.Args == nil {
+			press.Args = map[string]string{}
+		}
+		press.Args[k] = v
 	}
+	d.Do = []step{press}
 	trigger = strings.TrimSpace(trigger)
 	switch {
 	case strings.HasPrefix(trigger, "every "):
-		d, err := parseDuration(strings.TrimSpace(trigger[6:]))
-		if err != nil || d < time.Second {
-			return nil, errors.New("every needs a time of a second or more, like 30s, 15m, 2h or 1d")
+		dur, err := parseDuration(strings.TrimSpace(trigger[6:]))
+		if err != nil || dur < time.Second {
+			return d, errors.New("every needs a time of a second or more, like 30s, 15m, 2h or 1d")
 		}
-		r.kind, r.every = "every", d
+		e := &every{N: int(dur / time.Second), Unit: "second"}
+		if dur%time.Hour == 0 {
+			e.N, e.Unit = int(dur/time.Hour), "hour"
+		} else if dur%time.Minute == 0 {
+			e.N, e.Unit = int(dur/time.Minute), "minute"
+		}
+		d.When.Every = e
 	case strings.HasPrefix(trigger, "at "):
 		m := atRe.FindStringSubmatch(trigger)
 		if m == nil {
-			return nil, errors.New("write at HH:MM, then optionally days like mon-fri or sat,sun")
+			return d, errors.New("write at HH:MM, then optionally days like mon-fri or sat,sun")
 		}
-		r.kind = "at"
-		r.hour, _ = strconv.Atoi(m[1])
-		r.min, _ = strconv.Atoi(m[2])
-		if r.hour > 23 || r.min > 59 {
-			return nil, errors.New("no such time of day")
+		h, _ := strconv.Atoi(m[1])
+		mi, _ := strconv.Atoi(m[2])
+		if h > 23 || mi > 59 {
+			return d, errors.New("no such time of day")
 		}
-		days := m[3]
-		if days == "" || days == "daily" {
-			days = "sun-sat"
-		}
-		for _, part := range strings.Split(days, ",") {
-			from, to, isRange := strings.Cut(strings.TrimSpace(part), "-")
-			a, ok1 := dayIdx[from]
-			b, ok2 := dayIdx[to]
-			if !isRange {
-				b, ok2 = a, ok1
+		e := &every{N: 1, Unit: "day", At: []string{fmt.Sprintf("%02d:%02d", h, mi)}}
+		if days := m[3]; days != "" && days != "daily" {
+			var set [7]bool
+			for _, part := range strings.Split(days, ",") {
+				from, to, isRange := strings.Cut(strings.TrimSpace(part), "-")
+				a, b := slices.Index(dayKeys[:], from), slices.Index(dayKeys[:], to)
+				if !isRange {
+					b = a
+				}
+				if a < 0 || b < 0 {
+					return d, fmt.Errorf("unknown days %q: use mon, tue, wed, thu, fri, sat, sun, ranges like mon-fri, or daily", part)
+				}
+				for i := a; ; i = (i + 1) % 7 {
+					set[i] = true
+					if i == b {
+						break
+					}
+				}
 			}
-			if !ok1 || !ok2 {
-				return nil, fmt.Errorf("unknown days %q: use mon, tue, wed, thu, fri, sat, sun, ranges like mon-fri, or daily", part)
-			}
-			for d := a; ; d = (d + 1) % 7 {
-				r.days[d] = true
-				if d == b {
-					break
+			for i := range 7 {
+				if day := (i + 1) % 7; set[day] { // Monday first
+					e.Days = append(e.Days, dayKeys[day])
 				}
 			}
 		}
+		d.When.Every = e
 	case strings.HasPrefix(trigger, "when "):
 		m := whenRe.FindStringSubmatch(trigger)
-		if m == nil || !validFeed(m[1]) || strings.HasPrefix(m[1], "*/") {
-			return nil, errors.New("write: when <feed> <field> <comparison> <value>, like when desk/system temps.cpu > 95")
+		if m == nil || !serverOrAgentFeed(m[1]) {
+			return d, errors.New("write: when <feed> <field> <comparison> <value>, like when desk/system temps.cpu > 95")
 		}
-		r.kind, r.feed, r.field, r.op = "when", m[1], strings.Split(m[2], "."), m[3]
-		r.str = strings.Trim(m[4], `"`)
-		if n, err := strconv.ParseFloat(r.str, 64); err == nil {
-			r.num, r.isNum = n, true
-		} else if r.op != "=" && r.op != "!=" {
-			return nil, errors.New("only = and != compare text; the others need a number")
+		c := &cond{Value: m[1] + " " + m[2]}
+		str := strings.Trim(m[4], `"`)
+		n, err := strconv.ParseFloat(str, 64)
+		isNum := err == nil
+		if !isNum && m[3] != "=" && m[3] != "!=" {
+			return d, errors.New("only = and != compare text; the others need a number")
 		}
-		r.times = 1
+		var v any = str
+		if isNum {
+			v = n
+		}
+		switch m[3] {
+		case ">":
+			c.Above = &n
+		case ">=":
+			c.AtLeast = &n
+		case "<":
+			c.Below = &n
+		case "<=":
+			c.AtMost = &n
+		case "=":
+			c.Is = v
+		case "!=":
+			c.IsNot = v
+		}
+		d.When.Data, d.If = m[1], c
 		if m[5] != "" {
-			r.times, _ = strconv.Atoi(m[5])
-			if r.times < 1 || r.times > 100_000 {
-				return nil, errors.New("for needs a count from 1 up")
+			times, _ := strconv.Atoi(m[5])
+			if times < 1 || times > 100_000 {
+				return d, errors.New("for needs a count from 1 up")
+			}
+			if times > 1 {
+				d.When.For = &hold{Readings: times}
 			}
 		}
 		if m[6] != "" {
-			d, err := parseDuration(m[6])
-			if err != nil {
-				return nil, errors.New("wait needs a time like 10m or 1h")
+			if _, err := parseDuration(m[6]); err != nil {
+				return d, errors.New("wait needs a time like 10m or 1h")
 			}
-			r.wait = d
+			d.Cooldown = m[6]
 		}
-		r.State = "watching"
 	default:
-		return nil, errors.New("start with every, at or when")
+		return d, errors.New("start with every, at or when")
 	}
-	return r, nil
+	return d, nil
 }
 
 // parseDuration is time.ParseDuration plus days: "1d", "1d12h".
@@ -203,16 +1106,302 @@ func parseDuration(s string) (time.Duration, error) {
 	return d + time.Duration(days)*24*time.Hour, err
 }
 
-// nextAt returns the first time after now that an "at" rule runs.
-func (r *rule) nextAt(now time.Time) time.Time {
-	t := time.Date(now.Year(), now.Month(), now.Day(), r.hour, r.min, 0, 0, now.Location())
-	for i := 0; i < 8; i++ {
-		if t.After(now) && r.days[t.Weekday()] {
-			return t
-		}
-		t = time.Date(t.Year(), t.Month(), t.Day()+1, r.hour, r.min, 0, 0, t.Location())
+// ---- rules in plain English
+
+func plural(n int, unit string) string {
+	if n == 1 {
+		return "1 " + unit
 	}
-	return time.Time{}
+	return strconv.Itoa(n) + " " + unit + "s"
+}
+
+// andList joins "a", "a and b", "a, b and c".
+func andList(parts []string) string {
+	if len(parts) < 2 {
+		return strings.Join(parts, "")
+	}
+	return strings.Join(parts[:len(parts)-1], ", ") + " and " + parts[len(parts)-1]
+}
+
+func human(d time.Duration) string {
+	var parts []string
+	for _, u := range []struct {
+		d    time.Duration
+		name string
+	}{{24 * time.Hour, "day"}, {time.Hour, "hour"}, {time.Minute, "minute"}, {time.Second, "second"}} {
+		if n := int(d / u.d); n > 0 {
+			parts = append(parts, plural(n, u.name))
+			d -= time.Duration(n) * u.d
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// daysText is "weekdays" or the days, Monday first.
+func daysText(set [7]bool, weekdayWord string) string {
+	if set == [7]bool{false, true, true, true, true, true, false} {
+		return weekdayWord
+	}
+	var names []string
+	for i := range 7 {
+		if d := (i + 1) % 7; set[d] {
+			names = append(names, time.Weekday(d).String()[:3])
+		}
+	}
+	return andList(names)
+}
+
+func timesText(list []string) string {
+	var out []string
+	for _, s := range list {
+		if c, err := clockOf(s); err == nil {
+			out = append(out, fmt.Sprintf("%02d:%02d", c.h, c.m))
+		} else {
+			out = append(out, s)
+		}
+	}
+	return andList(out)
+}
+
+func dateText(s string) string {
+	if t, err := time.Parse(time.DateOnly, s); err == nil {
+		return t.Format("2 Jan 2006")
+	}
+	if d, c, hasTime, err := localParts(s); err == nil && hasTime {
+		return d.Format("2 Jan 2006") + fmt.Sprintf(" at %02d:%02d", c.h, c.m)
+	}
+	return s
+}
+
+func ordinal(n int) string {
+	suffix := "th"
+	if n%100 < 11 || n%100 > 13 {
+		suffix = [10]string{"th", "st", "nd", "rd", "th", "th", "th", "th", "th", "th"}[n%10]
+	}
+	return strconv.Itoa(n) + suffix
+}
+
+func valueText(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case nil:
+		return "null"
+	}
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func (r *rule) describe() string {
+	w := r.When
+	var b strings.Builder
+	switch r.kind {
+	case "once":
+		if o := w.Once; o.When != "" {
+			d, c, _, _ := localParts(o.When)
+			b.WriteString("Once on " + d.Format("Mon 2 Jan 2006") + fmt.Sprintf(" at %02d:%02d", c.h, c.m))
+		} else {
+			b.WriteString("Every day from " + dateText(o.From) + " to " + dateText(o.To) + " at " + timesText(o.At))
+		}
+	case "every":
+		b.WriteString(everyText(w.Every))
+	case "week":
+		var parts []string
+		for i := range 7 {
+			if d := dayKeys[(i+1)%7]; len(w.Week[d]) > 0 {
+				parts = append(parts, time.Weekday((i + 1) % 7).String()[:3]+" at "+timesText(w.Week[d]))
+			}
+		}
+		b.WriteString("Every " + strings.Join(parts, ", "))
+	case "data":
+		switch {
+		case r.If == nil:
+			b.WriteString("Whenever " + w.Data + " sends data")
+		case slices.Contains(condFeeds(r.If), w.Data):
+			b.WriteString("When " + r.If.text(true))
+		default:
+			b.WriteString("When " + w.Data + " sends data, if " + r.If.text(true))
+		}
+		if r.holdFor > 0 {
+			b.WriteString(" for " + human(r.holdFor))
+		} else if r.readings > 1 {
+			b.WriteString(fmt.Sprintf(" for %d readings in a row", r.readings))
+		}
+		if r.again > 0 {
+			b.WriteString(", again every " + human(r.again) + " while it lasts")
+		}
+	}
+	if r.If != nil && r.kind != "data" {
+		b.WriteString(", if " + r.If.text(true))
+	}
+	var do []string
+	for _, s := range r.Do {
+		do = append(do, s.text())
+	}
+	b.WriteString(", " + strings.Join(do, ", then "))
+	if r.cooldown > 0 {
+		b.WriteString(" (at most once every " + human(r.cooldown) + ")")
+	}
+	return b.String()
+}
+
+func condFeeds(c *cond) (out []string) {
+	c.feedsTo(&out)
+	return out
+}
+
+func everyText(e *every) string {
+	unit := e.Unit
+	what := "Every " + unit
+	if e.N > 1 {
+		what = "Every " + plural(e.N, unit)
+	}
+	days, _ := weekdaySet(e.Days)
+	on := ""
+	if len(e.Days) > 0 {
+		on = " on " + daysText(days, "weekdays")
+	}
+	at := ""
+	if len(e.At) > 0 {
+		at = " at " + timesText(e.At)
+	}
+	from, _, _ := whenOf(e.From, time.UTC)
+	switch unit {
+	case "hour":
+		if len(e.At) > 0 {
+			at = " at " + andList(e.At)
+		}
+		what += at + on
+	case "day":
+		if e.N == 1 && len(e.Days) > 0 {
+			what = "Every " + daysText(days, "weekday")
+		} else {
+			what += on
+		}
+		what += at
+	case "week":
+		if len(e.Days) == 0 && e.From != "" {
+			on = " on " + from.Weekday().String()[:3]
+		}
+		what += on + at
+	case "month":
+		var mds []string
+		for _, md := range e.MonthDays {
+			if n, ok := md.(float64); ok {
+				mds = append(mds, ordinal(int(n)))
+			} else {
+				mds = append(mds, "last day")
+			}
+		}
+		if len(mds) > 0 {
+			what += " on the " + andList(mds)
+		} else if e.From != "" {
+			what += " on the " + ordinal(from.Day())
+		}
+		what += on + at
+	case "year":
+		what += " on " + from.Format("2 Jan") + on + at
+	default:
+		what += on
+	}
+	if e.From != "" {
+		what += ", from " + dateText(e.From)
+	}
+	if e.Until != "" {
+		what += ", until " + dateText(e.Until)
+	}
+	if e.For != nil {
+		what += ", for " + plural(e.For.N, e.For.Unit)
+	}
+	if e.Count > 0 {
+		what += ", " + plural(e.Count, "time")
+	}
+	return what
+}
+
+// text is the condition in words; top leaves out the brackets around a group.
+func (c *cond) text(top bool) string {
+	group := func(list []*cond, word string) string {
+		var parts []string
+		for _, x := range list {
+			parts = append(parts, x.text(len(list) == 1))
+		}
+		s := strings.Join(parts, " "+word+" ")
+		if !top && len(list) > 1 {
+			s = "(" + s + ")"
+		}
+		return s
+	}
+	switch c.kind {
+	case "all":
+		return group(c.All, "and")
+	case "any":
+		return group(c.Any, "or")
+	case "not":
+		return "not " + c.Not.text(false)
+	case "value":
+		var parts []string
+		for _, x := range []struct {
+			v    *float64
+			word string
+		}{{c.Above, "is above"}, {c.AtLeast, "is at least"}, {c.Below, "is below"}, {c.AtMost, "is at most"}} {
+			if x.v != nil {
+				parts = append(parts, x.word+" "+valueText(*x.v))
+			}
+		}
+		if c.Between != nil {
+			parts = append(parts, fmt.Sprintf("is between %s and %s", valueText(c.Between[0]), valueText(c.Between[1])))
+		}
+		if c.Is != nil {
+			parts = append(parts, "is "+valueText(c.Is))
+		}
+		if c.IsNot != nil {
+			parts = append(parts, "is not "+valueText(c.IsNot))
+		}
+		if c.Changed {
+			parts = append(parts, "changed")
+		}
+		return c.Value + " " + andList(parts)
+	case "stale":
+		return c.Stale + " has sent nothing for " + human(c.forD)
+	case "time":
+		return fmt.Sprintf("between %02d:%02d and %02d:%02d", c.from/60, c.from%60, c.to/60, c.to%60)
+	case "days":
+		return "on " + daysText(c.days, "weekdays")
+	case "dates":
+		return "from " + dateText(c.Dates.From) + " to " + dateText(c.Dates.To)
+	}
+	return ""
+}
+
+func (s *step) text() string {
+	switch {
+	case s.Press != "":
+		t := "press " + s.Press + " → " + s.Button
+		if len(s.Args) > 0 {
+			var kv []string
+			for k, v := range s.Args {
+				kv = append(kv, k+"="+v)
+			}
+			slices.Sort(kv)
+			t += " (" + strings.Join(kv, " ") + ")"
+		}
+		return t
+	case s.Wait != "":
+		return "wait " + human(s.wait)
+	}
+	return "notify “" + s.Notify + "”"
+}
+
+// ---- checking conditions
+
+// feedData is what the engine knows of a feed it follows.
+type feedData struct {
+	msg, prev any       // the latest message and the one before
+	raw       []byte    // the latest as sent
+	seen      time.Time // when the latest came
 }
 
 // lookup follows a field path like temps.cpu or disks.0.used into a message.
@@ -238,142 +1427,548 @@ func lookup(msg any, path []string) (any, bool) {
 	return msg, true
 }
 
-// holds says whether a value meets the rule's condition.
-func (r *rule) holds(v any) bool {
-	if r.isNum {
-		var n float64
-		switch x := v.(type) {
-		case float64:
-			n = x
-		case bool:
+// number reads a number, or a string holding one.
+func number(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case string:
+		n, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
+		return n, err == nil
+	}
+	return 0, false
+}
+
+// equal compares a value with one from a rule: as numbers when the rule's is one, as text otherwise,
+// so "false" and false are the same.
+func equal(v, want any) bool {
+	if w, ok := want.(float64); ok {
+		n, ok := number(v)
+		return ok && n == w
+	}
+	return valueText(v) == valueText(want)
+}
+
+// eval says whether the condition holds now. Without live data, values and staleness are unknown,
+// which doesn't hold.
+func (s *scheduler) eval(c *cond, now time.Time) bool {
+	switch c.kind {
+	case "all":
+		return !slices.ContainsFunc(c.All, func(x *cond) bool { return !s.eval(x, now) })
+	case "any":
+		return slices.ContainsFunc(c.Any, func(x *cond) bool { return s.eval(x, now) })
+	case "not":
+		return !s.eval(c.Not, now)
+	case "value":
+		f := s.data[c.feed]
+		if f == nil || f.msg == nil {
 			return false
-		case string:
-			var err error
-			if n, err = strconv.ParseFloat(x, 64); err != nil {
+		}
+		v, ok := lookup(f.msg, c.path)
+		if !ok {
+			return false
+		}
+		if c.Changed {
+			if pv, ok := lookup(f.prev, c.path); f.prev == nil || !ok || reflect.DeepEqual(v, pv) {
 				return false
 			}
-		default:
+		}
+		n, isNum := number(v)
+		for _, x := range []struct {
+			limit *float64
+			holds func(n, limit float64) bool
+		}{{c.Above, func(n, l float64) bool { return n > l }}, {c.AtLeast, func(n, l float64) bool { return n >= l }},
+			{c.Below, func(n, l float64) bool { return n < l }}, {c.AtMost, func(n, l float64) bool { return n <= l }}} {
+			if x.limit != nil && (!isNum || !x.holds(n, *x.limit)) {
+				return false
+			}
+		}
+		if c.Between != nil && (!isNum || n < c.Between[0] || n > c.Between[1]) {
 			return false
 		}
-		switch r.op {
-		case ">":
-			return n > r.num
-		case ">=":
-			return n >= r.num
-		case "<":
-			return n < r.num
-		case "<=":
-			return n <= r.num
-		case "=":
-			return n == r.num
-		case "!=":
-			return n != r.num
+		return (c.Is == nil || equal(v, c.Is)) && (c.IsNot == nil || !equal(v, c.IsNot))
+	case "stale":
+		if !s.live || s.unreadable[c.Stale] != "" {
+			return false
 		}
-		return false
+		seen := s.started
+		if f := s.data[c.Stale]; f != nil && !f.seen.IsZero() {
+			seen = f.seen
+		}
+		return now.Sub(seen) >= c.forD
+	case "time":
+		lt := now.In(s.loc)
+		m := lt.Hour()*60 + lt.Minute()
+		if c.from < c.to {
+			return m >= c.from && m < c.to
+		}
+		return m >= c.from || m < c.to
+	case "days":
+		return c.days[now.In(s.loc).Weekday()]
+	case "dates":
+		lt := now.In(s.loc)
+		d := int(time.Date(lt.Year(), lt.Month(), lt.Day(), 0, 0, 0, 0, time.UTC).Unix() / 86400)
+		return d >= c.from && d <= c.to
 	}
-	s := fmt.Sprint(v)
-	return r.op == "=" && s == r.str || r.op == "!=" && s != r.str
+	return false
 }
 
-// check runs a "when" rule on a message from its feed and says whether to press now.
-func (r *rule) check(msg any, now time.Time) bool {
-	v, ok := lookup(msg, r.field)
-	r.Value = v
-	if !ok || !r.holds(v) {
-		r.count, r.armed = 0, true
-		r.State = "watching"
+// checkData says whether a data rule fires now, on a message of its feed (msg) or on the clock.
+func (s *scheduler) checkData(r *rule, now time.Time, msg bool) bool {
+	if r.If == nil {
+		return msg
+	}
+	if !s.eval(r.If, now) {
+		r.met, r.trueSince, r.seen, r.st.Fired = false, time.Time{}, 0, false
 		return false
 	}
-	r.count++
-	r.State = "met"
-	if !r.armed || r.count < r.times || r.wait > 0 && !r.Last.IsZero() && now.Sub(r.Last) < r.wait {
-		return false
+	r.met = true
+	if r.trueSince.IsZero() {
+		r.trueSince = now
 	}
-	r.armed = false
-	return true
+	if msg {
+		r.seen++
+	}
+	switch {
+	case now.Sub(r.trueSince) < r.holdFor || r.seen < r.readings:
+		return false
+	case !r.st.Fired:
+		r.st.Fired = true
+		return true
+	}
+	return r.again > 0 && now.Sub(r.st.Last) >= r.again
 }
 
-// scheduler runs the rules against the API at base with token, printing its state to out.
+// ---- the engine
+
 type scheduler struct {
 	base, token string
-	rules       []*rule
+	loc         *time.Location
 	client      *http.Client
-	mu          sync.Mutex // guards the rules' state and out
 	out         io.Writer
+	dir         string           // the folder for the control socket; "" for none
+	keep        string           // the folder for its saved state ($UNIDASH_STATE, else dir); "" for none
+	launch      func(run func()) // starts a run; tests run it at once
+
+	mu         sync.Mutex // guards everything below
+	ctx        context.Context
+	rules      []*rule
+	byID       map[string]*rule
+	problem    string
+	data       map[string]*feedData
+	live       bool              // following the feeds
+	liveErr    string            // why not
+	unreadable map[string]string // feeds it may not read, and why
+	started    time.Time
+	alive      time.Time // when the engine before this one was last running, from its saved state
+	history    []runRecord
+	notices    []notice
+	printed    []byte
+}
+
+type runRecord struct {
+	T     time.Time `json:"t"`
+	Rule  string    `json:"rule"`
+	Name  string    `json:"name"`
+	Why   string    `json:"why"`
+	OK    bool      `json:"ok"`
+	Steps []stepRun `json:"steps,omitempty"`
+}
+
+type stepRun struct {
+	Step   string `json:"step"`
+	OK     bool   `json:"ok"`
+	Result string `json:"result,omitempty"`
+}
+
+type notice struct {
+	T    time.Time `json:"t"`
+	Rule string    `json:"rule"`
+	Name string    `json:"name"`
+	Text string    `json:"text"`
+	Tone string    `json:"tone,omitempty"`
+}
+
+func newScheduler(base, token, rulesText string, loc *time.Location, out io.Writer) *scheduler {
+	s := &scheduler{base: base, token: token, loc: loc, client: &http.Client{Timeout: 70 * time.Second}, out: out,
+		launch: func(run func()) { go run() }, ctx: context.Background(), byID: map[string]*rule{}, data: map[string]*feedData{},
+		history: []runRecord{}, notices: []notice{}, started: time.Now()}
+	rules, err := parseRules(rulesText, loc)
+	if err != nil {
+		s.problem = err.Error()
+	}
+	s.rules = rules
+	for _, r := range rules {
+		if s.byID[r.ID] == nil {
+			s.byID[r.ID] = r
+		}
+	}
+	return s
 }
 
 func scheduleCmd(args []string) {
-	rules, err := parseRules(os.Getenv("SETTING_RULES"))
-	if err != nil {
-		log.Fatal(err)
-	}
 	base, token := os.Getenv("UNIDASH_URL"), os.Getenv("UNIDASH_TOKEN")
 	if base == "" || token == "" {
 		log.Fatal("unidash schedule runs as a server module: it needs UNIDASH_URL and UNIDASH_TOKEN")
 	}
+	if len(args) > 0 { // an action from the widget, for the running engine
+		id := os.Getenv("ARG_RULE")
+		if len(args) > 1 {
+			id = args[1]
+		}
+		reply, err := tellEngine(controlDir(token), args[0], id)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err) // the widget shows it as it is
+			os.Exit(1)
+		}
+		fmt.Println(reply)
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	(&scheduler{base: base, token: token, rules: rules, client: &http.Client{Timeout: 70 * time.Second}, out: os.Stdout}).run(ctx)
+	s := newScheduler(base, token, os.Getenv("SETTING_RULES"), time.Local, os.Stdout)
+	dir := controlDir(token)
+	if err := ownDir(dir); err != nil {
+		s.problem = strings.TrimSpace(s.problem + " Run now, pause and skip don't work, and nothing is kept when it restarts: " + err.Error())
+	} else {
+		s.dir, s.keep = dir, dir
+	}
+	if k := os.Getenv("UNIDASH_STATE"); k != "" && ownDir(k) == nil {
+		s.keep = k // the server's folder for this source: what it keeps lasts through server restarts too
+	}
+	s.run(ctx)
+}
+
+// controlDir is the engine's folder, named after its key so that only its own actions find it.
+func controlDir(token string) string {
+	sum := sha256.Sum256([]byte("unidash schedule " + token))
+	return filepath.Join(os.TempDir(), "unidash-schedule-"+hex.EncodeToString(sum[:8]))
+}
+
+// ownDir makes the folder, or checks that the one there is this user's and only theirs.
+func ownDir(dir string) error {
+	os.Mkdir(dir, 0o700)
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !fi.IsDir() || fi.Mode().Perm() != 0o700 || !ok || int(st.Uid) != os.Getuid() {
+		return fmt.Errorf("%s isn't a private folder of this user", dir)
+	}
+	return nil
 }
 
 func (s *scheduler) run(ctx context.Context) {
-	var wg sync.WaitGroup
-	feeds := map[string]bool{}
-	for _, r := range s.rules {
-		switch r.kind {
-		case "when":
-			feeds[r.feed] = true
-		default:
-			wg.Go(func() { s.timer(ctx, r) })
+	s.mu.Lock()
+	s.ctx = ctx
+	s.mu.Unlock()
+	s.load()
+	if s.dir != "" {
+		if err := s.listen(ctx); err != nil {
+			s.mu.Lock()
+			s.problem = strings.TrimSpace(s.problem + " Run now, pause and skip don't work: " + err.Error())
+			s.mu.Unlock()
 		}
 	}
-	s.report()
+	now := time.Now()
+	var feeds []string
+	s.mu.Lock()
+	for _, r := range s.rules {
+		if r.sched != nil && r.problem == "" {
+			r.next = r.sched.next(now)
+		}
+		if r.problem == "" && r.enabled {
+			for _, f := range r.feeds {
+				if !slices.Contains(feeds, f) {
+					feeds = append(feeds, f)
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+	slices.Sort(feeds)
+	var wg sync.WaitGroup
 	if len(feeds) > 0 {
 		wg.Go(func() { s.watch(ctx, feeds) })
 	}
-	wg.Wait()
-}
-
-// timer runs an "every" or "at" rule until ctx ends.
-func (s *scheduler) timer(ctx context.Context, r *rule) {
+	s.report()
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	saved := now
 	for {
-		now := time.Now()
-		s.mu.Lock()
-		if r.kind == "every" {
-			r.Next = now.Add(r.every)
-		} else {
-			r.Next = r.nextAt(now)
-		}
-		next := r.Next
-		s.mu.Unlock()
-		s.report()
-		if next.IsZero() {
-			return
-		}
 		select {
 		case <-ctx.Done():
+			s.save()
+			wg.Wait()
 			return
-		case <-time.After(time.Until(next)):
+		case now := <-tick.C:
+			s.tick(now)
+			if now.Sub(saved) > time.Minute { // so the next engine knows when this one stopped
+				s.save()
+				saved = now
+			}
 		}
-		s.press(ctx, r)
 	}
 }
 
-// watch follows the feeds of the "when" rules on the live stream, reconnecting when it drops.
-func (s *scheduler) watch(ctx context.Context, feeds map[string]bool) {
-	ids := slices.Sorted(func(yield func(string) bool) {
-		for f := range feeds {
-			if !yield(f) {
-				return
+type firing struct {
+	r   *rule
+	why string
+	at  time.Time // time rules: when it was due
+}
+
+// tick runs what's due: time rules, missed runs to make up, and data rules whose conditions
+// changed with the time.
+func (s *scheduler) tick(now time.Time) {
+	var due []firing
+	s.mu.Lock()
+	for _, r := range s.rules {
+		if r.problem != "" || !r.enabled {
+			continue
+		}
+		if r.kind == "data" {
+			if s.live && s.checkData(r, now, false) {
+				why := r.If.text(true)
+				if d := now.Sub(r.trueSince); d >= time.Second {
+					why += ", for " + human(d.Round(time.Second))
+				}
+				due = s.fireData(due, r, why)
+			}
+			continue
+		}
+		if !r.caughtUp && (s.live || len(r.feeds) == 0) {
+			r.caughtUp = true
+			if p := s.missed(r, now); !p.IsZero() {
+				due = s.fireTime(due, r, p, now, "making up the run of "+s.when(p)+", missed while the scheduler wasn't running")
 			}
 		}
-	})
-	u := s.base + "/api/stream?feeds=" + url.QueryEscape(strings.Join(ids, ","))
-	last := map[string][]byte{} // each feed's last message, so the replay after a reconnect isn't counted twice
+		if r.next.IsZero() || now.Before(r.next) {
+			continue
+		}
+		at := r.next
+		r.next = r.sched.next(now)
+		if now.Sub(at) > max(r.catchUp, time.Minute) { // the computer was asleep, or the clock jumped
+			s.addHistory(runRecord{T: now, Rule: r.ID, Name: r.title(), Why: "missed the run of " + s.when(at) + ": the scheduler wasn't running then"})
+			continue
+		}
+		due = s.fireTime(due, r, at, now, "scheduled for "+s.when(at))
+	}
+	s.mu.Unlock()
+	for _, f := range due {
+		if err := s.start(f.r, f.why, false); err != nil && !f.at.IsZero() {
+			s.mu.Lock()
+			f.r.st.Result = fmt.Sprintf("skipped the run of %s: %v", s.when(f.at), err)
+			s.mu.Unlock()
+		}
+	}
+	s.report()
+}
+
+// fireTime adds a time rule's run, unless it's paused, skipped or its condition doesn't hold.
+func (s *scheduler) fireTime(due []firing, r *rule, at, now time.Time, why string) []firing {
+	switch {
+	case r.st.Paused:
+	case r.st.Skip.Equal(at):
+		r.st.Skip = time.Time{}
+		r.st.Result, r.st.OK = "skipped the run of "+s.when(at)+", as asked", true
+	case r.If != nil && !s.eval(r.If, now):
+		r.st.Result, r.st.OK = "skipped the run of "+s.when(at)+": the condition wasn't met", true
+	default:
+		return append(due, firing{r, why, at})
+	}
+	return due
+}
+
+func (s *scheduler) fireData(due []firing, r *rule, why string) []firing {
+	switch {
+	case r.st.Paused:
+	case r.st.SkipOnce:
+		r.st.SkipOnce = false
+		r.st.Result, r.st.OK = "skipped once, as asked, at "+s.when(time.Now()), true
+	default:
+		return append(due, firing{r: r, why: why})
+	}
+	return due
+}
+
+// missed returns a run due while no engine was running, to make up, or zero.
+func (s *scheduler) missed(r *rule, now time.Time) time.Time {
+	if r.catchUp == 0 || s.alive.IsZero() {
+		return time.Time{}
+	}
+	p := r.sched.last(now, r.catchUp)
+	if p.IsZero() || !p.After(s.alive) || !p.After(r.st.Last) || r.st.Skip.Equal(p) {
+		return time.Time{}
+	}
+	return p
+}
+
+func (s *scheduler) when(t time.Time) string { return t.In(s.loc).Format("Mon 2 Jan 15:04") }
+
+// receive takes a message of a feed. A message from what the feed kept (onlyNew) counts only if
+// it isn't the one seen last.
+func (s *scheduler) receive(feed string, raw []byte, seen time.Time, onlyNew bool) {
+	var msg any
+	if json.Unmarshal(raw, &msg) != nil {
+		return
+	}
+	now := time.Now()
+	var due []firing
+	s.mu.Lock()
+	f := s.data[feed]
+	if f == nil {
+		f = &feedData{}
+		s.data[feed] = f
+	}
+	if onlyNew && bytes.Equal(f.raw, raw) {
+		f.seen = seen
+		s.mu.Unlock()
+		return
+	}
+	f.prev, f.msg, f.raw, f.seen = f.msg, msg, slices.Clone(raw), seen
+	for _, r := range s.rules {
+		if r.kind == "data" && r.When.Data == feed && r.problem == "" && r.enabled && s.checkData(r, now, true) {
+			why := feed + " sent data"
+			if r.If != nil {
+				why = r.If.text(true)
+			}
+			due = s.fireData(due, r, why)
+		}
+	}
+	s.mu.Unlock()
+	for _, x := range due {
+		s.start(x.r, x.why, false)
+	}
+	s.report()
+}
+
+// start runs a rule now, unless it's running, cooling down (unless forced) or ran too often.
+func (s *scheduler) start(r *rule, why string, force bool) error {
+	now := time.Now()
+	s.mu.Lock()
+	r.recent = slices.DeleteFunc(r.recent, func(t time.Time) bool { return now.Sub(t) >= time.Minute })
+	var err error
+	switch {
+	case r.running:
+		err = errors.New("it was still running")
+	case !force && r.cooldown > 0 && !r.st.Last.IsZero() && now.Sub(r.st.Last) < r.cooldown:
+		err = fmt.Errorf("it ran less than %s before", human(r.cooldown))
+	case len(r.recent) >= maxRunsPerMinute:
+		err = fmt.Errorf("it started %d times in a minute: held back for now, in case it's looping", maxRunsPerMinute)
+		if now.Sub(r.held) >= time.Minute {
+			r.held = now
+			s.addHistory(runRecord{T: now, Rule: r.ID, Name: r.title(), Why: why, Steps: []stepRun{{Step: "held back", Result: err.Error()}}})
+		}
+	}
+	if err == nil {
+		r.running, r.recent = true, append(r.recent, now)
+		r.st.Last, r.st.Result, r.st.OK = now, "running", true
+	}
+	ctx := s.ctx
+	s.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	s.report()
+	s.launch(func() { s.execute(ctx, r, why, now) })
+	return nil
+}
+
+// execute does a rule's actions in order, stopping at one that fails.
+func (s *scheduler) execute(ctx context.Context, r *rule, why string, started time.Time) {
+	rec := runRecord{T: started, Rule: r.ID, Name: r.title(), Why: why, OK: true}
+	for _, st := range r.Do {
+		res := stepRun{Step: st.text(), OK: true}
+		switch {
+		case st.Press != "":
+			res.Result, res.OK = s.press(ctx, st)
+		case st.Wait != "":
+			select {
+			case <-ctx.Done():
+				res.Result, res.OK = "the scheduler stopped", false
+			case <-time.After(st.wait):
+			}
+		default:
+			s.mu.Lock()
+			s.notices = append([]notice{{T: time.Now(), Rule: r.ID, Name: r.title(), Text: st.Notify, Tone: st.Tone}}, s.notices...)
+			s.notices = s.notices[:min(len(s.notices), keepNotices)]
+			s.mu.Unlock()
+		}
+		rec.Steps = append(rec.Steps, res)
+		if !res.OK {
+			rec.OK = false
+			break
+		}
+	}
+	last := rec.Steps[len(rec.Steps)-1]
+	result := "done"
+	for _, st := range rec.Steps { // what the last step that said something said
+		if st.Result != "" {
+			result = st.Result
+		}
+	}
+	if !rec.OK {
+		result = last.Step + ": " + last.Result
+	}
+	s.mu.Lock()
+	r.running, r.st.OK, r.st.Result = false, rec.OK, clip(result, 500)
+	s.addHistory(rec)
+	s.mu.Unlock()
+	s.report()
+}
+
+func (s *scheduler) addHistory(rec runRecord) {
+	s.history = append([]runRecord{rec}, s.history...)
+	s.history = s.history[:min(len(s.history), keepHistory)]
+}
+
+// press presses a button through the API, trying again after a failure as often as the step says.
+func (s *scheduler) press(ctx context.Context, st step) (string, bool) {
+	src, name, _ := strings.Cut(st.Press, "/")
+	body, _ := json.Marshal(map[string]any{"args": st.Args})
+	var err error
+	for try := 0; ; try++ {
+		req, _ := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/api/feeds/%s/%s/actions/%s", s.base, src, name, st.Button), bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+s.token)
+		req.Header.Set("Content-Type", "application/json")
+		var resp *http.Response
+		if resp, err = s.client.Do(req); err == nil {
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+			resp.Body.Close()
+			out := strings.TrimSpace(string(b))
+			if resp.StatusCode < 400 {
+				result := "pressed " + st.Button
+				if out != "" {
+					result += ": " + out
+				}
+				return clip(result, 500), true
+			}
+			err = fmt.Errorf("%s: %s", resp.Status, out)
+		}
+		if try >= st.Retry || ctx.Err() != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
+	log.Printf("scheduler: press %s %s: %v", st.Press, st.Button, err)
+	msg := "failed: " + err.Error()
+	if st.Retry > 0 {
+		msg = fmt.Sprintf("failed %s: %v", plural(st.Retry+1, "time"), err)
+	}
+	return clip(msg, 500), false
+}
+
+// ---- following feeds
+
+// watch follows the feeds that rules read, reconnecting when the connection drops.
+func (s *scheduler) watch(ctx context.Context, feeds []string) {
 	delay := time.Second
 	for ctx.Err() == nil {
 		start := time.Now()
-		err := s.follow(ctx, u, last)
+		err := s.follow(ctx, feeds)
 		if ctx.Err() != nil {
 			return
 		}
@@ -381,7 +1976,7 @@ func (s *scheduler) watch(ctx context.Context, feeds map[string]bool) {
 			delay = time.Second
 		}
 		log.Printf("scheduler: live data: %v (again in %s)", err, delay)
-		s.setIssue("can't follow its feed: " + err.Error())
+		s.setLive(false, "can't follow its feeds: "+err.Error())
 		select {
 		case <-ctx.Done():
 		case <-time.After(delay):
@@ -390,7 +1985,52 @@ func (s *scheduler) watch(ctx context.Context, feeds map[string]bool) {
 	}
 }
 
-func (s *scheduler) follow(ctx context.Context, u string, last map[string][]byte) error {
+func (s *scheduler) follow(ctx context.Context, feeds []string) error {
+	// A feed it may not read, like a source removed since, would make the whole stream fail: only
+	// the rules that read it wait. shortcut: such a feed is looked at again only when the stream
+	// reconnects or the rules are saved.
+	var list []struct{ ID string }
+	if _, err := s.get(ctx, "/api/feeds", &list); err != nil {
+		return err
+	}
+	var readable []string
+	unreadable := map[string]string{}
+	for _, f := range feeds {
+		if slices.ContainsFunc(list, func(x struct{ ID string }) bool { return x.ID == f }) {
+			readable = append(readable, f)
+		} else {
+			unreadable[f] = f + " isn't a feed it may read: it was removed, or Runs as may not see it"
+		}
+	}
+	s.mu.Lock()
+	s.unreadable = unreadable
+	s.mu.Unlock()
+	if len(readable) == 0 {
+		return errors.New("it may read none of the feeds its rules need")
+	}
+	// What each feed kept: how old its latest message is, and what the stream sends again first.
+	replay, left := map[string]map[string]bool{}, map[string]int{}
+	for _, f := range readable {
+		var kept struct {
+			Age  *float64
+			Data []json.RawMessage
+		}
+		if code, err := s.get(ctx, "/api/feeds/"+f, &kept); err != nil && code != http.StatusNotFound { // 404: nothing yet
+			return fmt.Errorf("%s: %v", f, err)
+		}
+		replay[f], left[f] = map[string]bool{}, len(kept.Data)
+		for _, d := range kept.Data {
+			replay[f][string(d)] = true
+		}
+		if n := len(kept.Data); n > 0 {
+			seen := time.Now()
+			if kept.Age != nil {
+				seen = seen.Add(-time.Duration(*kept.Age * float64(time.Second)))
+			}
+			s.receive(f, kept.Data[n-1], seen, true)
+		}
+	}
+	u := s.base + "/api/stream?feeds=" + url.QueryEscape(strings.Join(readable, ","))
 	req, _ := http.NewRequestWithContext(ctx, "GET", u, nil)
 	req.Header.Set("Authorization", "Bearer "+s.token)
 	resp, err := (&http.Client{}).Do(req) // no timeout: the stream stays open
@@ -402,10 +2042,9 @@ func (s *scheduler) follow(ctx context.Context, u string, last map[string][]byte
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
 	}
-	s.setIssue("")
+	s.setLive(true, "")
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64<<10), 80<<20)
-	fresh := map[string]bool{} // feeds that sent something on this connection
 	for sc.Scan() {
 		var ev struct {
 			F string          `json:"f"`
@@ -414,25 +2053,12 @@ func (s *scheduler) follow(ctx context.Context, u string, last map[string][]byte
 		if json.Unmarshal(sc.Bytes(), &ev) != nil || ev.D == nil {
 			continue // heartbeats and status lines
 		}
-		if !fresh[ev.F] && bytes.Equal(last[ev.F], ev.D) {
-			fresh[ev.F] = true
-			continue // what it had already seen before the connection dropped
+		if left[ev.F] > 0 && replay[ev.F][string(ev.D)] {
+			left[ev.F]--
+			continue // sent again on connecting
 		}
-		fresh[ev.F], last[ev.F] = true, slices.Clone([]byte(ev.D))
-		var msg any
-		json.Unmarshal(ev.D, &msg)
-		s.mu.Lock()
-		var fire []*rule
-		for _, r := range s.rules {
-			if r.kind == "when" && r.feed == ev.F && r.check(msg, time.Now()) {
-				fire = append(fire, r)
-			}
-		}
-		s.mu.Unlock()
-		s.report()
-		for _, r := range fire {
-			s.press(ctx, r)
-		}
+		left[ev.F] = 0 // from here on, everything is new, even a message like one before
+		s.receive(ev.F, ev.D, time.Now(), false)
 	}
 	if err := sc.Err(); err != nil {
 		return err
@@ -440,60 +2066,264 @@ func (s *scheduler) follow(ctx context.Context, u string, last map[string][]byte
 	return io.ErrUnexpectedEOF
 }
 
-// setIssue notes on every "when" rule why their feeds can't be followed ("" when they can).
-func (s *scheduler) setIssue(msg string) {
-	s.mu.Lock()
-	changed := false
-	for _, r := range s.rules {
-		if r.kind == "when" && r.Issue != msg {
-			r.Issue, changed = clip(msg, 300), true
-		}
+// get reads JSON from the API; with an error, the status says why, when there's one.
+func (s *scheduler) get(ctx context.Context, path string, v any) (int, error) {
+	req, _ := http.NewRequestWithContext(ctx, "GET", s.base+path, nil)
+	req.Header.Set("Authorization", "Bearer "+s.token)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return 0, err
 	}
-	s.mu.Unlock()
-	if changed {
-		s.report()
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return resp.StatusCode, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
 	}
+	return resp.StatusCode, json.NewDecoder(resp.Body).Decode(v)
 }
 
-// press runs the rule's action and records the result.
-func (s *scheduler) press(ctx context.Context, r *rule) {
-	src, name, _ := strings.Cut(r.target, "/")
-	body, _ := json.Marshal(map[string]any{"args": r.args})
-	req, _ := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/api/feeds/%s/%s/actions/%s", s.base, src, name, r.action), bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer "+s.token)
-	req.Header.Set("Content-Type", "application/json")
-	result := ""
-	resp, err := s.client.Do(req)
-	if err == nil {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		resp.Body.Close()
-		out := strings.TrimSpace(string(b))
-		if resp.StatusCode >= 400 {
-			err = fmt.Errorf("%s: %s", resp.Status, out)
-		} else {
-			result = "pressed " + r.action
-			if out != "" {
-				result += ": " + out
-			}
-		}
-	}
-	if err != nil {
-		result = "failed: " + err.Error()
-		log.Printf("scheduler: %s: %s", r.Text, result)
-	}
+func (s *scheduler) setLive(live bool, problem string) {
 	s.mu.Lock()
-	r.Last, r.Result = time.Now(), clip(result, 500)
-	if r.kind != "when" {
-		r.State = "fired"
-	}
+	s.live, s.liveErr = live, clip(problem, 300)
 	s.mu.Unlock()
 	s.report()
 }
 
-// report prints the rules' state as one message.
+// ---- state for the widget, and kept between restarts
+
+type ruleView struct {
+	ID       string    `json:"id"`
+	Name     string    `json:"name,omitempty"`
+	Enabled  bool      `json:"enabled"`
+	Paused   bool      `json:"paused"`
+	Kind     string    `json:"kind"`
+	Sentence string    `json:"sentence"`
+	State    string    `json:"state"` // broken, disabled, paused, running, met, watching, waiting or done
+	Next     time.Time `json:"next,omitzero"`
+	Skip     time.Time `json:"skip,omitzero"`
+	Last     time.Time `json:"last,omitzero"`
+	Result   string    `json:"result,omitempty"`
+	OK       bool      `json:"ok"`
+	Problem  string    `json:"problem,omitempty"`
+	Def      *ruleDef  `json:"def,omitempty"` // the rule as JSON, when it reads, for the editor
+}
+
+func (s *scheduler) view(r *rule) ruleView {
+	v := ruleView{ID: r.ID, Name: r.Name, Enabled: r.enabled, Paused: r.st.Paused, Kind: r.kind, Sentence: r.sentence,
+		Last: r.st.Last, Result: r.st.Result, OK: r.st.OK, Problem: r.problem}
+	if r.problem == "" {
+		v.Def = &r.ruleDef
+	}
+	if r.sched != nil && r.problem == "" && r.enabled {
+		v.Next = r.next
+		if !r.st.Skip.IsZero() && r.st.Skip.Equal(r.next) {
+			v.Skip, v.Next = r.next, r.sched.next(r.next)
+		}
+	}
+	if v.Problem == "" && len(r.feeds) > 0 && !s.live {
+		v.Problem = s.liveErr
+	}
+	for _, f := range r.feeds {
+		if why := s.unreadable[f]; v.Problem == "" && why != "" {
+			v.Problem = why
+		}
+	}
+	switch {
+	case r.problem != "":
+		v.State = "broken"
+	case !r.enabled:
+		v.State = "disabled"
+	case r.st.Paused:
+		v.State = "paused"
+	case r.running:
+		v.State = "running"
+	case r.kind == "data" && r.met:
+		v.State = "met"
+	case r.kind == "data":
+		v.State = "watching"
+	case v.Next.IsZero():
+		v.State = "done"
+	default:
+		v.State = "waiting"
+	}
+	return v
+}
+
+// report prints the state when it changed.
 func (s *scheduler) report() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	b, _ := json.Marshal(map[string]any{"rules": s.rules})
+	views := []ruleView{}
+	for _, r := range s.rules {
+		views = append(views, s.view(r))
+	}
+	b, _ := json.Marshal(map[string]any{"rules": views, "history": s.history, "notices": s.notices, "problem": s.problem})
+	if bytes.Equal(b, s.printed) {
+		return
+	}
+	s.printed = b
 	s.out.Write(append(b, '\n'))
+	s.saveLocked()
+}
+
+type savedState struct {
+	Alive   time.Time            `json:"alive"`
+	Rules   map[string]ruleState `json:"rules"`
+	History []runRecord          `json:"history"`
+	Notices []notice             `json:"notices"`
+}
+
+func (s *scheduler) save() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.saveLocked()
+}
+
+func (s *scheduler) saveLocked() {
+	if s.keep == "" {
+		return
+	}
+	st := savedState{Alive: time.Now(), Rules: map[string]ruleState{}, History: s.history, Notices: s.notices}
+	for _, r := range s.rules {
+		st.Rules[r.ID] = r.st
+	}
+	b, _ := json.Marshal(st)
+	if _, err := os.Stat(s.keep); err != nil {
+		return // its folder went with its source, which was removed
+	}
+	if err := writeAtomic(filepath.Join(s.keep, "state.json"), b); err != nil {
+		log.Printf("scheduler: keeping its state: %v", err)
+	}
+}
+
+// load takes the state the engine before this one kept.
+func (s *scheduler) load() {
+	if s.keep == "" {
+		return
+	}
+	b, err := os.ReadFile(filepath.Join(s.keep, "state.json"))
+	var st savedState
+	if err != nil || json.Unmarshal(b, &st) != nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.alive = st.Alive
+	if st.History != nil {
+		s.history, s.notices = st.History, st.Notices
+	}
+	for id, rs := range st.Rules {
+		if r := s.byID[id]; r != nil {
+			if rs.Result == "running" {
+				rs.Result, rs.OK = "stopped: the scheduler restarted while it ran", false
+			}
+			r.st = rs
+		}
+	}
+}
+
+// ---- run now, pause, resume and skip, from the widget through the module's actions
+
+func (s *scheduler) listen(ctx context.Context) error {
+	sock := filepath.Join(s.dir, "control.sock")
+	os.Remove(sock) // left by the engine before this one
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		return err
+	}
+	l.(*net.UnixListener).SetUnlinkOnClose(false) // the next engine may already have its own there
+	go func() {
+		<-ctx.Done()
+		l.Close()
+	}()
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(5 * time.Second))
+				line, _ := bufio.NewReader(io.LimitReader(c, 512)).ReadString('\n')
+				reply, err := s.command(strings.TrimSpace(line))
+				if err != nil {
+					reply = "error: " + err.Error()
+				}
+				io.WriteString(c, reply+"\n")
+			}()
+		}
+	}()
+	return nil
+}
+
+// command does what an action asks: "run r1", "pause r1", "resume r1" or "skip r1".
+func (s *scheduler) command(line string) (string, error) {
+	cmd, id, _ := strings.Cut(line, " ")
+	s.mu.Lock()
+	r := s.byID[id]
+	if r == nil {
+		s.mu.Unlock()
+		return "", fmt.Errorf("there's no rule %q", id)
+	}
+	if r.problem != "" {
+		s.mu.Unlock()
+		return "", errors.New("the rule can't run: " + r.problem)
+	}
+	reply := ""
+	var err error
+	switch cmd {
+	case "run":
+	case "pause":
+		r.st.Paused, reply = true, "Paused "+r.title()
+	case "resume":
+		r.st.Paused, r.st.Skip, r.st.SkipOnce, reply = false, time.Time{}, false, "Resumed "+r.title()
+	case "skip":
+		switch {
+		case r.kind == "data":
+			r.st.SkipOnce, reply = true, "It will skip the next time it fires"
+		case !r.enabled || r.next.IsZero():
+			err = errors.New("it has no next run to skip")
+		case r.st.Skip.Equal(r.next):
+			err = fmt.Errorf("it already skips the run of %s; resume to undo that", s.when(r.next))
+		default:
+			r.st.Skip, reply = r.next, "It will skip the run of "+s.when(r.next)
+		}
+	default:
+		err = fmt.Errorf("unknown command %q: use run, pause, resume or skip", cmd)
+	}
+	s.mu.Unlock()
+	if cmd == "run" && err == nil {
+		if err = s.start(r, "run now, from the widget", true); err == nil {
+			reply = "Running " + r.title()
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	s.report()
+	return reply, nil
+}
+
+// tellEngine sends a command to the running engine and returns its reply.
+func tellEngine(dir, cmd, id string) (string, error) {
+	if id == "" {
+		return "", errors.New("which rule? It needs the rule's id")
+	}
+	c, err := net.DialTimeout("unix", filepath.Join(dir, "control.sock"), 3*time.Second)
+	if err != nil {
+		return "", fmt.Errorf("the scheduler isn't running: %v", err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	fmt.Fprintf(c, "%s %s\n", cmd, id)
+	reply, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil {
+		return "", fmt.Errorf("no answer from the scheduler: %v", err)
+	}
+	reply = strings.TrimSpace(reply)
+	if msg, ok := strings.CutPrefix(reply, "error: "); ok {
+		return "", errors.New(msg)
+	}
+	return reply, nil
 }
