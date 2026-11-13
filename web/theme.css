@@ -61,6 +61,8 @@
   --s5: light-dark(#e87ba4, #d55181); --s6: #008300; --s7: light-dark(#6250d6, #9085e9); --s8: light-dark(#e34948, #e66767);
 }
 
-/* Elements have a few colors of their own, set the same way. For example, the log viewer's levels:
+/* Elements have a few colors of their own, set the same way. For example, the log viewer's levels, and the world
+   map's land (with highlight, the target is --land-lit and the rest is grayed out in --land-dim):
 .ui-logs { --lv-error: var(--bad); --lv-warn: var(--warn); --lv-info: var(--accent); --lv-debug: var(--muted); }
+.ui-map { --land: color-mix(in srgb, var(--text) 9%, transparent); --land-lit: color-mix(in srgb, var(--text) 20%, transparent); --land-dim: color-mix(in srgb, var(--text) 4%, transparent); }
 */

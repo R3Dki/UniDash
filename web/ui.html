@@ -17,6 +17,7 @@
 }
 .demo code { padding-top: 10px; border-top: 1px solid var(--line); font: 11.5px/1.5 var(--mono); color: var(--muted); white-space: pre-wrap; }
 .demo.wide { grid-column: 1 / -1; }
+@media (min-width: 720px) { .demo.two { grid-column: span 2; } }
 .icons { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 14px 4px; }
 .icons span { display: grid; justify-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
 .icons .ic { color: var(--text); }

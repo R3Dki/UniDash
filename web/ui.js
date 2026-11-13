@@ -88,6 +88,58 @@ export const ICONS = {
   image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/>',
   mic: '<rect x="9" y="2" width="6" height="12" rx="3"/><path d="M19 10v1a7 7 0 0 1-14 0v-1M12 18v4"/>',
   'mic-off': '<path d="m2 2 20 20M15 9.3V5a3 3 0 0 0-5.7-1.3M9 9v2a3 3 0 0 0 5.1 2.1M19 10v1a7 7 0 0 1-1.1 3.8M5 10v1a7 7 0 0 0 11.6 5.3M12 18v4"/>',
+
+  // Devices, as they look; a -net name is the same device as a network diagram draws it.
+  router: '<rect x="2" y="13" width="20" height="7" rx="2"/><path d="m6.5 13-1-9M17.5 13l1-9M6 16.5h.01M9 16.5h.01M12 16.5h.01M15 16.5h3"/>',
+  'router-net': '<circle cx="12" cy="12" r="10"/><path d="M13.5 10.5 17 7M14 7h3v3M10.5 13.5 7 17M10 17H7v-3M7 7l3.5 3.5M7.5 10.5h3v-3M17 17l-3.5-3.5M16.5 13.5h-3v3"/>',
+  'access-point': '<rect x="4" y="14" width="16" height="5.5" rx="2.75"/><path d="M12 16.75h.01M8.5 10.5a5 5 0 0 1 7 0M5.5 7.5a9.2 9.2 0 0 1 13 0"/>',
+  'access-point-net': '<rect x="8.5" y="9" width="7" height="6" rx="1"/><path d="M5.5 8.5a5 5 0 0 0 0 7M18.5 8.5a5 5 0 0 1 0 7M3 6a9 9 0 0 0 0 12M21 6a9 9 0 0 1 0 12"/>',
+  firewall: '<path d="M12 2.5 4 5.5v6c0 5 3.4 8.6 8 10 4.6-1.4 8-5 8-10v-6Z"/><path d="M4 10h16M5 15h14M12 4v6M8.5 10v5M15.5 10v5M12 15v5"/>',
+  'firewall-net': '<rect x="2" y="4" width="20" height="16" rx="1.5"/><path d="M2 9.5h20M2 14.5h20M12 4v5.5M7 9.5v5M17 9.5v5M12 14.5V20"/>',
+  switch: '<rect x="2" y="5" width="20" height="9" rx="2"/><path d="M6 9.5h.01M9.5 9.5h.01M13 9.5h.01M16.5 9.5h2M6 14v5M9.5 14v3M13 14v6M16.5 14v4"/>',
+  'switch-net': '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 9.5h11.5M15.5 7.5l2 2-2 2M18 14.5H6.5M8.5 12.5l-2 2 2 2"/>',
+  'switch-l3-net': '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 9.5v-3M10 8.5l2-2 2 2M12 14.5v3M10 15.5l2 2 2-2M9.5 12h-3M8.5 10l-2 2 2 2M14.5 12h3M15.5 10l2 2-2 2"/>',
+  modem: '<rect x="2" y="12" width="20" height="8" rx="2"/><path d="M6 16h.01M9 16h.01M12 16h.01M4 6.5c1.3-2 2.7-2 4 0s2.7 2 4 0 2.7-2 4 0 2.7 2 4 0"/>',
+  'modem-net': '<rect x="2" y="5" width="20" height="14" rx="2"/><path d="M5 12c1.2-2.5 2.3-2.5 3.5 0s2.3 2.5 3.5 0 2.3-2.5 3.5 0 2.3 2.5 3.5 0"/>',
+  repeater: '<rect x="7" y="10" width="10" height="9" rx="2"/><path d="M10 19v3M14 19v3M12 14.5h.01M9.5 6.5a3.6 3.6 0 0 1 5 0M7 3.8a7 7 0 0 1 10 0"/>',
+  'repeater-net': '<path d="M2 12h5M17 12h5M7 5.5v13L17 12Z"/>',
+  gateway: '<rect x="3" y="15" width="18" height="6" rx="2"/><circle cx="12" cy="7.5" r="5"/><path d="M7 18h.01M10 18h.01M7 7.5h10M12 2.5c-1.6 1.4-2.4 3.1-2.4 5s.8 3.6 2.4 5c1.6-1.4 2.4-3.1 2.4-5s-.8-3.6-2.4-5ZM12 12.5V15"/>',
+  'gateway-net': '<path d="M6 21V10a6 6 0 0 1 12 0v11M3 21h18M2 14h12M11 11l3 3-3 3"/>',
+  'bridge-router': '<rect x="2" y="13" width="20" height="7" rx="2"/><path d="M6 16.5h.01M9 16.5h.01M12 16.5h.01M15 16.5h3M4 7h16M7 4 4 7l3 3M17 4l3 3-3 3"/>',
+  'bridge-router-net': '<circle cx="12" cy="12" r="10"/><path d="M6 12h12M8 10l-2 2 2 2M16 10l2 2-2 2M8.5 5.5l2 2M13.5 16.5l2 2M15.5 5.5l-2 2M10.5 16.5l-2 2"/>',
+  'load-balancer': '<path d="M12 3v17M7 21h10M4 7h16M2 14l3-7 3 7a3 3 0 0 1-6 0ZM16 14l3-7 3 7a3 3 0 0 1-6 0Z"/>',
+  'load-balancer-net': '<path d="M2 12h6M8 6v12M8 6h12M8 12h12M8 18h12M18 4l2 2-2 2M18 10l2 2-2 2M18 16l2 2-2 2"/>',
+  nic: '<path d="M3 3h3v18M6 6h14a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H6M9 16v3h8v-3"/><rect x="13" y="8.5" width="4.5" height="4.5" rx=".5"/><path d="M3 9.5h3M3 12.5h3"/>',
+  'nic-net': '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 17v-7h2V7h6v3h2v7Z"/>',
+  'server-tower': '<rect x="6" y="2" width="12" height="20" rx="2"/><path d="M9.5 6h5M9.5 9.5h5M12 17h.01"/>',
+  nas: '<rect x="4" y="3" width="16" height="18" rx="2"/><rect x="7" y="6" width="4" height="9" rx="1"/><rect x="13" y="6" width="4" height="9" rx="1"/><path d="M8 18h.01M11 18h.01"/>',
+  'nas-net': '<ellipse cx="12" cy="5" rx="7" ry="2.5"/><path d="M5 5v7c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V5M5 8.5c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5M12 14.5V20M3 20h18"/>',
+  database: '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5M3 12c0 1.7 4 3 9 3s9-1.3 9-3"/>',
+  rack: '<rect x="4" y="2" width="16" height="20" rx="1.5"/><path d="M4 8h16M4 14h16M7 5h.01M7 11h.01M7 17h.01M10 5h7M10 11h7M10 17h7"/>',
+  ups: '<rect x="6" y="2" width="12" height="20" rx="2"/><rect x="9" y="5" width="6" height="3" rx=".5"/><path d="M13 11l-3 4h4l-3 4"/>',
+  'ups-net': '<rect x="2" y="7" width="17" height="10" rx="2"/><path d="M22 10.5v3M11.5 9 9 12h3.5L10 15"/>',
+  container: '<rect x="2" y="6" width="20" height="12" rx="1"/><path d="M6 9v6M10 9v6M14 9v6M18 9v6"/>',
+  'container-net': '<path d="M12 2 3 7v10l9 5 9-5V7ZM3 7l9 5 9-5M12 12v10"/>',
+  vm: '<path d="M7 7V5a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-3"/><rect x="2" y="8" width="15" height="13" rx="2"/><path d="M2 12h15"/>',
+  'vm-net': '<rect x="3" y="3" width="18" height="8" rx="2" stroke-dasharray="2 3.5"/><rect x="3" y="13" width="18" height="8" rx="2" stroke-dasharray="2 3.5"/><path d="M7 7h.01M7 17h.01"/>',
+  'log-aggregator': '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M7 8h.01M10 8h7M7 12h.01M10 12h5M7 16h.01M10 16h6"/>',
+  'log-aggregator-net': '<path d="M2 5l8 7M2 12h10M2 19l8-7"/><ellipse cx="17" cy="7" rx="5" ry="2"/><path d="M12 7v10c0 1.1 2.2 2 5 2s5-.9 5-2V7"/>',
+  desktop: '<rect x="2" y="4" width="13" height="10" rx="1.5"/><path d="M8.5 14v6M5.5 20h6"/><rect x="17" y="4" width="5" height="16" rx="1"/><path d="M19.5 7.5h.01M19.5 16.5h.01"/>',
+  monitor: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4M8 21h8"/>',
+  laptop: '<rect x="4" y="4" width="16" height="11" rx="1.5"/><path d="M4 15 2 19.5h20L20 15"/>',
+  'thin-client': '<rect x="2" y="4" width="13" height="10" rx="1.5"/><path d="M8.5 14v6M5.5 20h6M17.5 20h4"/><rect x="18" y="9" width="3" height="9" rx="1"/>',
+  tablet: '<rect x="3.5" y="2" width="17" height="20" rx="2.5"/><path d="M12 18.5h.01"/>',
+  smartphone: '<rect x="6" y="2" width="12" height="20" rx="2.5"/><path d="M10.5 5h3M12 18.5h.01"/>',
+  'voip-phone': '<rect x="2" y="3" width="5" height="18" rx="2.5"/><rect x="9" y="3" width="13" height="18" rx="2"/><rect x="12" y="6" width="7" height="4" rx="1"/><path d="M12.5 14h.01M15.5 14h.01M18.5 14h.01M12.5 17.5h.01M15.5 17.5h.01M18.5 17.5h.01"/>',
+  phone: '<path d="M5 3h3l2 5-2.5 1.5a11 11 0 0 0 7 7L16 14l5 2v3a2 2 0 0 1-2 2A17 17 0 0 1 3 5a2 2 0 0 1 2-2"/>',
+  printer: '<path d="M7 9V3h10v6M7 17H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-3M18 12h.01"/><rect x="7" y="14" width="10" height="7" rx="1"/>',
+  camera: '<path d="M2 6.5 16 4l1.5 7L3.5 13.5Z"/><path d="M10 12.2V17h8M20 14v6M6 9h.01"/>',
+  'camera-dome': '<path d="M3 5h18M5 5v3a7 7 0 0 0 14 0V5"/><circle cx="12" cy="10" r="2"/>',
+  sbc: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 7.5h.01M8.5 7.5h.01M11 7.5h.01M13.5 7.5h.01M16 7.5h.01M22 11.5h-5v5h5"/><rect x="6" y="11" width="6" height="6" rx="1"/>',
+  tv: '<rect x="2" y="7" width="20" height="13" rx="2"/><path d="m7 2 5 5 5-5"/>',
+  globe: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2c-2.7 2.7-4 6-4 10s1.3 7.3 4 10c2.7-2.7 4-6 4-10s-1.3-7.3-4-10Z"/>',
+  antenna: '<path d="M12 10 7 22M12 10l5 12M8.6 18h6.8M8 4a6 6 0 0 0 0 8M16 4a6 6 0 0 1 0 8M5 1.5a10 10 0 0 0 0 13M19 1.5a10 10 0 0 1 0 13M12 8h.01"/>',
+  memory: '<rect x="2" y="6" width="20" height="10" rx="1"/><path d="M6 9.5v3M10 9.5v3M14 9.5v3M18 9.5v3M5 16v3M8 16v3M11 16v3M14 16v3M17 16v3M20 16v3"/>',
 };
 
 // icon('pencil', 14) is one of the line icons in ICONS, drawn in the current text color.
@@ -623,6 +675,9 @@ const stepKey = (c, k, n) => {
 //   color    'value' colors bars by their value, and lines and areas along it: by zones, else warn and bad, else
 //            colors (a list of tones or CSS colors from low to high, or 'heat', 'traffic', 'cool'). On a series it
 //            applies to that one only
+//   gradient true fades areas and bars from their color to see-through towards the axis, and gives lines a faded fill
+//            under them; with color: 'value' the colors also blend into each other instead of changing at an edge.
+//            On a series it applies to that one only
 //   sync     a name: charts with the same one show the same moment together when one is pointed at
 //   values   shows each value: 'over' the bar or point, 'inside' the bar near its end, or 'under' the chart; pies and
 //            heatmaps take true. A value that doesn't fit is left to the hover readout
@@ -755,21 +810,39 @@ export function chart(data, o = {}) {
     if (B) B.out.forEach((v, i) => add('text', { class: 'tick', x: right + 6, y: yB(v) + 4, 'text-anchor': 'start' }, B.labels[i]));
     if (zero) add('line', { class: 'axis', x1: left, x2: right, y1: base, y2: base });
     if (X != null) xLabels(P, left, right, H - 6);
-    // fill makes a line or area colored along its values: a gradient from the bottom of the chart to the top
-    const defs = add('defs');
+    // fill colors a line or area (faint) along its values, a gradient from the bottom of the chart to the top: by value
+    // with color: 'value', and with gradient fading out towards the zero line
+    const defs = add('defs'), soft = s => s.gradient ?? o.gradient;
     const fill = (s, faint) => {
       const id = 'ui' + ++uid, yy = Y(s), [a, b] = onRight(s) ? [B.lo, B.hi] : [lo, hi], stops = [];
-      const at = v => clamp((v - a) / (b - a), 0, 1), colorAt = v => colorOf(tint(v, a, b) || s.paint[0]);
-      if (o.colors && !zoneList().length) (RAMPS[o.colors] || o.colors).forEach((c, i, all) => stops.push([i / (all.length - 1), colorOf(c)]));
-      else { // hard steps where the color changes: zone edges, or warn and bad
+      const at = v => clamp((v - a) / (b - a), 0, 1), colorAt = v => byValue(s) ? colorOf(tint(v, a, b) || s.paint[0]) : s.paint[0];
+      if (!byValue(s)) stops.push([0, colorAt(a)], [1, colorAt(b)]);
+      else if (o.colors && !zoneList().length) (RAMPS[o.colors] || o.colors).forEach((c, i, all) => stops.push([i / (all.length - 1), colorOf(c)]));
+      else { // where the color changes (zone edges, or warn and bad): a step, or with gradient a blend over a tenth of the height
         const edges = [...new Set([...zoneList().flatMap(q => [q.from, q.to]), o.warn, o.bad])].filter(v => Number.isFinite(v) && v > a && v < b).sort((m, n) => m - n);
+        const w = soft(s) ? 0.05 : 0;
         stops.push([0, colorAt(a)]);
-        for (const e of edges) stops.push([at(e), colorAt(e - (b - a) * 1e-6)], [at(e), colorAt(e)]);
+        for (const e of edges) stops.push([clamp(at(e) - w, 0, 1), colorAt(e - (b - a) * 1e-6)], [clamp(at(e) + w, 0, 1), colorAt(e)]);
         stops.push([1, colorAt(b)]);
       }
+      const z = clamp(0, a, b), far = Math.max(b - z, z - a) || 1, fade = faint && soft(s);
+      if (fade && z > a && z < b) stops.push([at(z), colorAt(z)]); // the fade turns round at zero
+      stops.sort((p, q) => p[0] - q[0]);
+      const op = off => !faint ? 1 : fade ? 0.03 + 0.5 * Math.abs(a + off * (b - a) - z) / far : 0.3;
       const g = put(defs, 'linearGradient', { id, gradientUnits: 'userSpaceOnUse', x1: 0, x2: 0, y1: yy(a), y2: yy(b) });
-      for (const [off, c] of stops) put(g, 'stop', { offset: off, style: `stop-color: ${c}; stop-opacity: ${faint ? 0.3 : 1}` });
+      for (const [off, c] of stops) put(g, 'stop', { offset: off, style: `stop-color: ${c}; stop-opacity: ${op(off).toFixed(3)}` });
       return `url(#${id})`;
+    };
+    // fadeBar is a bar's color fading towards the axis with gradient, one gradient per color and direction
+    const fades = new Map(), fadeBar = (c, down) => {
+      const key = c + down;
+      if (!fades.has(key)) {
+        const id = 'ui' + ++uid, g = put(defs, 'linearGradient', { id, x1: 0, x2: 0, y1: down ? 1 : 0, y2: down ? 0 : 1 });
+        put(g, 'stop', { offset: 0, style: `stop-color: ${c}` });
+        put(g, 'stop', { offset: 1, style: `stop-color: ${c}; stop-opacity: 0.25` });
+        fades.set(key, `url(#${id})`);
+      }
+      return fades.get(key);
     };
 
     for (const s of vis) {
@@ -778,9 +851,9 @@ export function chart(data, o = {}) {
         const up = rows.map((r, i) => [P[i], yy(num(r[s.band[1]]))]), down = rows.map((r, i) => [P[i], yy(num(r[s.band[0]]))]);
         for (const run of segments(up, down)) add('path', { class: 'band', style: c, d: curvePath(run.map(q => q[0]), curve) + curvePath(run.map(q => q[1]).reverse(), curve, 'L', true) + 'Z' });
       }
-      if (k === 'area') {
-        const up = E.map((e, i) => [P[i], yy(e[1])]), down = E.map((e, i) => [P[i], o.stacked ? yy(e[0]) : base2]);
-        const style = byValue(s) ? `${c}; fill: ${fill(s, true)}` : c;
+      if (k === 'area' || k === 'line' && soft(s)) {
+        const up = E.map((e, i) => [P[i], yy(e[1])]), down = E.map((e, i) => [P[i], o.stacked && k === 'area' ? yy(e[0]) : base2]);
+        const style = byValue(s) || soft(s) ? `${c}; fill: ${fill(s, true)}` : c;
         for (const run of segments(up, down)) add('path', { class: 'area', style, d: curvePath(run.map(q => q[0]), curve) + curvePath(run.map(q => q[1]).reverse(), curve, 'L', true) + 'Z' });
       }
     }
@@ -799,7 +872,7 @@ export function chart(data, o = {}) {
         if (o.stacked && Math.abs(y0 - y1) < 0.5) return;
         const tone = byValue(s) ? tint(v, lo, hi) : bars.length === 1 && level(v, o);
         const [fill, ink] = tone ? paint(tone) : s.paint, cx = P[i] + shift;
-        add('path', { class: 'bar', style: `--c: ${fill}`, d: barPath(cx - bw / 2, y0, y1, bw, !o.stacked || edge[i].includes(s) ? 4 : 0) });
+        add('path', { class: 'bar', style: `--c: ${fill}` + (soft(s) ? `; fill: ${fadeBar(fill, y1 > y0)}` : ''), d: barPath(cx - bw / 2, y0, y1, bw, !o.stacked || edge[i].includes(s) ? 4 : 0) });
         if (!V) return;
         const total = o.stacked && V !== 'inside' && !pct, amount = total ? t : v, up = y1 <= y0;
         if (o.stacked && V !== 'inside' && (pct || !edge[i].includes(s))) return;
@@ -1234,7 +1307,8 @@ export function keyValue(data) {
 // where format(value, row) returns the cell. type 'check' shows true and false as ✓ Yes and ✕ No badges (yes and no
 // change the words); type 'badge' shows the value as a badge, toned by tones: { Online: 'good' }. href(row) makes the
 // cell a link. Rows are objects (or arrays, in column order). Numbers are right-aligned. sort: true sorts the rows by
-// a column when its heading is clicked; striped: true shades every other row. set(rows) updates it.
+// a column when its heading is clicked; striped: true shades every other row. When it's narrow, checks show only ✓ and
+// ✕, and when it still doesn't fit it scrolls sideways. set(rows) updates it.
 export function table(cols, rows, { empty: none = 'Nothing yet', sort, striped } = {}) {
   const c = cols.map(x => typeof x === 'string' ? { key: x } : x);
   const cell = (r, i) => Array.isArray(r) ? r[i] : r[c[i].key];
@@ -1245,9 +1319,14 @@ export function table(cols, rows, { empty: none = 'Nothing yet', sort, striped }
     draw();
   } }, x.label ?? x.key, icon('arrow-up', 12)) : x.label ?? x.key));
   const body = h('tbody');
-  const el = h('table', { class: 'ui-table' + (striped ? ' striped' : '') }, h('thead', {}, h('tr', {}, heads)), body);
+  const el = h('div', { class: 'ui-table-wrap' }, h('table', { class: 'ui-table' + (striped ? ' striped' : '') }, h('thead', {}, h('tr', {}, heads)), body));
+  const check = (v, x) => {
+    const b = badge(v ? x.yes ?? 'Yes' : x.no ?? 'No', v ? 'good' : 'bad', { icon: v ? 'check' : 'x' });
+    b.classList.add('check');
+    return b;
+  };
   const show = (x, v, r, n) => { // a cell's content, by the column's type
-    const t = x.format ? x.format(v, r) : x.type === 'check' ? (v == null || v === '' ? '—' : badge(v ? x.yes ?? 'Yes' : x.no ?? 'No', v ? 'good' : 'bad', { icon: v ? 'check' : 'x' }))
+    const t = x.format ? x.format(v, r) : x.type === 'check' ? (v == null || v === '' ? '—' : check(v, x))
       : x.type === 'badge' ? (v == null || v === '' ? '' : badge(v, x.tones?.[v] ?? 'neutral')) : n ? format(v, x) : v ?? '';
     const url = x.href?.(r);
     return url ? h('a', { href: url, target: /^https?:/.test(url) ? '_blank' : null, rel: 'noopener' }, t) : t;
@@ -1278,11 +1357,12 @@ export function table(cols, rows, { empty: none = 'Nothing yet', sort, striped }
   return el.set(rows);
 }
 
-// spinner shows something is loading: kind ring, dots or spokes, size in pixels. empty is a placeholder for no data.
+// spinner shows something is loading: kind ring, dots, scan (a dot going back and forth along a row) or spokes, size
+// in pixels. empty is a placeholder for no data.
 export function spinner(label = 'Loading', { kind = 'ring', size } = {}) {
-  const n = { dots: 3, spokes: 8 }[kind] || 0;
+  const n = { dots: 3, spokes: 8, scan: 5 }[kind] || 0;
   return h('span', { class: 'ui-spin' + (n ? ' ' + kind : ''), role: 'status', 'aria-label': label, style: size ? `--size: ${size}px` : null },
-    Array.from({ length: n }, (_, i) => h('i', { style: `--i: ${i}` })));
+    Array.from({ length: n }, (_, i) => h('i', { style: `--i: ${i}` })), kind === 'scan' && h('b'));
 }
 export const empty = (text, ic = 'info') => h('div', { class: 'ui-empty' }, icon(ic, 20), h('span', {}, text));
 

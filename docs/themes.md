@@ -111,6 +111,12 @@ Some elements have colors of their own, set the same way on the element, such as
 .ui-logs { --lv-error: var(--bad); --lv-warn: var(--warn); --lv-info: var(--accent); --lv-debug: var(--muted); }
 ```
 
+and the world map's land: `--land`, and with `highlight` the target in `--land-lit` and the rest grayed out in `--land-dim`:
+
+```css
+.ui-map { --land: rgb(255 255 255 / 0.09); --land-lit: rgb(255 255 255 / 0.2); --land-dim: rgb(255 255 255 / 0.03); }
+```
+
 The grid's own variables, `--cols`, `--row` and `--gap`, belong to each dashboard's *Grid* settings, not to themes.
 
 ## How the look is put together

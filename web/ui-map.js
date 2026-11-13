@@ -416,15 +416,24 @@ let uid = 0;
 //   ui.worldMap({ IT: 120, US: 900, DE: 310 }, { unit: 'req', links: [{ from: 'IT', to: 'US', value: 40 }] })
 //   ui.worldMap([{ lat: 45.46, lon: 9.19, value: 30, label: 'Milan' }, …], { view: 'europe' })
 // data is regions, { IT: 120 } or [{ id: 'IT', value: 120, label }] (ISO alpha-2 or numeric codes; on the simplified map
-// also continents like europe), shaded on the scale, or points, [{ lat, lon, value, label, tone }] (or at: 'IT' or
-// at: [lat, lon] in place of lat and lon), glowing brighter and wider by value. el.mode says which: 'regions' or 'points'.
+// also continents like europe), shaded on the scale, or points, [{ lat, lon, value, label, color, glow }] (or at: 'IT'
+// or at: [lat, lon] in place of lat and lon), glowing brighter and wider by value. el.mode says which: 'regions' or
+// 'points'. Colors are any CSS color or a tone (accent, good, warn, bad, neutral); left out, they follow the theme.
 // Options:
-//   links    [{ from, to, value, tone, label }]: arcs from a country code or [lat, lon] to another, thicker and
-//            stronger by value, with dashes running from → to (still when the system asks for less motion)
+//   links    [{ from, to, value, color, label }]: arcs from a country code or [lat, lon] to another, thicker and
+//            stronger by value, with something running from → to (still when the system asks for less motion)
+//   linkColor  the links' color (default the second chart color, --s2)
+//   flow     what runs along the links: 'dashes' (default), 'comet' (a streak with a fading tail), 'pulse' (a dot) or
+//            'none'; flowColor its color (default a lighter link color), flowSpeed how fast (1 normal, 2 twice as fast)
+//   pointColor  the points' color (default tone, or the accent); glow how strong their glow is, 0 (only the dots) to 1
 //   scale    { min, max } of the colors; by default 0 to the highest value
 //   colors   [low, high], any CSS colors, for the scale; or tone, its high end. Default: faint to full accent
-//   view     where it starts: a continent (europe, asia, africa, north-america, south-america, oceania), a country
-//            code or a box [lon0, lat0, lon1, lat1]; el.zoomTo(target) flies there later
+//   view     where it starts, and where ⌂ goes back to: a continent (europe, asia, africa, north-america,
+//            south-america, oceania), a country code, a box [lon0, lat0, lon1, lat1], or { lat, lon, zoom } (zoom 1
+//            shows the whole world, up to 64); el.zoomTo(target) flies to one later
+//   zoom     false makes it static: no zooming or dragging, and no buttons (zoomTo still works)
+//   highlight  a continent or country code, or a list of them: everything else is grayed out (the theme's
+//            --land-dim), and it starts there unless view says otherwise
 //   detail   a button that opens a larger map of the same data
 //   legend   false hides it; { points: 'Cities', links: 'Traffic' } names those keys (links in several tones are
 //            named by their first label)
@@ -435,7 +444,7 @@ let uid = 0;
 //   onclick(item) runs on a click or Enter with { kind: 'region', id, name, value }, or the point or link with its kind
 //   unit, digits (values as in format), height (px; default about half the width), label (for screen readers and
 //   the larger view)
-// The wheel or a pinch zooms, dragging pans, and + − ⌂ zoom in, out and back. Hovering (or the arrow keys once it's
+// The wheel or a pinch zooms, dragging pans, and + − ⌂ zoom in, out and back to the start. Hovering (or the arrow keys once it's
 // focused, going through the regions or points with data) shows a value. set(data, { links }) redraws it.
 export function worldMap(data, o = {}) {
   const { svg, clamp, num, TONES, still, wheelSteps } = _;
@@ -443,6 +452,8 @@ export function worldMap(data, o = {}) {
   const X1 = project(180, 0)[0], X0 = -X1, Y0 = project(0, 84)[1], Y1 = project(0, o.antarctica ? -90 : -57)[1];
   const tc = c => TONES[c] || c;
   const [cLo, cHi] = o.colors ? o.colors.map(tc) : [null, tc(o.tone) || 'var(--accent)'];
+  const pHi = tc(o.pointColor) || cHi, fixed = o.zoom === false, flow = still() ? 'none' : o.flow || 'dashes', speed = +o.flowSpeed || 1;
+  const lit = [].concat(o.highlight ?? []).map(String), one = lit.length === 1 ? lit[0] : null;
   const ramp = s => cLo ? `color-mix(in srgb, ${cHi} ${Math.round(s * 100)}%, ${cLo})`
     : `color-mix(in srgb, ${cHi} ${Math.round(12 + 88 * s)}%, var(--panel))`;
   const fv = v => format(v, { unit: o.unit ?? '', digits: o.digits });
@@ -459,22 +470,24 @@ export function worldMap(data, o = {}) {
   plot.append(defs, world, glows, arcs, dots, hovS);
   const tip = h('div', { class: 'ui-tip', hidden: true, 'aria-live': 'polite' });
   const note = h('div', { class: 'note', hidden: true }, 'Simplified map: add world.json for country borders');
-  const tools = h('div', { class: 'tools' },
+  const tools = !fixed && h('div', { class: 'tools' },
     button('', () => zoomAt(1.6, W / 2, H / 2, true), { icon: 'plus', title: 'Zoom in', small: true }),
     button('', () => zoomAt(1 / 1.6, W / 2, H / 2, true), { icon: 'minus', title: 'Zoom out', small: true }),
-    button('', () => go(home()), { icon: 'home', title: 'Whole world', small: true }));
-  const box = h('div', { class: 'box', tabIndex: 0, style: o.height ? null : `aspect-ratio: ${((X1 - X0) / (Y1 - Y0)).toFixed(3)}` }, plot, tip, tools, note);
+    button('', () => go(start()), { icon: 'home', title: o.view ?? one ? 'Back to the start' : 'Whole world', small: true }));
+  const box = h('div', { class: 'box' + (fixed ? ' static' : ''), tabIndex: 0, style: o.height ? null : `aspect-ratio: ${((X1 - X0) / (Y1 - Y0)).toFixed(3)}` },
+    plot, tip, tools || '', note);
   if (o.height) _.tall(box, o.height, 300);
   const keys = h('div', { class: 'ui-legend', hidden: true });
   const el = h('div', { class: 'ui-map' }, box, keys);
 
   let S = null, mode = 'regions', R = [], P = [], L = [], vals = new Map(), labels = new Map(), parts = new Map(), links = o.links || [];
-  let lo = 0, hi = 1, total = 0, order = [], cur = null, shownAt = [], first = o.view, mouse = null;
+  let lo = 0, hi = 1, total = 0, order = [], cur = null, shownAt = [], first = o.view ?? one, mouse = null;
   let W = 0, H = 0, f = 1, view = null, goal = null, anim = 0;
   const hits = new WeakMap(); // region and link elements → their item
 
   // ---- view: the projected point at the middle and the zoom (1 shows the whole world)
   const home = () => ({ x: 0, y: (Y0 + Y1) / 2, k: 1 });
+  const start = () => target(o.view ?? one) || home();
   const fix = v => {
     const k = clamp(v.k, 1, MAXK), hw = W / 2 / (f * k), hh = H / 2 / (f * k);
     return { k, x: 2 * hw >= X1 - X0 ? 0 : clamp(v.x, X0 + hw, X1 - hw), y: 2 * hh >= Y1 - Y0 ? (Y0 + Y1) / 2 : clamp(v.y, Y0 + hh, Y1 - hh) };
@@ -494,6 +507,10 @@ export function worldMap(data, o = {}) {
   const target = t => {
     if (t == null || t === 'world') return home();
     if (Array.isArray(t)) return fitXY(boxXY(t.map(Number)));
+    if (typeof t === 'object') {
+      const [x, y] = project(+t.lon || 0, +t.lat || 0);
+      return fix({ x, y, k: +t.zoom || 1 });
+    }
     const k = CONTINENTS[String(t).toLowerCase()], c = !k && country(t);
     if (k) return fitXY(boxXY(k[1]));
     if (!c) return null;
@@ -549,7 +566,7 @@ export function worldMap(data, o = {}) {
     if (!view || !W) return;
     const s = f * view.k;
     world.setAttribute('transform', `translate(${(W / 2 - view.x * s).toFixed(2)} ${(H / 2 - view.y * s).toFixed(2)}) scale(${s.toFixed(5)})`);
-    box.classList.toggle('zoomed', view.k > 1.01);
+    box.classList.toggle('zoomed', !fixed && view.k > 1.01);
     for (const p of P) {
       [p.sx, p.sy] = screen(p.xy);
       p.r = 5 + 13 * Math.sqrt(p.s); // screen pixels: zooming in pulls nearby places apart instead of growing them
@@ -564,6 +581,20 @@ export function worldMap(data, o = {}) {
       set(l.ends[1], { cx: b[0], cy: b[1] });
     }
     if (cur) box.matches(':focus-visible') ? show(cur) : show(null);
+  };
+
+  // runners are what moves along link l, from → to. The comet's layers and the pulse use a path length of 100, so a trip
+  // takes as long on a short link as on a long one; links start at different times so they don't run in step.
+  const runners = (l, s, style, i) => {
+    if (flow === 'none') return [];
+    if (flow === 'dashes') return [svg('path', { class: 'flow', style: `${style}; animation-duration: ${((2.6 - s) / speed).toFixed(2)}s` })];
+    const layers = flow === 'pulse' ? [[0.01, l.w + 7, 0.3], [0.01, l.w + 3, 1]] : [[34, l.w, 0.15], [20, l.w + 0.5, 0.3], [10, l.w + 1, 0.55], [4, l.w + 1.5, 1]];
+    const tail = Math.max(...layers.map(a => a[0])), ms = (3.4 - s) / speed * 1000;
+    return layers.map(([len, w, op]) => {
+      const e = svg('path', { class: 'flow run', pathLength: 100, style: `${style}; stroke-width: ${w.toFixed(2)}; opacity: ${op}; stroke-dasharray: ${len} 300` });
+      e.animate([{ strokeDashoffset: len }, { strokeDashoffset: len - 100 - tail }], { duration: ms, iterations: Infinity, delay: -ms * (i * 0.37 % 1) });
+      return e;
+    });
   };
 
   // ---- data
@@ -613,20 +644,20 @@ export function worldMap(data, o = {}) {
     P.sort((a, b) => (a.value || 0) - (b.value || 0)); // the strongest on top
     for (const p of P) {
       p.s = share(p.value);
-      p.c = p.src.tone ? tc(p.src.tone) : cHi;
-      glows.append(p.glow = svg('circle', { class: 'glow', style: `--c: ${p.c}; opacity: ${(0.3 + 0.7 * p.s).toFixed(2)}` }));
+      p.c = tc(p.src.color ?? p.src.tone) || pHi;
+      const g = clamp(num(p.src.glow ?? o.glow ?? 1) || 0, 0, 1);
+      glows.append(p.glow = svg('circle', { class: 'glow', style: `--c: ${p.c}; opacity: ${((0.3 + 0.7 * p.s) * g).toFixed(2)}` }));
       dots.append(p.dot = svg('circle', { class: 'dot', style: `--c: ${p.c}` }));
     }
     const most = Math.max(0, ...L.map(l => l.value).filter(Number.isFinite)) || 1;
-    for (const l of L) {
+    for (const [i, l] of L.entries()) {
       const s = Number.isFinite(l.value) ? clamp(l.value / most, 0, 1) : 0.5;
-      l.c = l.src.tone ? tc(l.src.tone) : 'var(--s2)';
+      l.c = tc(l.src.color ?? l.src.tone) || tc(o.linkColor) || 'var(--s2)';
       l.w = 1 + 2.5 * s;
       l.pa = project(...l.a);
       l.pb = project(...l.b);
-      const style = `--c: ${l.c}; stroke-width: ${l.w.toFixed(2)}`, hit = svg('path', { class: 'hit' });
-      l.els = [svg('path', { class: 'arc', style: `${style}; opacity: ${(0.3 + 0.5 * s).toFixed(2)}` }), hit];
-      if (!still()) l.els.splice(1, 0, svg('path', { class: 'flow', style: `${style}; animation-duration: ${(2.6 - s).toFixed(2)}s` }));
+      const style = `--c: ${l.c}; stroke-width: ${l.w.toFixed(2)}` + (o.flowColor ? `; --f: ${tc(o.flowColor)}` : ''), hit = svg('path', { class: 'hit' });
+      l.els = [svg('path', { class: 'arc', style: `${style}; opacity: ${(0.3 + 0.5 * s).toFixed(2)}` }), ...runners(l, s, style, i), hit];
       l.ends = [0, 1].map(() => svg('circle', { class: 'end', r: 2.5, style: `--c: ${l.c}` }));
       arcs.append(...l.els, ...l.ends);
       hits.set(hit, l);
@@ -649,7 +680,7 @@ export function worldMap(data, o = {}) {
         const bar = h('i', { style: `background: linear-gradient(90deg, ${ramp(0)}, ${ramp(1)})` });
         items.push(h('span', { class: 'scale' }, fv(lo), bar, fv(hi) + (over ? '+' : '')));
       }
-      if (P.length) items.push(h('span', { class: 'pts' }, h('i', { style: `--c: ${cHi}` }), names.points ?? 'Points'));
+      if (P.length) items.push(h('span', { class: 'pts' }, h('i', { style: `--c: ${pHi}` }), names.points ?? 'Points'));
       for (const l of L) if (!tones.has(l.c)) tones.set(l.c, l.src.label);
       for (const [c, t] of tones) {
         items.push(h('span', { class: 'lns' }, h('i', { style: `--c: ${c}` }), (tones.size > 1 && t) || names.links || 'Links'));
@@ -725,7 +756,7 @@ export function worldMap(data, o = {}) {
   });
   plot.addEventListener('pointermove', e => {
     const p = mouse = at(e);
-    if (!ptrs.has(e.pointerId)) return void show(pick(e, p), ...p);
+    if (!ptrs.has(e.pointerId) || fixed) return void show(pick(e, p), ...p);
     const before = [...ptrs.values()];
     ptrs.set(e.pointerId, p);
     if (!press.moved && Math.hypot(p[0] - press.from[0], p[1] - press.from[1]) < 4) return;
@@ -751,9 +782,9 @@ export function worldMap(data, o = {}) {
   plot.addEventListener('pointerup', up);
   plot.addEventListener('pointercancel', up);
   plot.addEventListener('pointerleave', e => e.pointerType === 'mouse' && !ptrs.size && !box.matches(':focus-visible') && show(null));
-  wheelSteps(box, d => zoomAt(d > 0 ? 1.5 : 1 / 1.5, ...(mouse || [W / 2, H / 2]), true));
+  if (!fixed) wheelSteps(box, d => zoomAt(d > 0 ? 1.5 : 1 / 1.5, ...(mouse || [W / 2, H / 2]), true));
   box.addEventListener('wheel', e => { // a touchpad pinch comes as the wheel with ctrl
-    if (!e.ctrlKey) return;
+    if (!e.ctrlKey || fixed) return;
     e.preventDefault();
     zoomAt(Math.exp(-e.deltaY / 100), ...at(e));
   }, { passive: false });
@@ -764,9 +795,9 @@ export function worldMap(data, o = {}) {
     const n = order.length, i = order.indexOf(cur), d = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
     if (d && n) show(order[i < 0 ? (d > 0 ? 0 : n - 1) : (i + d + n) % n]);
     else if ((e.key === 'Home' || e.key === 'End') && n) show(order[e.key === 'Home' ? 0 : n - 1]);
-    else if (e.key === '+' || e.key === '=') zoomAt(1.6, W / 2, H / 2, true);
-    else if (e.key === '-') zoomAt(1 / 1.6, W / 2, H / 2, true);
-    else if (e.key === '0') go(home());
+    else if ((e.key === '+' || e.key === '=') && !fixed) zoomAt(1.6, W / 2, H / 2, true);
+    else if (e.key === '-' && !fixed) zoomAt(1 / 1.6, W / 2, H / 2, true);
+    else if (e.key === '0' && !fixed) go(start());
     else if ((e.key === 'Enter' || e.key === ' ') && cur) o.onclick?.(out(cur));
     else if (e.key === 'Escape' && cur) show(null);
     else return;
@@ -795,8 +826,12 @@ export function worldMap(data, o = {}) {
   };
   loadShapes(o.shapes === undefined ? '/static/world.json' : o.shapes).then(s => {
     S = s;
+    const on = r => lit.some(t => { // the simplified map's regions are continents: a country lights up its own
+      const c = !CONTINENTS[t.toLowerCase()] && country(t), k = c ? c.continent : t.toLowerCase();
+      return c && !s.lite ? r.key === c.a2 : r.continent === k;
+    });
     R = s.regions.filter(r => o.antarctica || r.continent !== 'antarctica').map(r => {
-      const it = { kind: 'region', r, path: svg('path', { class: 'rg', d: r.d }) };
+      const it = { kind: 'region', r, path: svg('path', { class: 'rg' + (lit.length ? on(r) ? ' lit' : ' dim' : ''), d: r.d }) };
       hits.set(it.path, it);
       land.append(it.path);
       return it;

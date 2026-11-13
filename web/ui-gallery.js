@@ -9,6 +9,11 @@ const wide = (title, code, ...kids) => { // a demo across the page
   d.classList.add('wide');
   return d;
 };
+const two = (title, code, ...kids) => { // a demo two columns wide
+  const d = demo(title, code, ...kids);
+  d.classList.add('two');
+  return d;
+};
 const said = ui.text('Use a control: its callback shows here.', { muted: true, size: 'sm' });
 const tell = what => v => said.set(`${what} → ${JSON.stringify(v)}`);
 
@@ -157,6 +162,12 @@ const worldPoints = ui.worldMap([
   links: [{ from: [51.51, -0.13], to: [40.71, -74.0], value: 8 }, { from: [48.86, 2.35], to: [45.46, 9.19], value: 3 }],
 });
 const regionLoad = { US: 45, BR: 30, IN: 72, ZA: 12, AU: 20 };
+const hubs = [{ at: 'US', value: 9, label: 'Virginia' }, { at: 'DE', value: 7, label: 'Frankfurt' }, { at: 'SG', value: 5, label: 'Singapore' },
+  { at: 'BR', value: 3, label: 'São Paulo' }, { at: 'AU', value: 2, label: 'Sydney' }];
+const hubLinks = [{ from: 'US', to: 'DE', value: 9 }, { from: 'DE', to: 'SG', value: 6 }, { from: 'US', to: 'BR', value: 3 }, { from: 'SG', to: 'AU', value: 2 }];
+const italy = [{ lat: 45.46, lon: 9.19, value: 30, label: 'Milan', color: 'good' }, { lat: 41.9, lon: 12.5, value: 22, label: 'Rome' },
+  { lat: 40.85, lon: 14.27, value: 12, label: 'Naples', color: 'warn' }, { lat: 45.07, lon: 7.69, value: 9, label: 'Turin' },
+  { lat: 38.12, lon: 13.36, value: 6, label: 'Palermo', color: 'bad' }];
 
 const cpuChart = ui.chart(hour, { x: 't', series: [{ key: 'cpu', label: 'CPU', band: ['low', 'high'] }], unit: '%', min: 0, max: 100, curve: 'smooth', label: 'CPU, last hour', keep: 60, detail: true });
 const placed = h('div');
@@ -203,7 +214,9 @@ function tick() {
   logBox.push(`${new Date().toLocaleTimeString()} cpu ${v.toFixed(1)} %`);
 }
 
-const icons = Object.keys(ui.ICONS).map(n => h('span', {}, ui.icon(n, 20), n));
+const iconNames = Object.keys(ui.ICONS), firstDevice = iconNames.indexOf('router');
+const icons = iconNames.slice(0, firstDevice).map(n => h('span', {}, ui.icon(n, 20), n));
+const devices = iconNames.slice(firstDevice).map(n => h('span', {}, ui.icon(n, 24), n));
 const tones = ['good', 'warn', 'bad', 'accent', 'neutral', 'off'];
 
 document.getElementById('main').append(
@@ -299,7 +312,7 @@ document.getElementById('main').append(
     wide('Shares over time', "ui.chart(rows, { type: 'area', stacked: 'percent', legend: 'share' })",
       ui.chart(codes, { type: 'area', x: 't', stacked: 'percent', legend: 'share', curve: 'smooth', height: 200, label: 'Response status',
         series: ['200', '403', '404', '301', '429', '302', 'Other'].map(k => ({ key: k, label: k })) })),
-    demo('Table with checks', "ui.table([{ key: 'name', href: r => url }, { key: 'verified', type: 'check' },\n  { key: 'rule', type: 'badge', tones: { Blocked: 'bad' } }], rows, { striped: true })",
+    two('Table with checks', "ui.table([{ key: 'name', href: r => url }, { key: 'verified', type: 'check' },\n  { key: 'rule', type: 'badge', tones: { Blocked: 'bad' } }], rows, { striped: true })",
       ui.table([{ key: 'name', label: 'Operator', href: r => 'https://www.google.com/search?q=' + encodeURIComponent(r.name + ' crawler') },
         { key: 'verified', label: 'Verified', type: 'check' }, { key: 'purpose', label: 'Bots by purpose', type: 'check' }, { key: 'metrics', label: 'Usage metrics', type: 'check' }, { key: 'rule', label: 'Rule', type: 'badge', tones: { Allowed: 'good', Challenged: 'warn', Blocked: 'bad' } }], bots, { striped: true })),
     wide('Health: linked charts with zones', "{ zones: [{ to: 60, tone: 'accent' }, { from: 60, to: 70, tone: 'good' }, …], color: 'value' }\n{ key: 'battery', axis: 'right' }  // its own scale\nsync: 'health'  // the same moment in each",
@@ -316,6 +329,10 @@ document.getElementById('main').append(
     demo('Colored by value', "ui.chart(rows, { color: 'value', warn: 70, bad: 80 })  // the line changes color\nui.chart(rows, { type: 'bar', color: 'value', colors: 'heat' })",
       ui.chart(temps, { x: 't', unit: '°C', color: 'value', warn: 70, bad: 80, zones: true, curve: 'smooth', height: 150, label: 'CPU temperature', series: [{ key: 'cpu', label: 'CPU' }] }),
       ui.chart(energy, { type: 'bar', x: 'day', unit: 'kWh', color: 'value', colors: 'heat', height: 130, label: 'Energy used', series: [{ key: 'used', label: 'Used' }] })),
+    demo('Gradients', "ui.chart(rows, { type: 'area', gradient: true })  // fades towards the axis\nui.chart(rows, { color: 'value', warn: 70, bad: 80, gradient: true })  // colors blend\nui.chart(rows, { type: 'bar', color: 'value', colors: 'heat', gradient: true })",
+      ui.chart(net, { type: 'area', x: 't', unit: 'Mb/s', curve: 'smooth', gradient: true, height: 130, label: 'Network', series: [{ key: 'down', label: 'Download' }, { key: 'up', label: 'Upload' }] }),
+      ui.chart(temps, { x: 't', unit: '°C', color: 'value', warn: 70, bad: 80, gradient: true, curve: 'smooth', height: 140, label: 'CPU temperature, blended', series: [{ key: 'cpu', label: 'CPU' }] }),
+      ui.chart(energy, { type: 'bar', x: 'day', unit: 'kWh', color: 'value', colors: 'heat', gradient: true, height: 120, label: 'Energy used, faded', series: [{ key: 'used', label: 'Used' }] })),
     demo('Centered bars', "ui.chart(rows, { type: 'bar', stacked: true, legend: 'table' })  // ups and downs\nstats: ['mean', 'max', 'min']",
       ui.chart(battery, { type: 'bar', x: 'day', stacked: true, unit: '%', legend: 'table', height: 180, label: 'Body battery',
         series: [{ key: 'charged', label: 'Charged', tone: 'good' }, { key: 'drained', label: 'Drained', tone: 'bad' }] })),
@@ -330,6 +347,15 @@ document.getElementById('main').append(
     demo('Map scales', "ui.worldMap(data, { scale: { min: 0, max: 100 }, tone: 'warn' })  // fixed\nui.worldMap(data)  // auto: 0 to the highest value",
       ui.label('Fixed 0–100 %'), ui.worldMap(regionLoad, { scale: { min: 0, max: 100 }, tone: 'warn', unit: '%', label: 'Load, fixed 0–100%' }),
       ui.label('Auto'), ui.worldMap(regionLoad, { unit: '%', label: 'Load, auto scale' })),
+    demo('Map: links and what runs on them', "ui.worldMap(points, { links, flow: 'comet',\n  linkColor: '#22d3ee', flowColor: '#fff', flowSpeed: 1.5 })\n// flow: 'dashes' (default), 'comet', 'pulse' or 'none'",
+      ui.label("flow: 'comet', own colors"), ui.worldMap(hubs, { links: hubLinks, flow: 'comet', linkColor: '#22d3ee', flowColor: '#fff', pointColor: '#22d3ee', flowSpeed: 1.5, legend: false, label: 'Comets' }),
+      ui.label("flow: 'pulse', tone colors"), ui.worldMap(hubs, { links: hubLinks, flow: 'pulse', linkColor: 'warn', pointColor: 'warn', legend: false, label: 'Pulses' })),
+    demo('Map: points, a set frame, static', "ui.worldMap(cities, { zoom: false,\n  view: { lat: 42, lon: 12.5, zoom: 7 }, glow: 0.5 })\n// each point: color, glow; or pointColor for all",
+      ui.label('Static, framed on Italy, glow 0.5'), ui.worldMap(italy, { zoom: false, view: { lat: 42.2, lon: 12.5, zoom: 7 }, glow: 0.5, unit: 'k', legend: false, label: 'Italy' }),
+      ui.label('No glow, only the dots: glow 0'), ui.worldMap(italy, { view: { lat: 42.2, lon: 12.5, zoom: 7 }, glow: 0, pointColor: 'bad', unit: 'k', legend: false, label: 'Italy, dots' })),
+    demo('Map: highlight', "ui.worldMap(data, { highlight: 'europe' })  // a continent\nui.worldMap(cities, { highlight: 'IT' })  // a country, or a list\n// the rest is grayed out (--land-dim)",
+      ui.label("highlight: 'europe'"), ui.worldMap(traffic, { highlight: 'europe', unit: 'req', legend: false, label: 'Europe' }),
+      ui.label("highlight: 'IT', with points"), ui.worldMap(italy, { highlight: 'IT', unit: 'k', legend: false, label: 'Italy highlighted' })),
     demo('Sankey', "ui.sankey([{ from: 'US', to: 'DE', value: 412 }, …],\n  { columns: ['Source', 'Target'], unit: 'Gb/s', detail: true })\n// a name on both sides: nodes: [{ id: 'from US', label: 'US' }, …]",
       ui.sankey(attacks, { nodes: countries, columns: ['Source', 'Target'], unit: 'Gb/s', label: 'Attack traffic by country', detail: true })),
     demo('Treemap', "ui.treemap([{ label: 'Texas', children: [{ label: 'Dallas', value: 28 }, …] }, …],\n  { unit: 'Gb/s', other: 0.02 })  // click a group to open it",
@@ -416,9 +442,9 @@ document.getElementById('main').append(
         { label: 'History', icon: 'clock', content: () => ui.chart(hour.slice(-30), { x: 't', series: [{ key: 'cpu', label: 'CPU' }], unit: '%', height: 110, label: 'CPU' }) },
         { label: 'Settings', icon: 'sliders', content: ui.col(ui.toggle('Notify me', true), ui.field('Name', ui.input('desk', null, { label: 'Name' }))) },
       ], { label: 'desk' })),
-    demo('Spinners', "ui.spinner()  ui.spinner('Loading', { kind: 'dots' })\nui.spinner('Loading', { kind: 'spokes', size: 32 })\nui.bar(null)  // busy bar",
-      ui.row({ gap: 24 }, ui.spinner(), ui.spinner('Loading', { kind: 'dots' }), ui.spinner('Loading', { kind: 'spokes' }),
-        ui.spinner('Loading', { size: 32 }), ui.spinner('Loading', { kind: 'dots', size: 32 }), ui.spinner('Loading', { kind: 'spokes', size: 32 })),
+    demo('Spinners', "ui.spinner()  ui.spinner('Loading', { kind: 'dots' })\nui.spinner('Loading', { kind: 'scan' })  // back and forth\nui.spinner('Loading', { kind: 'spokes', size: 32 })\nui.bar(null)  // busy bar",
+      ui.row({ gap: 24 }, ui.spinner(), ui.spinner('Loading', { kind: 'dots' }), ui.spinner('Loading', { kind: 'scan' }), ui.spinner('Loading', { kind: 'spokes' })),
+      ui.row({ gap: 24 }, ui.spinner('Loading', { size: 32 }), ui.spinner('Loading', { kind: 'dots', size: 32 }), ui.spinner('Loading', { kind: 'scan', size: 32 }), ui.spinner('Loading', { kind: 'spokes', size: 32 })),
       ui.bar(null, { label: 'Updating…' })),
     demo('Color', "ui.colorPicker('#3b6cf6', c => …, { swatches })\nui.colorPicker(c, fn, { inline: true })",
       ui.field('Light color', ui.colorPicker('#ff8a4c', pTell('color'), { label: 'Light color', swatches: ['#ff8a4c', '#ffd27a', '#ffffff', '#7c9cff', '#4ade80', '#f87171'] })),
@@ -489,4 +515,6 @@ document.getElementById('main').append(
       ui.divider(),
       ui.row(ui.spinner(), ui.text('Loading…', { muted: true })),
       ui.empty('No data yet. It shows up as soon as the module sends some.')),
-    h('section', { class: 'demo wide' }, ui.label('Icons'), h('div', { class: 'icons' }, icons), h('code', {}, "ui.icon('power', 20)  ·  ui.indicator('good', { shape: 'icon', icon: 'power' })  ·  ui.button('', fn, { icon: 'trash', title: 'Delete' })"))));
+    h('section', { class: 'demo wide' }, ui.label('Icons'), h('div', { class: 'icons' }, icons), h('code', {}, "ui.icon('power', 20)  ·  ui.indicator('good', { shape: 'icon', icon: 'power' })  ·  ui.button('', fn, { icon: 'trash', title: 'Delete' })")),
+    h('section', { class: 'demo wide' }, ui.label('Device icons'), h('div', { class: 'icons' }, devices),
+      h('code', {}, "ui.icon('router', 24)  // as it looks\nui.icon('router-net', 24)  // as a network diagram draws it\nui.network({ nodes: [{ id: 'fw', label: 'firewall', icon: 'firewall-net' }, …] })"))));

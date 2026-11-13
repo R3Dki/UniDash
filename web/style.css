@@ -17,7 +17,9 @@ body {
   color: var(--text);
   font: 14px/1.45 var(--font);
   -webkit-font-smoothing: antialiased;
+  user-select: none; -webkit-user-select: none; /* only text you can type in or copy from selects */
 }
+:is(input, textarea, [contenteditable]:not([contenteditable=false]), .ui-output, .ui-logs, pre, code) { user-select: text; -webkit-user-select: text; }
 h1, h2, h3 { margin: 0; font-weight: 600; }
 h1 { font-size: 20px; }
 a { color: inherit; }
@@ -347,7 +349,9 @@ dialog.modal.ui-expand { width: min(80rem, calc(100% - 2rem)); }
 .ui-stat .sub { font-size: 12px; color: var(--muted); }
 .ui-stat .sub:empty { display: none; }
 
+.ui-table-wrap { width: 100%; min-width: 0; overflow-x: auto; container-type: inline-size; }
 .ui-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.ui-table td .badge { white-space: nowrap; }
 .ui-table th { padding: 0 8px 6px; border-bottom: 1px solid var(--line); font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); text-align: left; }
 .ui-table td { padding: 7px 8px; border-bottom: 1px solid var(--line); }
 .ui-table tr:last-child td { border-bottom: 0; }
@@ -366,10 +370,23 @@ dialog.modal.ui-expand { width: min(80rem, calc(100% - 2rem)); }
 .ui-table th:is([aria-sort=ascending], [aria-sort=descending]) .sort { color: var(--text); }
 .ui-table th:is([aria-sort=ascending], [aria-sort=descending]) .sort .ic { opacity: 1; }
 .ui-table th[aria-sort=descending] .sort .ic { rotate: 180deg; }
+@container (max-width: 480px) { /* narrow: checks show only ✓ and ✕, the words stay for screen readers */
+  .ui-table :is(th, td) { padding-inline: 5px; }
+  .ui-table th { letter-spacing: 0.02em; }
+  .ui-table .badge.check { padding-inline: 5px; }
+  .ui-table .badge.check > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
 
 .ui-spin { --size: 16px; flex: none; display: inline-block; width: var(--size); height: var(--size); border: 2px solid var(--control-hover); border-top-color: var(--accent); border-radius: 50%; animation: ui-spin 0.8s linear infinite; }
 button .ui-spin { width: 14px; height: 14px; border-color: color-mix(in srgb, currentColor 30%, transparent); border-top-color: currentColor; }
-.ui-spin:is(.dots, .spokes) { position: relative; border: 0; border-radius: 0; animation: none; }
+.ui-spin:is(.dots, .spokes, .scan) { position: relative; border: 0; border-radius: 0; animation: none; }
+.ui-spin.scan { display: inline-flex; align-items: center; gap: calc(var(--size) / 5); width: auto; }
+.ui-spin.scan i { width: calc(var(--size) / 4); aspect-ratio: 1; border-radius: 50%; background: color-mix(in srgb, var(--accent) 28%, transparent); }
+.ui-spin.scan b {
+  position: absolute; left: 0; top: calc(50% - var(--size) / 8); width: calc(var(--size) / 4); aspect-ratio: 1; border-radius: 50%;
+  background: var(--accent); box-shadow: 0 0 calc(var(--size) / 4) var(--accent); animation: ui-scan 0.9s ease-in-out infinite alternate;
+}
+@keyframes ui-scan { to { left: calc(100% - var(--size) / 4); } }
 .ui-spin.dots { display: inline-flex; align-items: center; gap: calc(var(--size) / 6); width: auto; }
 .ui-spin.dots i { width: calc(var(--size) / 3); height: calc(var(--size) / 3); border-radius: 50%; background: var(--accent); animation: ui-dot 1s ease-in-out infinite; animation-delay: calc(var(--i) * 0.16s); }
 .ui-spin.spokes i {
@@ -505,21 +522,29 @@ button .ui-spin { width: 14px; height: 14px; border-color: color-mix(in srgb, cu
 .ui-logs .pill:hover { background: color-mix(in srgb, var(--accent), var(--text) 14%); }
 .ui-logs .pill b:not(:empty) { padding-left: 6px; border-left: 1px solid color-mix(in srgb, var(--on-accent) 35%, transparent); font-weight: 500; }
 
-/* World maps (ui.worldMap). Regions with data take their scale color as --c; points glow and links run in theirs. */
-.ui-map { display: grid; gap: 8px; min-width: 0; }
+/* World maps (ui.worldMap). Regions with data take their scale color as --c; points glow and links run in theirs.
+   Land is --land, and with highlight the target is --land-lit and the rest --land-dim, data or not. */
+.ui-map {
+  display: grid; gap: 8px; min-width: 0;
+  --land: color-mix(in srgb, var(--text) 9%, transparent); --land-lit: color-mix(in srgb, var(--text) 20%, transparent);
+  --land-dim: color-mix(in srgb, var(--text) 4%, transparent);
+}
 .ui-map .box {
   position: relative; min-width: 0; border-radius: 8px; touch-action: pan-y; cursor: grab; user-select: none; -webkit-user-select: none;
 }
 .ui-map .box.zoomed { touch-action: none; }
+.ui-map .box.static { cursor: default; }
 .ui-map .box.drag { cursor: grabbing; }
 .ui-map .box:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
 .ui-expand .ui-map .box { max-height: 72vh; }
 .ui-map .plot { position: absolute; inset: 0; display: block; width: 100%; height: 100%; }
 .ui-map .rg {
-  fill: color-mix(in srgb, var(--text) 9%, transparent); fill-rule: evenodd;
+  fill: var(--land); fill-rule: evenodd;
   stroke: var(--panel); stroke-width: 0.6; stroke-linejoin: round; vector-effect: non-scaling-stroke; transition: fill 0.3s;
 }
+.ui-map .rg.lit { fill: var(--land-lit); }
 .ui-map .rg.v { fill: var(--c); }
+.ui-map .rg.dim { fill: var(--land-dim); }
 .ui-map .hov, .ui-map .glows, .ui-map .dots, .ui-map .arc, .ui-map .flow, .ui-map .end { pointer-events: none; }
 .ui-map .lift { fill: none; stroke: var(--text); stroke-width: 1.5; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
 .ui-map .glow { fill: var(--c); }
@@ -527,9 +552,10 @@ button .ui-spin { width: 14px; height: 14px; border-color: color-mix(in srgb, cu
 .ui-map .ring { fill: none; stroke: var(--text); stroke-width: 1.5; }
 .ui-map .arc { fill: none; stroke: var(--c); stroke-linecap: round; }
 .ui-map .flow {
-  fill: none; stroke: color-mix(in srgb, var(--c), light-dark(#000, #fff) 45%); stroke-linecap: round;
+  fill: none; stroke: var(--f, color-mix(in srgb, var(--c), light-dark(#000, #fff) 45%)); stroke-linecap: round;
   stroke-dasharray: 2 28; animation: ui-map-flow 2s linear infinite;
 }
+.ui-map .flow.run { animation: none; } /* the comet and the pulse move by script */
 @keyframes ui-map-flow { to { stroke-dashoffset: -30; } }
 @media (prefers-reduced-motion: reduce) { .ui-map .flow { animation: none; } }
 .ui-map .hit { fill: none; stroke: transparent; stroke-width: 12; pointer-events: stroke; }
