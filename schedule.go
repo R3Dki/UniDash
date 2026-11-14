@@ -33,6 +33,18 @@ package main
 //	  conditions on time). "for" makes it wait until the condition has held that long, or that many
 //	  messages in a row with {"readings": 3}. It then fires again only after the condition was false in
 //	  between, or every "again" while it stays true. Without "if" it fires on every message.
+//	{"query": "sum by (unit) (rate({module=\"logs\"} | level=\"error\" [5m]))", "op": ">", "value": 0.1,
+//	 "for": "5m", "every": "1m", "again": "1h", "noData": "10m", "resolved": true}
+//	  an alert on a LogQL metric query, run through the API (GET /api/query) every "every" (default
+//	  1m, at least 15s) over the last 5 minutes, with step = every. Each series (by its labels) is an
+//	  alert of its own, on its last value: pending while "value op value" holds (op is >, >=, <, <=,
+//	  == or !=), firing once it held for "for" (at once without it), resolved when it no longer holds
+//	  or the series goes away. The actions run once for each series that starts firing, again every
+//	  "again" while it fires, and with "resolved": true when it's resolved. "noData" fires when the
+//	  query returns no series for that long, like a feed gone silent: pair it with
+//	  count_over_time({…}[10m]); without op and value, that's all it watches. A query that fails
+//	  shows as the rule's problem and is tried again next time; it never fires. Resolved alerts are
+//	  shown for an hour. "if" still applies: when it doesn't hold, a firing alert runs nothing.
 //
 // if, nested to any depth: {"all": [...]}, {"any": [...]}, {"not": {...}}, and
 //
@@ -49,7 +61,17 @@ package main
 //
 // do: {"press": "server/desk-power", "button": "shutdown", "args": {"mode": "soft"}, "retry": 2},
 // {"wait": "30s"}, {"notify": "Desk shut down", "tone": "warn"} (shown in the widget; tone info, good,
-// warn or bad). A failed step ends the run.
+// warn or bad). A failed step ends the run. With "send", a notice goes to a notify module's source
+// instead, through its hidden action send:
+//
+//	{"notify": "Errors on {{.labels.unit}}: {{printf \"%.2f\" .value}}/s", "tone": "bad",
+//	 "send": "server/alerts", "channels": "phone,mail", "title": "{{.rule}}"}
+//
+// which passes title (default the rule's name), text, severity (bad: critical, warn: warning, else
+// info), link (for query rules, the server's /explore page with the query) and channels. The notice,
+// title and press args are Go templates (text/template) with .labels (a map; a missing label is
+// empty), .value, .rule (its name), .state (firing or resolved; empty for other rules) and .query,
+// and .noData for a no-data alert. What they give is put on one line.
 //
 // cooldown: it runs at most once that often. catchUp: a time rule's run missed while the engine
 // wasn't running is made up when it starts again, once, if it was due within that long. And no rule
@@ -58,7 +80,8 @@ package main
 // Times are the server's local time. A time the clock skips in spring (02:30) runs when it jumps
 // (03:00); a time that happens twice in autumn runs once. Minutes and seconds count real time.
 //
-// Anything not starting with [ is the old format, one rule per line, read into the same rules:
+// Anything not starting with [ is the old format, one rule per line, read into the same rules (it has
+// no query rules: LogQL and templates have colons and comparisons of their own):
 //
 //	every 30m: press server/desk-power wake
 //	at 23:30 mon-fri: press server/desk-power shutdown
@@ -73,8 +96,11 @@ package main
 // that catch-up has nothing to go by and makes nothing up.
 //
 // It prints its state as one JSON message whenever something changes, for its widget:
-// {rules: [{id, name, enabled, paused, kind, sentence, state, next, skip, last, result, ok, problem, def}],
-// history: [{t, rule, name, why, ok, steps: [{step, ok, result}]}], notices: [{t, rule, name, text, tone}], problem}.
+// {rules: [{id, name, enabled, paused, kind, sentence, state, next, skip, last, result, ok, problem, def,
+// alerts: [{labels, state, since, value, noData, sent}]}], history: [{t, rule, name, why, ok, steps:
+// [{step, ok, result}]}], notices: [{t, rule, name, text, tone}], problem}. A query rule's state is
+// firing or pending when one of its alerts is; its alerts are kept with the rest of its state, and
+// each one that fires or is resolved goes in the history, as the run it started or on its own.
 
 import (
 	"bufio"
@@ -88,6 +114,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -101,6 +128,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"text/template"
 	"time"
 )
 
@@ -125,11 +153,17 @@ type ruleDef struct {
 
 type trigger struct {
 	Once  *once               `json:"once,omitempty"`
-	Every *every              `json:"every,omitempty"`
+	Every *every              `json:"every,omitempty"` // or, for query rules, how often it runs: "1m"
 	Week  map[string][]string `json:"week,omitempty"`
 	Data  string              `json:"data,omitempty"`
 	For   *hold               `json:"for,omitempty"`
 	Again string              `json:"again,omitempty"`
+
+	Query    string   `json:"query,omitempty"` // a LogQL metric query
+	Op       string   `json:"op,omitempty"`
+	Value    *float64 `json:"value,omitempty"`
+	NoData   string   `json:"noData,omitempty"`
+	Resolved bool     `json:"resolved,omitempty"`
 }
 
 // once is a date and time, or a period with times for each of its days.
@@ -157,6 +191,7 @@ func (o once) MarshalJSON() ([]byte, error) {
 }
 
 type every struct {
+	D         string   `json:"-"` // query rules: a duration
 	N         int      `json:"n"`
 	Unit      string   `json:"unit"`
 	At        []string `json:"at,omitempty"`
@@ -166,6 +201,22 @@ type every struct {
 	Until     string   `json:"until,omitempty"`
 	For       *span    `json:"for,omitempty"`
 	Count     int      `json:"count,omitempty"`
+}
+
+func (e *every) UnmarshalJSON(b []byte) error {
+	if len(b) > 0 && b[0] == '"' {
+		return json.Unmarshal(b, &e.D)
+	}
+	type plain every
+	return json.Unmarshal(b, (*plain)(e))
+}
+
+func (e every) MarshalJSON() ([]byte, error) {
+	if e.D != "" {
+		return json.Marshal(e.D)
+	}
+	type plain every
+	return json.Marshal(plain(e))
 }
 
 type span struct {
@@ -231,14 +282,18 @@ type period struct {
 }
 
 type step struct {
-	Press  string            `json:"press,omitempty"`
-	Button string            `json:"button,omitempty"`
-	Args   map[string]string `json:"args,omitempty"`
-	Retry  int               `json:"retry,omitempty"`
-	Wait   string            `json:"wait,omitempty"`
-	Notify string            `json:"notify,omitempty"`
-	Tone   string            `json:"tone,omitempty"`
-	wait   time.Duration
+	Press    string            `json:"press,omitempty"`
+	Button   string            `json:"button,omitempty"`
+	Args     map[string]string `json:"args,omitempty"`
+	Retry    int               `json:"retry,omitempty"`
+	Wait     string            `json:"wait,omitempty"`
+	Notify   string            `json:"notify,omitempty"`
+	Tone     string            `json:"tone,omitempty"`
+	Send     string            `json:"send,omitempty"`     // notify through this source's send action
+	Channels string            `json:"channels,omitempty"` // send: which of its channels
+	Title    string            `json:"title,omitempty"`    // send: the title
+	wait     time.Duration
+	tmpl     map[string]*template.Template // notify, title and press args, as templates
 }
 
 // ---- rules ready to run
@@ -246,10 +301,11 @@ type step struct {
 type rule struct {
 	ruleDef
 	enabled                           bool
-	kind                              string    // once, every, week or data
+	kind                              string    // once, every, week, data or query
 	sched                             *schedule // when it runs; nil for data rules
 	cooldown, catchUp, again, holdFor time.Duration
 	readings                          int // data: messages in a row the condition must hold for
+	queryEvery, noData                time.Duration
 	feeds                             []string
 	sentence                          string
 	problem                           string // why it can't run at all
@@ -263,6 +319,11 @@ type rule struct {
 	seen      int         // data: messages in a row that met the condition
 	recent    []time.Time // its starts in the last minute, for the loop guard
 	held      time.Time   // when the loop guard last held it back
+
+	nextQuery time.Time    // query: when it runs next
+	querying  bool         // query: running now
+	queryErr  string       // query: why the last one failed
+	queued    []alertEvent // query: alerts that came while it ran, to run after
 }
 
 // ruleState is what the engine keeps of a rule when it restarts.
@@ -274,6 +335,20 @@ type ruleState struct {
 	Skip     time.Time `json:"skip,omitzero"`      // time rules: the run to leave out
 	SkipOnce bool      `json:"skipOnce,omitempty"` // data rules: leave out the next time it fires
 	Fired    bool      `json:"fired,omitempty"`    // data rules: fired since the condition became true
+
+	Alerts     map[string]*alert `json:"alerts,omitempty"`     // query rules: by the series' labels
+	AlertQuery string            `json:"alertQuery,omitempty"` // the query they're of
+}
+
+// alert is one series of a query rule: pending while its condition holds for less than "for",
+// then firing, then resolved when it no longer holds.
+type alert struct {
+	Labels map[string]string `json:"labels"`
+	State  string            `json:"state"` // pending, firing or resolved
+	Since  time.Time         `json:"since"`
+	Value  float64           `json:"value"`
+	NoData bool              `json:"noData,omitempty"` // the query returned no series
+	Sent   time.Time         `json:"sent,omitzero"`    // when its actions last ran, for again
 }
 
 // title is the rule's name, or the start of its sentence.
@@ -365,19 +440,27 @@ func compile(d ruleDef, loc *time.Location) (*rule, error) {
 		return r, err
 	}
 	w := d.When
+	qEvery := w.Every != nil && w.Every.D != ""
 	kinds := 0
-	for _, set := range []bool{w.Once != nil, w.Every != nil, w.Week != nil, w.Data != ""} {
+	for _, set := range []bool{w.Once != nil, w.Every != nil && !qEvery, w.Week != nil, w.Data != "", w.Query != ""} {
 		if set {
 			kinds++
 		}
 	}
 	if kinds != 1 {
-		return r, errors.New("when needs one of once, every, week or data")
+		return r, errors.New("when needs one of once, every, week, data or query")
 	}
-	if w.Data == "" && (w.For != nil || w.Again != "") {
-		return r, errors.New("for and again (in when) are for data rules")
+	if w.Data == "" && w.Query == "" && (w.For != nil || w.Again != "") {
+		return r, errors.New("for and again (in when) are for data and query rules")
+	}
+	if w.Query == "" && (qEvery || w.Op != "" || w.Value != nil || w.NoData != "" || w.Resolved) {
+		return r, errors.New(`op, value, noData, resolved and every as a time, like "1m", go with query`)
 	}
 	switch {
+	case w.Query != "":
+		if err := r.compileQuery(); err != nil {
+			return r, err
+		}
 	case w.Once != nil:
 		r.kind, r.sched, err = "once", onceSchedule(w.Once, loc), nil
 		if r.sched == nil {
@@ -430,6 +513,53 @@ func compile(d ruleDef, loc *time.Location) (*rule, error) {
 	}
 	r.sentence = r.describe()
 	return r, nil
+}
+
+var queryOps = []string{">", ">=", "<", "<=", "==", "!="}
+
+// compileQuery checks a query rule's trigger.
+func (r *rule) compileQuery() error {
+	w := r.When
+	r.kind, r.queryEvery = "query", time.Minute
+	if strings.TrimSpace(w.Query) == "" || len(w.Query) > 2000 {
+		return errors.New("query: write a LogQL metric query, up to 2000 characters")
+	}
+	if w.Every != nil {
+		d, err := optDuration(w.Every.D, "every")
+		if err != nil || d < 15*time.Second {
+			return errors.New(`every (for a query) is how often it runs: a time from 15s, like "1m"`)
+		}
+		r.queryEvery = d
+	}
+	if w.Op != "" || w.Value != nil {
+		if !slices.Contains(queryOps, w.Op) {
+			return errors.New("op is >, >=, <, <=, == or !=")
+		}
+		if w.Value == nil {
+			return errors.New(`value: the number op compares each series with, like "value": 0.1`)
+		}
+	} else if w.NoData == "" {
+		return errors.New(`query needs op and value, like "op": ">", "value": 0.1, or noData, like "noData": "10m"`)
+	}
+	var err error
+	if w.For != nil {
+		if w.For.D == "" {
+			return errors.New(`for (for a query) is a time, like "5m"`)
+		}
+		if r.holdFor, err = optDuration(w.For.D, "for"); err != nil {
+			return err
+		}
+	}
+	if r.again, err = optDuration(w.Again, "again"); err != nil {
+		return err
+	}
+	if r.noData, err = optDuration(w.NoData, "noData"); err != nil {
+		return err
+	}
+	if r.catchUp > 0 {
+		return errors.New("catchUp is for rules that run at set times")
+	}
+	return nil
 }
 
 // serverOrAgentFeed accepts one feed, not "*/<module>".
@@ -550,7 +680,10 @@ func (c *cond) feedsTo(feeds *[]string) {
 	}
 }
 
-var buttonRe = regexp.MustCompile(`^server/[a-z0-9][a-z0-9-]{0,63}$`)
+var (
+	buttonRe   = regexp.MustCompile(`^server/[a-z0-9][a-z0-9-]{0,63}$`)
+	channelsRe = regexp.MustCompile(`^[A-Za-z0-9_-]+( *, *[A-Za-z0-9_-]+)*$`)
+)
 
 func (s *step) check() error {
 	n := 0
@@ -558,6 +691,9 @@ func (s *step) check() error {
 		if set {
 			n++
 		}
+	}
+	if s.Notify == "" && (s.Send != "" || s.Channels != "" || s.Title != "") {
+		return errors.New("send, channels and title go with notify")
 	}
 	switch {
 	case n != 1:
@@ -568,6 +704,11 @@ func (s *step) check() error {
 		}
 		if s.Retry < 0 || s.Retry > 5 {
 			return errors.New("retry is 0 to 5")
+		}
+		for k, v := range s.Args {
+			if err := s.parse("args."+k, v); err != nil {
+				return err
+			}
 		}
 		return checkArgs(s.Args)
 	case s.Wait != "":
@@ -583,11 +724,65 @@ func (s *step) check() error {
 		if !slices.Contains([]string{"", "info", "good", "warn", "bad"}, s.Tone) {
 			return errors.New("tone is info, good, warn or bad")
 		}
+		switch {
+		case s.Send != "" && !buttonRe.MatchString(s.Send):
+			return errors.New(`send is a server source of the notify module, like "server/alerts"`)
+		case s.Send == "" && (s.Channels != "" || s.Title != ""):
+			return errors.New("channels and title go with send")
+		case s.Channels != "" && (len(s.Channels) > 200 || !channelsRe.MatchString(s.Channels)):
+			return errors.New(`channels are names with commas between them, like "phone,mail"`)
+		case len(s.Title) > 200:
+			return errors.New("title: at most 200 characters")
+		}
+		if err := s.parse("notify", s.Notify); err != nil {
+			return err
+		}
+		if err := s.parse("title", s.Title); err != nil {
+			return err
+		}
 	}
 	if s.Button != "" || s.Args != nil || s.Retry != 0 || s.Tone != "" && s.Notify == "" {
 		return errors.New("button, args and retry go with press, tone with notify")
 	}
 	return nil
+}
+
+// parse reads a step's text as a template; what has no {{ stays as it is.
+func (s *step) parse(name, text string) error {
+	if !strings.Contains(text, "{{") {
+		return nil
+	}
+	t, err := template.New(name).Option("missingkey=zero").Parse(text)
+	if err != nil {
+		return fmt.Errorf("%s: the template doesn't read: %v", name, strings.TrimPrefix(err.Error(), "template: "))
+	}
+	if s.tmpl == nil {
+		s.tmpl = map[string]*template.Template{}
+	}
+	s.tmpl[name] = t
+	return nil
+}
+
+// render fills in one of the step's texts with what fired the rule, on one line.
+func (s *step) render(name, text string, vars map[string]any) (string, error) {
+	if t := s.tmpl[name]; t != nil {
+		var b capped
+		if err := t.Execute(&b, vars); err != nil {
+			return "", fmt.Errorf("%s: %v", name, strings.TrimPrefix(err.Error(), "template: "))
+		}
+		text = b.String()
+	}
+	return clip(strings.Join(strings.Fields(text), " "), 1024), nil // what actions take as arguments
+}
+
+// capped stops a template that writes too much.
+type capped struct{ strings.Builder }
+
+func (c *capped) Write(p []byte) (int, error) {
+	if c.Len()+len(p) > 4096 {
+		return 0, errors.New("it writes more than 4096 characters")
+	}
+	return c.Builder.Write(p)
 }
 
 // ---- when time rules run
@@ -1232,6 +1427,26 @@ func (r *rule) describe() string {
 		if r.again > 0 {
 			b.WriteString(", again every " + human(r.again) + " while it lasts")
 		}
+	case "query":
+		b.WriteString("When " + w.Query)
+		if w.Op != "" {
+			b.WriteString(" " + w.Op + " " + valueText(*w.Value))
+			if r.holdFor > 0 {
+				b.WriteString(" for " + human(r.holdFor))
+			}
+			if r.noData > 0 {
+				b.WriteString(", or it returns nothing for " + human(r.noData))
+			}
+		} else {
+			b.WriteString(" returns nothing for " + human(r.noData))
+		}
+		b.WriteString(" (checked every " + human(r.queryEvery) + ")")
+		if r.again > 0 {
+			b.WriteString(", again every " + human(r.again) + " while it fires")
+		}
+		if w.Resolved {
+			b.WriteString(", and when it's resolved")
+		}
 	}
 	if r.If != nil && r.kind != "data" {
 		b.WriteString(", if " + r.If.text(true))
@@ -1391,6 +1606,12 @@ func (s *step) text() string {
 		return t
 	case s.Wait != "":
 		return "wait " + human(s.wait)
+	case s.Send != "":
+		t := "notify " + s.Send + " “" + s.Notify + "”"
+		if s.Channels != "" {
+			t += " (" + s.Channels + ")"
+		}
+		return t
 	}
 	return "notify “" + s.Notify + "”"
 }
@@ -1549,6 +1770,7 @@ type scheduler struct {
 	dir         string           // the folder for the control socket; "" for none
 	keep        string           // the folder for its saved state ($UNIDASH_STATE, else dir); "" for none
 	launch      func(run func()) // starts a run; tests run it at once
+	query       func(ctx context.Context, q string, from, to time.Time, step time.Duration) ([]seriesValue, error)
 
 	mu         sync.Mutex // guards everything below
 	ctx        context.Context
@@ -1593,6 +1815,7 @@ func newScheduler(base, token, rulesText string, loc *time.Location, out io.Writ
 	s := &scheduler{base: base, token: token, loc: loc, client: &http.Client{Timeout: 70 * time.Second}, out: out,
 		launch: func(run func()) { go run() }, ctx: context.Background(), byID: map[string]*rule{}, data: map[string]*feedData{},
 		history: []runRecord{}, notices: []notice{}, started: time.Now()}
+	s.query = s.runQuery
 	rules, err := parseRules(rulesText, loc)
 	if err != nil {
 		s.problem = err.Error()
@@ -1721,9 +1944,18 @@ type firing struct {
 // changed with the time.
 func (s *scheduler) tick(now time.Time) {
 	var due []firing
+	var queries []*rule
 	s.mu.Lock()
+	ctx := s.ctx
 	for _, r := range s.rules {
 		if r.problem != "" || !r.enabled {
+			continue
+		}
+		if r.kind == "query" {
+			if !r.querying && !now.Before(r.nextQuery) {
+				r.querying = true
+				queries = append(queries, r)
+			}
 			continue
 		}
 		if r.kind == "data" {
@@ -1754,6 +1986,9 @@ func (s *scheduler) tick(now time.Time) {
 		due = s.fireTime(due, r, at, now, "scheduled for "+s.when(at))
 	}
 	s.mu.Unlock()
+	for _, r := range queries {
+		s.launch(func() { s.checkQuery(ctx, r, now) })
+	}
 	for _, f := range due {
 		if err := s.start(f.r, f.why, false); err != nil && !f.at.IsZero() {
 			s.mu.Lock()
@@ -1842,13 +2077,19 @@ func (s *scheduler) receive(feed string, raw []byte, seen time.Time, onlyNew boo
 	s.report()
 }
 
-// start runs a rule now, unless it's running, cooling down (unless forced) or ran too often.
-func (s *scheduler) start(r *rule, why string, force bool) error {
+// start runs a rule now, unless it's running, cooling down (unless forced) or ran too often. A
+// query rule runs its actions once for each alert in evs; alerts that come while it runs wait.
+func (s *scheduler) start(r *rule, why string, force bool, evs ...alertEvent) error {
 	now := time.Now()
 	s.mu.Lock()
 	r.recent = slices.DeleteFunc(r.recent, func(t time.Time) bool { return now.Sub(t) >= time.Minute })
 	var err error
 	switch {
+	case r.running && len(evs) > 0:
+		r.queued = append(r.queued, evs...)
+		r.queued = r.queued[max(0, len(r.queued)-100):]
+		s.mu.Unlock()
+		return nil
 	case r.running:
 		err = errors.New("it was still running")
 	case !force && r.cooldown > 0 && !r.st.Last.IsZero() && now.Sub(r.st.Last) < r.cooldown:
@@ -1870,18 +2111,44 @@ func (s *scheduler) start(r *rule, why string, force bool) error {
 		return err
 	}
 	s.report()
-	s.launch(func() { s.execute(ctx, r, why, now) })
+	if len(evs) == 0 {
+		evs = []alertEvent{{why: why, vars: r.vars()}}
+	}
+	s.launch(func() { s.execute(ctx, r, now, evs) })
 	return nil
 }
 
-// execute does a rule's actions in order, stopping at one that fails.
-func (s *scheduler) execute(ctx context.Context, r *rule, why string, started time.Time) {
-	rec := runRecord{T: started, Rule: r.ID, Name: r.title(), Why: why, OK: true}
+// execute does a rule's actions for each alert, then for those that came meanwhile.
+func (s *scheduler) execute(ctx context.Context, r *rule, started time.Time, evs []alertEvent) {
+	var rec runRecord
+	for {
+		for _, ev := range evs {
+			rec = s.runSteps(ctx, r, ev, started)
+			started = time.Now()
+			s.mu.Lock()
+			s.addHistory(rec)
+			s.mu.Unlock()
+		}
+		s.mu.Lock()
+		if evs, r.queued = r.queued, nil; len(evs) == 0 {
+			r.running, r.st.OK, r.st.Result = false, rec.OK, clip(resultOf(rec), 500)
+			s.mu.Unlock()
+			break
+		}
+		s.mu.Unlock()
+		s.report()
+	}
+	s.report()
+}
+
+// runSteps does a rule's actions in order, stopping at one that fails.
+func (s *scheduler) runSteps(ctx context.Context, r *rule, ev alertEvent, started time.Time) runRecord {
+	rec := runRecord{T: started, Rule: r.ID, Name: r.title(), Why: ev.why, OK: true}
 	for _, st := range r.Do {
 		res := stepRun{Step: st.text(), OK: true}
 		switch {
 		case st.Press != "":
-			res.Result, res.OK = s.press(ctx, st)
+			res.Result, res.OK = s.press(ctx, st, ev.vars)
 		case st.Wait != "":
 			select {
 			case <-ctx.Done():
@@ -1889,10 +2156,7 @@ func (s *scheduler) execute(ctx context.Context, r *rule, why string, started ti
 			case <-time.After(st.wait):
 			}
 		default:
-			s.mu.Lock()
-			s.notices = append([]notice{{T: time.Now(), Rule: r.ID, Name: r.title(), Text: st.Notify, Tone: st.Tone}}, s.notices...)
-			s.notices = s.notices[:min(len(s.notices), keepNotices)]
-			s.mu.Unlock()
+			res.Result, res.OK = s.notify(ctx, r, st, ev.vars)
 		}
 		rec.Steps = append(rec.Steps, res)
 		if !res.OK {
@@ -1900,21 +2164,51 @@ func (s *scheduler) execute(ctx context.Context, r *rule, why string, started ti
 			break
 		}
 	}
+	return rec
+}
+
+// resultOf is what a run says: what its last step that said something said, or why it failed.
+func resultOf(rec runRecord) string {
 	last := rec.Steps[len(rec.Steps)-1]
+	if !rec.OK {
+		return last.Step + ": " + last.Result
+	}
 	result := "done"
-	for _, st := range rec.Steps { // what the last step that said something said
+	for _, st := range rec.Steps {
 		if st.Result != "" {
 			result = st.Result
 		}
 	}
-	if !rec.OK {
-		result = last.Step + ": " + last.Result
+	return result
+}
+
+// notify shows a notice in the widget, or sends it through a notify source's send action.
+func (s *scheduler) notify(ctx context.Context, r *rule, st step, vars map[string]any) (string, bool) {
+	text, err := st.render("notify", st.Notify, vars)
+	if err != nil {
+		return err.Error(), false
 	}
-	s.mu.Lock()
-	r.running, r.st.OK, r.st.Result = false, rec.OK, clip(result, 500)
-	s.addHistory(rec)
-	s.mu.Unlock()
-	s.report()
+	if st.Send == "" {
+		s.mu.Lock()
+		s.notices = append([]notice{{T: time.Now(), Rule: r.ID, Name: r.title(), Text: text, Tone: st.Tone}}, s.notices...)
+		s.notices = s.notices[:min(len(s.notices), keepNotices)]
+		s.mu.Unlock()
+		return "", true
+	}
+	title, err := st.render("title", cmp.Or(st.Title, r.title()), vars)
+	if err != nil {
+		return err.Error(), false
+	}
+	severity := map[string]string{"bad": "critical", "warn": "warning"}[st.Tone]
+	args := map[string]string{"title": title, "text": text, "severity": cmp.Or(severity, "info")}
+	if link := s.base + "/explore?q=" + url.QueryEscape(r.When.Query); r.When.Query != "" && len(link) <= 1024 {
+		args["link"] = link
+	}
+	if st.Channels != "" {
+		args["channels"] = st.Channels
+	}
+	res, ok := s.press(ctx, step{Press: st.Send, Button: "send", Args: args}, nil)
+	return strings.Replace(res, "pressed send", "sent to "+st.Send, 1), ok
 }
 
 func (s *scheduler) addHistory(rec runRecord) {
@@ -1923,9 +2217,19 @@ func (s *scheduler) addHistory(rec runRecord) {
 }
 
 // press presses a button through the API, trying again after a failure as often as the step says.
-func (s *scheduler) press(ctx context.Context, st step) (string, bool) {
+func (s *scheduler) press(ctx context.Context, st step, vars map[string]any) (string, bool) {
 	src, name, _ := strings.Cut(st.Press, "/")
-	body, _ := json.Marshal(map[string]any{"args": st.Args})
+	args := st.Args
+	if vars != nil && st.tmpl != nil {
+		args = map[string]string{}
+		for k, v := range st.Args {
+			var err error
+			if args[k], err = st.render("args."+k, v, vars); err != nil {
+				return err.Error(), false
+			}
+		}
+	}
+	body, _ := json.Marshal(map[string]any{"args": args})
 	var err error
 	for try := 0; ; try++ {
 		req, _ := http.NewRequestWithContext(ctx, "POST", fmt.Sprintf("%s/api/feeds/%s/%s/actions/%s", s.base, src, name, st.Button), bytes.NewReader(body))
@@ -1959,6 +2263,196 @@ func (s *scheduler) press(ctx context.Context, st step) (string, bool) {
 		msg = fmt.Sprintf("failed %s: %v", plural(st.Retry+1, "time"), err)
 	}
 	return clip(msg, 500), false
+}
+
+// ---- query rules
+
+// seriesValue is a series of a query's result: its labels and its last value.
+type seriesValue struct {
+	labels map[string]string
+	value  float64
+}
+
+// alertEvent is one run of a rule's actions: why it runs, and what its templates can use.
+type alertEvent struct {
+	why  string
+	vars map[string]any
+}
+
+// vars is what a rule's templates can use when no alert in particular runs it.
+func (r *rule) vars() map[string]any {
+	return map[string]any{"labels": map[string]string{}, "value": 0.0, "rule": r.title(), "state": "", "query": r.When.Query, "noData": false}
+}
+
+// checkQuery runs a query rule's query, moves its alerts on, and runs its actions for those that
+// started firing, fire again or were resolved. A query that fails is tried again next time.
+func (s *scheduler) checkQuery(ctx context.Context, r *rule, now time.Time) {
+	window := (5*time.Minute + r.queryEvery - 1) / r.queryEvery * r.queryEvery // 5 minutes or more, so a step ends now
+	series, err := s.query(ctx, r.When.Query, now.Add(-window), now, r.queryEvery)
+	var run []alertEvent
+	s.mu.Lock()
+	r.querying, r.nextQuery = false, now.Add(r.queryEvery)
+	if err != nil {
+		r.queryErr = clip("the query failed: "+err.Error(), 300)
+	} else {
+		r.queryErr = ""
+		skip := r.st.SkipOnce
+		for _, ev := range s.moveAlerts(r, series, now) {
+			note := ""
+			switch {
+			case ev.vars["state"] == "resolved" && !r.When.Resolved:
+			case r.st.Paused:
+				note = ", while paused"
+			case r.If != nil && !s.eval(r.If, now):
+				note = ", but the condition wasn't met"
+			case skip:
+				note, r.st.SkipOnce = ", skipped once, as asked", false
+			default:
+				run = append(run, ev)
+				continue
+			}
+			s.addHistory(runRecord{T: now, Rule: r.ID, Name: r.title(), Why: ev.why + note})
+		}
+	}
+	s.mu.Unlock()
+	if len(run) > 0 {
+		if err := s.start(r, run[0].why, false, run...); err != nil {
+			s.mu.Lock()
+			for _, ev := range run {
+				s.addHistory(runRecord{T: now, Rule: r.ID, Name: r.title(), Why: ev.why + ", not run: " + err.Error()})
+			}
+			r.st.Result = "not run: " + err.Error()
+			s.mu.Unlock()
+		}
+	}
+	s.report()
+}
+
+const noDataKey = "no data"
+
+// moveAlerts takes a query's series: each is pending while it holds, firing once it held for
+// "for", and resolved when it stops holding or goes away. It returns what to tell.
+func (s *scheduler) moveAlerts(r *rule, series []seriesValue, now time.Time) (evs []alertEvent) {
+	if r.st.Alerts == nil || r.st.AlertQuery != r.When.Query { // kept from before the rule changed
+		r.st.Alerts, r.st.AlertQuery = map[string]*alert{}, r.When.Query
+	}
+	seen := map[string]bool{}
+	move := func(key string, labels map[string]string, holds bool, value float64, hold time.Duration, noData bool) {
+		seen[key] = true
+		a := r.st.Alerts[key]
+		switch {
+		case !holds && a != nil && a.State == "pending":
+			delete(r.st.Alerts, key)
+		case !holds && a != nil && a.State == "firing":
+			a.State, a.Since, a.Value = "resolved", now, value
+			evs = append(evs, s.alertEvent(r, a, "resolved"))
+		case !holds:
+		default:
+			if a == nil || a.State == "resolved" {
+				a = &alert{Labels: labels, State: "pending", Since: now, NoData: noData}
+				r.st.Alerts[key] = a
+			}
+			a.Value = value
+			if a.State == "pending" && now.Sub(a.Since) >= hold {
+				a.State, a.Since, a.Sent = "firing", now, now
+				evs = append(evs, s.alertEvent(r, a, "firing"))
+			} else if a.State == "firing" && r.again > 0 && now.Sub(a.Sent) >= r.again {
+				a.Sent = now
+				evs = append(evs, s.alertEvent(r, a, "still firing"))
+			}
+		}
+	}
+	if r.When.Op != "" {
+		for _, x := range series {
+			move(labelsText(x.labels), x.labels, compare(x.value, r.When.Op, *r.When.Value), x.value, r.holdFor, false)
+		}
+	}
+	if r.noData > 0 {
+		move(noDataKey, map[string]string{}, len(series) == 0, 0, r.noData, true)
+	}
+	for _, key := range slices.Sorted(maps.Keys(r.st.Alerts)) {
+		switch a := r.st.Alerts[key]; {
+		case a.State == "resolved" && now.Sub(a.Since) > time.Hour:
+			delete(r.st.Alerts, key)
+		case !seen[key]: // the series went away
+			move(key, a.Labels, false, a.Value, 0, a.NoData)
+		}
+	}
+	return evs
+}
+
+// alertEvent is a run of a rule's actions for one alert; word is firing, still firing or resolved.
+func (s *scheduler) alertEvent(r *rule, a *alert, word string) alertEvent {
+	vars := r.vars()
+	vars["labels"], vars["value"], vars["state"], vars["noData"] = a.Labels, a.Value, a.State, a.NoData
+	what := labelsText(a.Labels) + " = " + strconv.FormatFloat(a.Value, 'g', 4, 64)
+	switch {
+	case a.NoData && a.State == "firing":
+		what = "no data for " + human(r.noData)
+	case a.NoData:
+		what = "data again"
+	}
+	return alertEvent{why: word + ": " + what, vars: vars}
+}
+
+func compare(v float64, op string, x float64) bool {
+	switch op {
+	case ">":
+		return v > x
+	case ">=":
+		return v >= x
+	case "<":
+		return v < x
+	case "<=":
+		return v <= x
+	case "==":
+		return v == x
+	}
+	return v != x
+}
+
+// labelsText is a series' labels the way LogQL writes them: {unit="ssh.service"}.
+func labelsText(l map[string]string) string {
+	var parts []string
+	for _, k := range slices.Sorted(maps.Keys(l)) {
+		parts = append(parts, k+"="+strconv.Quote(l[k]))
+	}
+	return "{" + strings.Join(parts, ", ") + "}"
+}
+
+// runQuery runs a metric query through the API and returns each series' last value.
+func (s *scheduler) runQuery(ctx context.Context, q string, from, to time.Time, step time.Duration) ([]seriesValue, error) {
+	var res struct {
+		Kind   string
+		Value  *float64
+		Series []struct {
+			Labels map[string]string
+			Points []struct{ V float64 }
+		}
+	}
+	path := fmt.Sprintf("/api/query?q=%s&from=%d&to=%d&step=%s", url.QueryEscape(q), from.UnixNano(), to.UnixNano(), strconv.FormatFloat(step.Seconds(), 'f', -1, 64))
+	if _, err := s.get(ctx, path, &res); err != nil {
+		return nil, err
+	}
+	var out []seriesValue
+	switch res.Kind {
+	case "scalar":
+		if res.Value != nil {
+			out = append(out, seriesValue{map[string]string{}, *res.Value})
+		}
+	case "series":
+		for _, x := range res.Series {
+			if x.Labels == nil {
+				x.Labels = map[string]string{}
+			}
+			if n := len(x.Points); n > 0 {
+				out = append(out, seriesValue{x.Labels, x.Points[n-1].V})
+			}
+		}
+	default:
+		return nil, errors.New("it gives lines, not numbers: count them, like count_over_time({…}[5m]) or rate({…}[5m])")
+	}
+	return out, nil
 }
 
 // ---- following feeds
@@ -2098,14 +2592,15 @@ type ruleView struct {
 	Paused   bool      `json:"paused"`
 	Kind     string    `json:"kind"`
 	Sentence string    `json:"sentence"`
-	State    string    `json:"state"` // broken, disabled, paused, running, met, watching, waiting or done
+	State    string    `json:"state"` // broken, disabled, paused, running, firing, pending, met, watching, waiting or done
 	Next     time.Time `json:"next,omitzero"`
 	Skip     time.Time `json:"skip,omitzero"`
 	Last     time.Time `json:"last,omitzero"`
 	Result   string    `json:"result,omitempty"`
 	OK       bool      `json:"ok"`
 	Problem  string    `json:"problem,omitempty"`
-	Def      *ruleDef  `json:"def,omitempty"` // the rule as JSON, when it reads, for the editor
+	Def      *ruleDef  `json:"def,omitempty"`    // the rule as JSON, when it reads, for the editor
+	Alerts   []*alert  `json:"alerts,omitempty"` // query rules: firing first, then pending, then resolved
 }
 
 func (s *scheduler) view(r *rule) ruleView {
@@ -2128,6 +2623,18 @@ func (s *scheduler) view(r *rule) ruleView {
 			v.Problem = why
 		}
 	}
+	v.Problem = cmp.Or(v.Problem, r.queryErr)
+	rank := map[string]int{"firing": 0, "pending": 1, "resolved": 2}
+	for _, a := range r.st.Alerts {
+		if r.enabled && r.problem == "" {
+			v.Alerts = append(v.Alerts, a)
+		}
+	}
+	slices.SortFunc(v.Alerts, func(a, b *alert) int {
+		return cmp.Or(rank[a.State]-rank[b.State], a.Since.Compare(b.Since), strings.Compare(labelsText(a.Labels), labelsText(b.Labels)))
+	})
+	v.Alerts = v.Alerts[:min(len(v.Alerts), 50)]
+	firing := slices.ContainsFunc(v.Alerts, func(a *alert) bool { return a.State == "firing" })
 	switch {
 	case r.problem != "":
 		v.State = "broken"
@@ -2137,9 +2644,13 @@ func (s *scheduler) view(r *rule) ruleView {
 		v.State = "paused"
 	case r.running:
 		v.State = "running"
+	case r.kind == "query" && firing:
+		v.State = "firing"
+	case r.kind == "query" && slices.ContainsFunc(v.Alerts, func(a *alert) bool { return a.State == "pending" }):
+		v.State = "pending"
 	case r.kind == "data" && r.met:
 		v.State = "met"
-	case r.kind == "data":
+	case r.kind == "data" || r.kind == "query":
 		v.State = "watching"
 	case v.Next.IsZero():
 		v.State = "done"
@@ -2280,7 +2791,7 @@ func (s *scheduler) command(line string) (string, error) {
 		r.st.Paused, r.st.Skip, r.st.SkipOnce, reply = false, time.Time{}, false, "Resumed "+r.title()
 	case "skip":
 		switch {
-		case r.kind == "data":
+		case r.kind == "data" || r.kind == "query":
 			r.st.SkipOnce, reply = true, "It will skip the next time it fires"
 		case !r.enabled || r.next.IsZero():
 			err = errors.New("it has no next run to skip")

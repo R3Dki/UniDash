@@ -119,7 +119,7 @@ func TestAgentInfo(t *testing.T) {
 		b, _ := os.ReadFile(filepath.Join(state, "config.json"))
 		saved = string(b)
 	}
-	if !strings.Contains(saved, `"_agent":{"name":"pc","fields":["time","modules"],"every":5}`) || !strings.Contains(saved, `"probe":{"disabled":false,"settings":{},"fields":["mode","nothere"]}`) {
+	if !strings.Contains(saved, `"_agent":{"name":"pc","fields":["time","modules"],"every":5,"spool":268435456,"acks":true}`) || !strings.Contains(saved, `"probe":{"disabled":false,"settings":{},"fields":["mode","nothere"]}`) {
 		t.Errorf("config.json: %s", saved)
 	}
 	b := newAgent(context.Background(), "http://127.0.0.1:1", "x", nil)

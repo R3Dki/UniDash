@@ -34,6 +34,18 @@ type State struct {
 	Login      LoginSettings         `json:"login"`
 	Backup     BackupSettings        `json:"backup"`
 	History    HistorySettings       `json:"history"`
+	Tokens     map[string]*APIToken  `json:"tokens"` // sha256 of the token → token
+}
+
+// An APIToken lets a program use the API as a user: Grafana reading logs, a script, a log
+// shipper. It's sent as "Authorization: Bearer <token>", or as the password of basic auth.
+type APIToken struct {
+	ID      string `json:"id"` // shown and used to delete it; not the secret
+	Name    string `json:"name"`
+	User    string `json:"user"`
+	Scope   string `json:"scope"`   // "read" (GET only) or "full"
+	Expires int64  `json:"expires"` // unix seconds; 0 = never
+	Created int64  `json:"created"`
 }
 
 type User struct {
@@ -86,8 +98,10 @@ type AgentModule struct {
 // agent with the agent's name filled in.
 type AgentSetup struct {
 	Name   string   `json:"name,omitempty"`
-	Fields []string `json:"fields"` // keys from agentFields; nil = the defaults
-	Every  int      `json:"every"`  // seconds between messages; 0 = only when a module's status changes
+	Fields []string `json:"fields"`          // keys from agentFields; nil = the defaults
+	Every  int      `json:"every"`           // seconds between messages; 0 = only when a module's status changes
+	Spool  int64    `json:"spool,omitempty"` // bytes of log lines to keep while the server is away (the agentSpool rule)
+	Acks   bool     `json:"acks,omitempty"`  // the server confirms log lines it saved ({"ack": n}); older ones don't
 }
 
 // Instance is a module running on the server with its settings. Its feed is "server/<name>".
@@ -128,9 +142,56 @@ type Rules struct {
 	MaxKeep    int64 `json:"maxKeep"`    // bytes of recent messages kept per feed
 	AgentRead  bool  `json:"agentRead"`  // agents' modules may read and refresh other feeds
 	MaxLogDB   int64 `json:"maxLogDB"`   // bytes the log database may use on disk; the oldest data goes first
+
+	// The log store (logstore.go). A profile fills these in together; each can still be changed.
+	Profile       string `json:"profile"`       // "small", "server" or "cluster": the preset they came from
+	MaxLogStore   int64  `json:"maxLogStore"`   // bytes the log store may use on disk; the oldest lines go first; 0 = no limit
+	MaxLogMemory  int64  `json:"maxLogMemory"`  // bytes of lines held in memory before they're written as chunks
+	LogChunk      int64  `json:"logChunk"`      // bytes of lines per chunk
+	LogDurability string `json:"logDurability"` // "safe": lines on disk within a second; "fast": only when written as chunks
+	MaxLogRate    int64  `json:"maxLogRate"`    // lines a second per feed; faster ones are slowed down; 0 = no limit
+	MaxLogLine    int    `json:"maxLogLine"`    // bytes of a line kept; longer ones are cut
+	MaxStreams    int    `json:"maxStreams"`    // label combinations per feed
+	AgentSpool    int64  `json:"agentSpool"`    // bytes of log lines an agent keeps on disk while the server is away
 }
 
-var defaultRules = Rules{MaxRate: 100 << 20, MaxMessage: 4 << 20, MaxKeep: 16 << 20, AgentRead: true, MaxLogDB: 2 << 30}
+// logProfiles are the presets for the log store's limits: a Raspberry Pi, a server, a cluster node.
+var logProfiles = map[string]Rules{
+	"small":   {MaxLogStore: 2 << 30, MaxLogMemory: 32 << 20, LogChunk: 256 << 10, LogDurability: "safe", MaxLogRate: 2_000, MaxLogLine: 16 << 10, MaxStreams: 1_000, AgentSpool: 64 << 20},
+	"server":  {MaxLogStore: 10 << 30, MaxLogMemory: 256 << 20, LogChunk: 1 << 20, LogDurability: "safe", MaxLogRate: 20_000, MaxLogLine: 64 << 10, MaxStreams: 5_000, AgentSpool: 256 << 20},
+	"cluster": {MaxLogStore: 100 << 30, MaxLogMemory: 2 << 30, LogChunk: 2 << 20, LogDurability: "safe", MaxLogRate: 100_000, MaxLogLine: 256 << 10, MaxStreams: 20_000, AgentSpool: 1 << 30},
+}
+
+var defaultRules = func() Rules {
+	r := logProfiles["server"]
+	r.Profile, r.MaxRate, r.MaxMessage, r.MaxKeep, r.AgentRead, r.MaxLogDB = "server", 100<<20, 4<<20, 16<<20, true, 2<<30
+	return r
+}()
+
+// check says what's wrong with the limits, if anything.
+func (r *Rules) check() error {
+	switch {
+	case r.MaxRate < 0 || r.MaxKeep < 0 || r.MaxLogDB < 0 || r.MaxMessage < 1024 || r.MaxMessage > 64<<20:
+		return errors.New("limits can't be negative, and the largest message must be between 1 KB and 64 MB")
+	case r.MaxLogStore < 0 || r.MaxLogRate < 0:
+		return errors.New("limits can't be negative")
+	case r.AgentSpool < 1<<20:
+		return errors.New("agents need at least 1 MB to keep log lines in")
+	case r.MaxLogMemory < 1<<20:
+		return errors.New("logs need at least 1 MB of memory")
+	case r.LogChunk < 16<<10 || r.LogChunk > 64<<20:
+		return errors.New("chunks must be between 16 KB and 64 MB")
+	case r.MaxLogLine < 1<<10 || r.MaxLogLine > 4<<20:
+		return errors.New("the longest line must be between 1 KB and 4 MB")
+	case r.MaxStreams < 1 || r.MaxStreams > 1_000_000:
+		return errors.New("label combinations per feed must be between 1 and 1,000,000")
+	case r.LogDurability != "safe" && r.LogDurability != "fast":
+		return errors.New(`durability is "safe" or "fast"`)
+	case r.Profile != "" && logProfiles[r.Profile].LogChunk == 0:
+		return errors.New(`the profile is "small", "server" or "cluster"`)
+	}
+	return nil
+}
 
 // errUnchanged returned from an update function skips saving.
 var errUnchanged = errors.New("unchanged")
@@ -196,6 +257,9 @@ func parseState(b []byte) (*State, error) {
 	}
 	if s.Logins == nil {
 		s.Logins = map[string]*Login{}
+	}
+	if s.Tokens == nil {
+		s.Tokens = map[string]*APIToken{}
 	}
 	if s.History.Rules == nil {
 		s.History.Rules = map[string]HistoryRule{}

@@ -3,7 +3,7 @@ import { h, addStyle, api, attempt, buttons, field } from '/static/app.js';
 
 addStyle(`
 .hs-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 0.5rem; align-items: end; }
-.hs-rule { display: grid; grid-template-columns: 2fr 1fr 1fr auto auto; gap: 0.5rem; align-items: end; }
+.hs-rule { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr auto auto; gap: 0.5rem; align-items: end; }
 .hs-rule .check { margin-bottom: 0.5rem; white-space: nowrap; }
 .hs-chart { display: grid; gap: 0.4rem; }
 .hs-chart .bar { display: flex; gap: 0.4rem; flex-wrap: wrap; }
@@ -21,6 +21,7 @@ const num = (v, attrs) => h('input', { type: 'number', min: 0, step: 'any', valu
 export async function historySection() {
   const set = await api('/history/settings');
   const raw = num(days(set.raw), { required: true }), del = num(days(set.delete), { required: true });
+  const logs = num(days(set.logs), { required: true });
   const stageBox = h('div'), ruleBox = h('div');
   const stageRow = st => {
     const row = h('div', { class: 'hs-row' },
@@ -34,6 +35,7 @@ export async function historySection() {
       field('Module or feed', h('input', { value: key, required: true, placeholder: 'logs or desk/system', class: 'key' })),
       field('As received (days)', num(r.raw != null ? days(r.raw) : '', { placeholder: 'Default', class: 'raw' })),
       field('Delete after (days)', num(r.delete != null ? days(r.delete) : '', { placeholder: 'Default', class: 'del' })),
+      field('Log lines (days)', num(r.logs != null ? days(r.logs) : '', { placeholder: 'Default', class: 'logs' })),
       h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!r.off, class: 'off' }), "Don't save"),
       h('button', { type: 'button', 'aria-label': 'Remove this exception', onclick: () => row.remove() }, '✕'));
     ruleBox.append(row);
@@ -42,17 +44,17 @@ export async function historySection() {
   Object.entries(set.rules || {}).sort().forEach(([k, r]) => ruleRow(k, r));
   const val = (row, cls) => row.querySelector('.' + cls).value;
   return h('section', {}, h('h3', {}, 'History'),
-    h('p', { class: 'hint' }, 'Every message of a module with a table is saved as a row of it. After a while the numbers are averaged into fewer points (keeping the lowest and highest), and later averaged again, until they are deleted. Text, like log lines, is deleted when its time as received is up. The storage limit under Rules can push data out earlier.'),
+    h('p', { class: 'hint' }, 'Every message of a module with a table is saved as a row of it. After a while the numbers are averaged into fewer points (keeping the lowest and highest), and later averaged again, until they are deleted. Other text is deleted when its time as received is up. Modules that write logs, like the journal, keep their lines in the log store instead, for their own time. The storage limits under Rules can push data out earlier.'),
     h('form', {
       onsubmit: async e => {
         e.preventDefault();
         const opt = v => v === '' ? undefined : Math.round(v * DAY);
         const body = {
-          raw: Math.round(raw.value * DAY), delete: Math.round(del.value * DAY),
+          raw: Math.round(raw.value * DAY), delete: Math.round(del.value * DAY), logs: Math.round(logs.value * DAY),
           stages: [...stageBox.children].map(r => ({ after: Math.round(val(r, 'after') * DAY), every: Math.round(val(r, 'every') * 60) }))
             .sort((a, b) => a.after - b.after),
           rules: Object.fromEntries([...ruleBox.children].map(r => [val(r, 'key').trim(),
-            { raw: opt(val(r, 'raw')), delete: opt(val(r, 'del')), off: r.querySelector('.off').checked }])),
+            { raw: opt(val(r, 'raw')), delete: opt(val(r, 'del')), logs: opt(val(r, 'logs')), off: r.querySelector('.off').checked }])),
         };
         await attempt(() => api('/history/settings', { method: 'PUT', body }), 'History settings saved');
       },
@@ -61,6 +63,7 @@ export async function historySection() {
     h('fieldset', {}, h('legend', {}, 'Then compress'), stageBox,
       h('button', { type: 'button', onclick: () => stageRow({ after: 30 * DAY, every: 3600 }) }, 'Add a stage')),
     field('Delete after (days)', del, '0 keeps it forever.'),
+    field('Keep log lines for (days)', logs, 'For modules that write logs. 0 keeps them until the log store is full.'),
     h('fieldset', {}, h('legend', {}, 'Exceptions'),
       h('p', { class: 'hint' }, 'For a module everywhere (logs), or one feed (desk/logs, server/weather). Empty boxes follow the settings above; a feed\'s exception wins over its module\'s.'),
       ruleBox, h('button', { type: 'button', onclick: () => ruleRow('') }, 'Add an exception')),

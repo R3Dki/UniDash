@@ -92,7 +92,13 @@ func (s *Server) start() {
 		return nil
 	})
 	s.hub.noHistory.Store(noHistory(s.historySettings()))
-	s.openLogDB() // refills feeds with saved history before modules add more
+	s.openLogDB()    // refills feeds with saved history before modules add more
+	s.openLogStore() // and log feeds with their lines
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.selfLoop()
+	}()
 	if db := s.hub.db.Load(); db != nil {
 		s.wg.Add(1)
 		go func() {
@@ -172,6 +178,7 @@ func (s *Server) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", page)
 	mux.HandleFunc("GET /d/{slug}", page)
+	mux.HandleFunc("GET /explore", page)
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
 	mux.HandleFunc("GET /modules/{name}/widget.js", s.widgetJS)
 
@@ -223,12 +230,28 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/agents/{name}/info", s.postAgentInfo)
 	mux.HandleFunc("GET /api/rules", s.admin(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.rule()) }))
 	mux.HandleFunc("PUT /api/rules", s.admin(s.putRules))
+	mux.HandleFunc("GET /api/tokens", s.admin(s.listTokens))
+	mux.HandleFunc("POST /api/tokens", s.admin(s.createToken))
+	mux.HandleFunc("DELETE /api/tokens/{id}", s.admin(s.deleteToken))
+	mux.HandleFunc("GET /api/rules/profiles", s.admin(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, logProfiles) }))
 	mux.HandleFunc("GET /api/backups", s.admin(s.listBackups))
 	mux.HandleFunc("PUT /api/backups/settings", s.admin(s.putBackupSettings))
 	mux.HandleFunc("POST /api/backups", s.admin(s.createBackup))
 	mux.HandleFunc("POST /api/backups/{name}/restore", s.admin(s.restoreBackup))
 	mux.HandleFunc("GET /api/availability", s.admin(s.getAvailability))
 	mux.HandleFunc("GET /api/history", s.getHistory)
+	mux.HandleFunc("GET /api/query/labels", s.getQueryLabels)
+	mux.HandleFunc("GET /api/query/labels/{name}/values", s.getQueryLabelValues)
+	mux.HandleFunc("GET /api/query/context", s.getQueryContext)
+	mux.HandleFunc("GET /api/query", s.getQuery)
+	mux.HandleFunc("GET /api/query/volume", s.getQueryVolume)
+	mux.HandleFunc("GET /api/query/patterns", s.getQueryPatterns)
+	mux.HandleFunc("GET /api/query/fields", s.getQueryFields)
+	mux.HandleFunc("GET /api/query/tail", s.getQueryTail)
+	s.lokiRoutes(mux)
+	mux.HandleFunc("POST /loki/api/v1/push", s.pushHandler("loki"))
+	mux.HandleFunc("POST /v1/logs", s.pushHandler("otlp"))
+	mux.HandleFunc("POST /api/query/delete", s.admin(s.postQueryDelete))
 	mux.HandleFunc("GET /api/history/settings", s.admin(s.getHistorySettings))
 	mux.HandleFunc("PUT /api/history/settings", s.admin(s.putHistorySettings))
 	mux.HandleFunc("GET /api/audit", s.admin(s.getAudit))
@@ -852,6 +875,9 @@ func moduleIn(st *State, id string) string {
 	if in := st.Instances[name]; in != nil {
 		return in.Module
 	}
+	if name == selfModule || name == pushModule {
+		return name
+	}
 	return ""
 }
 
@@ -859,6 +885,12 @@ func moduleIn(st *State, id string) string {
 func (s *Server) manifest(mod string) *Manifest {
 	if m := s.mods[mod]; m != nil {
 		return &m.Manifest
+	}
+	switch mod {
+	case selfModule:
+		return &selfManifest
+	case pushModule:
+		return &pushManifest
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1038,6 +1070,8 @@ func (s *Server) feeds(see func(module string) bool) []feedView {
 		for name, in := range st.Instances {
 			out = append(out, feedView{ID: "server/" + name, Label: "Server · " + name, Module: in.Module, Online: true})
 		}
+		out = append(out, feedView{ID: "server/" + selfModule, Label: "Server · " + selfModule, Module: selfModule, Online: true},
+			feedView{ID: "server/" + pushModule, Label: "Server · " + pushModule, Module: pushModule, Online: true})
 		maps.Copy(agents, st.Agents)
 	})
 	s.mu.Lock()
@@ -1053,7 +1087,7 @@ func (s *Server) feeds(see func(module string) bool) []feedView {
 		out[i].Manifest = s.manifest(out[i].Module)
 		if m := out[i].Manifest; m != nil {
 			out[i].Label = strings.Replace(out[i].Label, " · "+out[i].Module, " · "+m.Name, 1)
-			if m.Keep > 1 && !seen[out[i].Module] {
+			if m.Keep > 1 && !seen[out[i].Module] && out[i].Module != pushModule { // pushed logs come only to the server
 				seen[out[i].Module] = true
 				out = append(out, feedView{ID: "*/" + out[i].Module, Label: "All machines · " + m.Name, Module: out[i].Module, Online: true, Manifest: m})
 			}
@@ -1104,8 +1138,8 @@ func (s *Server) putInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := s.mods[in.Module]
-	if !nameRe.MatchString(name) || m == nil {
-		http.Error(w, "use lowercase letters, digits and dashes for the name, and an installed module", http.StatusBadRequest)
+	if !nameRe.MatchString(name) || m == nil || name == selfModule || name == pushModule {
+		http.Error(w, "use lowercase letters, digits and dashes for the name (not unidash or push, the server's own), and an installed module", http.StatusBadRequest)
 		return
 	}
 	var inst *Instance
@@ -1147,7 +1181,15 @@ func (s *Server) sourceEnv(name string) []string {
 	return env
 }
 
-func (s *Server) stateDir(name string) string { return filepath.Join(s.st.dir, "modules", name) }
+// stateDir is a server source's folder, absolute: scripts run in their module's folder, so a
+// relative data folder (the default "data") would point elsewhere for them.
+func (s *Server) stateDir(name string) string {
+	dir, err := filepath.Abs(filepath.Join(s.st.dir, "modules", name))
+	if err != nil {
+		return filepath.Join(s.st.dir, "modules", name)
+	}
+	return dir
+}
 
 func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
@@ -1388,12 +1430,12 @@ func (s *Server) putAgentConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) putRules(w http.ResponseWriter, r *http.Request) {
-	var in Rules
+	in := *s.rule() // limits left out stay as they are
 	if !readJSON(w, r, &in) {
 		return
 	}
-	if in.MaxRate < 0 || in.MaxKeep < 0 || in.MaxLogDB < 0 || in.MaxMessage < 1024 || in.MaxMessage > 64<<20 {
-		http.Error(w, "limits can't be negative, and the largest message must be between 1 KB and 64 MB", http.StatusBadRequest)
+	if err := in.check(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	if err := s.st.update(func(st *State) error { st.Rules = in; return nil }); err != nil {
@@ -1401,6 +1443,14 @@ func (s *Server) putRules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.rules.Store(&in)
+	s.mu.Lock() // agents learn their new spool limit
+	conns := slices.Collect(maps.Values(s.agents))
+	s.mu.Unlock()
+	s.st.view(func(st *State) { // under the store's lock, so it can't overtake a newer setup
+		for _, c := range conns {
+			c.sendSetup(st.Agents[c.name])
+		}
+	})
 	w.WriteHeader(http.StatusNoContent)
 }
 

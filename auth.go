@@ -25,6 +25,22 @@ func (s *Server) who(r *http.Request) (name string, u *User) {
 		})
 		return name, u
 	}
+	if t := apiTokenOf(r); t != "" { // a program with an API token: that token's user, within its scope
+		now, h := time.Now().Unix(), hashToken(t)
+		s.st.view(func(st *State) {
+			tok := st.Tokens[h]
+			if tok == nil || tok.Expires != 0 && now >= tok.Expires || st.Users[tok.User] == nil {
+				return
+			}
+			if tok.Scope == "read" && r.Method != http.MethodGet && r.Method != http.MethodHead {
+				return
+			}
+			name, u = tok.User, st.Users[tok.User]
+		})
+		if u != nil {
+			return name, u
+		}
+	}
 	c, err := r.Cookie("session")
 	now := time.Now().Unix()
 	s.st.view(func(st *State) {

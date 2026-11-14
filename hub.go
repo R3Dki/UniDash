@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -98,6 +99,7 @@ func (c *client) take() ([][]byte, int) {
 type hub struct {
 	rules     *atomic.Pointer[Rules]
 	db        atomic.Pointer[logDB]               // nil until opened, replaced by a restore
+	logs      atomic.Pointer[logStore]            // the same, for log modules' lines
 	onStatus  func(f *feed, off bool, err string) // optional: called after a feed's status changes
 	noHistory atomic.Pointer[map[string]bool]     // feeds and modules not to save
 
@@ -138,20 +140,53 @@ func (h *hub) ensure(id, module string, off bool) *feed {
 // publish sends a message (one line of JSON) to everyone watching the feed, and saves it in the
 // log database, unless the history settings say not to save that feed or module. A message that
 // doesn't fit its module's table is still shown, and the feed says why it wasn't saved.
-func (h *hub) publish(f *feed, msg []byte) {
+// For a log module's message it returns the seq the log store must commit before its lines are
+// safe (0: nothing to wait for), so agents can be told when to forget them.
+func (h *hub) publish(f *feed, msg []byte) (seq int64) {
+	if ls := h.logs.Load(); ls != nil {
+		if sp := ls.spec(f.module); sp != nil {
+			return h.publishLogs(ls, sp, f, msg)
+		}
+	}
 	h.add(f, msg)
 	db := h.db.Load()
-	if db == nil {
-		return
+	if db == nil || h.unsaved(f) {
+		return 0
 	}
-	if off := h.noHistory.Load(); off != nil && ((*off)[f.id] || (*off)[f.module]) {
-		return
+	h.saved(f, db.append(f, msg))
+	return 0
+}
+
+// publishLogs sends a log module's message to viewers as log lines, one frame each, the same
+// for every module, and saves them in the log store.
+func (h *hub) publishLogs(ls *logStore, sp *LogSpec, f *feed, msg []byte) (seq int64) {
+	lines := sp.parse(msg, time.Now().UnixNano(), h.rules.Load().MaxLogLine)
+	for i := range lines {
+		h.add(f, lines[i].frame())
 	}
-	err := db.append(f, msg)
+	if h.unsaved(f) {
+		return 0
+	}
+	seq, err := ls.appendLines(f.id, f.module, lines, true)
+	h.saved(f, err)
+	return seq
+}
+
+// unsaved says whether the history settings say not to save the feed or its module.
+func (h *hub) unsaved(f *feed) bool {
+	off := h.noHistory.Load()
+	return off != nil && ((*off)[f.id] || (*off)[f.module])
+}
+
+// saved shows why a message wasn't saved (err), or clears that once one is.
+func (h *hub) saved(f *feed, err error) {
 	f.mu.Lock()
 	was, cur, off := f.bad, f.err, f.off
 	f.bad = ""
-	if err != nil {
+	var part partlySaved
+	if errors.As(err, &part) {
+		f.bad = clip(err.Error(), 200)
+	} else if err != nil {
 		f.bad = "not saved: " + clip(err.Error(), 200)
 	}
 	now := f.bad

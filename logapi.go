@@ -1,0 +1,553 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"maps"
+	"math"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// The query API's endpoints (/api/query…). Every one only sees the streams of feeds the
+// caller may read, the same rule as GET /api/feeds/….
+
+// visibleStreams returns the rule for which streams r may read.
+func (s *Server) visibleStreams(r *http.Request) func(st *logStream) bool {
+	seen := map[string]bool{}
+	return func(st *logStream) bool {
+		ok, known := seen[st.feed]
+		if !known {
+			ok = s.allowed(r, st.feed, "")
+			seen[st.feed] = ok
+		}
+		return ok
+	}
+}
+
+// queryTime reads a time parameter: unix seconds (with a fraction), nanoseconds, or RFC 3339.
+func queryTime(v string, def int64) (int64, bool) {
+	if v == "" {
+		return def, true
+	}
+	if t, ok := parseLogTime(v); ok {
+		return t, true
+	}
+	return 0, false
+}
+
+// queryRange reads from and to (default the last hour), as nanoseconds.
+func queryWindow(w http.ResponseWriter, r *http.Request) (from, to int64, ok bool) {
+	q := r.URL.Query()
+	now := time.Now().UnixNano()
+	to, ok1 := queryTime(q.Get("to"), now)
+	from, ok2 := queryTime(q.Get("from"), to-int64(time.Hour))
+	if !ok1 || !ok2 || from >= to {
+		http.Error(w, "from and to are unix seconds, nanoseconds or RFC 3339 times, from before to", http.StatusBadRequest)
+		return 0, 0, false
+	}
+	return from, to, true
+}
+
+// queryStore returns the log store for a query by someone logged in (or a program with a
+// token), else answers 401 or 503 and returns nil.
+func (s *Server) queryStore(w http.ResponseWriter, r *http.Request) *logStore {
+	if name, _ := s.who(r); name == "" {
+		if internal, agent := s.bearer(r); !internal && agent == "" {
+			http.Error(w, "log in to search logs", http.StatusUnauthorized)
+			return nil
+		}
+	}
+	ls := s.hub.logs.Load()
+	if ls == nil {
+		http.Error(w, "the log store isn't open", http.StatusServiceUnavailable)
+	}
+	return ls
+}
+
+// getQueryLabels lists the label names of the streams the caller may read.
+func (s *Server) getQueryLabels(w http.ResponseWriter, r *http.Request) {
+	ls := s.queryStore(w, r)
+	if ls == nil {
+		return
+	}
+	see := s.visibleStreams(r)
+	names := map[string]bool{}
+	for _, st := range ls.streamsWhere(func(map[string]string) bool { return true }) {
+		if see(st) {
+			for k := range st.labels {
+				names[k] = true
+			}
+		}
+	}
+	out := make([]string, 0, len(names))
+	for k := range names {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	writeJSON(w, map[string]any{"labels": out})
+}
+
+// getQueryLabelValues lists the values a label has in the streams the caller may read.
+func (s *Server) getQueryLabelValues(w http.ResponseWriter, r *http.Request) {
+	ls := s.queryStore(w, r)
+	if ls == nil {
+		return
+	}
+	name := r.PathValue("name")
+	see := s.visibleStreams(r)
+	vals := map[string]bool{}
+	for _, st := range ls.streamsWhere(func(l map[string]string) bool { _, ok := l[name]; return ok }) {
+		if see(st) {
+			vals[st.labels[name]] = true
+		}
+	}
+	out := make([]string, 0, len(vals))
+	for v := range vals {
+		out = append(out, v)
+	}
+	slices.Sort(out)
+	writeJSON(w, map[string]any{"label": name, "values": out})
+}
+
+// getQueryContext returns the lines around a moment in one stream: ?stream=<id>&ts=<ns>,
+// before lines before it and after lines from it on (default 20 each), oldest first.
+func (s *Server) getQueryContext(w http.ResponseWriter, r *http.Request) {
+	ls := s.queryStore(w, r)
+	if ls == nil {
+		return
+	}
+	q := r.URL.Query()
+	id, err1 := strconv.ParseInt(q.Get("stream"), 10, 64)
+	ts, err2 := strconv.ParseInt(q.Get("ts"), 10, 64)
+	count := func(k string) int {
+		n, err := strconv.Atoi(q.Get(k))
+		if err != nil {
+			return 20
+		}
+		return min(max(n, 0), 1000)
+	}
+	if err1 != nil || err2 != nil {
+		http.Error(w, "give stream=<id> and ts=<nanoseconds>", http.StatusBadRequest)
+		return
+	}
+	var streams []*logStream
+	ls.mu.Lock()
+	if st := ls.byID[id]; st != nil {
+		streams = append(streams, st)
+	}
+	ls.mu.Unlock()
+	if len(streams) == 0 || !s.visibleStreams(r)(streams[0]) {
+		http.Error(w, "no such stream", http.StatusNotFound)
+		return
+	}
+	var before, after []foundLine
+	collect := func(out *[]foundLine, n int) func(st *logStream, e *logEntry) bool {
+		return func(st *logStream, e *logEntry) bool {
+			if n == 0 {
+				return false
+			}
+			*out = append(*out, foundLine{TS: e.ts, Line: e.line, Labels: st.labels, Stream: st.id})
+			return len(*out) < n
+		}
+	}
+	if err := ls.lines(r.Context(), streams, 0, ts, true, collect(&before, count("before"))); err != nil {
+		httpError(w, err)
+		return
+	}
+	if err := ls.lines(r.Context(), streams, ts, math.MaxInt64, false, collect(&after, count("after"))); err != nil {
+		httpError(w, err)
+		return
+	}
+	slices.Reverse(before)
+	writeJSON(w, map[string]any{"lines": append(before, after...)})
+}
+
+// queryParams reads a query request: q, from and to (default the last hour), limit (lines,
+// default 100), direction (backward, the default, or forward) and step (for metric queries:
+// seconds or a duration; default about 250 points over the range).
+func (s *Server) queryParams(w http.ResponseWriter, r *http.Request) (*runQuery, lqExpr, bool) {
+	ls := s.queryStore(w, r)
+	if ls == nil {
+		return nil, nil, false
+	}
+	q := r.URL.Query()
+	expr, err := parseLogQL(q.Get("q"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return nil, nil, false
+	}
+	from, to, ok := queryWindow(w, r)
+	if !ok {
+		return nil, nil, false
+	}
+	rq := &runQuery{ls: ls, see: s.visibleStreams(r), history: s.historyLines(r), from: from, to: to, limit: 100, forward: q.Get("direction") == "forward"}
+	if n, err := strconv.Atoi(q.Get("limit")); err == nil {
+		rq.limit = n
+	}
+	rq.step = max((to-from)/250, int64(time.Second))
+	if v := q.Get("step"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+			rq.step = int64(f * 1e9)
+		} else if d, err := parseLokiDuration(v); err == nil && d > 0 {
+			rq.step = int64(d)
+		} else {
+			http.Error(w, "step is seconds or a duration like 1m", http.StatusBadRequest)
+			return nil, nil, false
+		}
+	}
+	if (to-from)/rq.step > 11_000 {
+		http.Error(w, "too many steps: make step bigger", http.StatusBadRequest)
+		return nil, nil, false
+	}
+	return rq, expr, true
+}
+
+// getQuery runs a LogQL query: lines for a log query, series for a metric one.
+func (s *Server) getQuery(w http.ResponseWriter, r *http.Request) {
+	rq, expr, ok := s.queryParams(w, r)
+	if !ok {
+		return
+	}
+	res, err := rq.run(r.Context(), expr)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	writeJSON(w, res)
+}
+
+// getQueryVolume counts a log query's lines over time by level, for the histogram above them.
+func (s *Server) getQueryVolume(w http.ResponseWriter, r *http.Request) {
+	rq, expr, ok := s.queryParams(w, r)
+	if !ok {
+		return
+	}
+	le, isLog := expr.(*lqLogExpr)
+	if !isLog {
+		http.Error(w, "volume needs a log query", http.StatusBadRequest)
+		return
+	}
+	vol := &lqVectorAgg{Op: "sum", Grouping: &lqGrouping{Labels: []string{"level"}},
+		Inner: &lqRangeAgg{Op: "count_over_time", Log: le, Range: time.Duration(rq.step)}}
+	res, err := rq.run(r.Context(), vol)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	writeJSON(w, res)
+}
+
+// sampleLines runs a log query for up to n lines (newest first), for patterns and fields.
+func (s *Server) sampleLines(w http.ResponseWriter, r *http.Request, n int) ([]foundLine, *runQuery, bool) {
+	rq, expr, ok := s.queryParams(w, r)
+	if !ok {
+		return nil, nil, false
+	}
+	if _, isLog := expr.(*lqLogExpr); !isLog {
+		http.Error(w, "this needs a log query", http.StatusBadRequest)
+		return nil, nil, false
+	}
+	rq.limit = n
+	res, err := rq.run(r.Context(), expr)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return nil, nil, false
+	}
+	return res.Lines, rq, true
+}
+
+// getQueryPatterns groups a log query's lines (up to 10,000 of the newest) into patterns, each
+// with its count and how it spread over time (20 buckets from the oldest to the newest line).
+func (s *Server) getQueryPatterns(w http.ResponseWriter, r *http.Request) {
+	lines, rq, ok := s.sampleLines(w, r, 10_000)
+	if !ok {
+		return
+	}
+	texts := make([]string, len(lines))
+	for i, l := range lines {
+		texts[i] = l.Line
+	}
+	type pattern struct {
+		Pattern string `json:"pattern"`
+		Count   int    `json:"count"`
+		Sample  string `json:"sample"`
+		Spread  []int  `json:"spread"`
+	}
+	out := []pattern{}
+	span := max(rq.to-rq.from, 1)
+	for _, p := range logPatterns(texts, 50) {
+		spread := make([]int, 20)
+		for _, i := range p.Lines {
+			b := int((lines[i].TS - rq.from) * 20 / span)
+			spread[min(max(b, 0), 19)]++
+		}
+		out = append(out, pattern{p.Pattern, p.Count, p.Sample, spread})
+	}
+	writeJSON(w, map[string]any{"patterns": out, "lines": len(lines)})
+}
+
+// getQueryFields lists the fields a log query's lines have (from up to 1,000 of the newest).
+func (s *Server) getQueryFields(w http.ResponseWriter, r *http.Request) {
+	lines, _, ok := s.sampleLines(w, r, 1000)
+	if !ok {
+		return
+	}
+	texts := make([]string, len(lines))
+	for i, l := range lines {
+		texts[i] = l.Line
+	}
+	writeJSON(w, map[string]any{"fields": detectFields(texts, nil)})
+}
+
+// getQueryTail streams a log query's new lines as they arrive (server-sent events), each as a
+// line object; "dropped" events say how many a slow client missed.
+func (s *Server) getQueryTail(w http.ResponseWriter, r *http.Request) {
+	ls := s.queryStore(w, r)
+	if ls == nil {
+		return
+	}
+	expr, err := parseLogQL(r.URL.Query().Get("q"))
+	le, isLog := expr.(*lqLogExpr)
+	if err == nil && !isLog {
+		err = errors.New("tail needs a log query")
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	steps, err := compilePipeline(le.Pipeline)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	match, see := selectorMatch(le.Matchers), s.visibleStreams(r)
+	var seeMu sync.Mutex // the store calls match while holding its lock; see caches as it goes
+	tail, stop := ls.tail(func(st *logStream) bool {
+		seeMu.Lock()
+		defer seeMu.Unlock()
+		return match(st.labels) && see(st)
+	})
+	defer stop()
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	rc := http.NewResponseController(w)
+	ping := time.NewTicker(15 * time.Second)
+	defer ping.Stop()
+	dropped := 0
+	write := func(b []byte) bool {
+		rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
+		_, err := w.Write(b)
+		return err == nil && rc.Flush() == nil
+	}
+	if !write([]byte(": tailing\n\n")) {
+		return
+	}
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-s.ctx.Done():
+			return
+		case <-ping.C:
+			ls.mu.Lock()
+			d := tail.dropped
+			ls.mu.Unlock()
+			msg := ": ping\n\n"
+			if d > dropped {
+				msg = fmt.Sprintf("event: dropped\ndata: %d\n\n", d-dropped)
+				dropped = d
+			}
+			if !write([]byte(msg)) {
+				return
+			}
+		case l, ok := <-tail.ch:
+			if !ok {
+				return
+			}
+			c := newLineCtx(l.s, &l.e)
+			if !runSteps(steps, c) {
+				continue
+			}
+			b, _ := json.Marshal(foundLine{TS: c.ts, Line: c.line, Labels: c.labels, Stream: l.s.id})
+			if !write(append(append([]byte("data: "), b...), '\n', '\n')) {
+				return
+			}
+		}
+	}
+}
+
+// postQueryDelete deletes the lines of a log query (a selector and line filters only) between
+// from and to: {"query": "{feed=\"desk/app\"} |= \"password=\"", "from": …, "to": …}. Admins only.
+func (s *Server) postQueryDelete(w http.ResponseWriter, r *http.Request) {
+	ls := s.queryStore(w, r)
+	if ls == nil {
+		return
+	}
+	var in struct {
+		Query    string
+		From, To json.Number
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	expr, err := parseLogQL(in.Query)
+	le, isLog := expr.(*lqLogExpr)
+	if err == nil && !isLog {
+		err = errors.New("give a log query: a selector and line filters")
+	}
+	var filters []lineStep
+	for _, st := range func() []lqStage {
+		if le == nil {
+			return nil
+		}
+		return le.Pipeline
+	}() {
+		lf, ok := st.(*lqLineFilter)
+		if !ok {
+			err = errors.New("only line filters (|=, !=, |~, !~) can choose lines to delete")
+			break
+		}
+		filters = append(filters, compileLineFilter(lf))
+	}
+	from, ok1 := parseLogTime(in.From.String())
+	to, ok2 := parseLogTime(in.To.String())
+	if err == nil && (!ok1 || !ok2 || from >= to) {
+		err = errors.New("from and to are times, from before to")
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	drop := func(line string) bool {
+		c := &lineCtx{line: line}
+		return runSteps(filters, c)
+	}
+	n, err := ls.deleteLines(r.Context(), ls.streamsWhere(selectorMatch(le.Matchers)), from, to, drop)
+	if err != nil {
+		httpError(w, err)
+		return
+	}
+	who, _ := s.who(r)
+	log.Printf("log store: %s deleted %d lines matching %s", who, n, in.Query)
+	writeJSON(w, map[string]any{"deleted": n})
+}
+
+// historyLines lets range functions read numeric history too, as streams labeled feed, module
+// and agent whose lines are rows: each column is a label (temps.cpu as temps_cpu, another
+// table's as daily_max), so | unwrap cpu takes it. Compressed points count as rows of their
+// averages. Only feeds r may read.
+func (s *Server) historyLines(r *http.Request) func(ms []lqMatcher) moreLines {
+	seen := map[string]bool{}
+	see := func(feed string) bool {
+		ok, known := seen[feed]
+		if !known {
+			ok = s.allowed(r, feed, "")
+			seen[feed] = ok
+		}
+		return ok
+	}
+	return func(ms []lqMatcher) moreLines {
+		return func(from, to int64, emit func(c *lineCtx) bool) error {
+			db := s.hub.db.Load()
+			if db == nil {
+				return nil
+			}
+			match := selectorMatch(ms)
+			rows, err := db.sql.Query("SELECT feed, module FROM _feeds")
+			if err != nil {
+				return err
+			}
+			var feeds [][3]string
+			for rows.Next() {
+				var f [3]string
+				rows.Scan(&f[0], &f[1])
+				feeds = append(feeds, f)
+			}
+			rows.Close()
+			for _, f := range feeds {
+				labels := map[string]string{"feed": f[0], "module": f[1]}
+				if src, _, _ := strings.Cut(f[0], "/"); src != "server" {
+					labels["agent"] = src
+				}
+				if !match(labels) || !see(f[0]) {
+					continue
+				}
+				if !historyRows(db, f[0], f[1], labels, from, to, emit) {
+					return nil
+				}
+			}
+			return nil
+		}
+	}
+}
+
+// historyRows emits a feed's rows and points between from and to; false if emit said stop.
+func historyRows(db *logDB, feed, module string, labels map[string]string, from, to int64, emit func(c *lineCtx) bool) bool {
+	for _, td := range db.tablesOf(module) {
+		rows, err := db.sql.Query("SELECT t, "+td.list+" FROM "+quote(td.name)+" WHERE feed = ? AND t >= ? AND t < ? ORDER BY t", feed, from, to)
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			vals := make([]any, 1+len(td.cols))
+			ptrs := make([]any, len(vals))
+			for i := range vals {
+				ptrs[i] = &vals[i]
+			}
+			if rows.Scan(ptrs...) != nil {
+				continue
+			}
+			t, _ := vals[0].(int64)
+			c := &lineCtx{ts: t, labels: maps.Clone(labels), line: string(td.message(vals[1:]))}
+			for i, col := range td.cols {
+				if vals[1+i] != nil {
+					c.labels[labelName(td.field(col))] = text(vals[1+i])
+					c.fields = append(c.fields, labelName(td.field(col)))
+				}
+			}
+			if !emit(c) {
+				rows.Close()
+				return false
+			}
+		}
+		rows.Close()
+	}
+	rows, err := db.sql.Query("SELECT t, field, avg FROM _points WHERE feed = ? AND t >= ? AND t < ? ORDER BY t, every", feed, from/1e9, to/1e9+1)
+	if err != nil {
+		return true
+	}
+	defer rows.Close()
+	var cur *lineCtx
+	flush := func() bool {
+		if cur == nil {
+			return true
+		}
+		c := cur
+		cur = nil
+		return emit(c)
+	}
+	for rows.Next() {
+		var t int64
+		var field string
+		var avg float64
+		if rows.Scan(&t, &field, &avg) != nil {
+			continue
+		}
+		if cur != nil && cur.ts != t*1e9 && !flush() {
+			return false
+		}
+		if cur == nil {
+			cur = &lineCtx{ts: t * 1e9, labels: maps.Clone(labels), line: "(averaged)"}
+		}
+		cur.labels[labelName(field)] = strconv.FormatFloat(avg, 'f', -1, 64)
+		cur.fields = append(cur.fields, labelName(field))
+	}
+	return flush()
+}

@@ -74,7 +74,7 @@ async function route() {
   cur = null;
   const m = location.pathname.match(/^\/d\/([a-z0-9-]+)$/);
   try {
-    await (m ? openDashboard(m[1]) : showHome());
+    await (m ? openDashboard(m[1]) : location.pathname === '/explore' ? showExplore() : showHome());
   } catch (e) {
     document.body.className = 'home';
     bar.hidden = true;
@@ -141,7 +141,7 @@ main.before(pill);
 // updateNav redraws what shows the page's name: the pill, and the toolbar while editing.
 function updateNav() {
   const n = cur?.d.widgets.length;
-  pill.replaceChildren(...[icon('menu', 18), h('span', {}, cur ? cur.d.name : 'Dashboards'), cur && h('small', {}, `${n} widget${n === 1 ? '' : 's'}`)].filter(Boolean));
+  pill.replaceChildren(...[icon('menu', 18), h('span', {}, cur ? cur.d.name : location.pathname === '/explore' ? 'Explore logs' : 'Dashboards'), cur && h('small', {}, `${n} widget${n === 1 ? '' : 's'}`)].filter(Boolean));
   if (cur?.editing) toolbar();
 }
 
@@ -169,6 +169,7 @@ async function openDrawer() {
   const tools = [dash?.edit && !cur.editing && item('pencil', 'Edit this dashboard', () => setEditing(true)),
     dash?.edit && item('sliders', 'Dashboard settings', settingsPanel),
     dash && me.user && item('download', 'Export this dashboard', () => exportDashboard(dash.slug)),
+    (me.user || me.admin) && item('search', 'Explore logs', () => go('/explore')),
     me.admin && item('server', 'Server settings', settingsDialog)].filter(Boolean);
   d.append(h('div', {},
     h('div', { class: 'drawer-head' }, h('span', { class: 'logo' }, icon('grid')), h('b', {}, 'UniDash'),
@@ -210,6 +211,16 @@ async function showHome() {
       me.create && h('button', { class: 'board add', onclick: newDashboard }, icon('plus'), 'New dashboard'),
       me.create && h('button', { class: 'board add', onclick: importDashboard }, icon('upload'), 'Import a dashboard')));
   if (!list.length && !me.create) main.append(h('p', { class: 'empty' }, me.user ? 'No dashboards to show yet.' : 'No public dashboards. Log in to see the rest.'));
+}
+
+// showExplore is the Explore page: log and metric queries over the log store (explore.js, loaded when first opened).
+async function showExplore() {
+  document.body.className = 'home explore';
+  document.title = 'Explore logs';
+  bar.hidden = true;
+  applyTheme({}, '');
+  updateNav();
+  await (await import('/static/explore.js')).explore(main);
 }
 
 function newDashboard() {
@@ -1068,10 +1079,10 @@ async function settingsDialog() {
   const d = modal('Server settings', body, buttons(h('button', { class: 'primary', onclick: () => d.close() }, 'Close')));
   const fill = async () => {
     // imported late: they import this file
-    const [{ backupsSection, availabilitySection }, users, { auditSection }, { historySection }] = await Promise.all([
-      import('/static/backups.js'), import('/static/users.js'), import('/static/logs.js'), import('/static/history.js')]);
+    const [{ backupsSection, availabilitySection }, users, { auditSection }, { historySection }, { tokensSection }] = await Promise.all([
+      import('/static/backups.js'), import('/static/users.js'), import('/static/logs.js'), import('/static/history.js'), import('/static/tokens.js')]);
     body.replaceChildren(...await Promise.all([sourcesSection(fill), agentsSection(fill),
-      users.usersSection(changed), users.loginsSection(changed), users.loginSection(changed), rulesSection(),
+      users.usersSection(changed), users.loginsSection(changed), users.loginSection(changed), tokensSection(), rulesSection(),
       historySection(), backupsSection(fill), availabilitySection(), auditSection()]));
   };
   // changed: users or login settings changed, so me may have too (logged out, login turned off or on).
@@ -1285,26 +1296,53 @@ function agentDialog(fill) {
 }
 
 async function rulesSection() {
-  const r = await api('/rules');
-  const MB = 1 << 20, GB = 1 << 30;
+  const [r, profiles] = await Promise.all([api('/rules'), api('/rules/profiles')]);
+  const KB = 1 << 10, MB = 1 << 20, GB = 1 << 30;
   const num = (v, attrs, unit = MB) => h('input', { type: 'number', min: 0, step: 'any', value: +(v / unit).toFixed(3), required: true, ...attrs });
   const rate = num(r.maxRate), msg = num(r.maxMessage, { min: 0.001, max: 64 }), keep = num(r.maxKeep), logdb = num(r.maxLogDB, {}, GB);
   const read = h('input', { type: 'checkbox', checked: r.agentRead });
+  // The log store's limits: [rule, input, unit]. A profile fills them in together.
+  const logs = [['maxLogStore', num(r.maxLogStore, {}, GB), GB], ['maxLogMemory', num(r.maxLogMemory, { min: 1 }), MB],
+    ['logChunk', num(r.logChunk, { min: 16, max: 65536 }, KB), KB], ['maxLogRate', num(r.maxLogRate, { step: 1 }, 1), 1],
+    ['maxLogLine', num(r.maxLogLine, { min: 1, max: 4096 }, KB), KB], ['maxStreams', num(r.maxStreams, { min: 1, step: 1 }, 1), 1],
+    ['agentSpool', num(r.agentSpool), MB]];
+  const logIn = Object.fromEntries(logs.map(([k, el]) => [k, el]));
+  const durability = h('select', {}, h('option', { value: 'safe', selected: r.logDurability !== 'fast' }, 'Safe: on disk within a second'),
+    h('option', { value: 'fast', selected: r.logDurability === 'fast' }, 'Fast: on disk once compressed'));
+  const profile = h('select', {
+    onchange: () => {
+      const p = profiles[profile.value];
+      for (const [k, el, unit] of logs) el.value = +(p[k] / unit).toFixed(3);
+      durability.value = p.logDurability;
+    },
+  }, [['small', 'Small: a Raspberry Pi'], ['server', 'Server'], ['cluster', 'Cluster node']].map(([v, t]) => h('option', { value: v, selected: v === (r.profile || 'server') }, t)));
   return h('section', {}, h('h3', {}, 'Rules'),
     h('p', { class: 'hint' }, 'Failsafe limits for agents. Within them, data is sent the moment a module prints it.'),
     h('form', {
       onsubmit: e => {
         e.preventDefault();
         const body = { maxRate: Math.round(rate.value * MB), maxMessage: Math.round(msg.value * MB), maxKeep: Math.round(keep.value * MB),
-          maxLogDB: Math.round(logdb.value * GB), agentRead: read.checked };
+          maxLogDB: Math.round(logdb.value * GB), agentRead: read.checked, profile: profile.value, logDurability: durability.value,
+          ...Object.fromEntries(logs.map(([k, el, unit]) => [k, Math.round(el.value * unit)])) };
         attempt(() => api('/rules', { method: 'PUT', body }), 'Rules saved');
       },
     },
     field('Upload limit per agent (MB/s)', rate, '0 means unlimited. Agents over it are slowed down, not cut off.'),
     field('Largest message (MB)', msg, 'Bigger messages are dropped and shown as an error.'),
     field('Recent data kept per feed (MB)', keep, 'Sent to a widget when it opens. Modules also set how many messages they keep.'),
-    field('Log storage limit (GB)', logdb, 'Disk space for stored history, such as logs. The oldest goes first. 0 means no limit. Default 2.'),
+    field('History storage limit (GB)', logdb, 'Disk space for stored history: readings and other module tables. The oldest goes first. 0 means no limit. Default 2.'),
     h('label', { class: 'check' }, read, "Agents' modules can read and refresh other machines' data"),
+    h('fieldset', {}, h('legend', {}, 'Logs'),
+      h('p', { class: 'hint' }, 'For modules that write logs, like the journal. A profile fills these in for the machine; each can still be changed.'),
+      field('Profile', profile),
+      field('Log storage limit (GB)', logIn.maxLogStore, 'Disk space for log lines. The oldest go first. 0 means no limit.'),
+      field('Memory for recent lines (MB)', logIn.maxLogMemory, 'Lines wait here, and are searched here, until they are compressed and written. More memory means fewer, bigger writes.'),
+      field('Durability', durability, 'Safe also writes new lines to disk every second, so a crash loses nothing. Fast skips that for speed: a crash loses what is still in memory, a normal stop loses nothing.'),
+      field('Chunk size (KB)', logIn.logChunk, 'How many lines are compressed together.'),
+      field('Lines a second per feed', logIn.maxLogRate, 'Faster sources are slowed down, not cut off. 0 means no limit.'),
+      field('Longest line (KB)', logIn.maxLogLine, 'Longer lines are cut.'),
+      field('Label combinations per feed', logIn.maxStreams, 'Past this, lines with new combinations keep their labels as fields instead.'),
+      field("Agents' log queue (MB)", logIn.agentSpool, 'Each agent keeps its log lines on its disk until the server confirms it saved them, so none are lost while the server is away. Past this, the oldest go first.')),
     buttons(h('button', { class: 'primary' }, 'Save rules'))));
 }
 

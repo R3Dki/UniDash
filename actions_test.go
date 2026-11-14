@@ -201,8 +201,8 @@ func TestFeedListTokens(t *testing.T) {
 		got, body := g.call("GET", "/api/feeds", auth, "")
 		var feeds []feedView
 		json.Unmarshal([]byte(body), &feeds)
-		if got != code || code == 200 && (len(feeds) != 3 || feeds[0].ID != "server/p" || feeds[1].ID != "pc/agent" || feeds[2].ID != "pc/probe" ||
-			!feeds[2].Online || feeds[2].Manifest == nil) {
+		if got != code || code == 200 && (len(feeds) != 5 || feeds[0].ID != "server/push" || feeds[1].ID != "server/unidash" || feeds[2].ID != "server/p" ||
+			feeds[3].ID != "pc/agent" || feeds[4].ID != "pc/probe" || !feeds[4].Online || feeds[4].Manifest == nil) {
 			t.Errorf("GET /api/feeds as %.8s: got %d %s, want %d", auth, got, body, code)
 		}
 	}

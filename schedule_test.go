@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -675,5 +678,290 @@ func TestSchedulerRun(t *testing.T) {
 		if time.Since(start) > 5*time.Second {
 			t.Fatal("run now didn't press")
 		}
+	}
+}
+
+func TestRuleQueryParse(t *testing.T) {
+	q := `"query": "sum by (unit) (rate({module=\"logs\"} | level=\"error\" [5m]))"`
+	rules, err := parseRules(`[
+	{"id": "err", "when": {`+q+`, "op": ">", "value": 0.1, "for": "5m", "every": "30s", "again": "1h", "noData": "10m", "resolved": true},
+	 "do": [{"notify": "Errors on {{.labels.unit}}: {{.value}}/s", "tone": "bad", "send": "server/alerts", "channels": "phone, mail", "title": "{{.rule}}"},
+	        {"press": "server/desk-power", "button": "restart", "args": {"unit": "{{.labels.unit}}"}}]},
+	{"when": {"query": "count_over_time({feed=\"desk/app\"}[10m])", "noData": "10m"}, "do": [{"notify": "desk/app went quiet"}]},
+	{"when": {`+q+`}, "do": [{"notify": "x"}]},
+	{"when": {`+q+`, "op": "=>", "value": 1}, "do": [{"notify": "x"}]},
+	{"when": {`+q+`, "op": ">"}, "do": [{"notify": "x"}]},
+	{"when": {`+q+`, "op": ">", "value": 1, "every": "5s"}, "do": [{"notify": "x"}]},
+	{"when": {`+q+`, "op": ">", "value": 1, "every": {"n": 1, "unit": "minute"}}, "do": [{"notify": "x"}]},
+	{"when": {`+q+`, "op": ">", "value": 1, "for": {"readings": 3}}, "do": [{"notify": "x"}]},
+	{"when": {"every": {"n": 1, "unit": "day"}, "noData": "5m"}, "do": [{"notify": "x"}]},
+	{"when": {"every": "1m"}, "do": [{"notify": "x"}]},
+	{"when": {`+q+`, "op": ">", "value": 1}, "do": [{"notify": "x"}], "catchUp": "1h"},
+	{"when": {`+q+`, "op": ">", "value": 1}, "do": [{"notify": "x", "send": "alerts"}]},
+	{"when": {`+q+`, "op": ">", "value": 1}, "do": [{"notify": "x", "channels": "phone"}]},
+	{"when": {`+q+`, "op": ">", "value": 1}, "do": [{"notify": "x", "send": "server/alerts", "channels": "phone;mail"}]},
+	{"when": {`+q+`, "op": ">", "value": 1}, "do": [{"notify": "Errors on {{.labels.unit", "send": "server/alerts"}]},
+	{"when": {`+q+`, "op": ">", "value": 1}, "do": [{"press": "server/x", "button": "y", "title": "t"}]},
+	{"when": {`+q+`, "op": ">", "value": 1}, "do": [{"press": "server/x", "button": "y", "args": {"a": "{{end}}"}}]}
+	]`, time.UTC)
+	if err != nil || len(rules) != 17 {
+		t.Fatal(len(rules), err)
+	}
+	r, quiet := rules[0], rules[1]
+	if r.problem != "" || quiet.problem != "" {
+		t.Fatal(r.problem, quiet.problem)
+	}
+	if r.kind != "query" || r.queryEvery != 30*time.Second || r.holdFor != 5*time.Minute || r.again != time.Hour || r.noData != 10*time.Minute || quiet.queryEvery != time.Minute {
+		t.Errorf("query rule: %+v", r)
+	}
+	if want := `When sum by (unit) (rate({module="logs"} | level="error" [5m])) > 0.1 for 5 minutes, or it returns nothing for 10 minutes (checked every 30 seconds), again every 1 hour while it fires, and when it's resolved, notify server/alerts “Errors on {{.labels.unit}}: {{.value}}/s” (phone, mail), then press server/desk-power → restart (unit={{.labels.unit}})`; r.sentence != want {
+		t.Errorf("sentence:\n%s\nwant\n%s", r.sentence, want)
+	}
+	if want := `When count_over_time({feed="desk/app"}[10m]) returns nothing for 10 minutes (checked every 1 minute), notify “desk/app went quiet”`; quiet.sentence != want {
+		t.Errorf("sentence: %q", quiet.sentence)
+	}
+	for _, r := range rules[:2] { // the editor gets the rule as JSON and saves it back
+		b, _ := json.Marshal(r.ruleDef)
+		if back, _ := parseRules("["+string(b)+"]", time.UTC); back[0].problem != "" || back[0].sentence != r.sentence {
+			t.Errorf("%s doesn't read back: %+v", b, back[0].problem)
+		}
+	}
+	for i, want := range []string{"needs op and value", "op is >", "value: the number", "from 15s", "one of once, every, week, data or query",
+		"for (for a query) is a time", "go with query", "one of once, every, week, data or query", "catchUp is for rules",
+		"send is a server source", "channels and title go with send", "channels are names", "the template doesn't read",
+		"send, channels and title go with notify", "args.a: the template doesn't read"} {
+		if p := rules[i+2].problem; !strings.Contains(p, want) {
+			t.Errorf("rule %d: problem %q, want %q", i+3, p, want)
+		}
+	}
+}
+
+// fakeQuery answers a query rule's queries from series, set by the test.
+type fakeQuery struct {
+	series []seriesValue
+	err    error
+	asked  []string
+}
+
+func (f *fakeQuery) run(_ context.Context, q string, from, to time.Time, step time.Duration) ([]seriesValue, error) {
+	f.asked = append(f.asked, fmt.Sprintf("%s %s %s", q, to.Sub(from), step))
+	return f.series, f.err
+}
+
+func unitSeries(kv ...any) (out []seriesValue) {
+	for i := 0; i < len(kv); i += 2 {
+		out = append(out, seriesValue{map[string]string{"unit": kv[i].(string)}, kv[i+1].(float64)})
+	}
+	return out
+}
+
+func noticeTexts(s *scheduler) (out []string) {
+	for _, n := range s.notices {
+		out = append([]string{n.Text}, out...) // oldest first
+	}
+	return out
+}
+
+func alertStates(s *scheduler, r *rule) string {
+	var out []string
+	for _, a := range s.view(r).Alerts {
+		out = append(out, a.Labels["unit"]+":"+a.State)
+	}
+	return strings.Join(out, " ")
+}
+
+func TestRuleQueryAlerts(t *testing.T) {
+	s := testScheduler(t, `[{"id": "e", "name": "Errors", "when": {"query": "rate({a=\"b\"}[5m])", "op": ">", "value": 1, "for": "5m", "again": "1h", "resolved": true},
+		"do": [{"notify": "{{.state}} {{.labels.unit}} {{.value}} {{.labels.missing}}{{.rule}}"}]}]`)
+	f := &fakeQuery{}
+	s.query = f.run
+	r := s.rules[0]
+	t0 := time.Date(2026, 11, 14, 10, 0, 0, 0, time.UTC)
+	for i, st := range []struct {
+		at      time.Duration
+		series  []seriesValue
+		alerts  string
+		state   string
+		notices string
+	}{
+		{0, unitSeries("a", 2.0, "b", 0.5), "a:pending", "pending", ""},
+		{4 * time.Minute, unitSeries("a", 2.0, "b", 0.5), "a:pending", "pending", ""},
+		{5 * time.Minute, unitSeries("a", 3.0, "b", 2.0), "a:firing b:pending", "firing", "firing a 3 Errors"},
+		{10 * time.Minute, unitSeries("a", 3.0, "b", 2.0), "a:firing b:firing", "firing", "firing a 3 Errors|firing b 2 Errors"},
+		{64 * time.Minute, unitSeries("a", 3.0, "b", 2.0), "a:firing b:firing", "firing", "firing a 3 Errors|firing b 2 Errors"},
+		{65 * time.Minute, unitSeries("a", 4.0, "b", 2.0), "a:firing b:firing", "firing", "firing a 3 Errors|firing b 2 Errors|firing a 4 Errors"},
+		{70 * time.Minute, unitSeries("b", 0.5), "a:resolved b:resolved", "watching", "firing a 3 Errors|firing b 2 Errors|firing a 4 Errors|resolved b 0.5 Errors|resolved a 4 Errors"},
+		{71 * time.Minute, unitSeries("b", 0.5, "c", 1.0), "a:resolved b:resolved", "watching", ""},
+		{3 * time.Hour, unitSeries("b", 0.5), "", "watching", ""},
+	} {
+		f.series = st.series
+		s.tick(t0.Add(st.at))
+		if got := alertStates(s, r); got != st.alerts {
+			t.Errorf("step %d: alerts %q, want %q", i, got, st.alerts)
+		}
+		if v := s.view(r); v.State != st.state {
+			t.Errorf("step %d: state %q, want %q", i, v.State, st.state)
+		}
+		if got := strings.Join(noticeTexts(s), "|"); st.notices != "" && got != st.notices {
+			t.Errorf("step %d: notices\n%s\nwant\n%s", i, got, st.notices)
+		}
+	}
+	if f.asked[0] != `rate({a="b"}[5m]) 5m0s 1m0s` {
+		t.Errorf("asked %q", f.asked[0])
+	}
+	s.tick(t0.Add(3*time.Hour + 30*time.Second))
+	if len(f.asked) != 9 {
+		t.Errorf("it runs every minute, not every second: %d queries", len(f.asked))
+	}
+	var whys []string
+	for _, h := range s.history {
+		whys = append([]string{h.Why}, whys...)
+	}
+	if want := `firing: {unit="a"} = 3|firing: {unit="b"} = 2|still firing: {unit="a"} = 4|resolved: {unit="b"} = 0.5|resolved: {unit="a"} = 4`; strings.Join(whys, "|") != want {
+		t.Errorf("history:\n%s\nwant\n%s", strings.Join(whys, "|"), want)
+	}
+
+	// A query that fails is the rule's problem, and changes no alert.
+	f.series = unitSeries("a", 5.0)
+	s.tick(t0.Add(4 * time.Hour))
+	f.err = errors.New("400 Bad Request: parse error at 3")
+	s.tick(t0.Add(4*time.Hour + 5*time.Minute))
+	if v := s.view(r); v.Problem != "the query failed: 400 Bad Request: parse error at 3" || alertStates(s, r) != "a:pending" {
+		t.Errorf("failed query: %q %q", v.Problem, alertStates(s, r))
+	}
+	f.err = nil
+	s.tick(t0.Add(4*time.Hour + 6*time.Minute))
+	if v := s.view(r); v.Problem != "" || v.State != "firing" {
+		t.Errorf("tried again: %+v", v)
+	}
+
+	// Paused: alerts move on and go in the history, but nothing runs. Skip once leaves out the next.
+	n := len(s.notices)
+	r.st.Paused = true
+	f.series = unitSeries("a", 5.0, "z", 9.0)
+	s.tick(t0.Add(4*time.Hour + 11*time.Minute))
+	s.tick(t0.Add(4*time.Hour + 16*time.Minute))
+	if len(s.notices) != n || s.history[0].Why != `firing: {unit="z"} = 9, while paused` {
+		t.Errorf("paused: %d notices, %q", len(s.notices), s.history[0].Why)
+	}
+	r.st.Paused, r.st.SkipOnce = false, true
+	f.series = unitSeries("a", 5.0, "z", 9.0, "y", 9.0)
+	s.tick(t0.Add(4*time.Hour + 17*time.Minute))
+	s.tick(t0.Add(4*time.Hour + 22*time.Minute))
+	if len(s.notices) != n || r.st.SkipOnce || !strings.HasSuffix(s.history[0].Why, "skipped once, as asked") {
+		t.Errorf("skipped once: %d notices, %+v", len(s.notices), s.history[0])
+	}
+	f.series = unitSeries("a", 5.0, "z", 9.0, "y", 9.0, "x", 9.0)
+	s.tick(t0.Add(4*time.Hour + 23*time.Minute))
+	s.tick(t0.Add(4*time.Hour + 28*time.Minute))
+	if len(s.notices) != n+1 || s.notices[0].Text != "firing x 9 Errors" {
+		t.Errorf("after the skip: %v", noticeTexts(s))
+	}
+}
+
+func TestRuleQueryNoData(t *testing.T) {
+	s := testScheduler(t, `[{"when": {"query": "count_over_time({feed=\"desk/app\"}[10m])", "noData": "10m"}, "do": [{"notify": "{{.state}} {{.noData}}"}]}]`)
+	f := &fakeQuery{}
+	s.query = f.run
+	r := s.rules[0]
+	t0 := time.Date(2026, 11, 14, 10, 0, 0, 0, time.UTC)
+	s.tick(t0)
+	if v := s.view(r); v.State != "pending" || len(v.Alerts) != 1 || !v.Alerts[0].NoData {
+		t.Fatalf("no data yet: %+v", v)
+	}
+	s.tick(t0.Add(10 * time.Minute))
+	if v := s.view(r); v.State != "firing" || len(s.notices) != 1 || s.notices[0].Text != "firing true" || s.history[0].Why != "firing: no data for 10 minutes" {
+		t.Fatalf("no data for 10 minutes: %+v %+v", v, s.notices)
+	}
+	f.series = []seriesValue{{map[string]string{}, 3}}
+	s.tick(t0.Add(11 * time.Minute))
+	if v := s.view(r); v.State != "watching" || len(s.notices) != 1 || s.history[0].Why != "resolved: data again" || len(s.history[0].Steps) != 0 {
+		t.Errorf("data again, without resolved: recorded, nothing run: %+v %+v", v, s.history[0])
+	}
+
+	// A rule that's busy (waiting, say) runs the alerts that came meanwhile after.
+	r.running = true
+	ev := s.alertEvent(r, &alert{State: "firing", Labels: map[string]string{}}, "firing")
+	if err := s.start(r, ev.why, false, ev); err != nil || len(r.queued) != 1 {
+		t.Fatalf("queued: %v %d", err, len(r.queued))
+	}
+	s.execute(context.Background(), r, time.Now(), []alertEvent{ev})
+	if len(s.notices) != 3 || r.running || len(r.queued) != 0 {
+		t.Errorf("both ran: %d notices", len(s.notices))
+	}
+}
+
+func TestRuleNotifySend(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		b, _ := io.ReadAll(req.Body)
+		got = append(got, req.Method+" "+req.URL.Path+" "+req.Header.Get("Authorization")+" "+string(b))
+		if strings.Contains(string(b), "boom") {
+			http.Error(w, "no channel phone", http.StatusBadGateway)
+			return
+		}
+		io.WriteString(w, "sent to 2 channels")
+	}))
+	defer srv.Close()
+	s := testScheduler(t, `[{"id": "e", "name": "Errors", "when": {"query": "rate({a=\"b c\"}[5m])", "op": ">", "value": 1},
+		"do": [{"notify": "Errors on {{.labels.unit}}: {{printf \"%.1f\" .value}}/s\nnow", "tone": "bad", "send": "server/alerts", "channels": "phone,mail", "title": "{{.labels.unit}} errors"},
+		       {"press": "server/desk-power", "button": "restart", "args": {"unit": "{{.labels.unit}}", "mode": "soft"}}]},
+		{"id": "p", "when": {"every": {"n": 1, "unit": "day"}}, "do": [{"notify": "boom", "send": "server/alerts", "tone": "warn"}]}]`)
+	s.base, s.token, s.client = srv.URL, "tok", srv.Client()
+	s.query = (&fakeQuery{series: unitSeries("nginx", 2.25)}).run
+	s.tick(time.Now())
+	q := url.QueryEscape(`rate({a="b c"}[5m])`)
+	want := []string{
+		`POST /api/feeds/server/alerts/actions/send Bearer tok {"args":{"channels":"phone,mail","link":"` + srv.URL + `/explore?q=` + q + `","severity":"critical","text":"Errors on nginx: 2.2/s now","title":"nginx errors"}}`,
+		`POST /api/feeds/server/desk-power/actions/restart Bearer tok {"args":{"mode":"soft","unit":"nginx"}}`,
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("sent:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if h := s.history[0]; !h.OK || h.Steps[0].Result != "sent to server/alerts: sent to 2 channels" {
+		t.Errorf("run: %+v", h)
+	}
+	got = nil
+	s.start(s.rules[1], "run now", true)
+	if len(got) != 1 || !strings.Contains(got[0], `"severity":"warning","text":"boom","title":"Every day, notify server/alerts “boom”"`) ||
+		s.rules[1].st.OK || !strings.Contains(s.rules[1].st.Result, "no channel phone") || strings.Contains(got[0], "link") {
+		t.Errorf("failed send: %v %+v", got, s.rules[1].st)
+	}
+}
+
+func TestRuleQueryAPI(t *testing.T) {
+	var asked url.Values
+	answer := ""
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		asked = req.URL.Query()
+		if strings.HasPrefix(answer, "!") {
+			http.Error(w, answer[1:], http.StatusBadRequest)
+			return
+		}
+		io.WriteString(w, answer)
+	}))
+	defer srv.Close()
+	s := testScheduler(t, "[]")
+	s.base, s.client = srv.URL, srv.Client()
+	to := time.Unix(1_800_000_000, 0)
+	run := func(a string) ([]seriesValue, error) {
+		answer = a
+		return s.runQuery(context.Background(), `sum(rate({a="b"}[5m]))`, to.Add(-5*time.Minute), to, 30*time.Second)
+	}
+	out, err := run(`{"kind":"series","series":[{"labels":{"unit":"a"},"points":[{"t":1,"v":1},{"t":2,"v":7.5}]},{"labels":{"unit":"b"},"points":[]},{"points":[{"t":1,"v":3}]}],"stats":{}}`)
+	if err != nil || len(out) != 2 || out[0].labels["unit"] != "a" || out[0].value != 7.5 || out[1].labels == nil || out[1].value != 3 {
+		t.Errorf("series: %+v %v", out, err)
+	}
+	if asked.Get("q") != `sum(rate({a="b"}[5m]))` || asked.Get("from") != "1799999700000000000" || asked.Get("to") != "1800000000000000000" || asked.Get("step") != "30" {
+		t.Errorf("asked %v", asked)
+	}
+	if out, err := run(`{"kind":"scalar","value":4}`); err != nil || len(out) != 1 || out[0].value != 4 {
+		t.Errorf("scalar: %+v %v", out, err)
+	}
+	if _, err := run(`{"kind":"lines","lines":[]}`); err == nil || !strings.Contains(err.Error(), "count them") {
+		t.Errorf("lines: %v", err)
+	}
+	if _, err := run(`!parse error: unexpected }`); err == nil || !strings.Contains(err.Error(), "parse error: unexpected }") {
+		t.Errorf("error: %v", err)
 	}
 }

@@ -210,8 +210,6 @@ func TestShippedTables(t *testing.T) {
 	for mod, msg := range map[string]string{
 		"system": `{"host":"desk","cpu":4.9,"mem":16.9,"memUsed":10754684,"memTotal":63331916,"disk":30.1,"diskUsed":293796916,` +
 			`"diskTotal":974049280,"load":[1.48,1.48,1.23],"uptime":16016,"temps":{"gpu":48.0,"disk":73.8,"cpu":54.6}}`,
-		"logs": `{"__CURSOR":"s=1","__REALTIME_TIMESTAMP":"1731150000000000","PRIORITY":"6","SYSLOG_IDENTIFIER":"sshd",` +
-			`"MESSAGE":"Accepted publickey","_SYSTEMD_UNIT":"sshd.service"}`,
 		"weather": `{"place":"Berlin","forecast":{"current_units":{"temperature_2m":"°C"},"current":{"time":"2026-11-09T12:00",` +
 			`"temperature_2m":8.4,"apparent_temperature":5.1,"relative_humidity_2m":81,"weather_code":3,"wind_speed_10m":12.2,"is_day":1},` +
 			`"daily":{"time":["2026-11-09"],"weather_code":[3],"temperature_2m_max":[9.1],"temperature_2m_min":[2.0]}}}`,
@@ -234,6 +232,20 @@ func TestShippedTables(t *testing.T) {
 		if filled != len(td.cols) {
 			t.Errorf("%s: %d of %d columns filled", mod, filled, len(td.cols))
 		}
+	}
+}
+
+// TestShippedLogs reads a journal entry with the logs module as shipped.
+func TestShippedLogs(t *testing.T) {
+	m := loadModules(modulesRepo(t))["logs"]
+	if m == nil || m.Logs == nil {
+		t.Fatal("the logs module didn't load as a log module")
+	}
+	l := m.Logs.parse([]byte(`{"__CURSOR":"s=1","__REALTIME_TIMESTAMP":"1731150000000000","PRIORITY":"6","SYSLOG_IDENTIFIER":"sshd",`+
+		`"MESSAGE":"Accepted publickey","_SYSTEMD_UNIT":"sshd.service"}`), time.Now().UnixNano(), 1000)
+	if len(l) != 1 || l[0].line != "Accepted publickey" || l[0].ts != 1731150000e9 || l[0].labels["level"] != "info" ||
+		l[0].labels["unit"] != "sshd.service" || l[0].labels["identifier"] != "sshd" {
+		t.Errorf("%+v", l)
 	}
 }
 

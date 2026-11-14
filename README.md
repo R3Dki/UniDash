@@ -8,7 +8,7 @@ Everything shown comes from **modules**: small scripts that print JSON. The prog
 - Multiple dashboards, each public or login-only, with its own layout, background, colors and custom CSS.
 - Live updates: whatever a module prints reaches the browser immediately.
 - Controls: modules can have actions, such as turning a PC on (Wake-on-LAN) or off.
-- Modules are installed separately, from the [UniDash-Modules](http://192.168.1.51:3000/tony/UniDash-Modules) repository: `system` (CPU, memory, disk, temperatures), `weather`, `power`, `logs` (systemd journal, one machine or all of them), `scheduler` (rules that press buttons, wait and show notices: once, on a repeating schedule, on a weekly plan or when data changes, with conditions), or your own. Only the agent's built-in `agent` module comes with UniDash.
+- Modules are installed separately, from the [UniDash-Modules](http://192.168.1.51:3000/tony/UniDash-Modules) repository: `system` (CPU, memory, disk, temperatures), `weather`, `power`, `logs` (systemd journal, one machine or all of them), `files` (log files), `docker` (container logs), `syslog`, `loki` and `otlp` (logs pushed from routers, log shippers and OpenTelemetry), `notify` (ntfy, Telegram, email, Discord, Slack, Gotify, webhooks), `scheduler` (rules that press buttons, wait, notify and alert on log queries: once, on a repeating schedule, on a weekly plan or when data changes, with conditions), or your own. Only the agent's built-in `agent` module comes with UniDash.
 - Keeps the history of everything, compressed as it ages, with charts.
 
 ## Documentation
@@ -131,15 +131,39 @@ Modules that declare a table in their `module.json` have every message saved in 
 - **Keep as received**: each row stays exactly as it came for this long (7 days by default).
 - **Then compress**: in stages. By default, from 7 days old each feed's numbers become one point per 5 minutes, and from 90 days one point per hour. Each point keeps the average, the lowest and the highest value and how many readings it covers, so a short spike still shows. Text and bools (like log lines, or `sunny`) can't be averaged, so they're deleted when their time as received is up; a row with both keeps its numbers as points.
 - **Delete after**: 2 years by default; 0 keeps it forever.
-- **Exceptions**: for one module everywhere (`logs`: keep 30 days) or one feed (`desk/logs`, `server/weather`), with their own times, or *Don't save* at all. A feed's exception wins over its module's.
+- **Keep log lines for**: 30 days by default, for modules that write logs (below).
+- **Exceptions**: for one module everywhere (`system`: delete after 1 year, `logs`: log lines 90 days) or one feed (`desk/logs`, `server/weather`), with their own times, or *Don't save* at all. A feed's exception wins over its module's.
 
-*Server settings → Rules → Log storage limit* caps the space; when it's reached, the oldest rows of all tables are compressed early to make room. The *Logs* view of a source or agent charts any of its numbers over the last hour, day, week, month or year.
+*Server settings → Rules → History storage limit* caps the space; when it's reached, the oldest rows of all tables are compressed early to make room. The *Logs* view of a source or agent charts any of its numbers over the last hour, day, week, month or year.
+
+Modules that write logs, like `logs` (the journal), keep their lines in the **log store** instead, `/var/lib/unidash/logs.sqlite`: lines grouped by their labels (machine, unit, level…) and compressed together, usually 5 to 10 times smaller than as text. New lines wait in memory and are written within a second (or, with *Durability: Fast*, only once compressed, for busy servers). *Server settings → Rules → Logs* sets its limits, with profiles for a Raspberry Pi, a server or a cluster node: disk space (10 GB by default; the oldest lines go first), memory for recent lines, lines a second per feed (faster sources are slowed down, not cut off) and how much each agent keeps on its own disk (256 MB): agents keep every log line until the server confirms it saved it, so none are lost when the server restarts or the network drops.
 
 *Server settings → Backups* backs up on a schedule: daily, weekly, monthly or every so many minutes, hours or days. It also sets how long backups are kept, and how many: with a limit of 3, the fourth backup replaces the oldest. *Back up now* makes one immediately.
 
-Each backup holds the history, the availability log and the settings: users, dashboards and their backgrounds, sources, agents, rules, and the server's HTTPS key (so agents still trust a server restored on a new machine). They're kept in `/var/lib/unidash/backups`; copy that folder elsewhere to survive a broken disk.
+Each backup holds the history, the log store, the availability log and the settings: users, dashboards and their backgrounds, sources, agents, rules, and the server's HTTPS key (so agents still trust a server restored on a new machine). They're kept in `/var/lib/unidash/backups`; copy that folder elsewhere to survive a broken disk.
 
 *Restore* always rolls back the log data. Tick *Also restore the settings* to roll those back too: devices signed in now stay signed in if their user existed then, agents added since have to be added again, and the server restarts to load them. Before restoring, it backs up the current data and settings, so a restore can be undone. Backups made before module tables (including all from before SQLite) can't be restored.
+
+## Searching logs
+
+Lines from log modules can be searched with **LogQL**, the query language of Grafana Loki, so Loki queries work as they are:
+
+```
+{agent="nas", unit=~"smb.*"} |= "denied" | logfmt | status >= 400
+sum by (unit) (rate({module="logs"} | level="error" [5m]))
+```
+
+A query picks streams by their labels (`feed`, `module`, `agent`, `level`, and each module's own, like `unit`), then filters lines (`|=`, `!=`, `|~`, `!~`, `|>` patterns), parses them (`json`, `logfmt`, `regexp`, `pattern`, `unpack`), filters on what it found (`status >= 500`, `took > 1s`), reformats them (`line_format`, `label_format`, `keep`, `drop`), or turns them into numbers over time (`count_over_time`, `rate`, `bytes_rate`, `sum/avg/max/quantile_over_time` with `unwrap`, then `sum by (…)`, `topk`, arithmetic and comparisons). Each user only ever sees the lines of modules they're allowed. A line's fields (like the journal's `_PID`) can be filtered on, unwrapped and grouped by, but don't split a metric into one series each, like Loki's structured metadata.
+
+Metric queries read numeric history too: each feed with a table is a stream labeled `feed`, `module` and `agent`, whose columns are fields (`temps.cpu` as `temps_cpu`), so the same language charts and alerts on readings: `avg_over_time({feed="desk/system"} | unwrap cpu [10m])`, or `max_over_time({module="system"} | unwrap temps_cpu [1h]) by (agent)`.
+
+- **Explore** (*Menu → Explore logs*) runs queries with a volume histogram, line details, context, patterns and fields; see [Dashboards](docs/dashboards.md#exploring-logs).
+- **The API**: `GET /api/query?q=…&from=…&to=…` (`limit`, `direction`, `step`) returns lines or series; `/api/query/volume`, `/patterns`, `/fields`, `/labels`, `/labels/<name>/values`, `/context` and `/tail` (live, server-sent events) do what their names say. Admins can delete lines, for a secret logged by mistake: `POST /api/query/delete` with `{"query": "{feed=\"desk/app\"} |= \"password=\"", "from": …, "to": …}` (a selector and line filters only).
+- **Grafana**: UniDash answers Loki's API (`/loki/api/v1/query_range`, `query`, `labels`, `label/<name>/values`, `series`, `index/stats`, `index/volume_range`). In Grafana, add a *Loki* data source with UniDash's address, and under *Authentication* basic auth with any user name and an API token as the password.
+- **Pushing logs to UniDash**: Loki clients (Promtail, Alloy, Fluent Bit, Vector, Docker's Loki driver) and OpenTelemetry exporters can send straight to UniDash's own address: `POST /loki/api/v1/push` (JSON or protobuf) and `POST /v1/logs` (OTLP over HTTP, JSON or protobuf), with an API token of full access as the basic-auth password or bearer token, for a user who may see *Pushed logs*. The lines land in the feed `server/push`, labeled by `service_name`, `job`, `host`, `container`, `app` and `namespace` (other labels become fields). To take pushes on a port of their own, or syslog from routers and NAS boxes, add a server source with the `loki`, `otlp` or `syslog` module.
+- **API tokens** (*Server settings → Tokens*, or `POST /api/tokens` with `{"name", "user", "scope": "read" or "full", "days"}`) let programs use the API as a user: sent as `Authorization: Bearer udt_…` or as a basic-auth password. A read token can't change anything. The secret is shown once.
+
+The server watches itself too: the built-in feed `server/unidash` reports the log store's lines a second, how far writing is behind, memory, disk space, and queries, every 10 seconds; it's kept as history, so it can be charted on a dashboard.
 
 ## Availability
 
@@ -189,7 +213,9 @@ Add a server source with the scheduler module, put its widget on a dashboard and
 
 - **When**: a single date and time, each day of a period, a repeating schedule (every few minutes, hours, days, weeks, months or years, at set times and days, until a date, for a while or a number of times), a weekly plan with its own times each day, or whenever a feed's data changes (optionally only once it has held for a while, or for a number of readings, and again every so often while it holds).
 - **If**: checks on live values (above, below, between, is, changed), a device that has sent nothing for a while, the time of day, days of the week and dates, grouped as *all of* or *any of*, nested as deep as needed, and *not*.
-- **Do**: press buttons of other server sources (with retries), wait, and show notices in the widget.
+- **Do**: press buttons of other server sources (with retries), wait, and show notices in the widget or send them through the notify module.
+- **Alerts on log queries**: a rule can watch a LogQL metric query, like `sum by (unit) (rate({module="logs"} | level="error" [5m])) > 0.1 for 5m`, checked every minute (or as often as `every` says). Each series (each `unit` here) is an alert of its own: *pending*, then *firing* once it has held for `for`, then *resolved*. The actions run once for each series that starts firing, again every `again` while it fires, and when it's resolved if asked. `noData` fires when the query returns nothing for a while, like a feed gone silent. The widget shows what's firing and pending, and the History tab keeps every firing and resolution.
+- **Notifications**: a notify step can go through a source of the `notify` module (ntfy, Telegram, email, Discord, Slack, Gotify or a webhook) instead of the widget, with a title, the channels to use, a severity from its tone, and a link to Explore with the query. Text and title are templates: `Errors on {{.labels.unit}}: {{.value}}/s`. The scheduler's *Runs as* user needs the notify source's `send` button and must be allowed to see the feeds it queries.
 
 Every rule appears as a plain sentence with its next and last run, and a History tab lists what ran and why. Anyone allowed to use the source's buttons can run a rule now, pause it or skip its next run. Times follow the server's clock, including daylight saving. A rule can be limited to once in a while (`cooldown`) and can make up a run missed while the scheduler was stopped (`catchUp`). Set the source's *Runs as* to a user with only the buttons it needs; everything it presses shows in the audit log. Rules are kept as JSON in the source's *Rules* setting (the format is described at the top of `schedule.go`), and the old one-rule-per-line format still works.
 

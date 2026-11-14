@@ -57,6 +57,8 @@ type Manifest struct {
 	// key goes there instead of Table.
 	Table  Columns            `json:"table,omitempty"`
 	Tables map[string]Columns `json:"tables,omitempty"`
+	// Logs says its messages are log lines, kept in the log store instead (see logstore.go).
+	Logs *LogSpec `json:"logs,omitempty"`
 }
 
 // Columns maps a column, a key of the module's messages or a path into them like "temps.cpu",
@@ -162,6 +164,14 @@ func (m *Manifest) check(id string) error {
 		}
 		if k.Scale != "zoom" && k.Scale != "" {
 			return fmt.Errorf("widget %q: scale must be zoom or left out, not %q", k.Name, k.Scale)
+		}
+	}
+	if m.Logs != nil {
+		if len(m.Table) > 0 || len(m.Tables) > 0 {
+			return errors.New("a module with logs can't have a table too")
+		}
+		if err := m.Logs.check(); err != nil {
+			return err
 		}
 	}
 	if len(m.Settings) > 50 || len(m.Actions) > 20 || len(m.Capabilities) > len(capabilities) || len(m.Requires) > 20 || len(m.Depends) > 20 {

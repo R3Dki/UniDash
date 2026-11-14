@@ -30,6 +30,7 @@ type HistorySettings struct {
 	Raw    int64                  `json:"raw"`    // seconds messages are kept as they came
 	Stages []HistoryStage         `json:"stages"` // then: from After seconds of age, one point per Every seconds
 	Delete int64                  `json:"delete"` // seconds after which everything goes; 0 = never
+	Logs   int64                  `json:"logs"`   // seconds log lines are kept (modules with logs); 0 = until the store is full
 	Rules  map[string]HistoryRule `json:"rules"`  // by module ("system") or by feed ("desk/system"); the feed wins
 }
 
@@ -42,11 +43,23 @@ type HistoryStage struct {
 type HistoryRule struct {
 	Raw    *int64 `json:"raw,omitempty"`
 	Delete *int64 `json:"delete,omitempty"`
+	Logs   *int64 `json:"logs,omitempty"`
 	Off    bool   `json:"off,omitempty"` // not saved from now on
 }
 
 var defaultHistory = HistorySettings{Raw: 7 * day, Stages: []HistoryStage{{7 * day, 300}, {90 * day, 3600}}, Delete: 730 * day,
-	Rules: map[string]HistoryRule{}}
+	Logs: 30 * day, Rules: map[string]HistoryRule{}}
+
+// logsOf returns how many seconds a feed's log lines are kept (0 = until the store is full).
+func (h *HistorySettings) logsOf(feed, module string) int64 {
+	keep := h.Logs
+	for _, key := range []string{module, feed} {
+		if r, ok := h.Rules[key]; ok && r.Logs != nil {
+			keep = *r.Logs
+		}
+	}
+	return keep
+}
 
 // of returns the rule for a feed: raw and delete in seconds, and whether it's saved at all.
 func (h *HistorySettings) of(feed, module string) (raw, del int64, off bool) {
@@ -81,7 +94,7 @@ func (h *HistorySettings) stageFor(age int64) int64 {
 }
 
 func (h *HistorySettings) check() error {
-	if h.Raw < 0 || h.Delete < 0 {
+	if h.Raw < 0 || h.Delete < 0 || h.Logs < 0 {
 		return errors.New("times can't be negative")
 	}
 	if len(h.Stages) > 10 || len(h.Rules) > 1000 {
@@ -96,7 +109,7 @@ func (h *HistorySettings) check() error {
 		if !nameRe.MatchString(key) && !validFeed(key) || strings.HasPrefix(key, "*/") {
 			return fmt.Errorf("exception %q: use a module like system or a feed like desk/system", key)
 		}
-		if r.Raw != nil && *r.Raw < 0 || r.Delete != nil && *r.Delete < 0 {
+		if r.Raw != nil && *r.Raw < 0 || r.Delete != nil && *r.Delete < 0 || r.Logs != nil && *r.Logs < 0 {
 			return fmt.Errorf("exception %q: times can't be negative", key)
 		}
 	}
@@ -188,6 +201,12 @@ func (s *Server) historyLoop() {
 		backupMu.Lock() // not while a backup copies or a restore swaps the database
 		if err := s.compactHistory(time.Now().Unix()); err != nil {
 			log.Printf("history: %v", err)
+		}
+		if ls := s.hub.logs.Load(); ls != nil {
+			set := s.historySettings()
+			if err := ls.retain(time.Now().Unix(), set.logsOf); err != nil {
+				log.Printf("log store: %v", err)
+			}
 		}
 		backupMu.Unlock()
 	}

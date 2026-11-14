@@ -190,6 +190,12 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 	switch r.Pattern {
 	case "POST /api/logout":
 		return "Logged out", ""
+	case "POST /api/query/delete":
+		return "Deleted log lines", ""
+	case "POST /api/tokens":
+		return "Created an API token", ""
+	case "DELETE /api/tokens/{id}":
+		return "Deleted API token " + v("id"), ""
 	case "POST /api/password":
 		return "Changed their password", ""
 	case "PUT /api/users/{name}":

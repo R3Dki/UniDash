@@ -20,7 +20,7 @@ import (
 )
 
 // Backups are folders in data/backups named "<local time>-<reason>": logdb.sqlite, a copy of the
-// log database, and in settings/ the server's state.json, its TLS key and certificate, the
+// log database, logs.sqlite, a copy of the log store, and in settings/ the server's state.json, its TLS key and certificate, the
 // dashboard backgrounds, and a copy of the audit log for safekeeping.
 var (
 	backupRe = regexp.MustCompile(`^\d{8}-\d{6}-(auto|manual|before-restore)(-\d+)?$`)
@@ -152,6 +152,9 @@ func (s *Server) backup(reason string) (backupInfo, error) {
 	}
 	dir := filepath.Join(s.backupDir(), name)
 	err := db.snapshot(filepath.Join(dir, "logdb.sqlite"))
+	if ls := s.hub.logs.Load(); err == nil && ls != nil {
+		err = ls.snapshot(filepath.Join(dir, "logs.sqlite"))
+	}
 	if err == nil {
 		err = s.saveSettings(filepath.Join(dir, "settings"))
 	}
@@ -352,8 +355,15 @@ func (s *Server) restore(src string, settings bool) error {
 	}
 	defer os.RemoveAll(tmp)
 	tmpDB := filepath.Join(tmp, "logdb.sqlite")
+	tmpLogs := filepath.Join(tmp, "logs.sqlite")
 	tmpSettings := filepath.Join(tmp, "settings")
 	if err := copyFile(filepath.Join(src, "logdb.sqlite"), tmpDB); err != nil {
+		return err
+	}
+	hasLogs := true // backups from before the log store keep today's log lines
+	if err := copyFile(filepath.Join(src, "logs.sqlite"), tmpLogs); errors.Is(err, fs.ErrNotExist) {
+		hasLogs = false
+	} else if err != nil {
 		return err
 	}
 	if sdb, err := sql.Open("sqlite", "file:"+tmpDB+"?mode=ro"); err == nil {
@@ -383,8 +393,16 @@ func (s *Server) restore(src string, settings bool) error {
 	if err := s.replaceLogDB(tmpDB); err != nil {
 		return err
 	}
+	if hasLogs && s.hub.logs.Load() != nil {
+		if err := s.replaceLogStore(tmpLogs); err != nil {
+			return err
+		}
+	}
 	s.hub.forgetHistory()
 	s.replay()
+	if ls := s.hub.logs.Load(); ls != nil {
+		s.replayLogs(ls)
+	}
 	s.hub.reloadAll()
 	return nil
 }

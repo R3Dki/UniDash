@@ -9,6 +9,9 @@ package main
 //   POST /api/agent/upload   The request body stays open and carries everything the modules
 //                            print, one line per message: "<module>\t<json>", "!<module>\t<error
 //                            as JSON string>" or "#<action id>\t<result>". Empty lines are heartbeats.
+//
+// Log modules' messages are kept on the agent's disk until the server confirms it saved them:
+// {"ack": n} says the first n log messages of this session are safe (see spool.go).
 
 import (
 	"bufio"
@@ -23,6 +26,7 @@ import (
 	"io/fs"
 	"log"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -47,6 +51,7 @@ type agentCommand struct {
 	Info    bool                    `json:"info,omitempty"`   // answer with the built-in module's data now
 	Fields  []string                `json:"fields,omitempty"` // for Info; nil = the standing selection
 	Pin     string                  `json:"pin,omitempty"`    // the server's HTTPS key, sent to agents on plain HTTP
+	Ack     int64                   `json:"ack,omitempty"`    // this many of the session's log messages are saved
 }
 
 // ---- server side
@@ -61,6 +66,41 @@ type agentConn struct {
 	once   sync.Once
 	rx     atomic.Int64
 	bye    atomic.Pointer[string] // why the agent said it is leaving, if it did
+	rules  *atomic.Pointer[Rules]
+	acks   ackQueue
+}
+
+// ackQueue keeps, for an agent's session, each log message's place and the log store seq it
+// waits for, so the server can tell the agent how many are saved.
+type ackQueue struct {
+	mu   sync.Mutex
+	n    int64      // log messages received this session
+	q    [][2]int64 // [message number, seq] not confirmed yet, oldest first
+	done int64      // messages confirmed as saved
+	told int64      // the last count sent to the agent
+}
+
+func (q *ackQueue) add(seq int64) {
+	q.mu.Lock()
+	q.n++
+	q.q = append(q.q, [2]int64{q.n, seq})
+	q.mu.Unlock()
+}
+
+// ready returns how many messages are saved, now that the store has committed up to seq, and
+// whether that's news for the agent.
+func (q *ackQueue) ready(committed int64) (int64, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	i := 0
+	for i < len(q.q) && q.q[i][1] <= committed {
+		q.done = q.q[i][0]
+		i++
+	}
+	q.q = q.q[i:]
+	news := q.done > q.told
+	q.told = q.done
+	return q.done, news
 }
 
 func (c *agentConn) kick() { c.once.Do(func() { close(c.kicked) }) }
@@ -76,7 +116,12 @@ func (c *agentConn) send(cmd any) error {
 }
 
 func (c *agentConn) sendSetup(a *AgentInfo) {
-	if err := c.send(agentCommand{Agent: a.setup(c.name)}); err != nil {
+	set := a.setup(c.name)
+	set.Acks = true
+	if c.rules != nil {
+		set.Spool = c.rules.Load().AgentSpool
+	}
+	if err := c.send(agentCommand{Agent: set}); err != nil {
 		log.Printf("agent %s: setup not sent: %v", c.name, err)
 	}
 }
@@ -104,7 +149,7 @@ func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := &agentConn{name: name, addr: remoteHost(r), mods: map[string]*Manifest{}, feeds: map[string]*feed{},
-		cmds: make(chan []byte, 64), kicked: make(chan struct{})}
+		cmds: make(chan []byte, 64), kicked: make(chan struct{}), rules: &s.rules}
 	for id, m := range hello.Modules {
 		if len(c.mods) >= 200 || !nameRe.MatchString(id) || m == nil || m.check(id) != nil {
 			continue
@@ -116,6 +161,16 @@ func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
 		if db := s.hub.db.Load(); db != nil {
 			if err := db.define(id, m); err != nil {
 				log.Printf("log database: agent %s, module %s: %v", name, id, err)
+			}
+		}
+		if ls := s.hub.logs.Load(); ls != nil && s.mods[id] == nil { // the server's own copy of a module decides
+			ls.define(id, m)
+			if db := s.hub.db.Load(); db != nil && m.Logs != nil {
+				go func() { // not while the agent waits for its answer
+					if err := migrateLogTables(db, ls, id); err != nil {
+						log.Printf("log store: moving %s's old table: %v", id, err)
+					}
+				}()
 			}
 		}
 	}
@@ -175,6 +230,8 @@ func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
 	rc := http.NewResponseController(w)
 	ping := time.NewTicker(15 * time.Second)
 	defer ping.Stop()
+	acks := time.NewTicker(time.Second)
+	defer acks.Stop()
 	msg := []byte("{}\n")
 	for {
 		rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
@@ -191,6 +248,17 @@ func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
 		case msg = <-c.cmds:
 		case <-ping.C:
 			msg = []byte("{}\n")
+		case <-acks.C:
+			committed := int64(math.MaxInt64) // without a log store there's nothing to wait for
+			if ls := s.hub.logs.Load(); ls != nil {
+				committed = ls.committed.Load()
+			}
+			n, news := c.acks.ready(committed)
+			if !news {
+				continue
+			}
+			msg, _ = json.Marshal(agentCommand{Ack: n})
+			msg = append(msg, '\n')
 		}
 	}
 }
@@ -244,8 +312,13 @@ func (s *Server) ingest(c *agentConn, line []byte) {
 			s.hub.setStatus(f, false, clip(msg, 2000))
 		}
 	default:
-		if f := c.feeds[string(tag)]; f != nil {
-			s.hub.publish(f, toJSON(payload))
+		f := c.feeds[string(tag)]
+		if f == nil {
+			return
+		}
+		seq := s.hub.publish(f, toJSON(payload))
+		if m := c.mods[string(tag)]; m.Logs != nil { // the agent keeps it until told it's saved
+			c.acks.add(seq)
 		}
 	}
 }
@@ -346,6 +419,10 @@ type agent struct {
 	mu   sync.Mutex
 	errs map[string]string // modules failing right now, re-sent on every new session
 
+	spool     *spool      // log modules' lines until the server has them; nil without a state folder
+	acked     chan int64  // the server's latest {"ack": n}, for write
+	setupSeen atomic.Bool // this session's setup has come: whether the server confirms lines is known
+
 	ipMu sync.Mutex // the public address, cached
 	ip   string
 	ipAt time.Time
@@ -415,7 +492,7 @@ func agentCmd(args []string) {
 
 func newAgent(ctx context.Context, server, token string, mods map[string]*Module) *agent {
 	a := &agent{server: server, token: token, ctx: ctx, mods: mods,
-		out: make(chan []byte, 4096), runs: map[string]*agentRun{}, errs: map[string]string{},
+		out: make(chan []byte, 4096), runs: map[string]*agentRun{}, errs: map[string]string{}, acked: make(chan int64, 1),
 		started: time.Now(), wake: make(chan struct{}, 1)}
 	modURL := server
 	if strings.HasPrefix(server, "https://") {
@@ -436,6 +513,11 @@ func newAgent(ctx context.Context, server, token string, mods map[string]*Module
 	}
 	if dir := stateDir(); dir != "" {
 		a.cfgPath = filepath.Join(dir, "config.json")
+		sp, err := newSpool(filepath.Join(dir, "spool"), defaultRules.AgentSpool)
+		if err != nil {
+			log.Printf("log lines won't be kept while the server is away: %v", err)
+		}
+		a.spool = sp
 	}
 	return a
 }
@@ -492,12 +574,27 @@ func (a *agent) start(id string, m *Module, settings map[string]string, keep []s
 	ctx, stop := context.WithCancel(a.ctx)
 	run := &agentRun{settings: settings, stop: stop}
 	run.keep.Store(&keep)
-	r := newRunner(m, m.env(a.env, settings), func() int { return 16 << 20 },
+	env := m.env(a.env, settings)
+	if dir := stateDir(); dir != "" { // a folder of its own, for what it keeps between runs
+		if d := filepath.Join(dir, "modules", id); os.MkdirAll(d, 0o700) == nil {
+			env = append(env, "UNIDASH_STATE="+d)
+		}
+	}
+	r := newRunner(m, env, func() int { return 16 << 20 },
 		func(line []byte) {
 			if k := run.keep.Load(); len(*k) > 0 {
 				line = keepFields(line, *k)
 			}
-			a.send(ctx, frame(id, line))
+			if m.Logs == nil {
+				a.send(ctx, frame(id, line))
+				return
+			}
+			b := frame(id, stampLog(line, m.Logs, time.Now()))
+			if a.spool == nil {
+				a.send(ctx, b)
+				return
+			}
+			a.spool.push(b)
 		},
 		func(msg string) {
 			a.mu.Lock() // held while sending, so a re-sent error can't overtake a newer one
@@ -635,6 +732,7 @@ func (a *agent) session() error {
 	log.Printf("connected to %s", a.server)
 	a.online.Store(true)
 	defer a.online.Store(false)
+	a.setupSeen.Store(false)
 
 	pr, pw := io.Pipe()
 	go func() {
@@ -670,12 +768,23 @@ func (a *agent) session() error {
 	}
 }
 
-// write sends queued frames, batching whatever is waiting into one flush.
+// write sends queued frames, batching whatever is waiting into one flush, and log modules'
+// lines from the spool, starting again from the last confirmed one each session. Without
+// confirmations from the server (an older one), lines count as safe once sent.
 func (a *agent) write(ctx context.Context, pw *io.PipeWriter) error {
 	defer pw.Close()
 	bw := bufio.NewWriterSize(counter{pw, &a.sent}, 256<<10)
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
+	var spooled <-chan struct{}
+	var inflight []spoolPos // ends of the session's log lines sent and not confirmed, oldest first
+	var confirmed int64     // how many of the session's log lines the server confirmed
+	if a.spool != nil {
+		spooled = a.spool.notify
+		a.spool.rewind()
+	}
+	waitSetup := time.NewTimer(50 * time.Millisecond)
+	defer waitSetup.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -687,6 +796,35 @@ func (a *agent) write(ctx context.Context, pw *io.PipeWriter) error {
 			for n := len(a.out); n > 0; n-- {
 				bw.Write(<-a.out)
 			}
+		case <-spooled:
+		case <-waitSetup.C:
+		case n := <-a.acked:
+			if k := n - confirmed; k > 0 && k <= int64(len(inflight)) {
+				a.spool.confirm(inflight[k-1])
+				inflight, confirmed = inflight[k:], n
+			}
+		}
+		if a.spool != nil && a.setupSeen.Load() && len(inflight) < 200_000 {
+			frames, ends, err := a.spool.take(1 << 20)
+			if err != nil {
+				log.Printf("spool: %v", err)
+			}
+			for _, f := range frames {
+				bw.Write(f)
+			}
+			if len(ends) > 0 {
+				if a.setup.Load().Acks {
+					inflight = append(inflight, ends...)
+				} else {
+					a.spool.confirm(ends[len(ends)-1])
+				}
+				select { // there may be more: come round again
+				case a.spool.notify <- struct{}{}:
+				default:
+				}
+			}
+		} else if a.spool != nil && !a.setupSeen.Load() {
+			waitSetup.Reset(50 * time.Millisecond)
 		}
 		if err := bw.Flush(); err != nil {
 			return err
@@ -700,8 +838,18 @@ func (a *agent) handle(c agentCommand) {
 	case c.Config != nil:
 		a.configure(c.Config)
 		a.saveConfig()
+	case c.Ack > 0:
+		select { // only the latest count matters
+		case <-a.acked:
+		default:
+		}
+		a.acked <- c.Ack
 	case c.Agent != nil:
+		if c.Agent.Spool > 0 && a.spool != nil {
+			a.spool.max.Store(c.Agent.Spool)
+		}
 		a.setup.Store(c.Agent)
+		a.setupSeen.Store(true)
 		a.saveConfig()
 		a.wakeReport() // the server sends this right after connecting, which is when the first report goes
 	case c.Info:

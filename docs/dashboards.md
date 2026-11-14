@@ -12,6 +12,7 @@ UniDash can have any number of dashboards, each with its own layout, look and sh
 - [Export and import](#export-and-import)
 - [Live data](#live-data)
 - [On phones](#on-phones)
+- [Exploring logs](#exploring-logs)
 - [Where it's kept](#where-its-kept)
 
 ## The pieces
@@ -30,7 +31,7 @@ the system module running on the agent called `desk`.
 
 The dashboard list is the home page. On a dashboard, move the mouse (or tap) and the menu button shows at the bottom
 left: it lists your dashboards and has *Edit this dashboard*, *Dashboard settings*, *Export this dashboard*,
-*Server settings* (for admins) and your account.
+*Explore logs*, *Server settings* (for admins) and your account.
 
 Widgets work like any page: buttons, menus and charts respond to the mouse, touch and keyboard. Charts, graphs and
 logs can have a ⤢ button that opens a larger view. A refresh button on a widget's title asks its module for a new reading, for
@@ -126,8 +127,30 @@ On narrow screens (up to 700 pixels) the widgets stack in one column, in the gri
 to right), each as tall as its rows or its content, whichever is more. Widgets that zoom are shown at their normal
 size. Dragging and resizing widgets needs a bigger screen; the settings work everywhere.
 
+## Exploring logs
+
+*Explore logs* in the menu opens `/explore`, a page for searching the log store with LogQL (see the README's
+[Searching logs](../README.md#searching-logs)). It only shows the feeds you may see.
+
+- **Query**: type a query and press Enter (Shift+Enter adds a line). Typing `{` suggests label names, and inside
+  quotes a label's values; Ctrl+Space suggests at any point. **Labels** opens the label browser: pick labels and values
+  and it writes the selector. **Recent** brings back your last 20 queries.
+- **Time**: pick 5m to 7d, or **Custom** for days and times. Drag across the histogram to zoom in. **Live** adds new
+  lines as they arrive; scroll away from the newest line to pause, and the *new lines* button jumps back.
+- **Logs**: the histogram shows lines per level over time. Click a line (or press Enter on it) to see its labels and
+  the fields found in it: **+** shows only lines with that value, **−** leaves them out. *Show context* shows the 20
+  lines before and after it in the same stream. Options: local or UTC time, wrap, pretty JSON, dedupe repeated lines
+  (exact or ignoring numbers), newest or oldest first, and 100 to 5,000 lines.
+- **Patterns** groups the lines into patterns (`<_>` where they differ), each with a count and a sparkline. Click one
+  to show only its lines (`|>`), or **−** to leave them out (`!>`).
+- **Fields** lists the fields found in JSON and key=value lines, with their top values to filter by.
+- **Metric queries**, like `sum by (level) (rate({module="logs"} [5m]))`, show a chart with last, mean and max per
+  series, and the numbers in a table. A query that returns one number shows it large.
+- The address holds the query and time range, so **Copy link** shares exactly this view.
+
 ## Where it's kept
 
 Dashboards are saved in the server's state file, in its data folder (`/var/lib/unidash`), with uploaded backgrounds
-next to it. Backups include both (*Server settings → Backups*). The module code for widgets comes from the modules
+next to it, and the data widgets show in `logdb.sqlite` (history) and `logs.sqlite` (log lines). Backups include them
+all (*Server settings → Backups*). The module code for widgets comes from the modules
 installed on the server.

@@ -12,6 +12,7 @@ draws it. This guide covers how modules work, how to write one, and how to give 
 - [Standard UI elements](#standard-ui-elements)
 - [Talking to UniDash](#talking-to-unidash)
 - [History tables](#history-tables)
+- [Log modules](#log-modules)
 - [Installing, approving and publishing](#installing-approving-and-publishing)
 
 ## How a module works
@@ -134,8 +135,8 @@ agent) ... ;;
 esac
 ```
 
-It also gets `$UNIDASH_URL`, `$UNIDASH_TOKEN` and `$UNIDASH_BIN` to talk to UniDash, and on the server
-`$UNIDASH_STATE`, a folder to keep things in (see [Talking to UniDash](#talking-to-unidash)).
+It also gets `$UNIDASH_URL`, `$UNIDASH_TOKEN` and `$UNIDASH_BIN` to talk to UniDash, and `$UNIDASH_STATE`, a folder
+to keep things in (see [Keeping things](#keeping-things)).
 
 ## module.json
 
@@ -177,6 +178,7 @@ It also gets `$UNIDASH_URL`, `$UNIDASH_TOKEN` and `$UNIDASH_BIN` to talk to UniD
 | `settings` | what users fill in (below) |
 | `actions` | its buttons (below) |
 | `table`, `tables` | what its history saves (see [History tables](#history-tables)) |
+| `logs` | its messages are log lines, kept in the log store (see [Log modules](#log-modules)); not with `table` |
 
 `capabilities` says what the module does, from this list: `read` (only reports data), `network` (contacts other hosts), `power` (wakes, shuts down or restarts machines), `control` (changes the machine: services, files, settings), `shell` (runs any command or opens a terminal) and `remote-desktop` (sees the screen or sends input). People see them before installing. Without the field, a module counts as `read`, or `control` if it has actions. `requires` lists programs it needs on the PATH; if one is missing, the module is blocked and says which. `depends` lists modules it needs on the same machine (see [Installing](#installing-approving-and-publishing)).
 
@@ -413,6 +415,12 @@ curl -X POST -H "Authorization: Bearer $UNIDASH_TOKEN" -H 'Content-Type: applica
   -d '{"args":{"mac":"aa:bb:cc:dd:ee:ff"}}' "$UNIDASH_URL/api/feeds/desk/power/actions/check"
 ```
 
+### Searching logs
+
+A module can query the log store with LogQL, like a widget showing the errors of the last hour or a rule counting them: `GET $UNIDASH_URL/api/query?q=<query>&from=<time>&to=<time>` with the token. A log query (`{unit="nginx.service"} |= "error"`) returns `{"kind": "lines", "lines": [{"ts", "line", "labels", "stream"}]}`, newest first (`limit`, `direction=forward`); a metric query (`sum by (unit) (rate({module="logs"}[5m]))`) returns `{"kind": "series", "series": [{"labels", "points": [{"t", "v"}]}]}` every `step`. The README's [Searching logs](../README.md#searching-logs) lists the language and the other endpoints.
+
+Rules in the scheduler module can watch such queries and alert on them (the README's [The scheduler](../README.md#the-scheduler)), and send through the `notify` module: any module can too, by pressing its hidden `send` button with `{"args": {"title", "text", "severity", "link", "channels"}}`.
+
 ### Following feeds live
 
 instead of asking again and again, a module can follow feeds as they change. `$UNIDASH_BIN watch desk/system */logs` prints one JSON line per message (`{"f":"desk/system","m":"system","d":{...}}`), starting with each feed's current data, and reconnects by itself:
@@ -427,7 +435,7 @@ It's the same as reading `$UNIDASH_URL/api/stream?feeds=desk/system,*/logs` with
 
 ### Keeping things
 
-A server source gets `$UNIDASH_STATE`, a private folder of its own in the server's data directory, for whatever it keeps between runs (the scheduler keeps its last runs there). It lasts through restarts of the source and the server, and goes when the source is removed.
+A module gets `$UNIDASH_STATE`, a private folder of its own, for whatever it keeps between runs (the scheduler keeps its last runs there, the journal where it stopped reading). A server source's is in the server's data directory; it lasts through restarts of the source and the server, and goes when the source is removed. On an agent it's in the agent's state folder (`/var/lib/unidash-agent/modules/<module>`), when the agent runs as a service; check that it's set before using it.
 
 ### Reading history
 
@@ -455,6 +463,71 @@ numbers), `real` (decimals), `text` or `bool`. The time and the feed are added o
 
 How long history is kept, and how it's compressed as it ages, is set in *Server settings → History* (see the
 [README](../README.md#history-and-backups)).
+
+## Log modules
+
+A module that declares `logs` writes log lines. They go to the log store instead of a history table: grouped into
+streams by their labels, compressed, kept for *Keep log lines for* (30 days by default), and searchable later.
+
+```json
+"logs": {
+  "line": "MESSAGE",
+  "level": "PRIORITY",
+  "time": "__REALTIME_TIMESTAMP",
+  "labels": { "unit": "_SYSTEMD_UNIT", "identifier": "SYSLOG_IDENTIFIER" },
+  "fields": ["_PID"]
+}
+```
+
+`logs` says where each part of a message is, so a module can print whatever its program gives, like the journal's
+JSON, with no converting. Each is a key, or a dotted path into objects (`http.status`):
+
+| Key | |
+|---|---|
+| `line` | the text (default `line`). A message without it is kept whole, as JSON, as the line |
+| `time` | when it happened (default `ts`): RFC 3339 (`2026-11-14T10:00:00.5Z`), or seconds, milliseconds, microseconds or nanoseconds since 1970, as a number or a string; they're told apart by size. Without one, the time it arrived. Times more than 10 minutes ahead are taken as now |
+| `level` | default `level`: a name (`error`, `WARNING`, `notice`…), its first letter, or a syslog priority 0 to 7. Without one, it's read from the text (`level=warn`, `"level":"debug"`, or `ERROR` and `[WARN]` in capitals). Levels become `critical`, `error`, `warn`, `info`, `debug`, `trace` or `unknown` |
+| `labels` | the module's labels, up to 15: label → path. An empty path takes the message's `labels.<label>`, else its `<label>` key |
+| `fields` | more paths kept with each line; `"*"` keeps every other key. A message's `fields` object is always kept |
+
+The simplest log module prints plain text, one line per line, and declares `"logs": {}`: each line is kept as it
+is, with its level read from it and the time it arrived. A module printing its own format declares where things are:
+
+```sh
+echo '{"ts":"2026-11-14T10:00:00Z","line":"backup done","level":"info","labels":{"job":"nightly"},"fields":{"files":1204}}'
+```
+
+with `"logs": { "labels": { "job": "" } }`. Several lines can go in one message, `{"lines": [ … ]}`, which is
+quicker for busy sources.
+
+**Labels** choose a line's stream, and later find it quickly; `feed`, `module`, `agent` and `level` are added to
+every line. Keep them few and with few values, like a unit, a container or a host; never ids that change per line,
+like a request id or a user (those are fields). A feed can have 5,000 label combinations by default (*Server
+settings → Rules → Logs*); past that, lines with new combinations keep their labels as fields, and the widget says
+so. Label values over 128 bytes become fields too.
+
+**Widgets** get every line in the same shape, whatever the module printed:
+`{"ts": "2026-11-14T10:00:00.123Z", "line": "…", "level": "error", "labels": {"unit": "ssh.service"}, "fields": {…}}`.
+`keep` sets how many recent lines a widget gets when it opens.
+
+**Limits**: lines longer than *Longest line* (64 KB) are cut, and a feed over *Lines a second per feed* (20,000) is
+slowed down rather than losing lines. The same line twice (same time, text and fields) is kept once, so a module
+restarting from an earlier point doesn't repeat itself. Lines can arrive out of order.
+
+**Nothing is lost on the way**: on an agent, every line a log module prints goes to a queue on the agent's disk first,
+is sent from there, and is deleted only once the server says it has saved it. When the server is away, restarting or
+stopped abruptly, or the network drops, the agent sends what wasn't confirmed again once it's back, in order (the server
+drops the repeats). The queue holds 256 MB by default (*Server settings → Rules → Logs*); past that the oldest lines
+go first. The agent also stamps each line with the time it was printed, so lines keep their time however late they
+arrive; lines a module prints with their own time keep that.
+
+**Ready-made readers**: `$UNIDASH_BIN tail [-state DIR] [-multiline REGEX] [-from end|start] GLOB...` follows log files for a module: globs with `**`, new files within 5 seconds, rotation by rename or copy-truncate, and multi-line entries (a line matching REGEX starts one; it's sent on the next start or after 2 seconds with nothing new). It prints `{"ts", "line", "labels": {"file": …}}` per entry and keeps each file's position in DIR/positions.json (default `$UNIDASH_STATE`). `$UNIDASH_BIN docker-logs [-socket PATH] [-state DIR] [-since 1h]` follows every running Docker or Podman container through the API socket, picking up ones that start, and prints `{"ts", "line", "labels": {"container", "image", "compose_project", "compose_service", "stream"}}` with Docker's own times, keeping each container's last time in DIR/containers.json so restarts don't repeat. The `files` and `docker` modules wrap them.
+
+**Receivers**: `$UNIDASH_BIN receive syslog|loki|otlp` listens on its own port and prints what it gets as log lines, for server sources that take logs pushed from elsewhere (the `syslog`, `loki` and `otlp` modules). `syslog` takes RFC 5424 and BSD syslog over UDP and TCP (`:5514`); `loki` takes Loki pushes, JSON or protobuf (`POST /loki/api/v1/push`, `:3100`), so Promtail, Alloy, Fluent Bit, Vector and Docker's Loki driver can send to it; `otlp` takes OpenTelemetry logs over HTTP, protobuf or JSON (`POST /v1/logs`, `:4318`). Flags: `-listen ADDR`, `-labels a,b,c` (labels kept; the rest become fields), `-key KEY` (or `$SETTING_KEY`: HTTP clients must send it as a bearer token or basic-auth password) and `-tls-cert`/`-tls-key`. Syslog has no key: limit who can send with a firewall or the listen address.
+
+**Keeping its place**: a module that reads from a source with a position, like the journal or a file, should save it
+in `$UNIDASH_STATE` and carry on from there when it starts again (the `logs` module uses `journalctl --cursor-file`),
+so a restart neither repeats nor misses lines.
 
 ## Installing, approving and publishing
 

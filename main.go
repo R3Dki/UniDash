@@ -43,6 +43,12 @@ func main() {
 		watchCmd(args)
 	case "schedule":
 		scheduleCmd(args)
+	case "tail":
+		tailCmd(args)
+	case "docker-logs":
+		dockerLogsCmd(args)
+	case "receive":
+		receiveCmd(args)
 	case "module":
 		moduleCmd(args)
 	case "policy":
@@ -64,6 +70,12 @@ func usage() {
   unidash watch FEED...          inside a module: prints the feeds' data as it arrives, one
                  JSON line each ({"f":feed,"d":data}), like desk/system or */logs
   unidash schedule               the scheduler module's engine: runs the rules in $SETTING_RULES
+  unidash tail [-state DIR] [-multiline REGEX] [-from end|start] GLOB...
+                 inside a log module: follows files, through rotation, as log entries
+  unidash docker-logs [-socket PATH] [-state DIR] [-since DURATION]
+                 inside a log module: follows every Docker or Podman container's logs
+  unidash receive syslog|loki|otlp [-listen ADDR] [-key KEY] [-labels a,b] [-tls-cert F -tls-key F]
+                 inside a log module: takes logs pushed to it (syslog, Loki push, OpenTelemetry)
   unidash module install [-y] FOLDER...
                  shows what each module can do and needs, installs it and approves it
   unidash policy update [-y]     approves every installed module as it is now
@@ -146,6 +158,7 @@ func serveCmd(args []string) {
 	stop()
 	s.wg.Wait() // lets module processes shut down
 	s.closeLogDB()
+	s.closeLogStore()
 	if s.auditSQL != nil {
 		s.auditSQL.Close()
 	}
