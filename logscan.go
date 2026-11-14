@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"container/heap"
 	"context"
+	"database/sql"
+	"errors"
 	"slices"
 )
 
@@ -110,9 +112,11 @@ func (ls *logStore) lines(ctx context.Context, streams []*logStream, from, to in
 		}
 		src := heap.Pop(h).(*lineSource)
 		if src.chunk != 0 { // its turn: read it, then it takes its place by its first line
-			var data []byte
-			if err := ls.sql.QueryRowContext(ctx, "SELECT data FROM chunks WHERE id = ?", src.chunk).Scan(&data); err != nil {
+			data, err := ls.chunkData(ctx, src.chunk)
+			if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errNoObject) {
 				continue // deleted meanwhile by retention
+			} else if err != nil {
+				return err
 			}
 			entries, err := decodeChunk(data)
 			if err != nil {
@@ -218,25 +222,35 @@ func (ls *logStore) deleteLines(ctx context.Context, streams []*logStream, from,
 				return gone, err
 			}
 		}
-		rows, err := ls.sql.QueryContext(ctx, "SELECT id, data FROM chunks WHERE stream = ? AND t1 >= ? AND t0 < ?", s.id, from, to)
+		rows, err := ls.sql.QueryContext(ctx, "SELECT id FROM chunks WHERE stream = ? AND t1 >= ? AND t0 < ?", s.id, from, to)
 		if err != nil {
 			return gone, err
 		}
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return gone, err
+			}
+			ids = append(ids, id)
+		}
+		rows.Close()
 		type rewrite struct {
 			id   int64
 			keep []logEntry
 		}
 		var changes []rewrite
-		for rows.Next() {
-			var id int64
-			var data []byte
-			if err := rows.Scan(&id, &data); err != nil {
-				rows.Close()
+		for _, id := range ids {
+			// shortcut: chunks in a bucket are fetched while wmu holds the writer; fine for rare deletes, fetch first if they get big
+			data, err := ls.chunkData(ctx, id)
+			if errors.Is(err, errNoObject) {
+				continue
+			} else if err != nil {
 				return gone, err
 			}
 			entries, err := decodeChunk(data)
 			if err != nil {
-				rows.Close()
 				return gone, err
 			}
 			keep := slices.DeleteFunc(slices.Clone(entries), func(e logEntry) bool { return match(&e) })
@@ -245,7 +259,6 @@ func (ls *logStore) deleteLines(ctx context.Context, streams []*logStream, from,
 				changes = append(changes, rewrite{id, keep})
 			}
 		}
-		rows.Close()
 		for _, c := range changes {
 			if len(c.keep) == 0 {
 				if _, err := ls.sql.ExecContext(ctx, "DELETE FROM chunks WHERE id = ?", c.id); err != nil {
@@ -261,7 +274,8 @@ func (ls *logStore) deleteLines(ctx context.Context, streams []*logStream, from,
 			for i := range c.keep {
 				size += c.keep[i].size()
 			}
-			_, err = ls.sql.ExecContext(ctx, "UPDATE chunks SET data = ?, t0 = ?, t1 = ?, lines = ?, bytes = ?, filter = NULL WHERE id = ?",
+			// key = NULL: a chunk from the bucket is local again, and its old object goes
+			_, err = ls.sql.ExecContext(ctx, "UPDATE chunks SET data = ?, key = NULL, t0 = ?, t1 = ?, lines = ?, bytes = ?, filter = NULL WHERE id = ?",
 				data, c.keep[0].ts, c.keep[len(c.keep)-1].ts, len(c.keep), size, c.id)
 			if err != nil {
 				return gone, err

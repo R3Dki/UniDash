@@ -10,7 +10,7 @@ const main = document.getElementById('main');
 const bar = document.getElementById('bar');
 const bgfx = document.getElementById('bgfx');
 let me = {}; // GET /api/me: { user, admin, edit, create, noLogin, autoLogin }
-let cur = null; // the open dashboard: { d, grid, es, editing }
+let cur = null; // the open dashboard: { d, grid, es, editing, time, range, vars, choices, tools }
 
 
 export async function api(path, { method = 'GET', body } = {}) {
@@ -55,7 +55,7 @@ export const bytes = n => n < 1024 ? n + ' B' : n < 1 << 20 ? (n / 1024).toFixed
 
 // ---- navigation
 
-function link(e) {
+export function link(e) {
   if (e.ctrlKey || e.metaKey || e.shiftKey || e.button) return;
   e.preventDefault();
   go(e.currentTarget.getAttribute('href'));
@@ -72,15 +72,20 @@ async function route() {
   document.querySelector('dialog.drawer')?.close();
   cur?.es?.close();
   cur = null;
-  const m = location.pathname.match(/^\/d\/([a-z0-9-]+)$/);
+  const m = location.pathname.match(/^\/d\/([a-z0-9-]+)$/), play = location.pathname.match(/^\/play\/([a-z0-9-]+)$/), snap = location.pathname.match(/^\/s\/([\w-]+)$/);
+  if (!snap && document.documentElement.classList.contains('snapshot')) return location.reload(); // its API answers are frozen
+  const kiosk = new URLSearchParams(location.search).has('kiosk'); // organize.js: no menu button, bar or idle cursor
+  document.documentElement.classList.toggle('kiosk', kiosk);
   try {
-    await (m ? openDashboard(m[1]) : location.pathname === '/explore' ? showExplore() : showHome());
+    if (kiosk) await import('/static/organize.js');
+    await (m ? openDashboard(m[1]) : snap ? openSnapshot(snap[1]) : play ? (await import('/static/organize.js')).play(play[1])
+      : location.pathname === '/explore' ? showExplore() : showHome());
   } catch (e) {
     document.body.className = 'home';
     bar.hidden = true;
     applyTheme({}, '');
     updateNav();
-    main.replaceChildren(h('div', { class: 'empty' }, h('p', {}, e.message), h('a', { href: '/', onclick: link }, 'All dashboards')));
+    main.replaceChildren(h('div', { class: 'empty' }, h('p', {}, e.message), h('a', { href: '/dashboards', onclick: link }, 'All dashboards')));
     if (e.status === 401) loginDialog();
   }
 }
@@ -104,7 +109,9 @@ function loginDialog() {
       d.close();
       refresh();
     },
-  }, field('Username', user), field('Password', pw),
+  }, me.sso && [h('button', { type: 'button', class: 'primary', onclick: () => location.assign('/login/oidc?next=' + encodeURIComponent(location.pathname)) }, me.sso),
+    me.adminPasswordsOnly && h('p', { class: 'hint' }, 'Passwords are for administrators only.')],
+  field('Username', user), field('Password', pw),
   me.autoLogin && [h('label', { class: 'check' }, remember, 'Log in automatically on this device'),
     h('p', { class: 'hint' }, 'Only on a device you trust on your home network. Anyone using this device gets your access until an admin removes it under Server settings → Signed-in devices.')],
   buttons(cancel(() => d), h('button', { class: 'primary' }, 'Log in'))));
@@ -175,10 +182,11 @@ async function openDrawer() {
     h('div', { class: 'drawer-head' }, h('span', { class: 'logo' }, icon('grid')), h('b', {}, 'UniDash'),
       h('button', { type: 'button', class: 'icon', 'aria-label': 'Close the menu', title: 'Close', onclick: () => d.close() }, icon('x'))),
     h('p', { class: 'nav-label' }, 'Dashboards'),
-    list.map(b => h('a', {
+    h('a', { class: 'nav-item', href: '/dashboards', onclick: link }, icon('search'), h('span', {}, 'All dashboards and playlists')),
+    list.sort((a, b) => !!b.favorite - !!a.favorite).map(b => h('a', { // starred first
       class: 'nav-item' + (b.slug === dash?.slug ? ' active' : ''), href: '/d/' + b.slug, onclick: link,
       'aria-current': b.slug === dash?.slug ? 'page' : null, autofocus: b.slug === dash?.slug,
-    }, icon('grid'), h('span', {}, b.name), !b.public && h('small', {}, 'private'))),
+    }, icon(b.favorite ? 'star' : 'grid'), h('span', {}, b.name), !b.public && h('small', {}, 'private'), b.provisioned && h('small', { title: 'From ' + b.provisioned }, 'provisioned'))),
     !list.length && h('p', { class: 'hint', style: 'padding: 0 12px' }, 'No dashboards yet.'),
     me.create && item('plus', 'New dashboard', newDashboard),
     me.create && item('upload', 'Import a dashboard', importDashboard),
@@ -202,14 +210,13 @@ async function showHome() {
   bar.hidden = true;
   applyTheme({}, '');
   updateNav();
-  const list = await api('/dashboards');
-  main.replaceChildren(
-    h('header', { class: 'home-head' }, h('span', { class: 'logo' }, icon('grid')), h('h1', {}, 'Dashboards')),
-    h('div', { class: 'boards' },
-      list.map(d => h('a', { class: 'board', href: '/d/' + d.slug, onclick: link }, d.name,
-        h('small', {}, [d.owner && (d.owner === me.user ? 'Yours' : d.owner + "'s"), !d.public && 'private'].filter(Boolean).join(' · ') || 'Shared'))),
-      me.create && h('button', { class: 'board add', onclick: newDashboard }, icon('plus'), 'New dashboard'),
-      me.create && h('button', { class: 'board add', onclick: importDashboard }, icon('upload'), 'Import a dashboard')));
+  const [list, org] = await Promise.all([api('/dashboards'), import('/static/organize.js')]);
+  const home = location.pathname === '/' && list.find(d => d.home); // the user's home dashboard; /dashboards is always the list
+  if (home) {
+    history.replaceState(null, '', '/d/' + home.slug + location.search);
+    return openDashboard(home.slug);
+  }
+  await org.homePage(main, list, me, { newDashboard, importDashboard }); // folders, tags, search, stars, playlists
   if (!list.length && !me.create) main.append(h('p', { class: 'empty' }, me.user ? 'No dashboards to show yet.' : 'No public dashboards. Log in to see the rest.'));
 }
 
@@ -418,18 +425,205 @@ function resized(w, from, dw, dh) {
   return { ...from, w: Math.max(from.w + dw, Math.min(mw, from.w)), h: Math.max(from.h + dh, Math.min(mh, from.h)) };
 }
 
-async function openDashboard(slug) {
-  const d = await api('/dashboards/' + slug);
-  await loadWidgets(d.modules);
+// ---- a dashboard's time range and variables: their defaults are saved with it, a viewer's choice is in the
+// address (?from=now-1h&to=now&var-host=desk), so a link shows the same
+
+const RANGES = [['now-15m', 'Last 15 minutes'], ['now-1h', 'Last hour'], ['now-6h', 'Last 6 hours'], ['now-24h', 'Last 24 hours'],
+  ['now-7d', 'Last 7 days'], ['now-30d', 'Last 30 days']];
+const DEFAULT_TIME = { from: 'now-6h', to: 'now' };
+const UNIT_MS = { s: 1e3, m: 6e4, h: 36e5, d: 864e5, w: 6048e5 };
+// toMs is one end of a time range in ms: "now", "now-6h" (s, m, h, d or w) or a date and time.
+const toMs = (s, now) => {
+  const m = /^now(?:-(\d+)([smhdw]))?$/.exec(s);
+  return m ? now - (m[1] ? m[1] * UNIT_MS[m[2]] : 0) : Date.parse(s);
+};
+const rangeOf = (t, now = Date.now()) => ({ from: toMs(t.from, now), to: toMs(t.to, now) });
+const quick = t => t.to === 'now' && RANGES.some(([v]) => v === t.from);
+const when = ms => new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+const spanText = t => quick(t) ? RANGES.find(([v]) => v === t.from)[1] : (r => `${when(r.from)} – ${when(r.to)}`)(rangeOf(t));
+// timeOf is the time range to show: the address's, else the dashboard's.
+function timeOf(d) {
+  const q = new URLSearchParams(location.search), t = { from: q.get('from'), to: q.get('to') }, r = rangeOf(t);
+  return r.from < r.to ? t : d.time || DEFAULT_TIME;
+}
+
+const VAR = /\$(?:\{([a-z0-9_]+)\}|([a-z_][a-z0-9_]*))/g; // $name or ${name}
+const first = v => [].concat(v ?? [])[0] ?? '';
+// varQuery is variables' values as ?var-<name>=, repeated for a variable with several.
+const varQuery = vars => new URLSearchParams(Object.entries(vars).flatMap(([k, v]) => [].concat(v).map(x => ['var-' + k, x]))).toString();
+function urlVars() {
+  const q = new URLSearchParams(location.search), out = {};
+  for (const k of new Set([...q.keys()].filter(k => k.startsWith('var-')))) out[k.slice(4)] = q.getAll(k);
+  return out;
+}
+// resolve is a widget's feed with its variables' values; '' while one has none. A variable with several
+// values gives its first.
+function resolve(feed) {
+  let ok = true;
+  const out = feed.replace(VAR, (m, a, b) => {
+    const v = first(cur.vars[a || b]);
+    ok &&= v !== '';
+    return v;
+  });
+  return ok ? out : '';
+}
+const withVars = text => text.replace(VAR, (m, a, b) => (a || b) in cur.vars ? [].concat(cur.vars[a || b]).join(', ') : m);
+
+// loadChoices finds what each variable can be: the agents, a label's values (of the lines a query matches,
+// in range r), or its own list.
+async function loadChoices(d, r) {
+  const out = {};
+  await Promise.all((d.variables || []).map(async v => {
+    out[v.name] = v.kind === 'agent' ? d.agents || [] : v.kind === 'custom' ? v.values || [] : v.kind === 'values' ? await labelValues(v, r).catch(() => []) : [];
+  }));
+  return out;
+}
+async function labelValues(v, r) {
+  if (!v.query) return (await api(`/query/labels/${encodeURIComponent(v.label_name)}/values`)).values || [];
+  const secs = Math.max(1, Math.round((r.to - r.from) / 1000)); // one step over the whole range
+  const q = `count by (${v.label_name}) (count_over_time(${v.query} [${secs}s]))`;
+  const res = await api('/query?' + new URLSearchParams({ q, from: new Date(r.from).toISOString(), to: new Date(r.to).toISOString(), step: secs }));
+  return [...new Set((res.series || []).map(x => x.labels[v.label_name]).filter(Boolean))].sort();
+}
+// pickVars is each variable's value: as given (from the address), else its default, else its first choice.
+function pickVars(d, given, choices) {
+  const out = {};
+  for (const v of d.variables || []) {
+    const val = given[v.name] ?? (v.default || choices[v.name]?.[0] || '');
+    out[v.name] = v.multi ? [].concat(val).filter(x => x !== '') : first(val);
+  }
+  return out;
+}
+
+// tell gives a widget a new value of this.range, this.options or this.vars, then calls its class's method of the
+// same name, if it has one. The value is set on the element itself, so it hides the method there: UniDash calls
+// the method from the class.
+function tell(el, name, v) {
+  el[name] = v;
+  try {
+    let p = el.constructor.prototype, d; // a method, not an accessor: a getter like the query panel's isn't run on the prototype
+    while (p && !(d = Object.getOwnPropertyDescriptor(p, name))) p = Object.getPrototypeOf(p);
+    if (typeof d?.value === 'function') d.value.call(el, v);
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+// writeURL puts the viewer's time range (when it isn't the dashboard's) and variables in the address.
+function writeURL() {
+  const q = new URLSearchParams(varQuery(cur.vars)), t = cur.time, def = cur.d.time || DEFAULT_TIME;
+  if (t.from !== def.from || t.to !== def.to) q.set('from', t.from), q.set('to', t.to);
+  if (new URLSearchParams(location.search).has('kiosk')) q.set('kiosk', '');
+  history.replaceState(null, '', location.pathname + (q.size ? '?' + q : ''));
+}
+
+function setTime(t) {
+  cur.time = t;
+  writeURL();
+  setRange();
+  drawTools();
+}
+// setRange works the range out again ("now" has moved on) and tells the widgets.
+function setRange() {
+  cur.range = rangeOf(cur.time);
+  for (const c of cards()) tell(c.el, 'range', { ...cur.range });
+}
+// setVar changes a variable. Widgets whose feed it changes start again (the whole dashboard reloads); the
+// others hear of it.
+function setVar(name, value) {
+  const before = cards().map(c => c.el.feed).join();
+  cur.vars = { ...cur.vars, [name]: value };
+  writeURL();
+  if (cards().map(c => resolve(c.w.feed)).join() !== before) return reload();
+  for (const c of cards()) {
+    c.head.textContent = cardName(c.w);
+    tell(c.el, 'vars', { ...cur.vars });
+  }
+  drawTools();
+}
+
+// drawTools fills the dashboard's bar: a picker per variable, and the time range.
+function drawTools() {
+  const d = cur.d, t = cur.time;
+  const pick = v => {
+    const label = v.label || v.name, val = cur.vars[v.name], opts = [...new Set([...cur.choices[v.name] || [], ...[].concat(val).filter(Boolean)])];
+    const ctl = v.kind === 'text' ? ui.input(val, x => setVar(v.name, x.trim()), { label, placeholder: v.default })
+      : v.multi ? ui.menu(val.join(', ') || 'None', () => opts.length ? opts.map(o => ({
+        label: o, checked: val.includes(o), onclick: on => setVar(v.name, on ? [...val, o] : val.filter(x => x !== o)),
+      })) : [{ label: 'Nothing to pick', disabled: true }], { small: true, title: label })
+        : ui.select(opts.length ? opts : [['', 'None']], val, x => setVar(v.name, x), { label });
+    return h('div', { class: 'dash-var' }, h('span', {}, label), ctl);
+  };
+  cur.tools.replaceChildren(
+    (d.variables || []).length > 0 ? h('div', { class: 'dash-vars', inert: cur.editing || !!cur.snap, title: cur.editing ? 'Variables can be changed after Done' : null }, d.variables.map(pick)) : '',
+    cur.snap ? h('span', { class: 'snap-note' }, icon('image', 14), `Snapshot · ${spanText(t)} · taken ${when(cur.snap.created * 1000)} by ${cur.snap.by}`)
+      : ui.select([...RANGES, ...quick(t) ? [] : [['', spanText(t)]], ['custom', 'Custom…']], quick(t) ? t.from : '', v => v === 'custom' ? customRange() : setTime({ from: v, to: 'now' }),
+        { label: 'Time range' }));
+}
+
+// customRange asks for a time range from one date and time to another.
+function customRange() {
+  const local = ms => new Date(ms - new Date(ms).getTimezoneOffset() * 6e4).toISOString().slice(0, 16);
+  const from = h('input', { type: 'datetime-local', value: local(cur.range.from), required: true });
+  const to = h('input', { type: 'datetime-local', value: local(cur.range.to), required: true });
+  const iso = el => new Date(el.value).toISOString().replace('.000Z', 'Z');
+  const d = modal('Time range', h('form', {
+    onsubmit: e => {
+      e.preventDefault();
+      if (!(new Date(from.value) < new Date(to.value))) return toast('The start must be before the end', true);
+      d.close();
+      setTime({ from: iso(from), to: iso(to) });
+    },
+  }, field('From', from), field('To', to), buttons(cancel(() => d), h('button', { class: 'primary' }, 'Apply'))));
+  d.addEventListener('close', drawTools); // back to the range shown, if it was cancelled
+}
+
+ui.addStyle(`
+.dash-tools { position: relative; z-index: 2; display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px 12px; padding: var(--gap) var(--gap) 0; }
+.dash-tools select, .dash-tools .ui-input input { width: auto; max-width: 100%; min-height: 32px; padding-block: 4px; font-size: 13px; }
+.dash-tools > select { margin-left: auto; }
+.dash-vars { display: flex; flex-wrap: wrap; gap: 8px 12px; margin-right: auto; }
+.dash-var { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+.dash-vars[inert] { opacity: 0.6; }
+.var-edit { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 10px; }
+.var-edit .ui-row > :first-child { flex: 1; }
+`);
+
+// The query panel: a built-in widget made from a query instead of a module's feed. Its feed is "query", and its
+// element w-panel comes from /static/panel.js, imported when a dashboard first has one.
+// Its kinds are the built-in widgets: a kind's options start a new card, and tag is the element if not w-panel.
+const PANEL = { name: 'Query panel', size: [6, 4], description: 'A chart, table or logs from a query of the log store', widgets: [
+  { name: '', label: 'Query panel', sub: 'Logs and metrics', description: 'A chart, table or logs from a query of the log store' },
+  { name: 'text', label: 'Text', sub: 'Markdown', size: [4, 3], options: { viz: 'text' }, description: 'Notes in Markdown, with the dashboard’s variables filled in' },
+  { name: 'dashboards', label: 'Dashboard list', sub: 'Links, starred first', size: [3, 4], tag: 'w-dashlist', description: 'Links to dashboards, starred ones first' },
+] };
+let panelCode = null;
+const loadPanel = () => panelCode ||= import('/static/panel.js').then(m => {
+  if (!customElements.get('w-panel') && typeof m.default === 'function') customElements.define('w-panel', m.default);
+}, e => console.warn('query panel:', e));
+
+// openDashboard shows a dashboard, or snapshot snap of it (whose data snapshot.js has the API answer with).
+export async function openDashboard(slug, snap) {
+  const given = snap ? snap.vars : urlVars();
+  let d = snap ? snap.dashboard : await api(`/dashboards/${slug}?${varQuery(given)}`);
+  const time = snap ? { from: new Date(snap.from).toISOString(), to: new Date(snap.to).toISOString() } : timeOf(d);
+  const choices = await loadChoices(d, rangeOf(time)), vars = pickVars(d, given, choices);
+  // The server used the address's values or the defaults; a variable that has neither starts at its first choice.
+  if (!snap && (d.variables || []).some(v => !(v.name in given) && !v.default && first(vars[v.name]))) d = await api(`/dashboards/${slug}?${varQuery(vars)}`);
+  await Promise.all([loadWidgets(d.modules), d.widgets.some(w => w.feed === 'query') && loadPanel()]);
   closePanel();
   cur?.es?.close();
-  cur = { d, editing: false };
+  cur = { d, snap, editing: false, time, range: rangeOf(time), vars, choices, tools: h('div', { class: 'dash-tools' }) };
   d.theme ||= {};
   document.title = d.name;
   applyTheme(d.theme, d.css);
   cur.grid = h('div', { class: 'grid' });
   for (const w of [...d.widgets].sort((a, b) => a.y - b.y || a.x - b.x)) cur.grid.append(card(w));
-  main.replaceChildren(cur.grid);
+  main.replaceChildren(cur.tools, cur.grid);
+  const mine = cur, clock = setInterval(() => { // relative ranges move on with the clock
+    if (cur !== mine) clearInterval(clock);
+    else if (cur.time.from.startsWith('now') || cur.time.to.startsWith('now')) setRange();
+  }, 60_000);
   if (!d.widgets.length) {
     main.append(h('div', { class: 'empty' }, h('p', {}, d.edit ? 'This dashboard is empty.' : 'Nothing here yet.'),
       d.edit && h('button', { class: 'primary', onclick: () => { setEditing(true); openPalette(); } }, icon('plus'), 'Add widgets')));
@@ -438,6 +632,13 @@ async function openDashboard(slug) {
   connect();
 }
 const reload = () => cur && openDashboard(cur.d.slug);
+
+// openSnapshot shows a snapshot (/s/<key>): a dashboard frozen with its data, read-only, without logging in.
+async function openSnapshot(key) {
+  const snap = await api('/snapshots/' + key);
+  (await import('/static/snapshot.js')).freeze(snap);
+  return openDashboard(snap.dashboard.slug, snap);
+}
 
 const cols = () => +cur?.d.theme.cols || 12;
 const cards = () => [...cur.grid.querySelectorAll(':scope > .card')];
@@ -449,6 +650,7 @@ function setEditing(on) {
   for (const c of cards()) c.tabIndex = on ? 0 : -1;
   if (!on && panel?.kind === 'palette') closePanel();
   drawCells();
+  drawTools();
   updateNav();
 }
 
@@ -464,26 +666,37 @@ function toolbar() {
       h('button', { class: 'primary', onclick: save }, 'Done')));
 }
 
+// modOf is the module a dashboard widget shows, or the query panel's stand-in.
+const modOf = w => w.feed === 'query' ? PANEL : cur.d.modules[w.module] || {};
+// cardName is a widget's title, with its variables' values: its own, else its kind's or its module's name.
+function cardName(w) {
+  const mod = modOf(w), kind = kindOf(mod, w.kind);
+  return withVars(w.title || (mod.widgets?.length > 1 && kind.label) || mod.name || w.feed);
+}
+
 function card(w) {
-  const mod = cur.d.modules[w.module] || {}, kind = kindOf(mod, w.kind);
-  const name = w.title || (mod.widgets?.length > 1 && kind.label) || mod.name || w.feed;
-  const el = Object.assign(document.createElement(mod.widget ? tagFor(w.module, kind.name) : 'w-json'), {
-    feed: w.feed, kind: kind.name || '', manifest: { ...mod, actions: mod.actions?.filter(a => !a.hidden) }, canControl: cur.d.canControl, // hidden actions get no button
-    act: a => runAction(w, a), refresh: () => refreshWidget(w), size: { w: w.w, h: w.h, width: 0, height: 0 },
+  const mod = modOf(w), kind = kindOf(mod, w.kind), name = cardName(w), feed = w.feed === 'query' ? 'query' : resolve(w.feed);
+  const tag = w.feed === 'query' ? (customElements.get(kind.tag || 'w-panel') ? kind.tag || 'w-panel' : 'w-json') : mod.widget ? tagFor(w.module, kind.name) : 'w-json';
+  const el = Object.assign(document.createElement(tag), {
+    feed, kind: kind.name || '', manifest: { ...mod, actions: mod.actions?.filter(a => !a.hidden) }, canControl: cur.d.canControl, // hidden actions get no button
+    act: (a, args) => runAction(w, a, args), refresh: () => refreshWidget(w), size: { w: w.w, h: w.h, width: 0, height: 0 },
+    options: structuredClone(w.options || {}), range: { ...cur.range }, vars: { ...cur.vars },
   });
-  const status = h('p', { class: 'status' }), body = h('div', { class: 'body' }, el);
+  const status = h('p', { class: 'status' }, tag === 'w-json' && w.feed === 'query' ? 'The query panel isn’t installed on this server.'
+    : feed ? '' : 'Pick a value for its variables at the top.'), body = h('div', { class: 'body' }, el);
+  const head = h('h2', {}, name);
   const c = h('section', { class: 'card', 'aria-label': name, tabindex: cur.editing ? 0 : -1 },
     h('header', {},
       h('span', { class: 'grip edit-only' }, icon('grip', 14)),
-      h('h2', {}, name),
-      cur.d.canControl && mod.interval > 0 && !w.feed.startsWith('*/') &&
+      head,
+      cur.d.canControl && mod.interval > 0 && feed && !feed.startsWith('*/') &&
         h('button', { class: 'icon view-only', 'aria-label': 'Refresh', title: 'Refresh', onclick: () => refreshWidget(w) }, icon('refresh', 14)),
       h('button', { class: 'icon edit-only', 'aria-label': 'Edit widget', title: 'Edit', onclick: () => widgetDialog(w) }, icon('pencil', 14)),
       h('button', { class: 'icon edit-only', 'aria-label': 'Remove widget', title: 'Remove', onclick: () => removeWidget(w) }, icon('x', 14))),
     body,
     status,
     h('span', { class: 'resize edit-only', title: 'Drag to resize', 'aria-hidden': 'true' }, icon('resize', 14)));
-  Object.assign(c, { w, el, status, kind });
+  Object.assign(c, { w, el, status, kind, head });
   c.classList.toggle('zoom', kind.scale === 'zoom');
   place(c);
   makeMovable(c);
@@ -507,19 +720,16 @@ function place(c) {
   c.style.setProperty('--zoom', Math.min(3, Math.max(0.5, z)).toFixed(3));
 }
 
+// connect gives the widgets their feeds' messages from the event stream, or in a snapshot from the frames it kept.
 function connect() {
-  const es = new EventSource(`/api/dashboards/${cur.d.slug}/events`);
   const mine = cur;
-  cur.es = es;
   const byFeed = new Map();
-  for (const c of cards()) byFeed.set(c.w.feed, [...(byFeed.get(c.w.feed) || []), c]);
-  es.onmessage = e => {
-    if (cur !== mine) return es.close();
-    const m = JSON.parse(e.data);
+  for (const c of cards()) byFeed.set(c.el.feed, [...(byFeed.get(c.el.feed) || []), c]);
+  const take = m => {
     if (m.reload) return cur.editing || reload();
     if (m.dropped) return dropped(m.dropped);
     for (const c of [...(byFeed.get(m.f) || []), ...(byFeed.get('*/' + m.m) || [])]) {
-      const many = c.w.feed.startsWith('*/');
+      const many = c.el.feed.startsWith('*/');
       if ('d' in m) {
         if (!many) {
           c.classList.remove('off');
@@ -532,6 +742,9 @@ function connect() {
       }
     }
   };
+  if (cur.snap) return cur.snap.frames.forEach(take);
+  const es = cur.es = new EventSource(`/api/dashboards/${cur.d.slug}/events?${varQuery(cur.vars)}`);
+  es.onmessage = e => cur === mine ? take(JSON.parse(e.data)) : es.close();
 }
 
 let lastDrop = 0;
@@ -541,15 +754,20 @@ function dropped(n) {
   toast(`This browser can't keep up: skipped ${n} updates`, true);
 }
 
-async function runAction(w, name) {
+// runAction presses a widget's button. An action that returns data (returns: json) gives it back
+// to the widget, with no notice; errors still show.
+async function runAction(w, name, args) {
   const a = cur.d.modules[w.module]?.actions?.find(x => x.name === name);
   const label = a?.label || name;
   if (a?.confirm && !confirm(`${label}?`)) return;
-  const out = await attempt(() => api(`/dashboards/${cur.d.slug}/widgets/${w.id}/actions/${name}`, { method: 'POST' }));
+  const call = () => api(`/dashboards/${cur.d.slug}/widgets/${w.id}/actions/${name}?${varQuery(cur.vars)}`, { method: 'POST', body: args ? { args } : undefined });
+  if (a?.returns === 'json') return attempt(call);
+  const out = await attempt(call);
   if (out !== undefined) toast(out.trim() || `${label}: done`);
+  return out;
 }
 
-const refreshWidget = w => attempt(() => api(`/dashboards/${cur.d.slug}/widgets/${w.id}/refresh`, { method: 'POST' }));
+const refreshWidget = w => attempt(() => api(`/dashboards/${cur.d.slug}/widgets/${w.id}/refresh?${varQuery(cur.vars)}`, { method: 'POST' }));
 
 // ---- edit mode
 
@@ -652,34 +870,90 @@ function makeMovable(c) {
   });
 }
 
-// widgetDialog changes which data a widget shows, which of the module's widgets shows it, and its title.
+// widgetDialog changes which data a widget shows, which of the module's widgets shows it, its title, and its options,
+// with the editor its class gives (static editor(options), returning an element whose value is the new options).
 async function widgetDialog(w) {
-  const feeds = await attempt(() => api('/feeds'));
-  if (!feeds) return;
+  const isPanel = w.feed === 'query', got = isPanel ? [] : await attempt(() => api('/feeds'));
+  if (!got) return;
+  // Feeds made of variables: $host/system for each variable and each module agents have, and the widget's own.
+  const agentFeeds = [...new Map(got.filter(f => !/^(server|\*)\//.test(f.id)).map(f => [f.module, f])).values()];
+  const feeds = [...got, ...(cur.d.variables || []).flatMap(v => agentFeeds.map(f => ({ ...f, id: `$${v.name}/${f.id.split('/')[1]}`, label: `$${v.name} · ${feedName(f)}`, online: true })))];
+  if (!isPanel && !feeds.some(f => f.id === w.feed)) feeds.push({ id: w.feed, label: w.feed, module: w.module, manifest: cur.d.modules[w.module], online: true });
   const kind = h('select', { 'aria-label': 'Widget' }), kindField = field('Widget', kind);
+  const optsBox = h('div', { class: 'widget-options' });
+  let editor = null, shown = '';
+  // drawEditor shows the options editor of the widget picked, starting from this widget's options if it's the same.
+  const drawEditor = async () => {
+    const f = isPanel ? { module: '' } : feeds.find(x => x.id === sel.value), key = f.module + '/' + kind.value;
+    if (key === shown) return;
+    shown = key;
+    let cls = customElements.get(kindOf(PANEL, w.kind).tag || 'w-panel');
+    if (!isPanel) {
+      await loadWidgets({ [f.module]: f.manifest || {} });
+      const code = widgetCode.get(f.module);
+      cls = code && (kind.value && code[kind.value] || code.default);
+    }
+    if (key !== shown) return; // picked another meanwhile
+    try {
+      editor = typeof cls?.editor === 'function' ? cls.editor(structuredClone(f.module === (w.module || '') && kind.value === (w.kind || '') ? w.options || {} : {})) : null;
+    } catch (e) {
+      console.error(e);
+      editor = null;
+    }
+    optsBox.replaceChildren(...editor ? [h('h3', { class: 'label' }, 'Options'), editor] : []);
+  };
   const kinds = () => {
     const ks = kindsOf(feeds.find(x => x.id === sel.value) || {}), was = kind.value || w.kind || ks[0].name;
     kind.replaceChildren(...ks.map(k => h('option', { value: k.name, selected: k.name === was }, k.label || k.name)));
     kindField.hidden = ks.length < 2;
+    drawEditor();
   };
+  kind.addEventListener('change', drawEditor);
   const sel = h('select', { required: true, onchange: kinds },
     feeds.map(f => h('option', { value: f.id, selected: w.feed === f.id }, f.label + (f.online ? '' : ' (offline)'))));
-  kinds();
-  const title = h('input', { value: w.title || '', maxlength: 100, placeholder: 'Default: the module name' });
+  if (isPanel) { // a built-in widget stays the kind it is
+    kind.append(h('option', { value: w.kind || '' }));
+    drawEditor();
+  } else kinds();
+  const title = h('input', { value: w.title || '', maxlength: 100, placeholder: isPanel ? 'Default: ' + kindOf(PANEL, w.kind).label : 'Default: the module name' });
+  let toLib = false;
+  const libNote = w.lib && h('p', { class: 'hint' }, 'This widget is from the library: changing it here changes it on every dashboard that uses it. ',
+    ui.button('Unlink', () => { delete w.lib; libNote.textContent = 'Unlinked: this dashboard keeps its own copy when you press Done.'; }, { small: true, kind: 'ghost' }));
   const d = modal('Edit widget', h('form', {
     onsubmit: async e => {
       e.preventDefault();
-      const f = feeds.find(x => x.id === sel.value);
+      const f = isPanel ? { id: 'query', module: '' } : feeds.find(x => x.id === sel.value);
+      const same = f.module === (w.module || '') && kind.value === (w.kind || '');
+      const options = editor ? editor.value : same ? w.options : undefined;
+      if (options != null && (typeof options !== 'object' || Array.isArray(options))) return toast('The widget’s options aren’t valid', true);
+      if (options && new TextEncoder().encode(JSON.stringify(options)).length > 16 << 10) return toast('The widget’s options are too large: up to 16 KB', true);
+      const lib = toLib, done = async () => { // Apply and save to the library: the widget becomes the item's first use
+        const it = lib && await attempt(() => api('/library', { method: 'POST', body: { feed: w.feed, kind: w.kind, title: w.title, options: w.options, w: w.w, h: w.h } }), 'Saved to the library');
+        if (it) w.lib = it.id;
+        d.close();
+      };
+      toLib = false;
+      // A library widget changes in the library first, so on every dashboard that uses it.
+      if (w.lib && await attempt(() => api('/library/' + w.lib, { method: 'PUT', body: { feed: f.id, kind: kind.value, title: title.value.trim(), options: options || undefined } })) === undefined) return;
+      const c = cards().find(x => x.w === w);
+      if (same && f.id === w.feed) { // only the title or the options: the widget stays and hears of them
+        Object.assign(w, { title: title.value.trim(), options: options || undefined });
+        c.head.textContent = cardName(w);
+        if (editor) tell(c.el, 'options', structuredClone(options || {}));
+        return done();
+      }
       cur.d.modules[f.module] = f.manifest || {};
       await loadWidgets({ [f.module]: cur.d.modules[f.module] });
-      Object.assign(w, { feed: f.id, module: f.module, kind: kind.value, title: title.value.trim() });
+      Object.assign(w, { feed: f.id, module: f.module, kind: kind.value, title: title.value.trim(), options: options || undefined });
       const [mw, mh] = minSize(w), big = { ...w, w: Math.max(w.w, mw), h: Math.max(w.h, mh) };
       if (fits(big)) Object.assign(w, big); // grown to the new widget's minimum, where there's room
-      cards().find(c => c.w === w)?.replaceWith(card(w));
+      c?.replaceWith(card(w));
       drawCells();
-      d.close();
+      done();
     },
-  }, field('Data', sel), kindField, field('Title', title), buttons(cancel(() => d), h('button', { class: 'primary' }, 'Apply'))));
+  }, libNote, !isPanel && [field('Data', sel), kindField], field('Title', title, cur.d.variables?.length ? 'It can use variables, like $' + cur.d.variables[0].name : null), optsBox,
+  buttons(cancel(() => d), !w.lib && me.user && h('button', { type: 'button', onclick: e => { toLib = true; e.target.form.requestSubmit(); } }, 'Apply and save to the library'),
+    h('button', { class: 'primary' }, 'Apply'))));
 }
 
 function removeWidget(w) {
@@ -700,12 +974,15 @@ const kindSize = (f, k) => {
 // addFeed puts widget k of feed f at spot, or in the first free spot.
 async function addFeed(f, k, spot) {
   const [w, hgt] = kindSize(f, k);
-  cur.d.modules[f.module] = f.manifest || {};
-  await loadWidgets({ [f.module]: cur.d.modules[f.module] });
-  const nw = { id: Math.random().toString(36).slice(2, 10), feed: f.id, module: f.module, kind: k.name || '', title: '', w, h: hgt, ...(spot || freeSpot(w, hgt)) };
+  if (f.id === 'query') await loadPanel();
+  else {
+    cur.d.modules[f.module] = f.manifest || {};
+    await loadWidgets({ [f.module]: cur.d.modules[f.module] });
+  }
+  const nw = { id: Math.random().toString(36).slice(2, 10), feed: f.id, module: f.module, kind: k.name || '', title: k.lib?.title || '', lib: k.lib?.id, options: k.options && structuredClone(k.options), w, h: hgt, ...(spot || freeSpot(w, hgt)) };
   cur.d.widgets.push(nw);
   const c = card(nw);
-  c.status.textContent = 'Press Done to start showing data';
+  if (f.id !== 'query') c.status.textContent = 'Press Done to start showing data';
   cur.grid.append(c);
   main.querySelector('.empty')?.remove();
   drawCells();
@@ -716,17 +993,25 @@ async function addFeed(f, k, spot) {
 // openPalette lists every feed as a module tile, one per widget for modules with several: drag one onto the
 // grid, or press its + button.
 async function openPalette() {
-  const feeds = await attempt(() => api('/feeds'));
+  const [feeds, lib] = await Promise.all([attempt(() => api('/feeds')), api('/library').catch(() => [])]);
   if (!feeds || !cur?.editing) return;
-  const group = f => f.id.startsWith('server/') ? 'This server' : f.id.startsWith('*/') ? 'All machines' : f.id.split('/')[0];
-  const rank = g => g === 'This server' ? 0 : g === 'All machines' ? 2 : 1;
-  const tiles = feeds.flatMap(f => kindsOf(f).map((k, i, all) => {
-    const name = all.length > 1 ? k.label : feedName(f), sub = all.length > 1 ? `${feedName(f)} · ${f.id}` : f.id;
-    const t = h('div', { class: 'tile' + (f.online ? '' : ' off'), title: k.description || 'Drag onto the grid', onpointerdown: e => dragFeed(e, f, k, t) },
+  const group = f => f.kinds ? 'From the library' : f.id === 'query' ? 'Built in' : f.id.startsWith('server/') ? 'This server' : f.id.startsWith('*/') ? 'All machines' : f.id.split('/')[0];
+  const rank = g => g === 'From the library' ? -2 : g === 'Built in' ? -1 : g === 'This server' ? 0 : g === 'All machines' ? 2 : 1;
+  const panelFeed = { id: 'query', module: '', label: PANEL.name, online: true, manifest: PANEL };
+  // Library widgets (library.go): a tile each, adding a widget that stays the item, as on every dashboard that uses it.
+  const libFeeds = lib.map(it => {
+    const m = it.feed === 'query' ? PANEL : it.manifest;
+    return { id: it.feed, module: it.module, online: true, manifest: m, kinds: [{ ...kindOf(m, it.kind), name: it.kind || '', size: [it.w, it.h], options: it.options, lib: it,
+      label: it.title || m?.name || it.feed, sub: it.feed + (it.uses ? ` · on ${it.uses} dashboard${it.uses === 1 ? '' : 's'}` : '') }] };
+  });
+  const tiles = [panelFeed, ...feeds, ...libFeeds].flatMap(f => (f.kinds || kindsOf(f)).map((k, i, all) => {
+    const name = all.length > 1 || k.lib ? k.label : feedName(f), sub = f === panelFeed || k.lib ? k.sub : all.length > 1 ? `${feedName(f)} · ${f.id}` : f.id;
+    const t = h('div', { class: 'tile' + (f.online ? '' : ' off'), title: k.description || f.manifest?.description || 'Drag onto the grid', onpointerdown: e => dragFeed(e, f, k, t) },
       icon('grip'), h('span', { class: 'ini', 'aria-hidden': 'true' }, name[0]?.toUpperCase()),
       h('span', { class: 'txt' }, h('b', {}, name), h('small', {}, sub)),
-      h('button', { type: 'button', class: 'icon', 'aria-label': `Add ${name} (${sub})`, title: 'Put it in the first free spot', onclick: () => addFeed(f, k) }, icon('plus')));
-    return { t, g: group(f), name: `${feedName(f)} ${f.id} ${String(i).padStart(2, '0')}`, text: `${name} ${sub} ${group(f)}`.toLowerCase() };
+      h('button', { type: 'button', class: 'icon', 'aria-label': `Add ${name} (${sub})`, title: 'Put it in the first free spot', onclick: () => addFeed(f, k) }, icon('plus')),
+      k.lib?.edit && h('button', { type: 'button', class: 'icon', 'aria-label': `Delete ${name} from the library`, title: 'Delete from the library', onclick: () => deleteItem(k.lib) }, icon('trash')));
+    return { t, g: group(f), name: k.lib ? name.toLowerCase() : `${feedName(f)} ${f.id} ${String(i).padStart(2, '0')}`, text: `${name} ${sub} ${group(f)}`.toLowerCase() };
   })).sort((a, b) => rank(a.g) - rank(b.g) || a.g.localeCompare(b.g) || a.name.localeCompare(b.name));
   const list = h('div', { style: 'display: contents' });
   const show = q => {
@@ -740,6 +1025,13 @@ async function openPalette() {
     h('label', { class: 'search' }, icon('search'), h('input', { type: 'search', placeholder: 'Search modules…', 'aria-label': 'Search modules', oninput: e => show(e.target.value) })),
     h('p', { class: 'hint' }, 'Drag a module onto the grid, or press + to put it in the first free spot.'),
     list]);
+}
+
+// deleteItem deletes a library widget, asking first; dashboards that use it keep their copy, no longer shared.
+async function deleteItem(it) {
+  const name = it.title || it.feed, n = it.uses;
+  if (!confirm(n ? `Delete “${name}” from the library? ${n} dashboard${n === 1 ? ' uses' : 's use'} it and will keep a copy that is no longer shared.` : `Delete “${name}” from the library?`)) return;
+  if (await attempt(() => api(`/library/${it.id}${n ? '?unlink=1' : ''}`, { method: 'DELETE' }), 'Deleted from the library') !== undefined) openPalette();
 }
 
 // dragFeed drags a module tile over the grid, showing where it would land, and adds it there on release.
@@ -792,8 +1084,8 @@ function dragFeed(e, f, k, tile) {
 }
 
 async function save() {
-  const { slug, name, public: pub, openControls, theme, css, widgets, owner } = cur.d;
-  const body = { name, public: pub, openControls, theme, css, owner, widgets: widgets.map(({ module, ...w }) => w) };
+  const { slug, name, public: pub, openControls, theme, css, widgets, owner, time, variables, folder, tags } = cur.d;
+  const body = { name, public: pub, openControls, theme, css, owner, time, variables, folder, tags, widgets: widgets.map(({ module, ...w }) => w) };
   if (await attempt(() => api('/dashboards/' + slug, { method: 'PUT', body }), 'Saved') !== undefined) reload();
 }
 
@@ -830,7 +1122,14 @@ addEventListener('keydown', e => {
 // Outside edit mode Done saves at once; while editing, the toolbar's Done saves it with the widgets.
 function settingsPanel() {
   const d = cur.d, t = d.theme;
-  const saved = { theme: { ...t }, css: d.css, name: d.name, public: d.public, openControls: d.openControls, spots: d.widgets.map(w => [w, { ...w }]) };
+  const saved = { theme: { ...t }, css: d.css, name: d.name, public: d.public, openControls: d.openControls, spots: d.widgets.map(w => [w, { ...w }]),
+    time: d.time, variables: structuredClone(d.variables), folder: d.folder, tags: d.tags };
+  // Versions (organize.js) and the folders to pick from load once, not on every redraw.
+  const versions = h('section', { class: 'sec' }), folders = h('datalist', { id: 'folder-list' });
+  import('/static/organize.js').then(m => m.versionsSection(versions, d, () => { closePanel(); reload(); }));
+  const snapshots = h('section', { class: 'sec' }); // snapshot.js: of the range and variables shown when taken
+  import('/static/snapshot.js').then(m => m.snapshotsSection(snapshots, d, () => ({ range: cur.range, vars: cur.vars })));
+  api('/dashboards').then(l => folders.replaceChildren(...[...new Set(l.map(b => b.folder).filter(Boolean))].sort().map(f => h('option', { value: f }))), () => {});
   const changed = () => {
     applyTheme(t, d.css);
     drawCells();
@@ -841,7 +1140,9 @@ function settingsPanel() {
     if ((t.cols || '12') !== (saved.theme.cols || '12')) for (const [w, o] of saved.spots) Object.assign(w, { x: o.x, y: o.y, w: o.w });
     for (const k of Object.keys(t)) delete t[k];
     Object.assign(t, saved.theme);
-    Object.assign(d, { css: saved.css, name: saved.name, public: saved.public, openControls: saved.openControls });
+    Object.assign(d, { css: saved.css, name: saved.name, public: saved.public, openControls: saved.openControls, time: saved.time, variables: structuredClone(saved.variables),
+      folder: saved.folder, tags: saved.tags });
+    varsChanged();
     cards().forEach(place);
     changed();
     updateNav();
@@ -862,6 +1163,46 @@ function settingsPanel() {
   };
 
   const row = (label, ...ctl) => h('div', { class: 'row' }, h('span', {}, label), ...ctl);
+  // The variables' pickers preview at the top; widgets use them once saved.
+  let varTimer = 0;
+  const varsChanged = () => {
+    clearTimeout(varTimer);
+    varTimer = setTimeout(async () => {
+      const mine = cur, choices = await loadChoices(d, cur.range);
+      if (cur !== mine) return;
+      cur.choices = choices;
+      cur.vars = pickVars(d, cur.vars, choices);
+      drawTools();
+    }, 400);
+  };
+  const KINDS = [['agent', 'Agents'], ['values', 'Values of a label'], ['custom', 'A list'], ['text', 'Text']];
+  const variable = (v, i, list) => {
+    const set = (k, x) => {
+      if (x === '' || x == null || x === false) delete v[k];
+      else v[k] = x;
+      varsChanged();
+    };
+    const box = (label, k, placeholder, hint) => field(label, ui.input(v[k] || '', x => set(k, x.trim()), { label, placeholder }), hint);
+    return h('div', { class: 'var-edit' },
+      h('div', { class: 'ui-row' },
+        field('Name', ui.input(v.name, x => set('name', x.trim()), { label: 'Name', placeholder: 'host' })),
+        field('Kind', ui.select(KINDS, v.kind, x => {
+          v.kind = x;
+          if (x === 'custom') v.values ||= [];
+          varsChanged();
+          render();
+        }, { label: 'Kind' })),
+        h('button', { type: 'button', class: 'icon', 'aria-label': `Remove the variable ${v.name}`, title: 'Remove', onclick: () => { list.splice(i, 1); varsChanged(); render(); } }, icon('x'))),
+      box('Label', 'label', 'Default: the name'),
+      v.kind === 'values' && [box('Label name', 'label_name', 'unit', 'Its values in the log store are the choices.'),
+        box('Query', 'query', '{module="logs"}', 'Optional: only the values of lines this log query matches in the time range.')],
+      v.kind === 'custom' && field('Values', ui.input((v.values || []).join(', '), x => {
+        v.values = x.split(',').map(y => y.trim()).filter(Boolean);
+        varsChanged();
+      }, { label: 'Values', placeholder: 'a, b, c' }), 'Separated by commas.'),
+      box('Default', 'default', v.kind === 'text' ? '' : 'Default: the first choice'),
+      v.kind !== 'text' && ui.toggle('Several values can be picked', !!v.multi, on => set('multi', on)));
+  };
   const sec = (title, ...kids) => h('section', { class: 'sec' }, h('h3', { class: 'label' }, title), ...kids);
   const themePx = v => parseFloat(getComputedStyle(document.documentElement).getPropertyValue(v)) || 16; // the theme's, when not set here
   const slider = (label, k, min, max, def, unit, step = 1) => row(label, ui.slider(+(t[k] || def), v => set(k, v), { min, max, step, unit, label }));
@@ -974,7 +1315,27 @@ function settingsPanel() {
         row('Name', h('input', { value: d.name, required: true, maxlength: 100, 'aria-label': 'Name', oninput: e => { d.name = e.target.value; updateNav(); } })),
         ui.toggle('Anyone can view it without logging in', d.public, v => (d.public = v)),
         ui.toggle('Viewers can use its buttons too (turn on, shut down…)', d.openControls, v => (d.openControls = v)),
-        d.share && row('Who can see it', h('button', { type: 'button', onclick: shareDialog }, 'Choose…'))),
+        d.share && row('Who can see it', h('button', { type: 'button', onclick: shareDialog }, 'Choose…')),
+        row('Folder', h('input', { value: d.folder || '', maxlength: 100, list: 'folder-list', placeholder: 'None', 'aria-label': 'Folder', oninput: e => (d.folder = e.target.value) }), folders),
+        row('Tags', h('input', { value: (d.tags || []).join(', '), placeholder: 'Separated by commas', 'aria-label': 'Tags',
+          oninput: e => (d.tags = e.target.value.split(',').map(x => x.trim()).filter(Boolean)) })),
+        h('p', { class: 'hint' }, 'The dashboard list groups dashboards by folder; search and the tag chips find them. Up to 10 tags.')),
+      sec('Time and variables',
+        row('Time range', ui.select([...RANGES, ...quick(d.time || DEFAULT_TIME) ? [] : [['saved', spanText(d.time)]], ...quick(cur.time) || cur.time === d.time ? [] : [['shown', 'As shown now: ' + spanText(cur.time)]]],
+          quick(d.time || DEFAULT_TIME) ? (d.time || DEFAULT_TIME).from : 'saved', v => {
+            if (v !== 'saved') d.time = v === 'shown' ? { ...cur.time } : { from: v, to: 'now' };
+          }, { label: 'Time range' })),
+        h('p', { class: 'hint' }, 'What it opens with. Viewers can pick another at the top; theirs is kept in the address, not here.'),
+        (d.variables ||= []).map(variable),
+        h('div', {}, ui.button('Add variable', () => {
+          const names = new Set(d.variables.map(v => v.name));
+          let n = 1;
+          while (names.has('var' + n)) n++;
+          d.variables.push({ name: 'var' + n, kind: 'custom', values: ['a', 'b'] });
+          varsChanged();
+          render();
+        }, { icon: 'plus', small: true })),
+        h('p', { class: 'hint' }, 'Variables are pickers at the top. A widget’s data can use them, like $host/system, and so can its title.')),
       sec('Grid',
         row('Columns', ui.select([...new Set([6, 8, 12, 16, 24, n])].sort((a, b) => a - b).map(c => [c, c + ' columns']), n, v => {
           setCols(v);
@@ -1014,6 +1375,8 @@ function settingsPanel() {
         row('Font', ui.select([...t.sheet ? [['', 'From the theme']] : [], ...FONTS.map(([name, v]) => [v, name]),
           ...(t.font && !FONTS.some(([, v]) => v === t.font) ? [[t.font, 'Custom']] : [])],
         t.font || (t.sheet ? '' : FONTS[0][1]), v => set('font', v), { label: 'Font' }))),
+      versions,
+      snapshots,
       sec('Advanced',
         row('Text', chip('Text color', 'text', '#e9edf5')),
         row('Cards', chip('Card color', 'cardColor', '#121826')),
@@ -1040,20 +1403,22 @@ function settingsPanel() {
   render();
 }
 
-// shareDialog sets which users see or change the dashboard, and for admins its owner. Saved at once.
+// shareDialog sets which users and groups see or change the dashboard, and for admins its owner. Saved at once.
 async function shareDialog() {
   const d = cur.d;
   const [users, all] = await Promise.all([api(`/dashboards/${d.slug}/share`), me.admin ? api('/users') : []]);
-  const pick = u => h('select', { name: u.name, 'aria-label': 'Access for ' + u.name },
+  const label = u => u.group ? `${u.name} (group)` : u.name;
+  const pick = u => h('select', { name: u.name, 'aria-label': 'Access for ' + label(u), 'data-group': u.group && '1' },
     [['', u.all ? 'Sees it (all shared dashboards)' : 'No access'], ['view', 'Can view'], ['edit', 'Can view and change']]
       .map(([v, t]) => h('option', { value: v, selected: u.access === v }, t)));
-  const rows = users.map(u => field(u.name, pick(u)));
+  const rows = users.map(u => field(label(u), pick(u)));
   const owner = me.admin && h('select', {}, h('option', { value: '' }, 'Nobody: shared'),
     all.filter(u => !u.admin).map(u => h('option', { value: u.name, selected: u.name === d.owner }, u.name)));
   const box = modal('Who can see it', h('form', {
     onsubmit: async e => {
       e.preventDefault();
-      const body = { users: Object.fromEntries(rows.map(r => r.querySelector('select')).map(s => [s.name, s.value])) };
+      const sel = rows.map(r => r.querySelector('select')), of = g => Object.fromEntries(sel.filter(s => !!s.dataset.group === g).map(s => [s.name, s.value]));
+      const body = { users: of(false), groups: of(true) };
       if (await attempt(() => api(`/dashboards/${d.slug}/share`, { method: 'PUT', body }), 'Saved') === undefined) return;
       if (owner) d.owner = owner.value; // saved with the dashboard when you press Done
       box.close();
@@ -1079,11 +1444,11 @@ async function settingsDialog() {
   const d = modal('Server settings', body, buttons(h('button', { class: 'primary', onclick: () => d.close() }, 'Close')));
   const fill = async () => {
     // imported late: they import this file
-    const [{ backupsSection, availabilitySection }, users, { auditSection }, { historySection }, { tokensSection }] = await Promise.all([
+    const [{ backupsSection, availabilitySection }, users, { auditSection }, { historySection, recordingSection }, { tokensSection }] = await Promise.all([
       import('/static/backups.js'), import('/static/users.js'), import('/static/logs.js'), import('/static/history.js'), import('/static/tokens.js')]);
     body.replaceChildren(...await Promise.all([sourcesSection(fill), agentsSection(fill),
       users.usersSection(changed), users.loginsSection(changed), users.loginSection(changed), tokensSection(), rulesSection(),
-      historySection(), backupsSection(fill), availabilitySection(), auditSection()]));
+      historySection(), recordingSection(), backupsSection(fill), availabilitySection(), auditSection()]));
   };
   // changed: users or login settings changed, so me may have too (logged out, login turned off or on).
   const changed = async () => {
@@ -1107,12 +1472,17 @@ async function sourcesSection(fill) {
     h('p', { class: 'hint' }, 'Modules running on this server. Each one is a feed that widgets can show.'),
     h('ul', { class: 'list' }, list.map(i => h('li', {},
       h('span', {}, i.name, ' ', h('small', {}, mods[i.module]?.name || i.module + ' (not installed)'),
-        mods[i.module]?.blocked && h('span', { class: 'badge crashed', title: mods[i.module].blocked }, 'blocked')),
+        mods[i.module]?.blocked && h('span', { class: 'badge crashed', title: mods[i.module].blocked }, 'blocked'),
+        provBadge(i)),
       h('button', { onclick: () => showLogs({ feed: 'server/' + i.name }) }, 'Logs'),
-      h('button', { onclick: () => sourceDialog(i, mods, fill) }, 'Edit'),
-      h('button', { onclick: () => remove(i) }, 'Remove')))),
+      h('button', { onclick: () => sourceDialog(i, mods, fill), disabled: provLocked(i) }, 'Edit'),
+      h('button', { onclick: () => remove(i), disabled: provLocked(i) }, 'Remove')))),
     h('div', {}, h('button', { onclick: () => sourceDialog(null, mods, fill) }, 'Add source')));
 }
+
+// Items from provisioning files (docs/provisioning.md) are read-only unless their file says editable.
+export const provLocked = x => !!x.provisioned && !x.editable;
+export const provBadge = x => x.provisioned && h('span', { class: 'badge neutral', title: `From ${x.provisioned}${x.editable ? ': changes last until the file changes' : ': change the file instead'}` }, 'Provisioned');
 
 const showLogs = async what => (await import('/static/logs.js')).logsDialog(what);
 
@@ -1305,8 +1675,10 @@ async function rulesSection() {
   const logs = [['maxLogStore', num(r.maxLogStore, {}, GB), GB], ['maxLogMemory', num(r.maxLogMemory, { min: 1 }), MB],
     ['logChunk', num(r.logChunk, { min: 16, max: 65536 }, KB), KB], ['maxLogRate', num(r.maxLogRate, { step: 1 }, 1), 1],
     ['maxLogLine', num(r.maxLogLine, { min: 1, max: 4096 }, KB), KB], ['maxStreams', num(r.maxStreams, { min: 1, step: 1 }, 1), 1],
-    ['agentSpool', num(r.agentSpool), MB]];
+    ['agentSpool', num(r.agentSpool), MB], ['querySplit', num(r.querySplit, { step: 1 }, 60), 60],
+    ['queryParallel', num(r.queryParallel, { min: 1, max: 256, step: 1 }, 1), 1], ['queryCache', num(r.queryCache), MB]];
   const logIn = Object.fromEntries(logs.map(([k, el]) => [k, el]));
+  const cacheUrl = h('input', { value: r.queryCacheUrl || '', placeholder: 'redis://host:6379 or memcached://host:11211' });
   const durability = h('select', {}, h('option', { value: 'safe', selected: r.logDurability !== 'fast' }, 'Safe: on disk within a second'),
     h('option', { value: 'fast', selected: r.logDurability === 'fast' }, 'Fast: on disk once compressed'));
   const profile = h('select', {
@@ -1322,7 +1694,7 @@ async function rulesSection() {
       onsubmit: e => {
         e.preventDefault();
         const body = { maxRate: Math.round(rate.value * MB), maxMessage: Math.round(msg.value * MB), maxKeep: Math.round(keep.value * MB),
-          maxLogDB: Math.round(logdb.value * GB), agentRead: read.checked, profile: profile.value, logDurability: durability.value,
+          maxLogDB: Math.round(logdb.value * GB), agentRead: read.checked, profile: profile.value, logDurability: durability.value, queryCacheUrl: cacheUrl.value.trim(),
           ...Object.fromEntries(logs.map(([k, el, unit]) => [k, Math.round(el.value * unit)])) };
         attempt(() => api('/rules', { method: 'PUT', body }), 'Rules saved');
       },
@@ -1342,7 +1714,11 @@ async function rulesSection() {
       field('Lines a second per feed', logIn.maxLogRate, 'Faster sources are slowed down, not cut off. 0 means no limit.'),
       field('Longest line (KB)', logIn.maxLogLine, 'Longer lines are cut.'),
       field('Label combinations per feed', logIn.maxStreams, 'Past this, lines with new combinations keep their labels as fields instead.'),
-      field("Agents' log queue (MB)", logIn.agentSpool, 'Each agent keeps its log lines on its disk until the server confirms it saved them, so none are lost while the server is away. Past this, the oldest go first.')),
+      field("Agents' log queue (MB)", logIn.agentSpool, 'Each agent keeps its log lines on its disk until the server confirms it saved them, so none are lost while the server is away. Past this, the oldest go first.'),
+      field('Split queries every (minutes)', logIn.querySplit, 'A longer search or chart runs in parts of this much time, several at once. 0 means never split.'),
+      field('Parts of a query at once', logIn.queryParallel, 'More is faster on a machine with more cores.'),
+      field('Results cache (MB)', logIn.queryCache, "Charts over past hours and days are kept here, so they don't have to be counted again. 0 turns it off."),
+      field('Keep cached results in', cacheUrl, 'Empty keeps them in memory. A Redis or memcached address keeps them there instead.')),
     buttons(h('button', { class: 'primary' }, 'Save rules'))));
 }
 
@@ -1354,5 +1730,5 @@ customElements.define('w-json', class extends HTMLElement {
   }
 });
 
-me = await api('/me').catch(() => me);
+if (!location.pathname.startsWith('/s/')) me = await api('/me').catch(() => me); // a snapshot asks for nothing but itself
 route();

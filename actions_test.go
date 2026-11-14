@@ -17,9 +17,15 @@ import (
 
 // probe prints its role and settings, and with an action also its arguments.
 const probeJSON = `{"name":"Probe","settings":[{"key":"mode","label":"Mode","options":["fast","slow"]},{"key":"pass","label":"Pass","secret":true}],
-	"actions":[{"name":"show","label":"Show"},{"name":"peek","label":"Peek","hidden":true}]}`
+	"actions":[{"name":"show","label":"Show"},{"name":"peek","label":"Peek","hidden":true},
+	{"name":"data","label":"Data","hidden":true,"returns":"json"},{"name":"bad","label":"Bad","hidden":true,"returns":"json"},{"name":"big","label":"Big","hidden":true,"returns":"json"},{"name":"fail","label":"Fail","hidden":true,"returns":"json"},{"name":"now","label":"Now","hidden":true,"returns":"json","cache":60}]}`
 
 const probeRun = `#!/bin/sh
+if [ "$1" = data ]; then echo "{\"mac\":\"$ARG_MAC\",\"role\":\"$UNIDASH_ROLE\"}"; exit 0; fi
+if [ "$1" = bad ]; then echo "not json"; exit 0; fi
+if [ "$1" = fail ]; then echo '{"error": "no such table: x"}'; exit 2; fi
+if [ "$1" = now ]; then echo "{\"n\": \"$(date +%s%N)\", \"q\": \"$ARG_Q\"}"; exit 0; fi
+if [ "$1" = big ]; then printf '{"pad":"%05000d"}\n' 0; echo "noise on stderr" >&2; exit 0; fi
 if [ -n "$1" ]; then echo "$1 role=$UNIDASH_ROLE mode=$SETTING_MODE pass=$SETTING_PASS mac=$ARG_MAC ip=$ARG_IP"; exit 0; fi
 while :; do echo "{\"role\":\"$UNIDASH_ROLE\",\"mode\":\"$SETTING_MODE\",\"pass\":\"$SETTING_PASS\"}"; sleep 0.05; done
 `
@@ -169,11 +175,32 @@ func TestActionArgsAndRole(t *testing.T) {
 		{"pc/probe/actions/show", g.s.internal, `{"args":{"mac":"` + strings.Repeat("a", 1025) + `"}}`, 400, "bad argument"},
 		{"pc/probe/actions/show", g.s.internal, `{"args":{` + strings.Join(many, ",") + `}}`, 400, "at most 16"},
 		{"pc/probe/actions/show", g.s.internal, `{"args":"x"}`, 400, "bad request"},
+		{"server/p/actions/data", g.s.internal, args, 200, `{"mac":"aa:bb:cc:dd:ee:ff","role":"server"}`}, // returns: json
+		{"server/p/actions/bad", g.s.internal, "", 502, "isn't JSON"},
+		{"server/p/actions/big", g.s.internal, "", 200, `00000000000000000000"}`}, // over the old 2 KB, stderr kept apart
+		{"server/p/actions/fail", g.s.internal, "", 502, "no such table: x"},
 	} {
 		code, body := g.call("POST", "/api/feeds/"+c.path, c.auth, c.body)
 		if code != c.code || !strings.Contains(body, c.want) {
 			t.Errorf("%s %.40s: got %d %q, want %d containing %q", c.path, c.body, code, body, c.code, c.want)
 		}
+	}
+
+	if _, body := g.call("POST", "/api/feeds/server/p/actions/fail", g.s.internal, ""); strings.TrimSpace(body) != "no such table: x" {
+		t.Errorf("a data action's error should be its own reason: %q", body)
+	}
+
+	// An action with cache answers the same arguments from the cache, and other arguments afresh.
+	_, a1 := g.call("POST", "/api/feeds/server/p/actions/now", g.s.internal, `{"args":{"q":"x","from":"1"}}`)
+	_, a2 := g.call("POST", "/api/feeds/server/p/actions/now", g.s.internal, `{"args":{"from":"1","q":"x"}}`)
+	_, a3 := g.call("POST", "/api/feeds/server/p/actions/now", g.s.internal, `{"args":{"q":"y","from":"1"}}`)
+	if !strings.Contains(a1, `"q": "x"`) || a1 != a2 || a1 == a3 {
+		t.Errorf("cached answers: %q %q %q", a1, a2, a3)
+	}
+
+	// A widget's action takes arguments too, and data comes back as JSON.
+	if code, body := g.call("POST", "/api/dashboards/d/widgets/a/actions/data", "sess", args); code != 200 || strings.TrimSpace(body) != `{"mac":"aa:bb:cc:dd:ee:ff","role":"agent"}` {
+		t.Errorf("widget action with data: %d %q", code, body)
 	}
 
 	// The agent checks arguments again, whatever the server sends.
@@ -201,8 +228,11 @@ func TestFeedListTokens(t *testing.T) {
 		got, body := g.call("GET", "/api/feeds", auth, "")
 		var feeds []feedView
 		json.Unmarshal([]byte(body), &feeds)
-		if got != code || code == 200 && (len(feeds) != 5 || feeds[0].ID != "server/push" || feeds[1].ID != "server/unidash" || feeds[2].ID != "server/p" ||
-			feeds[3].ID != "pc/agent" || feeds[4].ID != "pc/probe" || !feeds[4].Online || feeds[4].Manifest == nil) {
+		if len(feeds) > 0 && feeds[0].ID == "server/audit" && auth != "pc-token" { // the server and admins see the audit feed, agents don't
+			feeds = feeds[1:]
+		}
+		if got != code || code == 200 && (len(feeds) != 6 || feeds[0].ID != "server/push" || feeds[1].ID != "server/recorded" || feeds[2].ID != "server/unidash" ||
+			feeds[3].ID != "server/p" || feeds[4].ID != "pc/agent" || feeds[5].ID != "pc/probe" || !feeds[5].Online || feeds[5].Manifest == nil) {
 			t.Errorf("GET /api/feeds as %.8s: got %d %s, want %d", auth, got, body, code)
 		}
 	}
@@ -267,5 +297,10 @@ func TestSettingRoles(t *testing.T) {
 	}
 	if err := (&Manifest{Settings: []Setting{{Key: "k", Role: "both"}}}).check("x"); err == nil {
 		t.Fatal("a bad role was accepted")
+	}
+	for _, a := range []Action{{Name: "q", Cache: 10}, {Name: "q", Returns: "json", Cache: 3601}, {Name: "q", Returns: "json", Cache: -1}} {
+		if (&Manifest{Actions: []Action{a}}).check("x") == nil {
+			t.Errorf("accepted %+v: cache is only for data actions, up to an hour", a)
+		}
 	}
 }

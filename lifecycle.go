@@ -83,7 +83,7 @@ func (a *agent) leave(reason string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	body, _ := json.Marshal(map[string]string{"reason": reason})
-	if resp, err := a.request(ctx, "/api/agent/bye", strings.NewReader(string(body))); err == nil {
+	if resp, err := a.request(ctx, a.target(), "/api/agent/bye", strings.NewReader(string(body))); err == nil {
 		resp.Body.Close()
 	}
 }
@@ -101,30 +101,47 @@ func stateDir() string {
 	return dir
 }
 
+// savedServers reads server.json: a list of moves, one per configured address, or the single move
+// earlier agents saved.
+func savedServers() ([]savedServer, error) {
+	b, err := os.ReadFile(filepath.Join(stateDir(), "server.json"))
+	if err != nil {
+		return nil, err
+	}
+	var list []savedServer
+	if err := json.Unmarshal(b, &list); err != nil {
+		var one savedServer
+		if json.Unmarshal(b, &one) != nil {
+			return nil, err
+		}
+		list = []savedServer{one}
+	}
+	return list, nil
+}
+
 // loadSavedServer returns the HTTPS address and pin to use instead of the configured from, if the
 // agent moved there before.
 func loadSavedServer(from string) (url, pin string) {
 	if stateDir() == "" {
 		return from, ""
 	}
-	var s savedServer
-	b, err := os.ReadFile(filepath.Join(stateDir(), "server.json"))
-	if err == nil {
-		err = json.Unmarshal(b, &s)
-	}
+	list, err := savedServers()
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Printf("saved server address: %v", err)
 	}
-	if err != nil || s.From != from || s.Pin == "" {
-		return from, ""
+	for _, s := range list {
+		if s.From == from && s.Pin != "" {
+			return s.URL, s.Pin
+		}
 	}
-	return s.URL, s.Pin
+	return from, ""
 }
 
 // moveToHTTPS is the agent's answer to a pin from a server it reaches over plain HTTP: if the same
 // address answers over HTTPS with that key, it remembers the move and restarts on HTTPS.
 func (a *agent) moveToHTTPS(pin string) {
-	if !strings.HasPrefix(a.server, "http://") || !a.moving.CompareAndSwap(false, true) {
+	t := a.target()
+	if !strings.HasPrefix(t.url, "http://") || !a.moving.CompareAndSwap(false, true) {
 		return
 	}
 	defer a.moving.Store(false)
@@ -132,7 +149,7 @@ func (a *agent) moveToHTTPS(pin string) {
 		log.Print("the server offers HTTPS, but without a state directory the agent can't remember the move; staying on HTTP")
 		return
 	}
-	url := "https://" + strings.TrimPrefix(a.server, "http://")
+	url := "https://" + strings.TrimPrefix(t.url, "http://")
 	client := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: pinnedTLS(pin)}}
 	resp, err := client.Get(url + "/api/me")
 	if err != nil {
@@ -140,11 +157,9 @@ func (a *agent) moveToHTTPS(pin string) {
 		return
 	}
 	resp.Body.Close()
-	from := a.from
-	if from == "" {
-		from = a.server
-	}
-	b, _ := json.Marshal(savedServer{From: from, URL: url, Pin: pin})
+	list, _ := savedServers()
+	list = slices.DeleteFunc(list, func(s savedServer) bool { return s.From == t.from })
+	b, _ := json.Marshal(append(list, savedServer{From: t.from, URL: url, Pin: pin}))
 	if err := writeAtomic(filepath.Join(stateDir(), "server.json"), b); err != nil {
 		log.Printf("can't remember the move to HTTPS: %v", err)
 		return

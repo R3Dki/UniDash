@@ -33,6 +33,7 @@ type queryStats struct {
 	Matched int   `json:"matched"` // made it through the pipeline
 	Bytes   int64 `json:"bytes"`   // of lines read
 	Millis  int64 `json:"ms"`
+	Cached  int   `json:"cached,omitempty"` // parts taken from the results cache (logcache.go)
 }
 
 // newLineCtx starts a line with its stream's labels and its fields (as text) as labels.

@@ -1,17 +1,36 @@
 # Plan: everything Loki and Grafana have that UniDash doesn't
 
-Status (2026-11-14): phases 1 to 4 are built, and phase 5 in part.
+Status (2026-11-14): phases 1 to 8 are built, and phase 9 in part.
 - Phase 1: the log format and `logs` in module.json, the log store, retention, limits, profiles, backups, moving old
   tables, the agent's state folder and its confirmed log queue, the journal module on the store.
 - Phase 2: LogQL over logs and numeric history, the query API (volume, patterns, fields, labels, context, live tail,
   delete), API tokens, the Loki-compatible API, self-monitoring.
 - Phase 3: the Explore page.
 - Phase 4: `unidash tail` and the files module, the docker module, syslog, Loki and OTLP receivers, pushes to
-  UniDash's own port (Loki and OTLP).
-- Phase 5: query rules with `for`, no data, per-series alert states, resolved and repeat notifications, and the notify
-  module (ntfy, Telegram, email, Discord, Slack, Gotify, webhook). Not yet: routing, grouping, silences and quiet
-  hours, recording rules, annotations, Matrix and Pushover.
-- Not yet from phase 4: the `unidash pipe` stages (parse, relabel, redact, sample at the edge).
+  UniDash's own port (Loki and OTLP), `unidash pipe` (parse, relabel, redact, sample at the edge).
+- Phase 5: query rules with `for`, no data, per-series alert states, resolved and repeat notifications, routing,
+  grouping, templates, silences and quiet hours (the scheduler module), the notify module (ntfy, Telegram, email,
+  Discord, Slack, Gotify, Matrix, Pushover, webhook), recording rules, annotations.
+- Phase 6: the dashboard time range, widget options, variables, query panels with display settings, thresholds,
+  mappings, overrides, transformations, data links and inspect, and the panel elements (state timeline, status
+  history, histogram, Markdown, alert list, dashboard list) in ui.js, used as query panel visualizations (state
+  timeline, status history, histogram, text), the built-in Text and Dashboard list widgets and the scheduler's Alerts
+  widget, and Add to dashboard from Explore (39).
+- Phase 7: actions that return data (with `cache` for queries), the prometheus, influxdb, sql and jsonapi modules, and
+  the query panel's source picker.
+- Phase 8: versions, folders, tags, search, stars and home dashboards, playlists and kiosk mode, groups (also in
+  *Who can see it*), OIDC single sign-on and trusted proxy headers, provisioning (59: dashboards, sources and
+  recording rules; not users and groups), library widgets (60) and snapshots (61).
+- Phase 9 in part: object storage (69: chunks older than a setting move to an S3-compatible bucket, read back through
+  an LRU cache on disk; the index stays in `logs.sqlite`, and keys are laid out by organization and day so per-day
+  index files can join them later).
+  Also query splitting and the results cache (70: parts per hour, several at once, sized by the profile; metric
+  results of wholly past parts cached in memory, Redis or memcached, keyed by the caller's permissions and dropped
+  when late lines, deletes or retention change their times), agents with several server addresses (71: next address
+  on failure, back to the first when it answers again, pins per address) and audit events in the log store (78: the
+  admin-only feed `server/audit`, kept a year, and forwarding to a SIEM as syslog or a webhook). Not yet: PostgreSQL
+  state (72), server roles (73), cluster membership (74), live data across instances (75), organizations and quotas
+  (76, 77); then phases 10 (traces and profiles) and 11 (operations). Phase 12 (Windows and macOS agents) waits.
 
 Changes from the spec below: lines over a feed's lines-a-second limit are slowed down rather than dropped, lines over
 its label combinations keep their labels as fields, fields don't split a metric's series (like Loki's structured
@@ -422,8 +441,10 @@ The scheduler stays the one engine; it gains:
 
 ### 10. Scaling out
 
-- **Object storage**: chunks and closed index files go to an S3-compatible bucket; each instance keeps recent ones
-  on local disk as a cache (size by setting). The local backend stays the default and the one a Pi uses.
+- **Object storage** (built for chunks, objstore.go): chunks and closed index files go to an S3-compatible bucket;
+  each instance keeps recent ones on local disk as a cache (size by setting). The local backend stays the default
+  and the one a Pi uses. Chunks live at `<prefix>chunks/<org>/<day>/<stream>/<id>-<hash>`; a day's index file can
+  go to `<prefix>index/<org>/<day>` next to them.
 - **Index for clusters**: the label index is written per period (a day) as a file next to its chunks, so any querier
   can read it from the bucket; the open period lives with the ingesters.
 - **Shared state** (decided: PostgreSQL in cluster mode): the state file's contents (settings, users, dashboards,

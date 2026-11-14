@@ -522,6 +522,93 @@ button .ui-spin { width: 14px; height: 14px; border-color: color-mix(in srgb, cu
 .ui-logs .pill:hover { background: color-mix(in srgb, var(--accent), var(--text) 14%); }
 .ui-logs .pill b:not(:empty) { padding-left: 6px; border-left: 1px solid color-mix(in srgb, var(--on-accent) 35%, transparent); font-weight: 500; }
 
+/* Panels (ui-panels.js). State timelines and status histories: a label column, then a track a row, each band or cell
+   in its state's color (--c); the one pointed at gets a ring. Histograms are charts (.ui-chart) with percentile lines. */
+:is(.ui-timeline, .ui-status) { display: grid; gap: 8px; min-width: 0; }
+:is(.ui-timeline, .ui-status) .box { position: relative; min-width: 0; border-radius: 6px; touch-action: pan-y; }
+:is(.ui-timeline, .ui-status) .box:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+:is(.ui-timeline, .ui-status) .lanes {
+  display: grid; grid-template-columns: fit-content(35%) minmax(0, 1fr); grid-template-rows: repeat(var(--n, 1), minmax(0, 1fr)) auto;
+  gap: 4px 10px; height: 100%;
+}
+:is(.ui-timeline, .ui-status) .name { align-self: center; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
+:is(.ui-timeline, .ui-status) .track { position: relative; min-width: 0; }
+:is(.ui-timeline, .ui-status) .ticks { position: relative; height: 14px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+:is(.ui-timeline, .ui-status) .ticks small { font-size: inherit; }
+:is(.ui-timeline, .ui-status) .none { grid-column: 1 / -1; place-self: center; font-size: 13px; color: var(--muted); }
+.ui-timeline .track { overflow: hidden; background: var(--control); border-radius: 4px; }
+.ui-timeline .track i {
+  position: absolute; top: 0; bottom: 0; display: flex; align-items: center; justify-content: center; padding: 0 5px; overflow: hidden;
+  background: var(--c); font: 500 11px var(--font); white-space: nowrap;
+}
+.ui-timeline .track i span { overflow: hidden; text-overflow: ellipsis; }
+.ui-timeline .track i.on { box-shadow: inset 0 0 0 2px var(--text); }
+.ui-timeline .ticks small { position: absolute; top: 0; translate: -50% 0; }
+.ui-status .track { display: grid; grid-template-columns: repeat(var(--m, 1), minmax(0, 1fr)); gap: var(--g, 2px); }
+.ui-status .track i { min-width: 0; background: var(--c); border-radius: 2px; }
+.ui-status .track i.gap { background: var(--control); }
+.ui-status .track i.on { position: relative; z-index: 1; outline: 2px solid var(--text); outline-offset: 1px; }
+.ui-status .ticks { display: flex; justify-content: space-between; gap: 8px; }
+.ui-histogram .mark { stroke: var(--text); stroke-dasharray: 3 3; opacity: 0.55; }
+
+/* Markdown (ui.markdown): text sized for a widget; its text can be selected */
+.ui-md { min-width: 0; font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.ui-md > :first-child { margin-top: 0; }
+.ui-md > :last-child { margin-bottom: 0; }
+.ui-md :is(h1, h2, h3, h4, h5, h6) { margin: 1.1em 0 0.4em; font-weight: 600; line-height: 1.25; }
+.ui-md h1 { font-size: 1.45em; }
+.ui-md h2 { font-size: 1.25em; }
+.ui-md h3 { font-size: 1.1em; }
+.ui-md :is(h4, h5, h6) { font-size: 1em; }
+.ui-md :is(p, ul, ol, blockquote, pre), .ui-md .ui-table-wrap { margin: 0.6em 0; }
+.ui-md :is(ul, ol) { padding-left: 1.4em; }
+.ui-md li > :is(p, ul, ol) { margin: 0.15em 0; }
+.ui-md a { color: var(--accent); text-decoration: none; }
+.ui-md a:hover { text-decoration: underline; }
+.ui-md code { padding: 1px 5px; background: var(--control); border-radius: 4px; font: 0.88em var(--mono); }
+.ui-md pre { overflow-x: auto; padding: 10px 12px; background: var(--field); border: 1px solid var(--line); border-radius: var(--radius-control); line-height: 1.45; }
+.ui-md pre code { padding: 0; background: none; }
+.ui-md blockquote { padding-left: 12px; border-left: 3px solid var(--line); color: var(--muted); }
+.ui-md hr { margin: 1em 0; border: 0; border-top: 1px solid var(--line); }
+
+/* Chips: labels on alerts and tags on dashboards; a tag to filter by is a button, pressed while it's picked */
+.ui-chip { display: inline-flex; align-items: center; padding: 1px 7px; background: var(--control); border-radius: var(--radius-pill); font-size: 11.5px; font-weight: 500; color: var(--text); white-space: nowrap; }
+.ui-chip small { font-size: inherit; font-weight: 400; color: var(--muted); }
+.ui-chip[data-tone] { background: color-mix(in srgb, var(--tone) 16%, transparent); color: var(--tone); }
+button.ui-chip { padding: 3px 10px; border: 1px solid transparent; font: 500 12px/1.2 var(--font); }
+button.ui-chip[aria-pressed=true] { background: var(--accent-soft); border-color: var(--accent); }
+
+/* Alerts (ui.alertList): the state, the name and how long, then severity and labels; resolved ones step back */
+.ui-alerts { display: grid; gap: 14px; min-width: 0; }
+.ui-alerts .head { display: flex; align-items: center; gap: 6px; padding: 0 4px 2px; font-size: 13px; }
+.ui-alerts .head small { color: var(--muted); }
+.ui-alerts .head .badge { margin-left: auto; }
+.ui-alerts ul { display: grid; margin: 0; padding: 0; list-style: none; }
+.ui-alerts li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 6px 10px; padding: 9px 4px; }
+.ui-alerts li + li { border-top: 1px solid var(--line); }
+.ui-alerts .name { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.ui-alerts .v { margin-left: 8px; font-weight: 400; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ui-alerts time { font-size: 12px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ui-alerts .chips { grid-column: 2 / -1; display: flex; flex-wrap: wrap; gap: 4px; }
+.ui-alerts .chips:empty { display: none; }
+.ui-alerts li[data-state=resolved] .name { font-weight: 500; color: var(--muted); }
+
+/* Dashboard list (ui.dashboardList): search and tag chips, then rows like ui.list's, starred ones first */
+.ui-dashes { display: grid; gap: 10px; min-width: 0; }
+.ui-dashes .find { display: grid; gap: 8px; }
+.ui-dashes .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.ui-dashes .chips:empty { display: none; }
+.ui-dashes h4 { margin: 6px 4px 0; font-size: 11px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.ui-dashes a.row { text-decoration: none; }
+.ui-dashes a.row:hover { background: var(--control); }
+.ui-dashes .lead.starred { color: var(--warn); }
+.ui-dashes .lead.starred .ic { fill: currentColor; }
+.ui-dashes .val { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; max-width: 55%; }
+.ui-dashes li:has(> .star) { display: flex; align-items: center; gap: 2px; }
+.ui-dashes li > .row { flex: 1; }
+.ui-dashes .star.on { color: var(--warn); }
+.ui-dashes .star.on .ic { fill: currentColor; }
+
 /* World maps (ui.worldMap). Regions with data take their scale color as --c; points glow and links run in theirs.
    Land is --land, and with highlight the target is --land-lit and the rest --land-dim, data or not. */
 .ui-map {

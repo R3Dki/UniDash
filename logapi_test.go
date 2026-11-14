@@ -241,7 +241,7 @@ func TestLokiAPIAndTokens(t *testing.T) {
 	if !strings.Contains(body, `"resultType":"vector"`) || !strings.Contains(body, `"2"]`) {
 		t.Errorf("vector(1)+vector(1): %s", body)
 	}
-	if _, body := call("GET", "/loki/api/v1/labels", admin, ""); !strings.Contains(body, `"data":["agent","feed","level","module","unit"]`) {
+	if _, body := call("GET", "/loki/api/v1/labels", admin, ""); !strings.Contains(body, `"data":["agent","feed","kind","level","module","ok","unit","user"]`) { // the audit feed's too
 		t.Errorf("labels: %s", body)
 	}
 	if _, body := call("GET", "/loki/api/v1/label/unit/values", admin, ""); !strings.Contains(body, `"data":["a.service","b.service"]`) {
@@ -338,5 +338,34 @@ func TestQueryNeedsLogin(t *testing.T) {
 		if code, _ := get(p, "nobody"); code != 401 {
 			t.Errorf("%s as a guest: %d", p, code)
 		}
+	}
+}
+
+func TestRecordingRules(t *testing.T) {
+	s, get := queryRig(t)
+	f := s.hub.ensure("desk/logs", "logs", false)
+	now := time.Now()
+	for i := range 6 {
+		s.hub.publish(f, journal(now.Unix()-int64(30-i), "3", []string{"a.service", "b.service", "a.service"}[i%3], fmt.Sprint("err ", i)))
+	}
+	s.hub.logs.Load().sync()
+	if err := checkRecording([]RecordingRule{{Name: "x", Query: `{module="logs"}`, Every: 60}}); err == nil {
+		t.Error("took a log query")
+	}
+	if err := checkRecording([]RecordingRule{{Name: "bad name", Query: `vector(1)`, Every: 60}}); err == nil {
+		t.Error("took a bad name")
+	}
+	r := RecordingRule{Name: "errors", Query: `sum by (unit) (count_over_time({module="logs"}[1m]))`, Every: 60}
+	if err := checkRecording([]RecordingRule{r}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.recordRule(t.Context(), r, now); err != nil {
+		t.Fatal(err)
+	}
+	s.hub.logs.Load().sync()
+	_, body := get(fmt.Sprintf("/api/query?q=%s&from=%d&to=%d&step=60", urlq(`last_over_time({feed="server/recorded", rule="errors"} | unwrap value [5m]) by (unit)`),
+		now.Unix()-60, now.Unix()+60), "sess")
+	if !strings.Contains(body, `"labels":{"unit":"a.service"}`) || !strings.Contains(body, `"v":4}`) || !strings.Contains(body, `"v":2}`) {
+		t.Errorf("recorded: %s", body)
 	}
 }

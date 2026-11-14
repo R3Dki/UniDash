@@ -4,12 +4,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAuditAndModuleLogs(t *testing.T) {
@@ -119,5 +122,75 @@ func TestAuditAndModuleLogs(t *testing.T) {
 	}
 	if code, _, _ := call("GET", "/api/logs?feed=x", admin, ""); code != 400 {
 		t.Errorf("a bad feed should be refused: %d", code)
+	}
+}
+
+func TestAuditFeedAndForwarding(t *testing.T) {
+	s, get := queryRig(t)
+	s.st.update(func(st *State) error {
+		st.Users["bob"] = &User{Modules: []string{"*"}}
+		st.Logins[hashToken("bob")] = &Login{User: "bob"}
+		return nil
+	})
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+	put := func(body string) {
+		t.Helper()
+		req, _ := http.NewRequest("PUT", ts.URL+"/api/audit/settings", strings.NewReader(body))
+		req.AddCookie(&http.Cookie{Name: "session", Value: "sess"})
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != 204 {
+			t.Fatalf("audit settings %s: %v %v", body, resp, err)
+		}
+	}
+	if keep := s.logsKeep(s.historySettings())("server/audit", "audit"); keep != 365*86400 {
+		t.Errorf("the audit feed keeps a year by default, got %d s", keep)
+	}
+
+	// syslog over UDP
+	udp, _ := net.ListenPacket("udp", "127.0.0.1:0")
+	defer udp.Close()
+	put(`{"keep":86400,"forward":"udp://` + udp.LocalAddr().String() + `"}`)
+	udp.SetReadDeadline(time.Now().Add(5 * time.Second))
+	buf := make([]byte, 4096)
+	n, _, err := udp.ReadFrom(buf)
+	if msg := string(buf[:n]); err != nil || !strings.HasPrefix(msg, "<110>1 ") || !strings.Contains(msg, " unidash - change - {") || !strings.Contains(msg, `"what":"Changed the audit settings"`) {
+		t.Errorf("syslog: %q %v", msg, err)
+	}
+	if keep := s.logsKeep(s.historySettings())("server/audit", "audit"); keep != 86400 {
+		t.Errorf("keep: %d", keep)
+	}
+
+	// a JSON webhook, with its Authorization header kept from browsers
+	got := make(chan string, 4)
+	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got <- r.Header.Get("Authorization") + " " + string(b)
+	}))
+	defer hook.Close()
+	put(`{"keep":86400,"forward":"` + hook.URL + `","auth":"Bearer x"}`)
+	select {
+	case m := <-got:
+		if !strings.HasPrefix(m, "Bearer x {") || !strings.Contains(m, `"user":"admin"`) || !strings.Contains(m, `"kind":"change"`) {
+			t.Errorf("webhook: %s", m)
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("nothing reached the webhook")
+	}
+	if _, body := get("/api/audit/settings", "sess"); strings.Contains(body, "Bearer") || !strings.Contains(body, `"hasAuth":true`) {
+		t.Errorf("settings: %s", body)
+	}
+
+	// searchable in the log store, by admins only
+	s.hub.logs.Load().sync()
+	q := "/api/query?q=" + url.QueryEscape(`{feed="server/audit", kind="change", user="admin", ok="true"}`)
+	if _, body := get(q, "sess"); !strings.Contains(body, `"line":"Changed the audit settings"`) {
+		t.Errorf("admin's search: %s", body)
+	}
+	if _, body := get(q, "bob"); strings.Contains(body, "Changed") {
+		t.Errorf("bob sees every module, but not the audit feed: %s", body)
+	}
+	if code, _ := get("/api/feeds/server/audit", "bob"); code < 400 {
+		t.Errorf("bob read the audit feed: %d", code)
 	}
 }

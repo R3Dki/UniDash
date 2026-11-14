@@ -33,7 +33,8 @@ import (
 //   - streams and stream_labels: each stream and its labels, so a query finds its streams
 //     without reading lines.
 //   - chunks: a stream's lines, oldest first, compressed together (see encodeChunk), about
-//     logChunk bytes each. Lines are only read back by decompressing their chunk.
+//     logChunk bytes each. Lines are only read back by decompressing their chunk. With object
+//     storage, older chunks keep only their row here and their data is in a bucket (objstore.go).
 //   - head: lines not in a chunk yet. They're also in memory, where queries read them, and are
 //     written here within a second so a crash loses nothing (with logDurability "fast" they're
 //     not, and a crash loses what's in memory). A stream's head becomes a chunk once it's big
@@ -72,6 +73,9 @@ type LogSpec struct {
 	Time   string            `json:"time,omitempty"`   // default "ts"; without one, when it arrived
 	Labels map[string]string `json:"labels,omitempty"` // label → path ("": labels.<label>, else <label>)
 	Fields []string          `json:"fields,omitempty"` // more paths kept with each line; "*" = every other key
+	// AnyLabels takes every key of a message's labels object as a label, up to 15, for sources
+	// whose labels aren't known ahead, like the server's recorded series.
+	AnyLabels bool `json:"anyLabels,omitempty"`
 }
 
 var (
@@ -181,7 +185,13 @@ func (sp *LogSpec) entry(it any, now int64) parsedLine {
 		}
 	}
 	for k, v := range given { // labels the module doesn't declare are kept as fields
-		if _, ok := sp.Labels[k]; !ok {
+		if _, ok := sp.Labels[k]; ok {
+			continue
+		}
+		s := text(v)
+		if sp.AnyLabels && len(l.labels) < 16 && labelRe.MatchString(k) && !slices.Contains(builtinLabels, k) && s != "" && len(s) <= 128 && !strings.ContainsRune(s, 0) {
+			l.labels[k] = s
+		} else {
 			fields[k] = v
 		}
 	}
@@ -368,7 +378,9 @@ type logStore struct {
 	appended   atomic.Int64 // lines added since the server started, for self-monitoring
 	queries    atomic.Int64 // queries run, and the milliseconds they took
 	queryMs    atomic.Int64
+	qcache     atomic.Pointer[queryCache] // past results of metric queries (logcache.go); nil for none
 	tails      []*logTail
+	obj        bucketState // object storage for older chunks (objstore.go)
 	closed     bool
 	wake       chan struct{}
 	flushes    chan chan struct{}
@@ -429,13 +441,16 @@ func (s *Server) openLogStore() {
 		return
 	}
 	s.hub.logs.Store(ls)
+	s.applyObjectStore(ls)
 	s.defineLogs(ls)
 	s.replayLogs(ls)
 }
 
 // defineLogs tells the store which of this server's and the connected agents' modules write logs.
 func (s *Server) defineLogs(ls *logStore) {
-	ls.define(pushModule, &pushManifest)
+	for id, m := range builtinModules {
+		ls.define(id, m)
+	}
 	for id, m := range s.mods {
 		ls.define(id, &m.Manifest)
 	}
@@ -484,6 +499,11 @@ func (s *Server) replayLogs(ls *logStore) {
 
 func newLogStore(path string, rules *atomic.Pointer[Rules]) (*logStore, error) {
 	sdb, err := openSQLite(path, logSchema)
+	if err == nil {
+		if err = bucketSchema(sdb); err != nil {
+			sdb.Close()
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -648,6 +668,7 @@ func (ls *logStore) append(feed, module string, lines []parsedLine) error {
 // appendLines is append, without the lines-a-second limit unless limit. It returns the seq of
 // the last line it added: once committed reaches it, the lines are safe (0: nothing to wait for).
 func (ls *logStore) appendLines(feed, module string, lines []parsedLine, limit bool) (last int64, err error) {
+	defer ls.cacheWrote(feed, lines) // after they're in: a query that began before must not be kept
 	r := ls.rules.Load()
 	if limit {
 		ls.rmu.Lock()
@@ -1074,8 +1095,8 @@ func (ls *logStore) recent(feed string, n int) ([]parsedLine, error) {
 }
 
 // retain deletes what's due at now (unix seconds): chunks past their feed's time (keep returns
-// seconds, 0 = forever), then the oldest while the store is over its size limit, then streams
-// left with no lines.
+// seconds, 0 = forever), then the oldest on local disk while the store is over its size limit,
+// then streams left with no lines. Chunks in a bucket leave their key for the bucket loop.
 func (ls *logStore) retain(now int64, keep func(feed, module string) int64) error {
 	var errs []error
 	for feed, module := range ls.feeds() {
@@ -1087,13 +1108,13 @@ func (ls *logStore) retain(now int64, keep func(feed, module string) int64) erro
 	if limit := ls.rules.Load().MaxLogStore; limit > 0 {
 		for i := 0; i < 100; i++ {
 			used := ls.used()
-			var total int64
-			ls.sql.QueryRow("SELECT count(*) FROM chunks").Scan(&total)
+			var total int64 // chunks in the bucket take no space here
+			ls.sql.QueryRow("SELECT count(*) FROM chunks WHERE key IS NULL").Scan(&total)
 			if used <= limit*9/10 || total == 0 {
 				break
 			}
 			n := min(total, max(1, (used-limit*9/10)*total/used+1))
-			_, err := ls.sql.Exec("DELETE FROM chunks WHERE id IN (SELECT id FROM chunks ORDER BY t1 LIMIT ?)", n)
+			_, err := ls.sql.Exec("DELETE FROM chunks WHERE id IN (SELECT id FROM chunks WHERE key IS NULL ORDER BY t1 LIMIT ?)", n)
 			if err != nil {
 				errs = append(errs, err)
 				break
@@ -1184,6 +1205,7 @@ func (ls *logStore) close() {
 	ls.mu.Unlock()
 	ls.poke()
 	<-ls.done
+	ls.stopBucket()
 	if err := ls.sql.Close(); err != nil {
 		log.Printf("log store: %v", err)
 	}
@@ -1214,6 +1236,7 @@ func (s *Server) replaceLogStore(src string) error {
 		return errors.Join(err, oerr)
 	}
 	ls.specs = specs
+	ls.setBucket(old.obj.cur.Load())
 	s.hub.logs.Store(ls)
 	return err
 }

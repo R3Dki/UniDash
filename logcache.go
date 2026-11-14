@@ -1,0 +1,728 @@
+package main
+
+// Query splitting and the results cache (plan item 70).
+//
+// A query longer than the profile's split (Rules.QuerySplit) runs as one part per interval, up to
+// QueryParallel parts at once. A metric query's parts are joined series by series; a log query's
+// go in the order it returns lines, until it has its limit.
+//
+// A metric part that covers its interval whole, and ended before the head (the last few minutes,
+// where lines still arrive), is kept in the results cache: in memory (an LRU of QueryCache bytes),
+// or in Redis or memcached (QueryCacheURL). Its key is the query, the interval, the step and whose
+// permissions it ran with (seeKey), so nobody gets a result built from streams they can't see.
+//
+// Lines can still arrive late, be deleted or expire. Each such change leaves a mark: a feed (""
+// for all), a time range and when. An entry made before a mark that overlaps its data and feeds
+// is stale.
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"container/list"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/gob"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	cacheHead     = 10 * time.Minute // parts ending later than this ago aren't cached: lines still come in there
+	cacheTTL      = 24 * time.Hour
+	maxQueryParts = 256 // a longer query gets longer parts
+)
+
+// ---- splitting
+
+// walkExpr calls f on e and every expression inside it.
+func walkExpr(e lqExpr, f func(lqExpr)) {
+	f(e)
+	switch x := e.(type) {
+	case *lqVectorAgg:
+		walkExpr(x.Inner, f)
+	case *lqBinOp:
+		walkExpr(x.L, f)
+		walkExpr(x.R, f)
+	case *lqLabelReplace:
+		walkExpr(x.Inner, f)
+	}
+}
+
+// splittable says whether e's result over a time range is its results over the parts of the range
+// joined: true unless it reads no lines, or uses sort (by the last value of all) or and, or and
+// unless (on whole series, not step by step).
+func splittable(e lqExpr) bool {
+	reads, ok := false, true
+	walkExpr(e, func(x lqExpr) {
+		switch x := x.(type) {
+		case *lqRangeAgg:
+			reads = true
+		case *lqVectorAgg:
+			ok = ok && x.Op != "sort" && x.Op != "sort_desc"
+		case *lqBinOp:
+			op := strings.ToLower(x.Op)
+			ok = ok && op != "and" && op != "or" && op != "unless"
+		}
+	})
+	return reads && ok
+}
+
+// lookback is how far before a step a metric expression reads lines.
+func lookback(e lqExpr) int64 {
+	var n int64
+	walkExpr(e, func(x lqExpr) {
+		if r, ok := x.(*lqRangeAgg); ok {
+			n = max(n, int64(r.Range+r.Offset))
+		}
+	})
+	return n
+}
+
+// splitFor is the length of e's parts over [from, to): the profile's split, doubled until a part
+// is at least e's lookback (so parts don't each read far more than their own interval) and there
+// are at most maxQueryParts. 0 means don't split.
+func (q *runQuery) splitFor(e lqExpr, from, to int64) int64 {
+	split := q.ls.rules.Load().QuerySplit * 1e9
+	if split <= 0 {
+		return 0
+	}
+	for split < lookback(e) || (to-from)/split > maxQueryParts {
+		split *= 2
+	}
+	if to-from <= split {
+		return 0
+	}
+	return split
+}
+
+func (q *runQuery) parallel() int { return max(1, q.ls.rules.Load().QueryParallel) }
+
+// each runs part(k) for every k < n, up to parallel() at once, each with its own copy of q, whose
+// stats and feeds are added to q's after. The first error stops the rest.
+func (q *runQuery) each(ctx context.Context, n int, part func(ctx context.Context, sub *runQuery, k int) error) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	subs := make([]runQuery, n)
+	sem := make(chan struct{}, q.parallel())
+	if q.feeds == nil {
+		q.feeds = map[string]bool{}
+	}
+	var wg sync.WaitGroup
+	for k := range n {
+		subs[k] = *q
+		subs[k].stats, subs[k].feeds = queryStats{}, map[string]bool{}
+		sem <- struct{}{}
+		if ctx.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			if err := part(ctx, &subs[k], k); err != nil {
+				cancel(err)
+			}
+		}()
+	}
+	wg.Wait()
+	for k := range subs {
+		q.add(subs[k].stats)
+		q.stats.Cached += subs[k].stats.Cached
+		for f := range subs[k].feeds {
+			q.feeds[f] = true
+		}
+	}
+	return context.Cause(ctx)
+}
+
+// splitLines runs a log query in parts, newest first unless forward, a batch of parallel() at a
+// time, until it has its limit.
+func (q *runQuery) splitLines(ctx context.Context, le *lqLogExpr) ([]foundLine, error) {
+	limit := min(max(q.limit, 1), maxQueryLines)
+	var parts [][2]int64
+	split := q.splitFor(le, q.from, q.to)
+	for t := q.from; t < q.to; {
+		end := q.to
+		if split > 0 {
+			end = min((t/split+1)*split, q.to)
+		}
+		parts = append(parts, [2]int64{t, end})
+		t = end
+	}
+	if !q.forward {
+		slices.Reverse(parts)
+	}
+	streams := q.streams(le.Matchers)
+	var out []foundLine
+	for len(parts) > 0 && len(out) < limit {
+		batch := parts[:min(q.parallel(), len(parts))]
+		parts = parts[len(batch):]
+		got := make([][]foundLine, len(batch))
+		err := q.each(ctx, len(batch), func(ctx context.Context, sub *runQuery, k int) error {
+			steps, err := compilePipeline(le.Pipeline) // each part its own: templates aren't safe to share
+			if err != nil {
+				return err
+			}
+			lines, st, err := q.ls.queryLines(ctx, streams, batch[k][0], batch[k][1], limit, !q.forward, steps)
+			got[k] = lines
+			sub.add(st)
+			return err
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, g := range got {
+			out = append(out, g...)
+		}
+	}
+	return out[:min(len(out), limit)], nil
+}
+
+// evalSplit evaluates a metric expression in parts, taking whole past ones from the results cache.
+// The series come sorted by their labels, unless e sorts them itself.
+func (q *runQuery) evalSplit(ctx context.Context, e lqExpr, at []int64) (*queryResult, error) {
+	var split int64
+	if len(at) > 1 && splittable(e) {
+		split = q.splitFor(e, at[0], at[len(at)-1])
+	}
+	if split == 0 {
+		res, err := q.eval(ctx, e, at)
+		if err == nil && splittable(e) {
+			sortSeries(res.Series)
+		}
+		return res, err
+	}
+	var parts [][]int64
+	for i := 0; i < len(at); {
+		j, _ := slices.BinarySearch(at, (at[i]/split+1)*split)
+		parts = append(parts, at[i:j])
+		i = j
+	}
+	c := q.ls.cache()
+	if q.who == "" {
+		c = nil
+	}
+	text, back := e.String(), lookback(e)
+	head := time.Now().Add(-cacheHead).UnixNano()
+	results := make([][]metricSeries, len(parts))
+	err := q.each(ctx, len(parts), func(ctx context.Context, sub *runQuery, k int) error {
+		p := parts[k]
+		start := p[0] / split * split
+		// whole: every step of this phase in the interval is here, so the key fixes the steps
+		key := ""
+		if c != nil && p[0]-q.step < start && p[len(p)-1]+q.step >= start+split && start+split <= head {
+			key = fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d", q.who, text, p[0], q.step, len(p))
+			if s, ok := c.get(key); ok {
+				results[k] = s
+				sub.stats.Cached++
+				return nil
+			}
+		}
+		began := time.Now().UnixNano()
+		r, err := sub.eval(ctx, e, p)
+		if err != nil {
+			return err
+		}
+		results[k] = r.Series
+		if key != "" {
+			feeds := make([]string, 0, len(sub.feeds))
+			for f := range sub.feeds {
+				feeds = append(feeds, f)
+			}
+			slices.Sort(feeds)
+			c.set(key, &cacheEntry{At: began, Lo: p[0] - back, Hi: p[len(p)-1], Feeds: feeds, Series: r.Series})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	index := map[string]int{}
+	var out []metricSeries
+	for _, part := range results {
+		for _, s := range part {
+			key := labelKey(s.Labels)
+			i, ok := index[key]
+			if !ok {
+				i = len(out)
+				index[key] = i
+				out = append(out, metricSeries{Labels: s.Labels})
+			}
+			out[i].Points = append(out[i].Points, s.Points...)
+		}
+	}
+	if len(out) > maxQuerySeries {
+		return nil, fmt.Errorf("the query gives %d series, over %d: group them with sum by (…)", len(out), maxQuerySeries)
+	}
+	sortSeries(out)
+	return &queryResult{Kind: "series", Series: out}, nil
+}
+
+// sortSeries orders series by their labels, so a split result and a whole one read the same.
+func sortSeries(ss []metricSeries) {
+	type keyed struct {
+		key string
+		s   metricSeries
+	}
+	ks := make([]keyed, len(ss))
+	for i, s := range ss {
+		ks[i] = keyed{labelKey(s.Labels), s}
+	}
+	slices.SortStableFunc(ks, func(a, b keyed) int { return cmp.Compare(a.key, b.key) })
+	for i := range ks {
+		ss[i] = ks[i].s
+	}
+}
+
+// ---- who sees what
+
+// seeKey names what r may read, by the same rule as Server.allowed (r nil: the server itself, which
+// reads everything). Queries with the same key see the same streams, so they may share cached
+// results. If allowed ever depends on more than this, add it here.
+func (s *Server) seeKey(r *http.Request) string {
+	if r == nil {
+		return "all"
+	}
+	internal, agent := s.bearer(r)
+	_, u := s.who(r)
+	if internal || u != nil && u.Admin {
+		return "all"
+	}
+	key := "user:"
+	if u != nil {
+		m := slices.Clone(u.Modules)
+		slices.Sort(m)
+		key += strings.Join(slices.Compact(m), ",")
+	}
+	if agent != "" && s.rule().AgentRead {
+		key += "|agents"
+	}
+	return key
+}
+
+// ---- the cache
+
+// cacheStore keeps values by key, forgetting some when it likes.
+type cacheStore interface {
+	get(key string) ([]byte, bool)
+	set(key string, val []byte)
+	close()
+}
+
+// A cacheEntry is one part's series, with what it was made from.
+type cacheEntry struct {
+	At, Lo, Hi int64    // when it was made, and the times of the lines it read (unix ns)
+	Feeds      []string // the log feeds it read, sorted
+	Series     []metricSeries
+}
+
+// A cacheMark says lines changed: of feed ("" = any) between from and to, at at.
+type cacheMark struct {
+	feed         string
+	from, to, at int64
+}
+
+type queryCache struct {
+	store     cacheStore
+	url       string
+	size      int64
+	epoch     int64 // so entries from another start of the server (and its marks) never match
+	mu        sync.Mutex
+	marks     map[string]map[[2]int64]*cacheMark // feed → hours of from and to → the marks there, merged
+	lastPrune time.Time
+}
+
+// cacheAddr reads a cache URL: redis://[user:password@]host[:port] or memcached://host[:port].
+func cacheAddr(raw string) (u *url.URL, addr string, err error) {
+	u, err = url.Parse(raw)
+	if err != nil || u.Host == "" || u.Scheme != "redis" && u.Scheme != "memcached" {
+		return nil, "", errors.New("the cache address is redis://host:6379 or memcached://host:11211")
+	}
+	port := u.Port()
+	if port == "" {
+		port = map[string]string{"redis": "6379", "memcached": "11211"}[u.Scheme]
+	}
+	return u, net.JoinHostPort(u.Hostname(), port), nil
+}
+
+// cache returns the results cache the rules ask for, nil for none, making it anew when they change.
+func (ls *logStore) cache() *queryCache {
+	r := ls.rules.Load()
+	c := ls.qcache.Load()
+	if c != nil && c.url == r.QueryCacheURL && c.size == r.QueryCache || c == nil && r.QueryCacheURL == "" && r.QueryCache <= 0 {
+		return c
+	}
+	nc := &queryCache{url: r.QueryCacheURL, size: r.QueryCache, epoch: time.Now().UnixNano(), marks: map[string]map[[2]int64]*cacheMark{}}
+	if u, addr, err := cacheAddr(r.QueryCacheURL); err == nil {
+		rc := &remoteCache{addr: addr, redis: u.Scheme == "redis"}
+		if p, ok := u.User.Password(); ok {
+			rc.auth = []string{"AUTH", p}
+			if name := u.User.Username(); name != "" {
+				rc.auth = []string{"AUTH", name, p}
+			}
+		}
+		nc.store = rc
+	} else if r.QueryCache > 0 {
+		nc.store = &lruCache{max: r.QueryCache, ll: list.New(), items: map[string]*list.Element{}}
+	} else {
+		nc = nil
+	}
+	if !ls.qcache.CompareAndSwap(c, nc) {
+		if nc != nil {
+			nc.store.close()
+		}
+		return ls.qcache.Load()
+	}
+	if c != nil {
+		c.store.close()
+	}
+	return nc
+}
+
+// name is the store's key for a part: hashed, as memcached keys are short and plain.
+func (c *queryCache) name(key string) string {
+	sum := sha256.Sum256([]byte(strconv.FormatInt(c.epoch, 10) + "\x00" + key))
+	return "unidash:" + hex.EncodeToString(sum[:])
+}
+
+func (c *queryCache) get(key string) ([]metricSeries, bool) {
+	b, ok := c.store.get(c.name(key))
+	if !ok {
+		return nil, false
+	}
+	var e cacheEntry
+	if gob.NewDecoder(bytes.NewReader(b)).Decode(&e) != nil || time.Now().UnixNano()-e.At > int64(cacheTTL) {
+		return nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, feed := range append([]string{""}, e.Feeds...) {
+		for _, m := range c.marks[feed] {
+			if m.at >= e.At && m.from <= e.Hi && m.to >= e.Lo {
+				return nil, false
+			}
+		}
+	}
+	return e.Series, true
+}
+
+func (c *queryCache) set(key string, e *cacheEntry) {
+	var b bytes.Buffer
+	if gob.NewEncoder(&b).Encode(e) == nil { // gob, not JSON: values may be NaN or infinite
+		c.store.set(c.name(key), b.Bytes())
+	}
+}
+
+// mark notes that lines of feed ("" = any) between from and to changed. Marks in the same hours
+// merge, so there are only a few per feed; they go once older than any entry can be.
+func (c *queryCache) mark(feed string, from, to int64) {
+	now := time.Now()
+	hour := func(t int64) int64 { return t / int64(time.Hour) }
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if now.Sub(c.lastPrune) > time.Minute {
+		c.lastPrune = now
+		for f, ms := range c.marks {
+			for k, m := range ms {
+				if now.UnixNano()-m.at > int64(cacheTTL) {
+					delete(ms, k)
+				}
+			}
+			if len(ms) == 0 {
+				delete(c.marks, f)
+			}
+		}
+	}
+	if c.marks[feed] == nil {
+		c.marks[feed] = map[[2]int64]*cacheMark{}
+	}
+	k := [2]int64{hour(from), hour(to)}
+	if m := c.marks[feed][k]; m != nil {
+		m.from, m.to, m.at = min(m.from, from), max(m.to, to), now.UnixNano()
+	} else {
+		c.marks[feed][k] = &cacheMark{feed, from, to, now.UnixNano()}
+	}
+}
+
+// cacheWrote marks lines dated before the head: they can change results already cached. The
+// store calls it after adding them.
+func (ls *logStore) cacheWrote(feed string, lines []parsedLine) {
+	c := ls.qcache.Load()
+	if c == nil {
+		return
+	}
+	oldest := int64(math.MaxInt64)
+	for _, l := range lines {
+		oldest = min(oldest, l.ts)
+	}
+	if oldest < time.Now().Add(-cacheHead).UnixNano() {
+		c.mark(feed, oldest, math.MaxInt64)
+	}
+}
+
+// cacheDeleted marks lines deleted between from and to.
+func (ls *logStore) cacheDeleted(from, to int64) {
+	if c := ls.qcache.Load(); c != nil {
+		c.mark("", from, to)
+	}
+}
+
+// cacheRetained marks what retention (at now, unix seconds) may have deleted: each feed's lines
+// older than it keeps them, and, under a size limit, everything before the oldest chunk left,
+// since that limit takes the oldest first.
+func (ls *logStore) cacheRetained(now int64, keep func(feed, module string) int64) {
+	c := ls.qcache.Load()
+	if c == nil {
+		return
+	}
+	for feed, module := range ls.feeds() {
+		if k := keep(feed, module); k > 0 {
+			c.mark(feed, math.MinInt64, (now-k)*1e9)
+		}
+	}
+	if ls.rules.Load().MaxLogStore > 0 {
+		var oldest sql.NullInt64
+		if err := ls.sql.QueryRow("SELECT min(t1) FROM chunks").Scan(&oldest); err != nil {
+			c.mark("", math.MinInt64, math.MaxInt64)
+		} else if oldest.Valid {
+			c.mark("", math.MinInt64, oldest.Int64)
+		}
+	}
+}
+
+// ---- in memory
+
+// lruCache keeps up to max bytes, forgetting the least recently used first.
+type lruCache struct {
+	mu        sync.Mutex
+	max, used int64
+	ll        *list.List // of *lruItem, most recently used first
+	items     map[string]*list.Element
+}
+
+type lruItem struct {
+	key string
+	val []byte
+}
+
+func (c *lruCache) get(key string) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	el, ok := c.items[key]
+	if !ok {
+		return nil, false
+	}
+	c.ll.MoveToFront(el)
+	return el.Value.(*lruItem).val, true
+}
+
+func (c *lruCache) set(key string, val []byte) {
+	n := int64(len(key) + len(val))
+	if n > c.max/4 { // one big result mustn't push out everything else
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if el, ok := c.items[key]; ok {
+		c.drop(el)
+	}
+	c.items[key] = c.ll.PushFront(&lruItem{key, slices.Clone(val)})
+	c.used += n
+	for c.used > c.max {
+		c.drop(c.ll.Back())
+	}
+}
+
+func (c *lruCache) drop(el *list.Element) {
+	it := c.ll.Remove(el).(*lruItem)
+	delete(c.items, it.key)
+	c.used -= int64(len(it.key) + len(it.val))
+}
+
+func (c *lruCache) close() {}
+
+// ---- Redis and memcached
+
+// remoteCache talks to Redis (RESP) or memcached (its text protocol). Any failure is a miss, and
+// after one it waits a while before trying again, so queries never wait on a cache that's down.
+// shortcut: one connection, so parallel parts take turns; a pool if that ever shows in query times.
+type remoteCache struct {
+	addr   string
+	redis  bool
+	auth   []string // Redis AUTH arguments, if any
+	mu     sync.Mutex
+	conn   net.Conn
+	rw     *bufio.ReadWriter
+	failed time.Time
+}
+
+var errCacheDown = errors.New("the cache is unreachable")
+
+// do runs one exchange on the connection, opening it first if needed.
+func (c *remoteCache) do(f func(rw *bufio.ReadWriter) error) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn == nil {
+		if time.Since(c.failed) < 30*time.Second {
+			return errCacheDown
+		}
+		conn, err := net.DialTimeout("tcp", c.addr, 2*time.Second)
+		if err != nil {
+			return c.fail(err)
+		}
+		c.conn, c.rw = conn, bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
+		if c.redis && c.auth != nil {
+			conn.SetDeadline(time.Now().Add(2 * time.Second))
+			respCommand(c.rw.Writer, c.auth...)
+			if err := c.rw.Flush(); err != nil {
+				return c.fail(err)
+			}
+			if _, err := respReply(c.rw.Reader); err != nil {
+				return c.fail(err)
+			}
+		}
+	}
+	c.conn.SetDeadline(time.Now().Add(2 * time.Second))
+	if err := f(c.rw); err != nil {
+		return c.fail(err)
+	}
+	return nil
+}
+
+func (c *remoteCache) fail(err error) error {
+	if c.conn != nil {
+		c.conn.Close()
+		c.conn = nil
+	}
+	if time.Since(c.failed) > 10*time.Minute { // say so once in a while, not on every query
+		log.Printf("results cache %s: %v", c.addr, err)
+	}
+	c.failed = time.Now()
+	return err
+}
+
+func (c *remoteCache) get(key string) (val []byte, ok bool) {
+	err := c.do(func(rw *bufio.ReadWriter) error {
+		if c.redis {
+			respCommand(rw.Writer, "GET", key)
+			if err := rw.Flush(); err != nil {
+				return err
+			}
+			b, err := respReply(rw.Reader)
+			val, ok = b, b != nil
+			return err
+		}
+		fmt.Fprintf(rw, "get %s\r\n", key)
+		if err := rw.Flush(); err != nil {
+			return err
+		}
+		line, err := cacheLine(rw.Reader)
+		if err != nil || line == "END" {
+			return err
+		}
+		var n int
+		if f := strings.Fields(line); len(f) != 4 || f[0] != "VALUE" {
+			return fmt.Errorf("memcached: %s", line)
+		} else if n, err = strconv.Atoi(f[3]); err != nil || n > 64<<20 {
+			return fmt.Errorf("memcached: %s", line)
+		}
+		b := make([]byte, n+2)
+		if _, err := io.ReadFull(rw, b); err != nil {
+			return err
+		}
+		if end, err := cacheLine(rw.Reader); err != nil || end != "END" {
+			return cmp.Or(err, fmt.Errorf("memcached: %s", end))
+		}
+		val, ok = b[:n], true
+		return nil
+	})
+	return val, ok && err == nil
+}
+
+func (c *remoteCache) set(key string, val []byte) {
+	ttl := strconv.Itoa(int(cacheTTL.Seconds()))
+	c.do(func(rw *bufio.ReadWriter) error {
+		if c.redis {
+			respCommand(rw.Writer, "SET", key, string(val), "EX", ttl)
+			if err := rw.Flush(); err != nil {
+				return err
+			}
+			_, err := respReply(rw.Reader)
+			return err
+		}
+		fmt.Fprintf(rw, "set %s 0 %s %d\r\n", key, ttl, len(val))
+		rw.Write(val)
+		rw.WriteString("\r\n")
+		if err := rw.Flush(); err != nil {
+			return err
+		}
+		line, err := cacheLine(rw.Reader)
+		if err == nil && line != "STORED" && !strings.HasPrefix(line, "SERVER_ERROR") { // too big for it: fine
+			err = fmt.Errorf("memcached: %s", line)
+		}
+		return err
+	})
+}
+
+func (c *remoteCache) close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn != nil {
+		c.conn.Close()
+		c.conn = nil
+	}
+}
+
+func cacheLine(r *bufio.Reader) (string, error) {
+	line, err := r.ReadString('\n')
+	return strings.TrimRight(line, "\r\n"), err
+}
+
+// respCommand writes a Redis command as an array of bulk strings.
+func respCommand(w *bufio.Writer, args ...string) {
+	fmt.Fprintf(w, "*%d\r\n", len(args))
+	for _, a := range args {
+		fmt.Fprintf(w, "$%d\r\n%s\r\n", len(a), a)
+	}
+}
+
+// respReply reads one Redis reply: a simple or bulk string, nil for a nil reply, or an error.
+func respReply(r *bufio.Reader) ([]byte, error) {
+	line, err := cacheLine(r)
+	if err != nil || line == "" {
+		return nil, cmp.Or(err, errors.New("redis: empty reply"))
+	}
+	switch line[0] {
+	case '+', ':':
+		return []byte(line[1:]), nil
+	case '-':
+		return nil, errors.New("redis: " + line[1:])
+	case '$':
+		n, err := strconv.Atoi(line[1:])
+		if err != nil || n > 64<<20 {
+			return nil, fmt.Errorf("redis: %s", line)
+		}
+		if n < 0 {
+			return nil, nil
+		}
+		b := make([]byte, n+2)
+		if _, err := io.ReadFull(r, b); err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+	return nil, fmt.Errorf("redis: unexpected reply %q", line)
+}

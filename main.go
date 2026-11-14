@@ -49,6 +49,8 @@ func main() {
 		dockerLogsCmd(args)
 	case "receive":
 		receiveCmd(args)
+	case "pipe":
+		pipeCmd(args)
 	case "module":
 		moduleCmd(args)
 	case "policy":
@@ -61,8 +63,10 @@ func main() {
 func usage() {
 	fmt.Fprint(os.Stderr, `usage:
   unidash serve  [-addr :8080] [-data DIR] [-modules DIR] [-policy FILE] [-tls=false]
+                 [-provision DIR] [-provision-delete-removed=false]
   unidash agent  [-server URL] [-token TOKEN] [-pin PIN] [-modules DIR] [-policy FILE]
-                 (or set UNIDASH_SERVER, UNIDASH_TOKEN and UNIDASH_PIN)
+                 (or set UNIDASH_SERVER, UNIDASH_TOKEN and UNIDASH_PIN; URL and PIN may be
+                 comma-separated lists, to fail over between servers)
   unidash passwd [-data DIR] [-user admin]
                  reads the user's new password from stdin; a new user is an admin
   unidash wol MAC [ADDRESS]      sends a Wake-on-LAN packet (default address 255.255.255.255)
@@ -76,6 +80,8 @@ func usage() {
                  inside a log module: follows every Docker or Podman container's logs
   unidash receive syslog|loki|otlp [-listen ADDR] [-key KEY] [-labels a,b] [-tls-cert F -tls-key F]
                  inside a log module: takes logs pushed to it (syslog, Loki push, OpenTelemetry)
+  unidash pipe [-config FILE | -stages JSON]
+                 inside a log module: parses, labels, drops, redacts and rate-limits log entries
   unidash module install [-y] FOLDER...
                  shows what each module can do and needs, installs it and approves it
   unidash policy update [-y]     approves every installed module as it is now
@@ -92,6 +98,8 @@ func serveCmd(args []string) {
 	mods := fs.String("modules", "modules", "modules directory")
 	policy := fs.String("policy", defaultPolicy, "local policy file")
 	useTLS := fs.Bool("tls", true, "serve HTTPS with a self-signed certificate; turn off behind an HTTPS reverse proxy")
+	provision := fs.String("provision", "", "folder of dashboards, sources and recording rules to keep in sync (default "+defaultProvision+" if it exists)")
+	provDelete := fs.Bool("provision-delete-removed", true, "delete items gone from the provisioning files; false keeps them, made editable")
 	fs.Parse(args)
 
 	st, err := openStore(*data)
@@ -128,6 +136,7 @@ func serveCmd(args []string) {
 		restarting.Store(true)
 		stop()
 	}
+	s.startProvisioning(provisionDir(*provision), *provDelete)
 	s.start()
 	newHTTP := func(h http.Handler) *http.Server {
 		return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, TLSConfig: tc}

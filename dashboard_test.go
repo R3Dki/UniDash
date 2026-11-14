@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -245,4 +246,178 @@ func TestCheckDashboardGrid(t *testing.T) {
 			t.Errorf("theme %.40v, x %d w %d: got %v, want ok %v", c.theme, c.x, c.w, err, c.ok)
 		}
 	}
+}
+
+// TestCheckDashboardVariables checks the time range, variables, feeds made of them, query panels and options.
+func TestCheckDashboardVariables(t *testing.T) {
+	host := &Variable{Name: "host", Kind: "agent"}
+	for _, c := range []struct {
+		name string
+		time *TimeRange
+		vars []*Variable
+		feed string
+		opts string
+		ok   bool
+	}{
+		{"plain", nil, nil, "server/x", "", true},
+		{"relative time", &TimeRange{"now-6h", "now"}, nil, "server/x", "", true},
+		{"absolute time", &TimeRange{"2026-11-14T10:00:00Z", "2026-11-14T12:00:00+01:00"}, nil, "server/x", "", true},
+		{"absolute backwards", &TimeRange{"2026-11-14T10:00:00Z", "2026-11-14T10:30:00+01:00"}, nil, "server/x", "", false}, // 09:30 UTC
+		{"mixed time", &TimeRange{"2026-11-14T10:00:00Z", "now"}, nil, "server/x", "", true},
+		{"backwards", &TimeRange{"now", "now-1h"}, nil, "server/x", "", false},
+		{"bad unit", &TimeRange{"now-6y", "now"}, nil, "server/x", "", false},
+		{"variable feed", nil, []*Variable{host}, "$host/system", "", true},
+		{"braces", nil, []*Variable{host}, "${host}/system", "", true},
+		{"two variables", nil, []*Variable{host, {Name: "m_1", Kind: "custom", Values: []string{"a"}}}, "$host/$m_1", "", true},
+		{"undefined variable", nil, []*Variable{host}, "$nope/system", "", false},
+		{"variable but no slash", nil, []*Variable{host}, "$host", "", false},
+		{"query panel", nil, nil, "query", "", true},
+		{"bad name", nil, []*Variable{{Name: "Host", Kind: "agent"}}, "server/x", "", false},
+		{"digit first", nil, []*Variable{{Name: "1h", Kind: "agent"}}, "server/x", "", false},
+		{"repeated", nil, []*Variable{host, host}, "server/x", "", false},
+		{"bad kind", nil, []*Variable{{Name: "a", Kind: "query"}}, "server/x", "", false},
+		{"values without label", nil, []*Variable{{Name: "a", Kind: "values"}}, "server/x", "", false},
+		{"values", nil, []*Variable{{Name: "unit", Kind: "values", LabelName: "unit", Query: `{module="logs"}`}}, "server/x", "", true},
+		{"empty custom", nil, []*Variable{{Name: "a", Kind: "custom"}}, "server/x", "", false},
+		{"text", nil, []*Variable{{Name: "q", Kind: "text", Default: "error"}}, "server/x", "", true},
+		{"options", nil, nil, "server/x", `{"unit":"°C","n":[1,2]}`, true},
+		{"options not an object", nil, nil, "server/x", `[1]`, false},
+		{"options too big", nil, nil, "server/x", `{"a":"` + strings.Repeat("x", 16<<10) + `"}`, false},
+	} {
+		d := &Dashboard{Name: "t", Time: c.time, Variables: c.vars, Widgets: []*Widget{{ID: "a", Feed: c.feed, W: 1, H: 1}}}
+		if c.opts != "" {
+			d.Widgets[0].Options = json.RawMessage(c.opts)
+		}
+		if err := checkDashboard(d); (err == nil) != c.ok {
+			t.Errorf("%s: got %v, want ok %v", c.name, err, c.ok)
+		}
+	}
+}
+
+// TestDashboardVariables checks that the events stream, the dashboard and widget buttons replace a feed's
+// $variables with the viewer's values, and still only show feeds the viewer may see.
+func TestDashboardVariables(t *testing.T) {
+	s := testServer(t, func(st *State) {
+		st.Users["admin"] = &User{Admin: true}
+		st.Users["bob"] = &User{Modules: []string{"system"}, Dashboards: map[string]string{"*": "view"}}
+		for _, u := range []string{"admin", "bob"} {
+			st.Logins[hashToken(u)] = &Login{User: u}
+		}
+		st.Agents["pc"] = &AgentInfo{Modules: []string{"system"}}
+		st.Agents["nas"] = &AgentInfo{Modules: []string{"system", "secret"}}
+		st.Agents["vault"] = &AgentInfo{Modules: []string{"secret"}}
+		st.Dashboards["vars"] = &Dashboard{Slug: "vars", Name: "Vars", Public: true,
+			Variables: []*Variable{{Name: "host", Kind: "agent", Default: "pc"}, {Name: "mod", Kind: "custom", Values: []string{"system", "secret"}, Default: "system"}},
+			Widgets:   []*Widget{{ID: "a", Feed: "$host/system", W: 4, H: 2}, {ID: "b", Feed: "$host/$mod", W: 4, H: 2}, {ID: "q", Feed: "query", W: 4, H: 2}}}
+	})
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+	do := func(method, path, who string, timeout time.Duration) (*http.Response, context.CancelFunc) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		req, _ := http.NewRequestWithContext(ctx, method, ts.URL+path, nil)
+		if who != "" {
+			req.AddCookie(&http.Cookie{Name: "session", Value: who})
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, cancel
+	}
+	// feeds lists the feeds the events stream sends, from their first frames.
+	feeds := func(query, who string) string {
+		t.Helper()
+		resp, cancel := do("GET", "/api/dashboards/vars/events"+query, who, 300*time.Millisecond)
+		defer cancel()
+		defer resp.Body.Close()
+		got := []string{}
+		for sc := bufio.NewScanner(resp.Body); sc.Scan(); {
+			var m struct{ F string }
+			if b, ok := strings.CutPrefix(sc.Text(), "data: "); ok && json.Unmarshal([]byte(b), &m) == nil && m.F != "" && !slices.Contains(got, m.F) {
+				got = append(got, m.F)
+			}
+		}
+		slices.Sort(got)
+		return strings.Join(got, ",")
+	}
+	for _, c := range []struct{ query, who, want string }{
+		{"", "admin", "pc/system"}, // the defaults
+		{"?var-host=nas", "admin", "nas/system"},
+		{"?var-host=nas&var-mod=secret", "admin", "nas/secret,nas/system"},
+		{"?var-host=nas&var-mod=secret", "bob", "nas/system"}, // bob may not see the secret module
+		{"?var-host=vault&var-mod=secret", "bob", "vault/system"},
+		{"?var-host=*", "bob", "nas/system,pc/system,vault/system"},   // every machine's, as far as the hub knows them
+		{"?var-host=nope&var-mod=nope", "", "pc/system"},              // a guest only gets the variables' own choices
+		{"?var-host=nas&var-mod=secret", "", "nas/secret,nas/system"}, // which they are here
+		{"?var-host=", "admin", ""},                                   // no value: nothing to show
+		{"?var-host=../x", "admin", ""},
+	} {
+		if got := feeds(c.query, c.who); got != c.want {
+			t.Errorf("events%s as %q: got feeds %q, want %q", c.query, c.who, got, c.want)
+		}
+	}
+
+	// The dashboard: bob sees widget a (as nas's system module) and the query panel, not b, whose module
+	// depends on $mod; a guest doesn't see the query panel.
+	widgets := func(query, who string) string {
+		t.Helper()
+		resp, cancel := do("GET", "/api/dashboards/vars"+query, who, 5*time.Second)
+		defer cancel()
+		defer resp.Body.Close()
+		var d struct {
+			Widgets []Widget
+			Agents  []string
+		}
+		json.NewDecoder(resp.Body).Decode(&d)
+		var out []string
+		for _, w := range d.Widgets {
+			out = append(out, w.ID+":"+w.Module)
+		}
+		return strings.Join(out, ",") + " " + strings.Join(d.Agents, ",")
+	}
+	for _, c := range []struct{ query, who, want string }{
+		{"?var-host=nas", "bob", "a:system,q: nas,pc"},
+		{"?var-host=nas&var-mod=secret", "admin", "a:system,b:secret,q: nas,pc,vault"},
+		{"?var-host=", "admin", "a:,b:,q: nas,pc,vault"},
+		{"", "", "a:system,b:system nas,pc,vault"},
+	} {
+		if got := widgets(c.query, c.who); got != c.want {
+			t.Errorf("dashboard%s as %q: got %q, want %q", c.query, c.who, got, c.want)
+		}
+	}
+
+	// Buttons act on the feed the variables make: nas isn't connected, so it's offline (409), not missing.
+	for _, c := range []struct {
+		path string
+		code int
+	}{
+		{"/api/dashboards/vars/widgets/a/refresh?var-host=nas", http.StatusConflict},
+		{"/api/dashboards/vars/widgets/a/refresh?var-host=", http.StatusNotFound},
+		{"/api/dashboards/vars/widgets/q/refresh", http.StatusNotFound},
+	} {
+		resp, cancel := do("POST", c.path, "admin", 5*time.Second)
+		resp.Body.Close()
+		cancel()
+		if resp.StatusCode != c.code {
+			t.Errorf("POST %s: got %d, want %d", c.path, resp.StatusCode, c.code)
+		}
+	}
+
+	// bob saves the dashboard without b, which he wasn't sent: it stays.
+	body := `{"name":"Vars","widgets":[{"id":"a","feed":"$host/system","w":4,"h":2},{"id":"q","feed":"query","w":4,"h":2,"options":{"q":"{module=\"logs\"}"}}],
+		"variables":[{"name":"host","kind":"agent","default":"pc"},{"name":"mod","kind":"custom","values":["system","secret"]}],"time":{"from":"now-24h","to":"now"}}`
+	s.st.update(func(st *State) error { st.Users["bob"].Dashboards["*"] = "edit"; return nil })
+	req, _ := http.NewRequest("PUT", ts.URL+"/api/dashboards/vars", strings.NewReader(body))
+	req.AddCookie(&http.Cookie{Name: "session", Value: "bob"})
+	if resp, err := http.DefaultClient.Do(req); err != nil || resp.StatusCode != http.StatusNoContent {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("save: %v %d %s", err, resp.StatusCode, b)
+	}
+	s.st.view(func(st *State) {
+		d := st.Dashboards["vars"]
+		if len(d.Widgets) != 3 || d.Time.From != "now-24h" || string(d.Widgets[1].Options) != `{"q":"{module=\"logs\"}"}` {
+			t.Errorf("saved: %+v %+v", d.Widgets, d.Time)
+		}
+	})
 }

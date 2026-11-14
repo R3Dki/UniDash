@@ -15,6 +15,7 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -32,6 +33,7 @@ import (
 var webFiles embed.FS
 
 type Server struct {
+	answers  actionCache // actioncache.go: data actions' recent answers
 	ctx      context.Context
 	st       *store
 	mods     map[string]*Module
@@ -41,6 +43,8 @@ type Server struct {
 	pin      string  // the TLS key pin agents check, or "" without built-in HTTPS
 	restart  func()  // stops the server and starts it again, to load restored settings; nil in tests
 	auditSQL *sql.DB // what users did, data/audit.sqlite; nil if it couldn't be opened
+
+	auditFwd *auditForwarder // sends audit entries on to a SIEM (audit.go)
 
 	lastErrMu sync.Mutex
 	lastErr   map[string]string // feed → its error as last logged in events
@@ -98,6 +102,11 @@ func (s *Server) start() {
 	go func() {
 		defer s.wg.Done()
 		s.selfLoop()
+	}()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.recordingLoop()
 	}()
 	if db := s.hub.db.Load(); db != nil {
 		s.wg.Add(1)
@@ -179,6 +188,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /{$}", page)
 	mux.HandleFunc("GET /d/{slug}", page)
 	mux.HandleFunc("GET /explore", page)
+	mux.HandleFunc("GET /dashboards", page)
+	mux.HandleFunc("GET /play/{slug}", page)
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
 	mux.HandleFunc("GET /modules/{name}/widget.js", s.widgetJS)
 
@@ -209,6 +220,16 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/dashboards/{slug}/events", s.events)
 	mux.HandleFunc("POST /api/dashboards/{slug}/widgets/{id}/refresh", s.widgetOp)
 	mux.HandleFunc("POST /api/dashboards/{slug}/widgets/{id}/actions/{action}", s.widgetOp)
+	mux.HandleFunc("GET /api/dashboards/{slug}/versions", s.listVersions) // versions.go
+	mux.HandleFunc("GET /api/dashboards/{slug}/versions/{n}", s.getVersion)
+	mux.HandleFunc("POST /api/dashboards/{slug}/versions/{n}/restore", s.restoreVersion)
+	mux.HandleFunc("PUT /api/me/favorites", s.putFavorites) // playlists.go
+	mux.HandleFunc("PUT /api/me/home", s.putHome)
+	mux.HandleFunc("GET /api/playlists", s.listPlaylists)
+	mux.HandleFunc("POST /api/playlists", s.need(func(u *User) bool { return u.Admin || u.Edit }, s.createPlaylist))
+	mux.HandleFunc("GET /api/playlists/{slug}", s.getPlaylist)
+	mux.HandleFunc("PUT /api/playlists/{slug}", s.putPlaylist)
+	mux.HandleFunc("DELETE /api/playlists/{slug}", s.deletePlaylist)
 
 	mux.HandleFunc("GET /api/feeds", s.listFeeds)
 	mux.HandleFunc("GET /api/stream", s.stream)
@@ -230,31 +251,21 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/agents/{name}/info", s.postAgentInfo)
 	mux.HandleFunc("GET /api/rules", s.admin(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.rule()) }))
 	mux.HandleFunc("PUT /api/rules", s.admin(s.putRules))
-	mux.HandleFunc("GET /api/tokens", s.admin(s.listTokens))
-	mux.HandleFunc("POST /api/tokens", s.admin(s.createToken))
-	mux.HandleFunc("DELETE /api/tokens/{id}", s.admin(s.deleteToken))
-	mux.HandleFunc("GET /api/rules/profiles", s.admin(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, logProfiles) }))
 	mux.HandleFunc("GET /api/backups", s.admin(s.listBackups))
 	mux.HandleFunc("PUT /api/backups/settings", s.admin(s.putBackupSettings))
 	mux.HandleFunc("POST /api/backups", s.admin(s.createBackup))
 	mux.HandleFunc("POST /api/backups/{name}/restore", s.admin(s.restoreBackup))
 	mux.HandleFunc("GET /api/availability", s.admin(s.getAvailability))
 	mux.HandleFunc("GET /api/history", s.getHistory)
-	mux.HandleFunc("GET /api/query/labels", s.getQueryLabels)
-	mux.HandleFunc("GET /api/query/labels/{name}/values", s.getQueryLabelValues)
-	mux.HandleFunc("GET /api/query/context", s.getQueryContext)
-	mux.HandleFunc("GET /api/query", s.getQuery)
-	mux.HandleFunc("GET /api/query/volume", s.getQueryVolume)
-	mux.HandleFunc("GET /api/query/patterns", s.getQueryPatterns)
-	mux.HandleFunc("GET /api/query/fields", s.getQueryFields)
-	mux.HandleFunc("GET /api/query/tail", s.getQueryTail)
-	s.lokiRoutes(mux)
-	mux.HandleFunc("POST /loki/api/v1/push", s.pushHandler("loki"))
-	mux.HandleFunc("POST /v1/logs", s.pushHandler("otlp"))
-	mux.HandleFunc("POST /api/query/delete", s.admin(s.postQueryDelete))
+	s.logRoutes(mux)      // logroutes.go: queries, Loki, pushes, tokens, recording
+	s.accessRoutes(mux)   // groups.go: groups and single sign-on (/api/groups, /login/oidc, /login/oidc/callback)
+	s.libraryRoutes(mux)  // library.go: widgets shared by dashboards (/api/library)
+	s.snapshotRoutes(mux) // snapshots.go: frozen dashboards at /s/<key> (/api/snapshots, /api/dashboards/{slug}/snapshots)
 	mux.HandleFunc("GET /api/history/settings", s.admin(s.getHistorySettings))
 	mux.HandleFunc("PUT /api/history/settings", s.admin(s.putHistorySettings))
 	mux.HandleFunc("GET /api/audit", s.admin(s.getAudit))
+	mux.HandleFunc("GET /api/audit/settings", s.admin(s.getAuditSettings))
+	mux.HandleFunc("PUT /api/audit/settings", s.admin(s.putAuditSettings))
 	mux.HandleFunc("GET /api/logs", s.admin(s.getLogs))
 
 	mux.HandleFunc("POST /api/agent/connect", s.agentConnect)
@@ -292,7 +303,7 @@ func httpError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, errNotFound):
 		http.Error(w, err.Error(), http.StatusNotFound)
-	case errors.Is(err, errOffline):
+	case errors.Is(err, errOffline), errors.As(err, new(provisionedError)):
 		http.Error(w, err.Error(), http.StatusConflict)
 	default:
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -392,18 +403,24 @@ func (s *Server) editable(w http.ResponseWriter, r *http.Request) (*Dashboard, *
 
 func (s *Server) listDashboards(w http.ResponseWriter, r *http.Request) {
 	type item struct {
-		Slug   string `json:"slug"`
-		Name   string `json:"name"`
-		Public bool   `json:"public"`
-		Owner  string `json:"owner,omitempty"`
-		Edit   bool   `json:"edit"`
+		Slug   string   `json:"slug"`
+		Name   string   `json:"name"`
+		Public bool     `json:"public"`
+		Owner  string   `json:"owner,omitempty"`
+		Edit   bool     `json:"edit"`
+		Folder string   `json:"folder,omitempty"`
+		Tags   []string `json:"tags,omitempty"`
+		Star   bool     `json:"favorite,omitempty"` // the viewer's favorites and home
+		Home   bool     `json:"home,omitempty"`
+		Prov   string   `json:"provisioned,omitempty"`
 	}
 	name, u := s.who(r)
 	out := []item{}
 	s.st.view(func(st *State) {
 		for _, d := range st.Dashboards {
 			if a := u.access(name, d); d.Public || a != "" {
-				out = append(out, item{d.Slug, d.Name, d.Public, d.Owner, a == "edit"})
+				out = append(out, item{d.Slug, d.Name, d.Public, d.Owner, a == "edit" && d.locked() == nil, d.Folder, d.Tags,
+					u != nil && slices.Contains(u.Favorites, d.Slug), u != nil && u.Home == d.Slug, d.Provisioned})
 			}
 		}
 	})
@@ -416,8 +433,9 @@ func (s *Server) createDashboard(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	d := &Dashboard{Name: strings.TrimSpace(in.Name), Theme: map[string]string{}, Widgets: []*Widget{}}
-	if name, u := s.who(r); !u.Admin {
+	name, u := s.who(r)
+	d := &Dashboard{Name: strings.TrimSpace(in.Name), Theme: map[string]string{}, Widgets: []*Widget{}, Saved: time.Now().Unix(), SavedBy: name}
+	if !u.Admin {
 		d.Owner = name // an admin's dashboards are shared; anyone else's are theirs
 	}
 	if err := checkDashboard(d); err != nil {
@@ -468,6 +486,19 @@ func checkDashboard(d *Dashboard) error {
 	if len(d.CSS) > 100_000 {
 		return errors.New("the custom CSS is too long")
 	}
+	if d.Folder = strings.TrimSpace(d.Folder); len(d.Folder) > 100 || strings.ContainsFunc(d.Folder, unicode.IsControl) {
+		return errors.New("the folder name is up to 100 characters")
+	}
+	if len(d.Tags) > 10 {
+		return errors.New("a dashboard has up to 10 tags")
+	}
+	for i, tag := range d.Tags {
+		d.Tags[i] = strings.TrimSpace(tag)
+		if d.Tags[i] == "" || len(d.Tags[i]) > 40 || strings.ContainsFunc(d.Tags[i], func(r rune) bool { return r == ',' || unicode.IsControl(r) }) ||
+			slices.Contains(d.Tags[:i], d.Tags[i]) {
+			return errors.New("tags are 1 to 40 characters, without commas, each used once")
+		}
+	}
 	if d.Theme == nil {
 		d.Theme = map[string]string{}
 	}
@@ -485,6 +516,38 @@ func checkDashboard(d *Dashboard) error {
 			cols = n
 		}
 	}
+	if t := d.Time; t != nil {
+		now := time.Now()
+		from, ok1 := rangeTime(t.From, now)
+		to, ok2 := rangeTime(t.To, now)
+		if !ok1 || !ok2 || !from.Before(to) {
+			return errors.New(`the time range is "now", "now-6h" (s, m, h, d or w) or an RFC 3339 time each, from before to`)
+		}
+	}
+	if len(d.Variables) > 50 {
+		return errors.New("too many variables")
+	}
+	vars := map[string]bool{}
+	for _, v := range d.Variables {
+		switch {
+		case v == nil || !varRe.MatchString(v.Name) || vars[v.Name]:
+			return errors.New("variable names are lowercase letters, digits and _, not starting with a digit, and each used once")
+		case len(v.Label) > 100 || len(v.Default) > 200 || len(v.Query) > 2000 || len(v.Values) > 500:
+			return fmt.Errorf("variable %s is too long", v.Name)
+		case v.Kind == "values" && !anyLabelRe.MatchString(v.LabelName):
+			return fmt.Errorf("variable %s needs the name of a label", v.Name)
+		case v.Kind == "custom" && len(v.Values) == 0:
+			return fmt.Errorf("variable %s needs values to pick from", v.Name)
+		case v.Kind != "agent" && v.Kind != "values" && v.Kind != "custom" && v.Kind != "text":
+			return fmt.Errorf(`variable %s: the kind is "agent", "values", "custom" or "text"`, v.Name)
+		}
+		for _, x := range v.Values {
+			if len(x) > 200 {
+				return fmt.Errorf("variable %s has a value that's too long", v.Name)
+			}
+		}
+		vars[v.Name] = true
+	}
 	if len(d.Widgets) > 200 {
 		return errors.New("too many widgets")
 	}
@@ -495,8 +558,11 @@ func checkDashboard(d *Dashboard) error {
 		}
 		ids[wd.ID] = true
 		wd.Module = ""
-		if !validFeed(wd.Feed) {
+		if wd.Feed != "query" && !validFeed(resolveFeed(wd.Feed, func(name string) (string, bool) { return "x", vars[name] })) {
 			return fmt.Errorf("bad feed %q", wd.Feed)
+		}
+		if len(wd.Options) > 16<<10 || len(wd.Options) > 0 && (wd.Options[0] != '{' || !json.Valid(wd.Options)) {
+			return fmt.Errorf("widget %s: options must be a JSON object of up to 16 KB", wd.ID)
 		}
 		if len(wd.Title) > 100 {
 			return errors.New("widget title too long")
@@ -516,6 +582,76 @@ func validFeed(id string) bool {
 	return ok && (src == "*" || nameRe.MatchString(src)) && nameRe.MatchString(name)
 }
 
+var (
+	varRe      = regexp.MustCompile(`^[a-z_][a-z0-9_]{0,39}$`)
+	anyLabelRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,99}$`)
+	varUse     = regexp.MustCompile(`\$(?:\{([a-z0-9_]+)\}|([a-z_][a-z0-9_]*))`)
+	rangeUnits = map[byte]time.Duration{'s': time.Second, 'm': time.Minute, 'h': time.Hour, 'd': 24 * time.Hour, 'w': 7 * 24 * time.Hour}
+)
+
+// rangeTime reads one end of a dashboard's time range: "now", "now-<n><unit>" or an RFC 3339 time.
+func rangeTime(s string, now time.Time) (time.Time, bool) {
+	if s == "now" {
+		return now, true
+	}
+	if rest, ok := strings.CutPrefix(s, "now-"); ok && len(rest) > 1 && rangeUnits[rest[len(rest)-1]] > 0 {
+		n, err := strconv.Atoi(rest[:len(rest)-1])
+		return now.Add(-time.Duration(n) * rangeUnits[rest[len(rest)-1]]), err == nil && n > 0 && n <= 100_000
+	}
+	t, err := time.Parse(time.RFC3339, s)
+	return t, err == nil
+}
+
+// resolveFeed replaces the $variables in a widget's feed with their values; "" if one has none.
+func resolveFeed(feed string, value func(name string) (string, bool)) string {
+	ok := true
+	out := varUse.ReplaceAllStringFunc(feed, func(m string) string {
+		sub := varUse.FindStringSubmatch(m)
+		v, has := value(sub[1] + sub[2])
+		ok = ok && has && v != ""
+		return v
+	})
+	if !ok {
+		return ""
+	}
+	return out
+}
+
+// varValues are the values of a dashboard's variables for a request: ?var-<name>=<value>, else the default.
+// A guest on a public dashboard only gets the variable's own choices (custom values, agents' names) or its
+// default, so a $variable never shows them a feed the dashboard doesn't offer.
+func (s *Server) varValues(d *Dashboard, q url.Values, guest bool) func(string) (string, bool) {
+	vals := map[string]string{}
+	s.st.view(func(st *State) {
+		for _, v := range d.Variables {
+			val := q.Get("var-" + v.Name)
+			if !q.Has("var-"+v.Name) || guest && val != v.Default && !(v.Kind == "custom" && slices.Contains(v.Values, val) || v.Kind == "agent" && st.Agents[val] != nil) {
+				val = v.Default
+			}
+			vals[v.Name] = val
+		}
+	})
+	return func(name string) (string, bool) { v, ok := vals[name]; return v, ok }
+}
+
+// sees says whether u is shown a dashboard widget at all, to change it: a query panel to anyone logged in, a
+// module's widget (even one whose $variables make it another feed) to whoever may see that module.
+func sees(st *State, u *User, guest bool, feed string) bool {
+	if feed == "query" {
+		return u != nil && !guest
+	}
+	return u.canSee(moduleIn(st, feed))
+}
+
+// queriesNothing is a query widget that shows no data of its own, so guests on a public dashboard get it too: text,
+// or the dashboard list (it lists only what its viewer may open). The viz decides, since a text widget can be
+// switched to a query.
+func queriesNothing(w *Widget) bool {
+	var o struct{ Viz string }
+	json.Unmarshal(w.Options, &o)
+	return w.Feed == "query" && (w.Kind == "dashboards" || o.Viz == "text")
+}
+
 func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request) {
 	d, u, guest, access := s.board(w, r)
 	if d == nil {
@@ -530,15 +666,33 @@ func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request) {
 		Share      bool                 `json:"share"` // may choose who sees it: its owner and admins
 		CanControl bool                 `json:"canControl"`
 		Modules    map[string]*Manifest `json:"modules"`
-	}{Dashboard: d, Widgets: []Widget{}, Admin: u.Admin, Edit: access == "edit", Share: !guest && (u.Admin || d.Owner == name),
+		Agents     []string             `json:"agents,omitempty"` // the choices of "agent" variables
+	}{Dashboard: d, Widgets: []Widget{}, Admin: u.Admin, Edit: access == "edit" && d.locked() == nil, Share: !guest && (u.Admin || d.Owner == name),
 		CanControl: !guest || d.OpenControls, Modules: map[string]*Manifest{}}
+	vals := s.varValues(d, r.URL.Query(), guest)
+	s.st.view(func(st *State) {
+		if !slices.ContainsFunc(d.Variables, func(v *Variable) bool { return v.Kind == "agent" }) {
+			return
+		}
+		for name, a := range st.Agents {
+			if slices.ContainsFunc(a.Modules, u.canSee) || u.Admin {
+				v.Agents = append(v.Agents, name)
+			}
+		}
+		slices.Sort(v.Agents)
+	})
 	for _, wd := range d.Widgets {
 		c := *wd
-		c.Module = s.moduleOf(c.Feed)
-		if !u.canSee(c.Module) {
+		var see bool
+		s.st.view(func(st *State) { see = sees(st, u, guest, c.Feed) || queriesNothing(&c) })
+		if !see {
 			continue
 		}
-		if m := s.manifest(c.Module); m != nil {
+		// The module of the feed its $variables make, if this viewer may see it; else it shows nothing.
+		if c.Module = s.moduleOf(resolveFeed(c.Feed, vals)); !u.canSee(c.Module) {
+			c.Module = ""
+		}
+		if m := s.manifest(c.Module); c.Module != "" && m != nil {
 			mc := *m // shared, so filter a copy
 			mc.Actions = slices.DeleteFunc(slices.Clone(m.Actions), func(a Action) bool { return a.Hidden || !u.canRun(c.Module, a.Name) })
 			v.Modules[c.Module] = &mc
@@ -567,7 +721,7 @@ func (s *Server) putDashboard(w http.ResponseWriter, r *http.Request) {
 	s.st.view(func(st *State) {
 		if old := st.Dashboards[r.PathValue("slug")]; old != nil {
 			for _, wd := range old.Widgets {
-				if !u.canSee(moduleIn(st, wd.Feed)) {
+				if !sees(st, u, false, wd.Feed) {
 					c := *wd
 					in.Widgets = append(in.Widgets, &c)
 				}
@@ -579,12 +733,22 @@ func (s *Server) putDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slug := r.PathValue("slug")
+	name, _ := s.who(r)
+	in.Saved, in.SavedBy = time.Now().Unix(), name
+	var old *Dashboard
 	err := s.st.update(func(st *State) error {
-		old := st.Dashboards[slug]
-		if old == nil {
+		if old = st.Dashboards[slug]; old == nil {
 			return errNotFound
 		}
-		in.Slug, in.Background = slug, old.Background
+		if err := old.locked(); err != nil {
+			return err
+		}
+		in.Slug, in.Background, in.Prov = slug, old.Background, old.Prov
+		linkLibrary(st, &in) // library.go: library widgets show their item
+		if sameDashboard(old, &in) {
+			old = nil // no new version for a save that changes nothing
+			return errUnchanged
+		}
 		st.Dashboards[slug] = &in
 		return nil
 	})
@@ -592,7 +756,10 @@ func (s *Server) putDashboard(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err)
 		return
 	}
-	s.hub.reload(slug)
+	if old != nil {
+		s.keepVersion(old)
+		s.hub.reload(slug)
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -610,15 +777,11 @@ func (s *Server) deleteDashboard(w http.ResponseWriter, r *http.Request) {
 		if st.Dashboards[slug] == nil {
 			return errNotFound
 		}
-		delete(st.Dashboards, slug)
-		for name, u := range st.Users {
-			if _, ok := u.Dashboards[slug]; ok {
-				nu := *u
-				nu.Dashboards = maps.Clone(u.Dashboards)
-				delete(nu.Dashboards, slug)
-				st.Users[name] = &nu
-			}
+		if err := st.Dashboards[slug].locked(); err != nil {
+			return err
 		}
+		delete(st.Dashboards, slug)
+		forgetDashboard(st, slug) // playlists.go: users' access, favorites and home, and playlists
 		return nil
 	})
 	if err != nil {
@@ -626,6 +789,8 @@ func (s *Server) deleteDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	os.Remove(s.backgroundPath(slug))
+	s.dropVersions(slug)
+	s.dropSnapshots(slug) // snapshots.go
 	s.hub.reload(slug)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -667,6 +832,9 @@ func (s *Server) putBackground(w http.ResponseWriter, r *http.Request) {
 		d := st.Dashboards[slug]
 		if d == nil {
 			return errNotFound
+		}
+		if err := d.locked(); err != nil {
+			return err
 		}
 		if err := writeAtomic(s.backgroundPath(slug), b); err != nil {
 			return err
@@ -711,27 +879,37 @@ func (s *Server) getShare(w http.ResponseWriter, r *http.Request) {
 	type view struct {
 		Name   string `json:"name"`
 		Access string `json:"access"`
-		All    bool   `json:"all"` // from "*", not this dashboard
+		All    bool   `json:"all"`             // from "*", not this dashboard
+		Group  bool   `json:"group,omitempty"` // a group, after the users
 	}
 	out := []view{}
+	all := func(m map[string]string) bool { return d.Owner == "" && m[d.Slug] == "" && m["*"] != "" }
 	s.st.view(func(st *State) {
 		for name, u := range st.Users {
 			if !u.Admin && name != d.Owner {
-				out = append(out, view{name, u.Dashboards[d.Slug], d.Owner == "" && u.Dashboards[d.Slug] == "" && u.Dashboards["*"] != ""})
+				out = append(out, view{name, u.Dashboards[d.Slug], all(u.Dashboards), false})
 			}
 		}
+		for name, g := range st.Groups {
+			out = append(out, view{name, g.Dashboards[d.Slug], all(g.Dashboards), true})
+		}
 	})
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Group != out[j].Group {
+			return out[j].Group
+		}
+		return out[i].Name < out[j].Name
+	})
 	writeJSON(w, out)
 }
 
-// putShare sets users' access to the dashboard: {"users": {"kid": "view", "guest": ""}}.
+// putShare sets users' and groups' access to the dashboard: {"users": {"kid": "view", "guest": ""}, "groups": {"tv": "view"}}.
 func (s *Server) putShare(w http.ResponseWriter, r *http.Request) {
 	d := s.sharer(w, r)
 	if d == nil {
 		return
 	}
-	var in struct{ Users map[string]string }
+	var in struct{ Users, Groups map[string]string }
 	if !readJSON(w, r, &in) {
 		return
 	}
@@ -745,9 +923,33 @@ func (s *Server) putShare(w http.ResponseWriter, r *http.Request) {
 				return errors.New("access must be view, edit or empty")
 			}
 		}
+		for name, a := range in.Groups {
+			switch {
+			case st.Groups[name] == nil:
+				return fmt.Errorf("there is no group %s", name)
+			case a != "" && a != "view" && a != "edit":
+				return errors.New("access must be view, edit or empty")
+			}
+		}
+		for name, a := range in.Groups {
+			ng := *st.Groups[name]
+			ng.Dashboards = maps.Clone(ng.Dashboards)
+			if ng.Dashboards == nil {
+				ng.Dashboards = map[string]string{}
+			}
+			if a == "" {
+				delete(ng.Dashboards, d.Slug)
+			} else {
+				ng.Dashboards[d.Slug] = a
+			}
+			st.Groups[name] = &ng
+		}
 		for name, a := range in.Users {
 			nu := *st.Users[name]
 			nu.Dashboards = maps.Clone(nu.Dashboards)
+			if nu.Dashboards == nil {
+				nu.Dashboards = map[string]string{}
+			}
 			if a == "" {
 				delete(nu.Dashboards, d.Slug)
 			} else {
@@ -766,25 +968,32 @@ func (s *Server) putShare(w http.ResponseWriter, r *http.Request) {
 
 // events streams a dashboard's feeds to the browser as server-sent events.
 func (s *Server) events(w http.ResponseWriter, r *http.Request) {
-	d, u, _, _ := s.board(w, r)
+	d, u, guest, _ := s.board(w, r)
 	if d == nil {
 		return
 	}
-	widgets := slices.DeleteFunc(slices.Clone(d.Widgets), func(wd *Widget) bool { return !u.canSee(s.moduleOf(wd.Feed)) })
+	// The feeds the widgets show, their $variables replaced, that this viewer may see. Query panels have none.
+	vals := s.varValues(d, r.URL.Query(), guest)
+	var ids []string
+	for _, wd := range d.Widgets {
+		if id := resolveFeed(wd.Feed, vals); validFeed(id) && u.canSee(s.moduleOf(id)) && !slices.Contains(ids, id) {
+			ids = append(ids, id)
+		}
+	}
 	var modules []string
-	for _, wd := range widgets {
-		if src, name, _ := strings.Cut(wd.Feed, "/"); src == "*" && !slices.Contains(modules, name) {
+	for _, id := range ids {
+		if src, name, _ := strings.Cut(id, "/"); src == "*" && !slices.Contains(modules, name) {
 			modules = append(modules, name)
 		}
 	}
 	var feeds []*feed
-	for _, wd := range widgets {
-		src, _, _ := strings.Cut(wd.Feed, "/")
-		mod := s.moduleOf(wd.Feed)
+	for _, id := range ids {
+		src, _, _ := strings.Cut(id, "/")
+		mod := s.moduleOf(id)
 		if src == "*" || mod == "" || slices.Contains(modules, mod) {
 			continue // a "*/<module>" widget already gets this feed
 		}
-		f := s.hub.ensure(wd.Feed, mod, src != "server")
+		f := s.hub.ensure(id, mod, src != "server")
 		if !slices.Contains(feeds, f) {
 			feeds = append(feeds, f)
 		}
@@ -833,11 +1042,15 @@ func (s *Server) widgetOp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	i := slices.IndexFunc(d.Widgets, func(wd *Widget) bool { return wd.ID == r.PathValue("id") })
-	if i < 0 || strings.HasPrefix(d.Widgets[i].Feed, "*/") {
+	var id string
+	if i >= 0 {
+		id = resolveFeed(d.Widgets[i].Feed, s.varValues(d, r.URL.Query(), guest)) // ?var-<name>=, like the events
+	}
+	if !validFeed(id) || strings.HasPrefix(id, "*/") {
 		http.NotFound(w, r)
 		return
 	}
-	mod, action := s.moduleOf(d.Widgets[i].Feed), r.PathValue("action")
+	mod, action := s.moduleOf(id), r.PathValue("action")
 	ok := u.canSee(mod) && (!guest || d.OpenControls) // to refresh
 	if action != "" {
 		ok = u.canRun(mod, action)
@@ -851,8 +1064,20 @@ func (s *Server) widgetOp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if action != "" {
-		s.respondAction(w, r, d.Widgets[i].Feed, action, nil)
-	} else if err := s.refresh(d.Widgets[i].Feed); err != nil {
+		var in struct{ Args map[string]string } // optional, for actions that take arguments
+		err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in)
+		if err == io.EOF {
+			err = nil
+		}
+		if err == nil {
+			err = checkArgs(in.Args)
+		}
+		if err != nil {
+			http.Error(w, "bad request: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.respondAction(w, r, id, action, in.Args)
+	} else if err := s.refresh(id); err != nil {
 		httpError(w, err)
 	} else {
 		w.WriteHeader(http.StatusAccepted)
@@ -875,7 +1100,7 @@ func moduleIn(st *State, id string) string {
 	if in := st.Instances[name]; in != nil {
 		return in.Module
 	}
-	if name == selfModule || name == pushModule {
+	if builtinModules[name] != nil {
 		return name
 	}
 	return ""
@@ -886,11 +1111,8 @@ func (s *Server) manifest(mod string) *Manifest {
 	if m := s.mods[mod]; m != nil {
 		return &m.Manifest
 	}
-	switch mod {
-	case selfModule:
-		return &selfManifest
-	case pushModule:
-		return &pushManifest
+	if m := builtinModules[mod]; m != nil {
+		return m
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -921,7 +1143,7 @@ func (s *Server) allowed(r *http.Request, id, action string) bool {
 		}
 	}
 	internal, agent := s.bearer(r)
-	return internal || agent != "" && action == "" && s.rule().AgentRead
+	return internal || agent != "" && action == "" && s.rule().AgentRead && id != "server/"+auditModule
 }
 
 func (s *Server) getFeed(w http.ResponseWriter, r *http.Request) {
@@ -978,16 +1200,38 @@ func (s *Server) feedAction(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) respondAction(w http.ResponseWriter, r *http.Request, feedID, action string, args map[string]string) {
+	ttl, key := s.cacheFor(feedID, action), actionKey(feedID, action, args)
+	if out, ok := s.answers.get(key); ttl > 0 && ok {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, out)
+		return
+	}
 	out, err := s.act(r.Context(), feedID, action, args)
 	switch {
 	case errors.Is(err, errNotFound), errors.Is(err, errOffline):
 		httpError(w, err)
 	case err != nil:
 		http.Error(w, err.Error(), http.StatusBadGateway)
+	case s.returnsJSON(feedID, action):
+		if !json.Valid([]byte(out)) {
+			http.Error(w, "the module's answer isn't JSON: "+clip(out, 200), http.StatusBadGateway)
+			return
+		}
+		if ttl > 0 {
+			s.answers.put(key, out, ttl)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, out)
 	default:
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		io.WriteString(w, out)
 	}
+}
+
+// returnsJSON says whether a feed's action answers with data (returns: json) rather than a message.
+func (s *Server) returnsJSON(feedID, action string) bool {
+	m := s.manifest(s.moduleOf(feedID))
+	return m != nil && m.returnsJSON(action)
 }
 
 // refresh makes a feed's module run now instead of waiting for its next run.
@@ -1042,8 +1286,10 @@ func (s *Server) act(ctx context.Context, id, action string, args map[string]str
 func (s *Server) listFeeds(w http.ResponseWriter, r *http.Request) {
 	internal, agent := s.bearer(r)
 	switch {
-	case internal || agent != "" && s.rule().AgentRead:
+	case internal:
 		writeJSON(w, s.feeds(func(string) bool { return true }))
+	case agent != "" && s.rule().AgentRead:
+		writeJSON(w, s.feeds(func(m string) bool { return m != auditModule })) // agents never read the audit feed
 	case agent != "":
 		http.Error(w, "not allowed", http.StatusForbidden)
 	default:
@@ -1070,8 +1316,9 @@ func (s *Server) feeds(see func(module string) bool) []feedView {
 		for name, in := range st.Instances {
 			out = append(out, feedView{ID: "server/" + name, Label: "Server · " + name, Module: in.Module, Online: true})
 		}
-		out = append(out, feedView{ID: "server/" + selfModule, Label: "Server · " + selfModule, Module: selfModule, Online: true},
-			feedView{ID: "server/" + pushModule, Label: "Server · " + pushModule, Module: pushModule, Online: true})
+		for id := range builtinModules {
+			out = append(out, feedView{ID: "server/" + id, Label: "Server · " + id, Module: id, Online: true})
+		}
 		maps.Copy(agents, st.Agents)
 	})
 	s.mu.Lock()
@@ -1087,7 +1334,7 @@ func (s *Server) feeds(see func(module string) bool) []feedView {
 		out[i].Manifest = s.manifest(out[i].Module)
 		if m := out[i].Manifest; m != nil {
 			out[i].Label = strings.Replace(out[i].Label, " · "+out[i].Module, " · "+m.Name, 1)
-			if m.Keep > 1 && !seen[out[i].Module] && out[i].Module != pushModule { // pushed logs come only to the server
+			if m.Keep > 1 && !seen[out[i].Module] && builtinModules[out[i].Module] == nil { // the server's own feeds are only on the server
 				seen[out[i].Module] = true
 				out = append(out, feedView{ID: "*/" + out[i].Module, Label: "All machines · " + m.Name, Module: out[i].Module, Online: true, Manifest: m})
 			}
@@ -1114,11 +1361,12 @@ func (s *Server) listInstances(w http.ResponseWriter, r *http.Request) {
 		Module   string            `json:"module"`
 		Settings map[string]string `json:"settings"` // secrets left out
 		RunAs    string            `json:"runAs"`
+		Prov
 	}
 	out := []view{}
 	s.st.view(func(st *State) {
 		for name, in := range st.Instances {
-			v := view{name, in.Module, map[string]string{}, in.RunAs}
+			v := view{name, in.Module, map[string]string{}, in.RunAs, in.Prov}
 			for k, val := range in.Settings {
 				if m := s.mods[in.Module]; m == nil || !m.secret(k) {
 					v.Settings[k] = val
@@ -1138,19 +1386,23 @@ func (s *Server) putInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	m := s.mods[in.Module]
-	if !nameRe.MatchString(name) || m == nil || name == selfModule || name == pushModule {
-		http.Error(w, "use lowercase letters, digits and dashes for the name (not unidash or push, the server's own), and an installed module", http.StatusBadRequest)
+	if !nameRe.MatchString(name) || m == nil || builtinModules[name] != nil {
+		http.Error(w, "use lowercase letters, digits and dashes for the name (not unidash, push or recorded, the server's own), and an installed module", http.StatusBadRequest)
 		return
 	}
 	var inst *Instance
 	err := s.st.update(func(st *State) error {
 		old := st.Instances[name]
+		var saved map[string]string
+		var prov Prov
+		if old != nil {
+			if err := old.locked(); err != nil {
+				return err
+			}
+			saved, prov = old.Settings, old.Prov
+		}
 		if old != nil && old.Module != in.Module {
 			return errors.New("a source with that name already exists")
-		}
-		var saved map[string]string
-		if old != nil {
-			saved = old.Settings
 		}
 		set, err := checkSettings(&m.Manifest, in.Settings, saved, "server")
 		if err != nil {
@@ -1159,7 +1411,7 @@ func (s *Server) putInstance(w http.ResponseWriter, r *http.Request) {
 		if in.RunAs != "" && st.Users[in.RunAs] == nil {
 			return errors.New("runs as: no such user")
 		}
-		inst = &Instance{Module: in.Module, Settings: set, RunAs: in.RunAs}
+		inst = &Instance{Module: in.Module, Settings: set, RunAs: in.RunAs, Prov: prov}
 		st.Instances[name] = inst
 		return nil
 	})
@@ -1175,6 +1427,11 @@ func (s *Server) putInstance(w http.ResponseWriter, r *http.Request) {
 // its own in the data directory for what it keeps between runs. It lasts through restarts of the source and the server.
 func (s *Server) sourceEnv(name string) []string {
 	env := baseEnv(s.url, s.sourceKey(name), "server")
+	var public string
+	s.st.view(func(st *State) { public = st.Login.PublicURL })
+	if public != "" { // links people open, like those in notifications; UNIDASH_URL is the address modules reach
+		env = append(env, "UNIDASH_PUBLIC_URL="+public)
+	}
 	if dir := s.stateDir(name); nameRe.MatchString(name) && os.MkdirAll(dir, 0o700) == nil {
 		env = append(env, "UNIDASH_STATE="+dir)
 	}
@@ -1193,10 +1450,25 @@ func (s *Server) stateDir(name string) string {
 
 func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	s.st.update(func(st *State) error {
+	err := s.st.update(func(st *State) error {
+		if in := st.Instances[name]; in != nil {
+			if err := in.locked(); err != nil {
+				return err
+			}
+		}
 		delete(st.Instances, name)
 		return nil
 	})
+	if err != nil {
+		httpError(w, err)
+		return
+	}
+	s.sourceGone(name)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// sourceGone stops a source removed from the state and deletes its key and folder.
+func (s *Server) sourceGone(name string) {
 	s.stopRunner(name)
 	s.dropKey(name)
 	if nameRe.MatchString(name) { // what it kept goes with it, also what it saves while stopping
@@ -1213,7 +1485,6 @@ func (s *Server) deleteInstance(w http.ResponseWriter, r *http.Request) {
 	if f := s.hub.lookup("server/" + name); f != nil {
 		s.hub.setStatus(f, true, "removed")
 	}
-	w.WriteHeader(http.StatusNoContent)
 }
 
 // ---- agents and rules

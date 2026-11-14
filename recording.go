@@ -1,0 +1,181 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"regexp"
+	"time"
+)
+
+// Recording rules (Server settings → History): metric queries the server evaluates on a
+// schedule, saving each series' value as a line of the built-in log feed server/recorded,
+// labeled rule and with the series' labels, and the value as the field value. Long charts and
+// alerts then read a few recorded points instead of every line again:
+//   last_over_time({feed="server/recorded", rule="errors"} | unwrap value [5m]) by (unit)
+
+const recordedModule = "recorded"
+
+var recordedManifest = Manifest{Name: "Recorded", Description: "The values of the server's recording rules.", Keep: 200,
+	Size: [2]int{6, 4}, Capabilities: []string{"read"}, Logs: &LogSpec{AnyLabels: true}}
+
+// builtinModules are the server's own feeds, server/<id>, which no source may be named after.
+var builtinModules = map[string]*Manifest{selfModule: &selfManifest, pushModule: &pushManifest, recordedModule: &recordedManifest, auditModule: &auditManifest}
+
+func init() {
+	if err := recordedManifest.check(recordedModule); err != nil {
+		panic(err)
+	}
+}
+
+// A RecordingRule is a metric query evaluated every Every seconds.
+type RecordingRule struct {
+	Name  string `json:"name"`
+	Query string `json:"query"`
+	Every int64  `json:"every"`
+	Prov         // from a provisioning file? See provision.go
+}
+
+var ruleNameRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_:-]{0,63}$`)
+
+func checkRecording(rules []RecordingRule) error {
+	if len(rules) > 100 {
+		return errors.New("at most 100 recording rules")
+	}
+	seen := map[string]bool{}
+	for i, r := range rules {
+		if !ruleNameRe.MatchString(r.Name) || seen[r.Name] {
+			return fmt.Errorf("rule %d: give each rule its own name: letters, digits, _, : and -", i+1)
+		}
+		seen[r.Name] = true
+		if r.Every < 15 || r.Every > 86400 {
+			return fmt.Errorf("rule %s: every is 15 seconds to a day", r.Name)
+		}
+		e, err := parseLogQL(r.Query)
+		if err != nil {
+			return fmt.Errorf("rule %s: %w", r.Name, err)
+		}
+		if _, isLog := e.(*lqLogExpr); isLog {
+			return fmt.Errorf("rule %s: give a metric query, like sum by (unit) (rate({module=\"logs\"}[5m]))", r.Name)
+		}
+	}
+	return nil
+}
+
+// recordingLoop runs the rules when they're due, until the server stops.
+func (s *Server) recordingLoop() {
+	last := map[string]time.Time{}
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-tick.C:
+		}
+		var rules []RecordingRule
+		s.st.view(func(st *State) { rules = append(rules, st.Recording...) })
+		now := time.Now()
+		for _, r := range rules {
+			if now.Sub(last[r.Name]) < time.Duration(r.Every)*time.Second {
+				continue
+			}
+			last[r.Name] = now
+			if err := s.recordRule(s.ctx, r, now); err != nil {
+				s.hub.setStatus(s.hub.ensure("server/"+recordedModule, recordedModule, false), false, "rule "+r.Name+": "+clip(err.Error(), 200))
+			}
+		}
+	}
+}
+
+// recordRule evaluates one rule at now and saves its series' values.
+func (s *Server) recordRule(ctx context.Context, r RecordingRule, now time.Time) error {
+	ls := s.hub.logs.Load()
+	if ls == nil {
+		return errors.New("the log store isn't open")
+	}
+	expr, err := parseLogQL(r.Query)
+	if err != nil {
+		return err
+	}
+	to := now.UnixNano()
+	step := r.Every * 1e9
+	q := &runQuery{ls: ls, see: s.visibleStreams(nil), history: s.historyLines(nil), from: to - step, to: to, step: step}
+	res, err := q.run(ctx, expr)
+	if err != nil {
+		return err
+	}
+	ts := now.UTC().Format(time.RFC3339Nano)
+	entry := func(labels map[string]string, v float64) rcvEntry {
+		l := map[string]string{"rule": r.Name}
+		for k, x := range labels {
+			if k != "feed" && k != "module" && k != "agent" && k != "level" { // the recorded feed's own
+				l[k] = x
+			}
+		}
+		return rcvEntry{TS: ts, Line: fmt.Sprint(v), Level: "info", Labels: l, Fields: map[string]any{"value": v}}
+	}
+	var lines []rcvEntry
+	if res.Kind == "scalar" {
+		lines = append(lines, entry(nil, *res.Scalar))
+	}
+	for _, sr := range res.Series {
+		if n := len(sr.Points); n > 0 && sr.Points[n-1].T == to { // only series with a value now
+			lines = append(lines, entry(sr.Labels, sr.Points[n-1].V))
+		}
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+	msg, _ := json.Marshal(map[string]any{"lines": lines})
+	f := s.hub.ensure("server/"+recordedModule, recordedModule, false)
+	f.setKeep(recordedManifest.Keep)
+	s.hub.publish(f, msg)
+	return nil
+}
+
+func (s *Server) getRecording(w http.ResponseWriter, r *http.Request) {
+	var rules []RecordingRule
+	s.st.view(func(st *State) { rules = append([]RecordingRule{}, st.Recording...) })
+	writeJSON(w, map[string]any{"rules": rules})
+}
+
+func (s *Server) putRecording(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Rules []RecordingRule }
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if err := checkRecording(in.Rules); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	err := s.st.update(func(st *State) error {
+		// Provisioned rules keep their mark (the client's doesn't count) and, unless editable, stay as they are.
+		old := map[string]RecordingRule{}
+		for _, r := range st.Recording {
+			old[r.Name] = r
+		}
+		for i, r := range in.Rules {
+			o, had := old[r.Name]
+			delete(old, r.Name)
+			in.Rules[i].Prov = o.Prov
+			if had && (o.Query != r.Query || o.Every != r.Every) && o.locked() != nil {
+				return o.locked()
+			}
+		}
+		for _, o := range old {
+			if err := o.locked(); err != nil {
+				return err
+			}
+		}
+		st.Recording = in.Rules
+		return nil
+	})
+	if err != nil {
+		httpError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

@@ -18,7 +18,9 @@ func TestDashboardAccess(t *testing.T) {
 		st.Users["ann"] = &User{Edit: true, Modules: []string{"*"}, Dashboards: map[string]string{"*": "view"}}
 		st.Users["bob"] = &User{Modules: []string{"*"}, Dashboards: map[string]string{"*": "view"}}
 		st.Users["cy"] = &User{Modules: []string{"*"}, Dashboards: map[string]string{"shared": "edit"}}
-		for _, u := range []string{"admin", "ann", "bob", "cy"} {
+		st.Users["dee"] = &User{Modules: []string{"*"}, Groups: []string{"tv"}}
+		st.Groups["tv"] = &Group{}
+		for _, u := range []string{"admin", "ann", "bob", "cy", "dee"} {
 			st.Logins[hashToken(u)] = &Login{User: u}
 		}
 		st.Dashboards["shared"] = &Dashboard{Slug: "shared", Name: "Shared"}
@@ -112,12 +114,30 @@ func TestDashboardAccess(t *testing.T) {
 	if _, body := call("GET", "/api/dashboards/mine/share", "ann", ""); !strings.Contains(body, `{"name":"bob","access":"edit","all":false}`) || strings.Contains(body, "admin") {
 		t.Errorf("share list: %s", body)
 	}
+	// Groups are shared with the same way, listed after the users.
+	if code, _ := call("PUT", "/api/dashboards/mine/share", "ann", `{"groups":{"nope":"view"}}`); code != 400 {
+		t.Errorf("sharing with a missing group: %d", code)
+	}
+	if code, _ := call("PUT", "/api/dashboards/mine/share", "ann", `{"groups":{"tv":"view"}}`); code != 204 {
+		t.Errorf("sharing with a group: %d", code)
+	}
+	if got := list("dee"); got != "mine" {
+		t.Errorf("dee sees it through her group, sees %q", got)
+	}
+	if _, body := call("GET", "/api/dashboards/mine/share", "ann", ""); !strings.HasSuffix(strings.TrimSpace(body), `{"name":"tv","access":"view","all":false,"group":true}]`) {
+		t.Errorf("share list with groups: %s", body)
+	}
 	if code, _ := call("DELETE", "/api/dashboards/mine", "bob", ""); code != 403 {
 		t.Errorf("bob can change mine but not delete it: %d", code)
 	}
 	if code, _ := call("DELETE", "/api/dashboards/mine", "ann", ""); code != 204 {
 		t.Errorf("the owner may delete: %d", code)
 	}
+	s.st.view(func(st *State) {
+		if _, ok := st.Groups["tv"].Dashboards["mine"]; ok {
+			t.Error("a deleted dashboard stays in its group")
+		}
+	})
 	s.st.view(func(st *State) {
 		if _, ok := st.Users["bob"].Dashboards["mine"]; ok {
 			t.Error("a deleted dashboard should drop out of users' access")

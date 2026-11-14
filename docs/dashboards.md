@@ -8,7 +8,13 @@ UniDash can have any number of dashboards, each with its own layout, look and sh
 - [Editing](#editing)
 - [The grid](#the-grid)
 - [Settings and look](#settings-and-look)
+- [Time range and variables](#time-range-and-variables)
+- [Query panels](#query-panels)
 - [Sharing](#sharing)
+- [Versions](#versions)
+- [Library widgets](#library-widgets)
+- [Snapshots](#snapshots)
+- [Playlists and wall screens](#playlists-and-wall-screens)
 - [Export and import](#export-and-import)
 - [Live data](#live-data)
 - [On phones](#on-phones)
@@ -29,8 +35,22 @@ the system module running on the agent called `desk`.
 
 ## Getting around
 
-The dashboard list is the home page. On a dashboard, move the mouse (or tap) and the menu button shows at the bottom
-left: it lists your dashboards and has *Edit this dashboard*, *Dashboard settings*, *Export this dashboard*,
+The dashboard list is the home page, at `/` and always at `/dashboards`:
+
+- **Folders**: dashboards are grouped by their folder (set in *Dashboard settings → General*), each with a heading
+  that folds it away; the browser remembers which are folded. Those without a folder come last.
+- **Search** by name, tag or folder (every word must match), and the **tag chips** narrow the list to dashboards with
+  all the tags picked.
+- **Stars**: the ☆ on a dashboard (it shows when you point at one) stars it for you: starred dashboards come first,
+  under *Starred*, and first in the menu.
+- **Home**: the ⌂ next to it makes it your home page: `/` then opens that dashboard instead of the list.
+  *All dashboards and playlists* in the menu still opens the list; press ⌂ again to go back to the list as home.
+- **Playlists** are listed below the dashboards (see [Playlists and wall screens](#playlists-and-wall-screens)).
+
+Stars and home are per user, so visitors who aren't logged in don't get them.
+
+On a dashboard, move the mouse (or tap) and the menu button shows at the bottom left: it lists your dashboards and
+has *All dashboards and playlists*, *Edit this dashboard*, *Dashboard settings*, *Export this dashboard*,
 *Explore logs*, *Server settings* (for admins) and your account.
 
 Widgets work like any page: buttons, menus and charts respond to the mouse, touch and keyboard. Charts, graphs and
@@ -44,11 +64,19 @@ the changes away.
 
 - **Add widget** opens the module list: every feed you may see, grouped by machine, with one tile per widget for
   modules with several. Drag a tile onto the grid, or press its **+** to put it in the first free spot. A tile's
-  tooltip says what the widget shows.
+  tooltip says what the widget shows. *Built in → Query panel* is a widget made from a query of the log store
+  instead of a module, for anyone logged in. *Built in → Text* is a query panel that starts as
+  [text](#query-panels), and *Built in → Dashboard list* links to the dashboards you may see, starred ones first,
+  with a search box, tag chips and a star on each to star or unstar it; its options show only one tag's dashboards
+  or only starred ones. Visitors who aren't logged in see a public dashboard's text and dashboard list (listing only
+  public dashboards, without stars), but not its query panels. *From the library* lists the [library widgets](#library-widgets) you may see.
 - **Move** a widget by dragging it, and **resize** it by dragging its bottom right corner. It snaps to the cells and
   never overlaps another. With the keyboard: Tab to a widget, then the arrow keys move it and Shift+arrows resize it.
 - **Edit** (the pencil on a widget) changes which feed it shows, which of the module's widgets shows it, and its
-  title. Without a title it shows the widget's or the module's name.
+  title, and the widget's own options, if it has any. Without a title it shows the widget's or the module's name.
+  With [variables](#time-range-and-variables), the data can be one made of them, like `$host · System`, and the
+  title can use them too (`CPU of $host`). **Apply and save to the library** also makes it a
+  [library widget](#library-widgets), to use on other dashboards.
 - **Remove** (the × on a widget) takes it off the dashboard.
 
 Widgets can't be made smaller than their module allows (its minimum size), so they always have room to show their
@@ -73,14 +101,81 @@ how small they can go. Widgets that zoom with their card treat 12 columns and 80
 *Dashboard settings* (in the menu, or in the bar while editing) previews every change behind the panel. Outside edit
 mode, **Done** saves at once; while editing, the settings are saved with the widgets.
 
-- **General**: the name; *Anyone can view it without logging in*; *Viewers can use its buttons too*; and, for its
-  owner and admins, *Who can see it*.
+- **Time and variables**: see [below](#time-range-and-variables).
+- **General**: the name; *Anyone can view it without logging in*; *Viewers can use its buttons too*; for its
+  owner and admins, *Who can see it*; its **folder** (up to 100 characters; it offers the folders already used) and
+  its **tags** (up to 10, separated by commas, each up to 40 characters), which group and find it on the list.
 - **Grid**: above.
 - **Background**: a solid color, a gradient, an animated shader (three built in, or your own GLSL), an image, or a
   video. Uploaded images and videos can be up to 20 MB.
 - **Style**: a preset (Midnight, Daylight, Ember, Forest, Mono), a theme file (*Import…*, *Export*, *Template*: see
   [Themes](themes.md)), the accent color, card opacity, corner radius, card blur and font.
+- **Versions**: its earlier versions, to compare and restore (see [below](#versions)).
 - **Advanced**: the text and card colors, custom CSS for this dashboard, and *Delete dashboard*.
+
+## Time range and variables
+
+The top of a dashboard has a picker for its **time range** (the last 15 minutes to 30 days, or *Custom…* from one date
+and time to another), and one for each of its **variables**. Widgets that show history use the range, and those
+showing *Last …* move on with the clock. Anyone viewing can pick; their choice goes in the address
+(`/d/home?from=now-1h&to=now&var-host=desk`), so a link shows the same, and the dashboard itself doesn't change.
+*Dashboard settings → Time and variables* sets what it opens with: the time range (or *As shown now*), and the
+variables:
+
+- **Agents**: the names of the agents.
+- **Values of a label**: the values of a label in the log store, like `unit`, optionally only of the lines a log
+  query matches in the time range (`{module="logs"}`).
+- **A list**: values you type, separated by commas.
+- **Text**: a box to type in.
+
+Each has a name (lowercase letters, digits and `_`), a label, a default (else the first choice), and whether several
+values can be picked. A widget's data can use one as `$name`: a widget for `$host/system` shows the system module of
+whichever agent is picked (with several picked, the first), and its title can say `$host`. Picking another value
+starts those widgets again; the server checks the feed it makes against the viewer's permissions as for any widget.
+Visitors who aren't logged in can only pick a variable's own choices (agents, a list) or its default. Variables can't
+be changed while editing.
+
+## Query panels
+
+A query panel is a widget made from a query instead of a module: LogQL on UniDash's own logs, or a data source's language. Add it from *Add widget* (*Built in → Query
+panel*) and write the query in its *Edit* dialog; **Run** (or Ctrl+Enter) shows it in the preview.
+
+- **Visualization**: time series (lines or areas, stacked), bars (over time, or one per series), stat (with a
+  sparkline), gauge, bar gauge, table, logs, heatmap, pie, state timeline, status history, histogram or text.
+- **State timeline** and **status history**: each value becomes a state, a value mapping's text or else the number,
+  colored by the mapping or the thresholds. The timeline draws a row of bands per series, each state lasting until
+  the next point; the status history draws a cell per step. With thresholds, the legend lists their bands instead
+  of every number. With an automatic step, status history cells are about 16 pixels wide.
+- **Histogram**: every value of every series, in bars. It takes the unit, colors bars past the thresholds' warning
+  and bad values, and min and max limit its range. *Buckets* is how many bars (empty: round widths), *Percentiles*
+  marks some, like `50, 95, 99`.
+- **Text**: Markdown (headings, lists, links, tables, code) with the dashboard's `$variables` filled in. It runs no
+  query, so the editor hides the source and query for it.
+- **Source**: *UniDash (LogQL)*, the server's own log store, or a data-source module installed as a server source:
+  [prometheus](../../UniDash-Modules/modules/prometheus) (PromQL), [sql](../../UniDash-Modules/modules/sql)
+  (PostgreSQL, MySQL, SQLite), [influxdb](../../UniDash-Modules/modules/influxdb) (InfluxQL, Flux, SQL) or
+  [jsonapi](../../UniDash-Modules/modules/jsonapi). The query is then in that source's language and sent on one line
+  (line breaks become spaces, at most 1024 bytes). Rows without a time column show as a table, whatever the
+  visualization. Any module with a hidden `query` action that `returns: "json"` is listed
+  (see [Making modules](modules.md#data-sources)).
+- **Query**: `$name` and `${name}` are the dashboard's variables. *Step* is the seconds between points (empty:
+  automatic); *Lines* limits log queries.
+- **Display**: unit, decimals, min and max; *One value per series* (last, mean, max, min, total, count) for stats,
+  gauges, pies and tables; the legend (none, list, or a table with last, mean and max); a series name like
+  `{{level}} on {{host}}`.
+- **Thresholds** color values from a number up (bands behind charts); **value mappings** show text instead of a number,
+  like `0` → "Off" in gray.
+- **Overrides** pick series by name, `/regex/` or labels (`level=error`) and change their color, unit or axis, or hide
+  them.
+- **Transformations** run in order: reduce, rename, filter by name, join by time (a table row per moment), calculate
+  field (`errors / total * 100`), group by label, sort and limit.
+- **Data links** open from a click on a point, stat or table row. `${__series.name}`, `${__series.labels.host}`,
+  `${__value}`, `${__value.time}`, `${__from}`, `${__to}` and `${__vars.host}` are filled in; links start with `/`,
+  `http://` or `https://`.
+- The ⋯ button shows the data as a table with a CSV download, the query with its stats and timing, and opens it in
+  Explore.
+- It refreshes every step (at least every 10 seconds) while the page is in sight, and when the time range or variables
+  change.
 
 ## Sharing
 
@@ -91,23 +186,116 @@ Who sees a dashboard depends on the user and the dashboard (the README's
 - **Shared dashboards** (made by an admin, with no owner) are seen by users allowed all shared dashboards, with *view*
   or *view and change* access.
 - **Owned dashboards** belong to the user who made them. Only they and admins see them, unless they share them in
-  *Who can see it*.
+  *Who can see it*, with users or with **groups** (listed after the users, marked *(group)*). A group's members get
+  its access; a user with access of their own and through groups gets the best of them.
 - **Public** dashboards can be viewed by anyone without logging in, read-only, unless *Viewers can use its buttons
   too* is on.
 - Within a dashboard, each user only sees the widgets of modules they're allowed, and only the buttons they may press.
 
 Only its owner or an admin can delete a dashboard; changing it doesn't allow that.
 
+## Versions
+
+Each save of a dashboard keeps the one it replaces as a version, with who saved that one and when: up to 50 per
+dashboard, the oldest going first. A save that changes nothing keeps nothing. *Dashboard settings → Versions* lists
+them, newest first, for whoever may change the dashboard:
+
+- **Compare** shows what changed from that version to the dashboard as it is saved now: widgets added, removed,
+  moved, resized or changed (data, title, kind, options), and settings changed (name, folder, tags, sharing, time
+  range, variables, look, custom CSS).
+- **Restore** makes that version the dashboard again, after asking. The dashboard as it was becomes a version first,
+  so a restore can be undone the same way. Its owner and uploaded background stay as they are now.
+
+Deleting a dashboard deletes its versions. They're kept in `logdb.sqlite`, not the state file, so backups carry them
+and the state file stays small.
+
+The API: `GET /api/dashboards/<slug>/versions` lists them (`n`, `time`, `user`, `name`, `widgets`), `GET
+/api/dashboards/<slug>/versions/<n>` sends one as a dashboard (without the widgets you may not see), and `POST
+/api/dashboards/<slug>/versions/<n>/restore` restores it.
+
+## Library widgets
+
+A library widget is one widget used on several dashboards: its feed (or a query panel's query and options), title,
+kind of widget and options are shared, and changing it changes it everywhere. Each dashboard keeps its own place and
+size for it.
+
+- **Saving one**: in a widget's *Edit*, **Apply and save to the library**. That widget becomes the first to use it,
+  and the size it has is the size it starts at elsewhere. Anyone logged in who may change a dashboard can do this.
+- **Using one**: *Add widget → From the library* has a tile for each, with how many dashboards use it. Drag it or
+  press **+**, like any tile.
+- **Changing one**: *Edit* on any widget that uses it. The dialog says it's from the library, and **Apply** changes the
+  library widget, so every dashboard that uses it changes too, each keeping a [version](#versions) of how it was, and
+  their viewers see it at once. A change that would break a dashboard (a feed with a `$variable` that dashboard
+  doesn't have) is refused. **Unlink** instead makes this dashboard's widget its own copy.
+- **Deleting one**: the bin on its tile in *From the library*. When dashboards use it, it asks first; they keep their
+  copy, no longer shared.
+- **Who**: viewers only get a library widget if they may see its feed, like any widget. Those who may create
+  dashboards, the user who saved it and admins may change or delete it, if they may see its feed.
+- An [export](#export-and-import) holds library widgets as copies, so the file works anywhere; restoring a version
+  shows the library widget as it is now, or the version's copy if it was deleted since.
+
+They're kept in the state file. The API: `GET /api/library` lists those you may see (with `module`, `uses` and `edit`:
+whether you may change it), `POST /api/library` saves one (`feed`, `title`, `kind`, `options`, `w`, `h`) and answers
+with its `id`, which a dashboard widget names as `lib`; `PUT /api/library/<id>` changes it, and `DELETE
+/api/library/<id>` deletes it (`?unlink=1` when dashboards use it).
+
+## Snapshots
+
+A snapshot is a dashboard frozen with its data for a time range, at a link anyone can open without logging in:
+`/s/<key>`, where the key is long and random, so it can't be guessed. *Dashboard settings → Snapshots* takes one of
+the time range and variables shown, and lists the dashboard's snapshots, for whoever may change it.
+
+- **What it holds**: the dashboard as its maker sees it, with each widget's latest messages, each feed's history for
+  the range, and each query panel's answer for the range. It's taken as its maker, so it never holds more than they
+  may see: widgets of modules they may not see aren't in it at all.
+- **Opening it** shows the dashboard read-only, with a note of its time range, when it was taken and by whom. The page
+  asks the server for nothing but the snapshot: no live updates, buttons or editing, and widgets show what was taken.
+- **Expiry**: never, 1 hour, 1 day, 7 days (the default) or 30 days. An expired snapshot's link stops working and it
+  goes from the list.
+- **Deleting** one in the list stops its link working. Deleting the dashboard deletes its snapshots.
+- **Links**: the list shows a snapshot's link only to its maker and admins, since it holds what its maker could see.
+- **Limits**: a snapshot holds up to 16 MB (a shorter time range or fewer widgets make it smaller), and one user can
+  take 6 a minute.
+
+They're kept in `logdb.sqlite`, compressed, so backups carry them. The API: `POST /api/dashboards/<slug>/snapshots`
+takes one (`from` and `to` in unix milliseconds, `vars` like `{"host": ["desk"]}`, `expires` in seconds: 0, 3600,
+86400, 604800 or 2592000) and answers with its `id`, `key` and `url`; `GET /api/dashboards/<slug>/snapshots` lists them,
+`DELETE /api/dashboards/<slug>/snapshots/<id>` deletes one, and `GET /api/snapshots/<key>` sends one to anyone.
+
+## Playlists and wall screens
+
+A playlist shows dashboards in turn, each for a number of seconds, for a screen on a wall. They're listed under the
+dashboards on the dashboard list; **New playlist** there makes one: its name, its dashboards in order (one can come
+more than once), the seconds on each (5 seconds to a day), *Kiosk mode*, and *Anyone can play it without logging in*.
+
+- **Who**: admins and users who may create dashboards make playlists. Whoever made one (or an admin) changes or
+  deletes it; an admin's belong to no one, so only admins change those.
+- **Playing** it opens `/play/<slug>`. Each dashboard opens with its own default time range and variables. A click,
+  touch, scroll or key pauses it for 30 seconds; ← and → go back and on. The bar at the bottom right (it shows with
+  the menu button) has the same buttons, a pause button, which dashboard of how many, and the time left.
+- **Access**: anyone logged in may play any playlist, and sees only the dashboards they may see; the others are
+  skipped. Visitors who aren't logged in may play public playlists, and see only their public dashboards.
+- Deleting a dashboard takes it out of every playlist.
+
+**Kiosk mode** hides the menu button, the bar at the top (time range and variables) and, after 3 seconds without
+moving, the mouse cursor. Esc, or a long press (a finger or the mouse button held down for a second, for touch
+screens), shows the menu button and bars for 10 seconds. Add `?kiosk` to any dashboard or playlist address for it
+(`/d/home?kiosk`, `/play/wall?kiosk`); a playlist with *Kiosk mode* on always plays that way.
+
 ## Export and import
 
 *Menu → Export this dashboard* saves it as a `.unidash.json` file: its name, look (theme, custom CSS and an uploaded
-background) and widgets. Its sharing and owner stay behind.
+background), time range, variables, folder, tags and widgets, with their options. Its sharing, owner, versions and
+snapshots stay behind, and library widgets are copies in it.
 
 *Import a dashboard* (in the menu and on the dashboard list) makes a new dashboard from such a file, on this server or
 another. It belongs to whoever imports it, or is shared if an admin does. Widgets keep their feeds by name: a widget for `desk/system` shows nothing
 until a machine called `desk` with the system module connects. Change its feed with the widget's *Edit*.
 
 To move only the look, export a [theme](themes.md) instead.
+
+An exported file can also go in the server's provisioning folder, to keep the dashboard in sync with the file and
+read-only in the UI: see [Provisioning](provisioning.md).
 
 ## Live data
 
@@ -150,7 +338,8 @@ size. Dragging and resizing widgets needs a bigger screen; the settings work eve
 
 ## Where it's kept
 
-Dashboards are saved in the server's state file, in its data folder (`/var/lib/unidash`), with uploaded backgrounds
-next to it, and the data widgets show in `logdb.sqlite` (history) and `logs.sqlite` (log lines). Backups include them
-all (*Server settings → Backups*). The module code for widgets comes from the modules
-installed on the server.
+Dashboards, library widgets, playlists and each user's stars and home are saved in the server's state file, in its data folder
+(`/var/lib/unidash`), with uploaded backgrounds next to it. Dashboards' versions and snapshots and the data widgets show are in
+`logdb.sqlite` (history) and `logs.sqlite` (log lines; with object storage, older lines are in a bucket and only
+listed there). Backups include them all (*Server settings → Backups*), except the bucket's own contents.
+The module code for widgets comes from the modules installed on the server.

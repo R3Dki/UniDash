@@ -458,22 +458,33 @@ const (
 )
 
 // runQuery is a query over [from, to): limit lines (newest first unless forward) for a log
-// query, or a metric expression evaluated every step. see says which streams the caller may read.
+// query, or a metric expression evaluated every step. see says which streams the caller may read;
+// see and history must be safe to call from several goroutines, as long queries run in parts
+// (logcache.go).
 type runQuery struct {
 	ls       *logStore
 	see      func(*logStream) bool
 	history  func(ms []lqMatcher) moreLines // numeric history matching a selector, for range functions; nil for none
+	who      string                         // whose permissions see stands for (Server.seeKey), for the results cache; "" = don't cache
 	from, to int64
 	step     int64
 	limit    int
 	forward  bool
 	stats    queryStats
+	feeds    map[string]bool // the log feeds the query read, for the results cache
 }
 
 func (q *runQuery) streams(ms []lqMatcher) []*logStream {
 	match := selectorMatch(ms)
 	out := q.ls.streamsWhere(func(l map[string]string) bool { return match(l) })
-	return slices.DeleteFunc(out, func(s *logStream) bool { return !q.see(s) })
+	out = slices.DeleteFunc(out, func(s *logStream) bool { return !q.see(s) })
+	if q.feeds == nil {
+		q.feeds = map[string]bool{}
+	}
+	for _, s := range out {
+		q.feeds[s.feed] = true
+	}
+	return out
 }
 
 func (q *runQuery) add(st queryStats) {
@@ -494,19 +505,17 @@ func (q *runQuery) run(ctx context.Context, e lqExpr) (*queryResult, error) {
 	defer cancel()
 	var res *queryResult
 	if le, ok := e.(*lqLogExpr); ok {
-		steps, err := compilePipeline(le.Pipeline)
+		if _, err := compilePipeline(le.Pipeline); err != nil {
+			return nil, err
+		}
+		lines, err := q.splitLines(ctx, le)
 		if err != nil {
 			return nil, err
 		}
-		lines, st, err := q.ls.queryLines(ctx, q.streams(le.Matchers), q.from, q.to, min(max(q.limit, 1), maxQueryLines), !q.forward, steps)
-		if err != nil {
-			return nil, err
-		}
-		q.add(st)
 		res = &queryResult{Kind: "lines", Lines: lines}
 	} else {
 		at := steps(q.from, q.to, q.step)
-		v, err := q.eval(ctx, e, at)
+		v, err := q.evalSplit(ctx, e, at)
 		if err != nil {
 			return nil, err
 		}

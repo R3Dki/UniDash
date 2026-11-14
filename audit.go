@@ -4,20 +4,34 @@ package main
 // SQLite file, data/audit.sqlite, outside the log database, so restoring a backup never rolls it
 // back; it keeps its newest 200,000 entries. The module log (the events table of the log database)
 // records when a module starts failing and when it works again.
+//
+// Each entry is also a line of the built-in log feed server/audit, labeled user, kind (login,
+// action or change) and ok, with the rest as fields, so Explore searches it and query rules alert
+// on it. Only admins see that feed, and it keeps its lines for as long as Server settings → Audit
+// says (a year by default), apart from other logs. It can also be sent on to a SIEM: as RFC 5424
+// syslog over UDP, TCP or TLS, or as JSON to a webhook.
 
 import (
 	"bytes"
 	"cmp"
+	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -42,12 +56,268 @@ CREATE INDEX IF NOT EXISTS audit_target ON audit (target);
 const auditKeep = 200000
 
 func (s *Server) openAudit() {
+	s.auditFwd = &auditForwarder{q: make(chan auditItem, 1000)}
 	db, err := openSQLite(filepath.Join(s.st.dir, "audit.sqlite"), auditSchema)
 	if err != nil {
 		log.Printf("audit log: %v; it won't be saved", err)
 		return
 	}
 	s.auditSQL = db
+}
+
+const auditModule = "audit"
+
+var auditManifest = Manifest{Name: "Audit", Description: "What users did: logins, buttons pressed and settings changed. Only admins see it.",
+	Keep: 200, Size: [2]int{6, 4}, Logs: &LogSpec{Labels: map[string]string{"user": "", "kind": "", "ok": ""}}}
+
+func init() {
+	if err := auditManifest.check(auditModule); err != nil {
+		panic(err)
+	}
+}
+
+// AuditSettings are Server settings → Audit.
+type AuditSettings struct {
+	Keep    int64  `json:"keep"`           // seconds the server/audit feed keeps its lines; 0 = until the log store is full
+	Forward string `json:"forward"`        // where entries go on to: udp://, tcp:// or tls://host:port (syslog), or an http(s):// webhook; "" = nowhere
+	Auth    string `json:"auth,omitempty"` // the webhook's Authorization header, like "Bearer …"; never sent to browsers
+}
+
+// auditKind sorts an entry for the audit feed's kind label.
+func auditKind(what string) string {
+	switch {
+	case strings.HasPrefix(what, "Logged ") || strings.HasPrefix(what, "Failed to log in"):
+		return "login"
+	case strings.HasPrefix(what, "Pressed "):
+		return "action"
+	}
+	return "change"
+}
+
+// feedAudit adds an entry to the audit feed, and so to the log store.
+func (s *Server) feedAudit(now time.Time, e auditEntry) {
+	if s.hub.logs.Load() == nil {
+		return // without the log store, the feed's lines would go to the history tables
+	}
+	line, level := e.What, "info"
+	if !e.OK {
+		line, level = line+": "+cmp.Or(e.Error, "failed"), "warning"
+	}
+	fields := map[string]any{}
+	for k, v := range map[string]string{"via": e.Via, "device": e.Device, "target": e.Target, "error": e.Error} {
+		if v != "" {
+			fields[k] = v
+		}
+	}
+	msg, _ := json.Marshal(rcvEntry{TS: now.UTC().Format(time.RFC3339Nano), Line: line, Level: level, Fields: fields,
+		Labels: map[string]string{"user": e.User, "kind": auditKind(e.What), "ok": strconv.FormatBool(e.OK)}})
+	f := s.hub.ensure("server/"+auditModule, auditModule, false)
+	f.setKeep(auditManifest.Keep)
+	s.hub.publish(f, msg)
+}
+
+// logsKeep is how long each feed keeps its log lines, in seconds (0 = until the store is full): the
+// audit feed as its settings say, the others as the history settings do.
+func (s *Server) logsKeep(set HistorySettings) func(feed, module string) int64 {
+	var keep int64
+	s.st.view(func(st *State) { keep = st.Audit.Keep })
+	return func(feed, module string) int64 {
+		if feed == "server/"+auditModule {
+			return keep
+		}
+		return set.logsOf(feed, module)
+	}
+}
+
+// An auditForwarder sends entries on to a SIEM from a queue, so a slow or unreachable one never
+// holds up a request. When the queue is full, entries are dropped and counted.
+type auditForwarder struct {
+	q       chan auditItem
+	once    sync.Once
+	conn    net.Conn // tcp:// and tls:// stay connected; only run touches it
+	connTo  string
+	mu      sync.Mutex
+	lastErr string
+	dropped atomic.Int64
+}
+
+type auditItem struct {
+	e   auditEntry
+	set AuditSettings
+}
+
+func (s *Server) forwardAudit(e auditEntry) {
+	var set AuditSettings
+	s.st.view(func(st *State) { set = st.Audit })
+	f := s.auditFwd
+	if set.Forward == "" || f == nil {
+		return
+	}
+	f.once.Do(func() { go f.run(s.ctx) })
+	select {
+	case f.q <- auditItem{e, set}:
+	default:
+		f.dropped.Add(1)
+	}
+}
+
+func (f *auditForwarder) run(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			if f.conn != nil {
+				f.conn.Close()
+			}
+			return
+		case it := <-f.q:
+			msg := ""
+			if err := f.send(it); err != nil {
+				msg = err.Error()
+			}
+			f.mu.Lock()
+			if msg != "" && msg != f.lastErr {
+				log.Printf("audit: sending to %s: %s", it.set.Forward, msg)
+			}
+			f.lastErr = msg
+			f.mu.Unlock()
+		}
+	}
+}
+
+var (
+	auditClient = &http.Client{Timeout: 10 * time.Second}
+	hostname    = func() string { h, _ := os.Hostname(); return cmp.Or(strings.ReplaceAll(h, " ", "-"), "-") }()
+)
+
+// send sends one entry: JSON to a webhook, else RFC 5424 syslog, the entry as JSON its message.
+func (f *auditForwarder) send(it auditItem) error {
+	e, to := it.e, it.set.Forward
+	u, err := url.Parse(to)
+	if err != nil {
+		return err
+	}
+	body, _ := json.Marshal(struct {
+		auditEntry
+		Kind string `json:"kind"`
+		Host string `json:"host"`
+	}{e, auditKind(e.What), hostname})
+	if u.Scheme == "http" || u.Scheme == "https" {
+		req, err := http.NewRequest("POST", to, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if it.set.Auth != "" {
+			req.Header.Set("Authorization", it.set.Auth)
+		}
+		resp, err := auditClient.Do(req)
+		if err != nil {
+			return err
+		}
+		resp.Body.Close()
+		if resp.StatusCode >= 300 {
+			return fmt.Errorf("%s answered %s", u.Host, resp.Status)
+		}
+		return nil
+	}
+	severity := 6 // informational; facility 13 is "log audit"
+	if !e.OK {
+		severity = 4 // warning
+	}
+	msg := fmt.Sprintf("<%d>1 %s %s unidash - %s - %s", 13*8+severity, time.Unix(e.T, 0).UTC().Format(time.RFC3339), hostname, auditKind(e.What), body)
+	if u.Scheme == "udp" {
+		c, err := net.DialTimeout("udp", u.Host, 5*time.Second)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		_, err = c.Write([]byte(msg))
+		return err
+	}
+	frame := strconv.Itoa(len(msg)) + " " + msg // octet counting (RFC 6587 and 5425)
+	// a kept connection may have died: once more on a new one
+	for try := 0; ; try++ {
+		if f.conn == nil || f.connTo != to {
+			if f.conn != nil {
+				f.conn.Close()
+			}
+			f.conn = nil
+			d := &net.Dialer{Timeout: 5 * time.Second}
+			var c net.Conn
+			if u.Scheme == "tls" {
+				c, err = tls.DialWithDialer(d, "tcp", u.Host, &tls.Config{MinVersion: tls.VersionTLS12})
+			} else {
+				c, err = d.Dial("tcp", u.Host)
+			}
+			if err != nil {
+				return err
+			}
+			f.conn, f.connTo = c, to
+		}
+		f.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+		if _, err = io.WriteString(f.conn, frame); err == nil || try == 1 {
+			return err
+		}
+		f.conn.Close()
+		f.conn = nil
+	}
+}
+
+// checkForward says what's wrong with where audit entries are to go, if anything.
+func checkForward(to string) error {
+	if to == "" {
+		return nil
+	}
+	u, err := url.Parse(to)
+	if err == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https" ||
+		(u.Scheme == "udp" || u.Scheme == "tcp" || u.Scheme == "tls") && u.Port() != "") {
+		return nil
+	}
+	return errors.New("send audit entries to udp://, tcp:// or tls://host:port for syslog, or to an http(s):// webhook")
+}
+
+func (s *Server) getAuditSettings(w http.ResponseWriter, r *http.Request) {
+	var set AuditSettings
+	s.st.view(func(st *State) { set = st.Audit })
+	f := s.auditFwd
+	f.mu.Lock()
+	lastErr := f.lastErr
+	f.mu.Unlock()
+	writeJSON(w, map[string]any{"keep": set.Keep, "forward": set.Forward, "hasAuth": set.Auth != "", "error": lastErr, "dropped": f.dropped.Load()})
+}
+
+func (s *Server) putAuditSettings(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Keep    int64   `json:"keep"`
+		Forward string  `json:"forward"`
+		Auth    *string `json:"auth"` // left out: unchanged
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	err := checkForward(in.Forward)
+	if err == nil && in.Keep < 0 {
+		err = errors.New("keep can't be negative")
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := s.st.update(func(st *State) error {
+		auth := st.Audit.Auth
+		if in.Auth != nil {
+			auth = *in.Auth
+		}
+		if in.Forward == "" {
+			auth = ""
+		}
+		st.Audit = AuditSettings{Keep: in.Keep, Forward: in.Forward, Auth: auth}
+		return nil
+	}); err != nil {
+		httpError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // auditEntries returns up to limit entries matching where (with args), newest first.
@@ -74,8 +344,11 @@ func (s *Server) auditEntries(limit int, where string, args ...any) []auditEntry
 
 // logAudit adds an entry to the audit log, stamped now.
 func (s *Server) logAudit(e auditEntry) {
-	e.T = time.Now().Unix()
+	now := time.Now()
+	e.T = now.Unix()
 	e.User, e.What, e.Error = clip(e.User, 64), clip(e.What, 300), clip(e.Error, 300)
+	s.feedAudit(now, e)
+	s.forwardAudit(e)
 	if s.auditSQL == nil {
 		return
 	}
@@ -192,6 +465,16 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 		return "Logged out", ""
 	case "POST /api/query/delete":
 		return "Deleted log lines", ""
+	case "POST /api/annotations":
+		return "Added an annotation", ""
+	case "DELETE /api/annotations/{id}":
+		return "Deleted annotation " + v("id"), ""
+	case "PUT /api/recording":
+		return "Changed the recording rules", ""
+	case "PUT /api/logs/objectstore":
+		return "Changed the object storage settings", ""
+	case "POST /api/logs/objectstore/test":
+		return "Tested the object storage settings", ""
 	case "POST /api/tokens":
 		return "Created an API token", ""
 	case "DELETE /api/tokens/{id}":
@@ -216,6 +499,30 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 		return "Changed the background of dashboard " + v("slug"), "dashboard:" + v("slug")
 	case "PUT /api/dashboards/{slug}/share":
 		return "Changed who can see dashboard " + v("slug"), "dashboard:" + v("slug")
+	case "POST /api/dashboards/{slug}/versions/{n}/restore":
+		return "Restored dashboard " + v("slug") + " to version " + v("n"), "dashboard:" + v("slug")
+	case "PUT /api/me/favorites", "PUT /api/me/home":
+		return "", "" // personal choices, not changes to anything shared
+	case "POST /api/playlists":
+		return "Created a playlist", ""
+	case "PUT /api/playlists/{slug}":
+		return "Changed playlist " + v("slug"), "playlist:" + v("slug")
+	case "DELETE /api/playlists/{slug}":
+		return "Deleted playlist " + v("slug"), "playlist:" + v("slug")
+	case "POST /api/library":
+		return "Added a widget to the library", ""
+	case "PUT /api/library/{id}":
+		return "Changed library widget " + v("id"), "library:" + v("id")
+	case "DELETE /api/library/{id}":
+		return "Deleted library widget " + v("id"), "library:" + v("id")
+	case "POST /api/dashboards/{slug}/snapshots":
+		return "Took a snapshot of dashboard " + v("slug"), "dashboard:" + v("slug")
+	case "DELETE /api/dashboards/{slug}/snapshots/{id}":
+		return "Deleted snapshot " + v("id") + " of dashboard " + v("slug"), "dashboard:" + v("slug")
+	case "PUT /api/groups/{name}":
+		return "Saved group " + v("name"), "group:" + v("name")
+	case "DELETE /api/groups/{name}":
+		return "Removed group " + v("name"), "group:" + v("name")
 	case "POST /api/dashboards/{slug}/widgets/{id}/actions/{action}":
 		var feed string
 		s.st.view(func(st *State) {
@@ -225,9 +532,15 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 				}
 			}
 		})
+		if s.cacheFor(feed, v("action")) > 0 {
+			return "", "" // a query (it declares cache: it only reads), run on every refresh of a panel
+		}
 		return s.pressed(feed, v("action"), in.Args), "feed:" + feed
 	case "POST /api/feeds/{src}/{name}/actions/{action}":
 		feed := v("src") + "/" + v("name")
+		if s.cacheFor(feed, v("action")) > 0 {
+			return "", ""
+		}
 		return s.pressed(feed, v("action"), in.Args), "feed:" + feed
 	case "PUT /api/instances/{name}":
 		return "Saved source " + v("name"), "feed:server/" + v("name")
@@ -245,6 +558,8 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 		return "", "" // only reads
 	case "PUT /api/rules":
 		return "Changed the rules", ""
+	case "PUT /api/audit/settings":
+		return "Changed the audit settings", ""
 	case "PUT /api/backups/settings":
 		return "Changed the backup settings", ""
 	case "PUT /api/history/settings":

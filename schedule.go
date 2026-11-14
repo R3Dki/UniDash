@@ -1,8 +1,9 @@
 package main
 
 // "unidash schedule" is the scheduler module's rules engine. Each rule is WHEN (a trigger), IF (an
-// optional condition) and DO (actions, in order). $SETTING_RULES holds them as a JSON list, which
-// the widget's editor writes:
+// optional condition) and DO (actions, in order). $SETTING_RULES holds them as a JSON list, or as
+// {"rules": [...], "routes": [...], "silences": [...], "quiet": [...]} with how notifications go out
+// (below), which the widget's editor writes:
 //
 //	[{ "id": "r1", "name": "Shut down desk at night", "enabled": true,
 //	   "when": { "every": { "n": 1, "unit": "day", "at": ["23:30"], "days": ["mon", "tue", "wed", "thu", "fri"] } },
@@ -73,6 +74,38 @@ package main
 // empty), .value, .rule (its name), .state (firing or resolved; empty for other rules) and .query,
 // and .noData for a no-data alert. What they give is put on one line.
 //
+// With "send": "route", a notice goes through the routes instead: the first whose match fits, then
+// the next ones too while a matching route says "continue"; none matching fails the step. Routes,
+// silences and the except of quiet hours match labels: the alert's series labels, rule (the rule's
+// id) and severity (from the step's tone), each as "value" or "=value", "!=value", "=~regexp" or
+// "!~regexp" (the whole value, as in LogQL; a missing label is empty):
+//
+//	"routes": [{"match": {"severity": "critical", "unit": "=~nginx.*"}, "send": "server/pager",
+//	            "channels": "phone", "continue": true},
+//	           {"send": "server/alerts", "groupBy": ["unit"], "groupWait": "30s", "groupInterval": "5m",
+//	            "repeat": "4h"}]
+//
+// groupBy or groupWait gather a route's notifications: those with the same groupBy labels (all of
+// them, without groupBy) go out together groupWait (default 30s) after the first, as one: "3
+// alerts: <titles>", their texts joined by " · " (actions take one line), the highest severity.
+// Once a group has gone out, more join the next one, groupInterval (default 5m) after. repeat sends
+// a firing alert again that often while it fires; a rule's again then runs its other actions but
+// doesn't send through that route.
+//
+//	"silences": [{"id": "s1", "match": {"unit": "nginx.service"}, "until": "2026-11-20T08:00",
+//	              "comment": "upgrading", "by": "tony"}]
+//
+// A silence (with at least one matcher) keeps the notices it matches in, widget ones too, until the
+// time; their alerts still move on, presses still happen, and the widget shows them as silenced.
+//
+//	"quiet": [{"from": "22:00", "to": "07:00", "days": ["mon", "tue"], "except": {"severity": "critical"}}]
+//
+// During quiet hours (past midnight, they belong to the day they start; no days is every day),
+// what's sent to notify sources, except what matches except, is held, then goes out when they end
+// as one summary for each source and channels, titled "(held during quiet hours)". An alert
+// resolved while its firing notice is held is dropped: neither goes out. Widget notices aren't
+// held. Groups, repeats and what's held are kept with the engine's state.
+//
 // cooldown: it runs at most once that often. catchUp: a time rule's run missed while the engine
 // wasn't running is made up when it starts again, once, if it was due within that long. And no rule
 // starts more than 10 times a minute, whatever its rules say.
@@ -91,14 +124,16 @@ package main
 // rule's id as ARG_RULE: "unidash schedule run" and so on tell the running engine through a Unix
 // socket in its folder in /tmp, named after a hash of the module's API key, which the engine and its
 // actions share. That folder also keeps the engine's state (last runs, pauses, skips, history,
-// notices), so it survives the engine restarting when the rules are saved. It doesn't survive the
-// server restarting: modules have no folder of their own, and their keys change then, so after
-// that catch-up has nothing to go by and makes nothing up.
+// notices), so it survives the engine restarting when the rules are saved. The state is kept in
+// $UNIDASH_STATE instead when the server gives the source that folder, so it survives the server
+// restarting too.
 //
 // It prints its state as one JSON message whenever something changes, for its widget:
 // {rules: [{id, name, enabled, paused, kind, sentence, state, next, skip, last, result, ok, problem, def,
 // alerts: [{labels, state, since, value, noData, sent}]}], history: [{t, rule, name, why, ok, steps:
-// [{step, ok, result}]}], notices: [{t, rule, name, text, tone}], problem}. A query rule's state is
+// [{step, ok, result}]}], notices: [{t, rule, name, text, tone}], problem, routes, quiet,
+// silences: [{id, match, until, comment, by, ends, active}], held}; alerts also have silenced (the
+// silence's id) and held (quiet hours hold its notice). A query rule's state is
 // firing or pending when one of its alerts is; its alerts are kept with the rest of its state, and
 // each one that fires or is resolved goes in the history, as the run it started or on its own.
 
@@ -364,22 +399,44 @@ func (r *rule) title() string {
 
 var idRuleRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,40}$`)
 
-// parseRules reads the rules: JSON when the text starts with [, the old format otherwise. A rule
-// that's wrong comes back with its problem and doesn't run; the error is for the text as a whole.
+// parseRules reads the rules setting's rules.
 func parseRules(text string, loc *time.Location) ([]*rule, error) {
+	rules, _, err := parseSetting(text, loc)
+	return rules, err
+}
+
+// parseSetting reads the rules setting: a JSON list of rules, an object with the rules and how
+// notifications go out ({"rules", "routes", "silences", "quiet"}), or the old format. A rule that's
+// wrong comes back with its problem and doesn't run, a route, silence or quiet time that's wrong is
+// left out with its problem, and the error is for the text as a whole.
+func parseSetting(text string, loc *time.Location) ([]*rule, *alerting, error) {
 	text = strings.TrimSpace(text)
+	al := &alerting{}
+	if strings.HasPrefix(text, "{") {
+		var set struct {
+			Rules                   json.RawMessage
+			Routes, Silences, Quiet []json.RawMessage
+		}
+		if err := decodeStrict([]byte(text), &set); err != nil {
+			return nil, nil, fmt.Errorf("the rules setting isn't valid JSON: %v", err)
+		}
+		al.routes = readList[route]("route", set.Routes, loc, &al.problems)
+		al.silences = readList[silence]("silence", set.Silences, loc, &al.problems)
+		al.quiet = readList[quiet]("quiet time", set.Quiet, loc, &al.problems)
+		if text = cmp.Or(strings.TrimSpace(string(set.Rules)), "[]"); !strings.HasPrefix(text, "[") {
+			return nil, nil, errors.New(`"rules" is a list of rules`)
+		}
+	}
 	var defs []ruleDef
 	var bad []error
 	if strings.HasPrefix(text, "[") {
 		var raw []json.RawMessage
 		if err := json.Unmarshal([]byte(text), &raw); err != nil {
-			return nil, fmt.Errorf("the rules aren't valid JSON: %v", err)
+			return nil, nil, fmt.Errorf("the rules aren't valid JSON: %v", err)
 		}
 		for i, b := range raw {
 			d := ruleDef{ID: fmt.Sprintf("r%d", i+1)}
-			dec := json.NewDecoder(bytes.NewReader(b))
-			dec.DisallowUnknownFields()
-			err := dec.Decode(&d)
+			err := decodeStrict(b, &d)
 			if err != nil {
 				json.Unmarshal(b, &struct { // keep its id and name to show the problem against
 					ID, Name *string
@@ -401,7 +458,7 @@ func parseRules(text string, loc *time.Location) ([]*rule, error) {
 		}
 	}
 	if len(defs) > 200 {
-		return nil, errors.New("more than 200 rules")
+		return nil, nil, errors.New("more than 200 rules")
 	}
 	rules, ids := []*rule{}, map[string]bool{}
 	for i, d := range defs {
@@ -420,7 +477,37 @@ func parseRules(text string, loc *time.Location) ([]*rule, error) {
 		ids[d.ID] = true
 		rules = append(rules, r)
 	}
-	return rules, nil
+	return rules, al, nil
+}
+
+func decodeStrict(b []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	return dec.Decode(v)
+}
+
+// readList reads routes, silences or quiet times, leaving out those that are wrong.
+func readList[T any, P interface {
+	*T
+	check(*time.Location) error
+}](what string, list []json.RawMessage, loc *time.Location, problems *[]string) (out []*T) {
+	if len(list) > 200 {
+		*problems = append(*problems, fmt.Sprintf("more than 200 of %s: the rest are left out", what))
+		list = list[:200]
+	}
+	for i, b := range list {
+		p := P(new(T))
+		err := decodeStrict(b, p)
+		if err == nil {
+			err = p.check(loc)
+		}
+		if err != nil {
+			*problems = append(*problems, clip(fmt.Sprintf("%s %d: %v", what, i+1, err), 300))
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 // compile checks a rule and works out what it needs to run. It always returns the rule, to show.
@@ -725,8 +812,10 @@ func (s *step) check() error {
 			return errors.New("tone is info, good, warn or bad")
 		}
 		switch {
-		case s.Send != "" && !buttonRe.MatchString(s.Send):
-			return errors.New(`send is a server source of the notify module, like "server/alerts"`)
+		case s.Send != "" && s.Send != "route" && !buttonRe.MatchString(s.Send):
+			return errors.New(`send is a server source of the notify module, like "server/alerts", or "route"`)
+		case s.Send == "route" && s.Channels != "":
+			return errors.New("channels go with a source: routes choose their own")
 		case s.Send == "" && (s.Channels != "" || s.Title != ""):
 			return errors.New("channels and title go with send")
 		case s.Channels != "" && (len(s.Channels) > 200 || !channelsRe.MatchString(s.Channels)):
@@ -1606,6 +1695,8 @@ func (s *step) text() string {
 		return t
 	case s.Wait != "":
 		return "wait " + human(s.wait)
+	case s.Send == "route":
+		return "notify through the routes “" + s.Notify + "”"
 	case s.Send != "":
 		t := "notify " + s.Send + " “" + s.Notify + "”"
 		if s.Channels != "" {
@@ -1764,6 +1855,7 @@ func (s *scheduler) checkData(r *rule, now time.Time, msg bool) bool {
 
 type scheduler struct {
 	base, token string
+	public      string // where people open the server, for links in notices ($UNIDASH_PUBLIC_URL; "" means base)
 	loc         *time.Location
 	client      *http.Client
 	out         io.Writer
@@ -1771,6 +1863,10 @@ type scheduler struct {
 	keep        string           // the folder for its saved state ($UNIDASH_STATE, else dir); "" for none
 	launch      func(run func()) // starts a run; tests run it at once
 	query       func(ctx context.Context, q string, from, to time.Time, step time.Duration) ([]seriesValue, error)
+	clock       func() time.Time // now, for notifications; tests set it
+	routes      []*route
+	silences    []*silence
+	quiet       []*quiet
 
 	mu         sync.Mutex // guards everything below
 	ctx        context.Context
@@ -1785,6 +1881,7 @@ type scheduler struct {
 	alive      time.Time // when the engine before this one was last running, from its saved state
 	history    []runRecord
 	notices    []notice
+	box        outbox
 	printed    []byte
 }
 
@@ -1815,10 +1912,14 @@ func newScheduler(base, token, rulesText string, loc *time.Location, out io.Writ
 	s := &scheduler{base: base, token: token, loc: loc, client: &http.Client{Timeout: 70 * time.Second}, out: out,
 		launch: func(run func()) { go run() }, ctx: context.Background(), byID: map[string]*rule{}, data: map[string]*feedData{},
 		history: []runRecord{}, notices: []notice{}, started: time.Now()}
-	s.query = s.runQuery
-	rules, err := parseRules(rulesText, loc)
+	s.query, s.clock = s.runQuery, time.Now
+	s.public = strings.TrimRight(os.Getenv("UNIDASH_PUBLIC_URL"), "/")
+	s.box.init()
+	rules, al, err := parseSetting(rulesText, loc)
 	if err != nil {
 		s.problem = err.Error()
+	} else {
+		s.routes, s.silences, s.quiet, s.problem = al.routes, al.silences, al.quiet, strings.Join(al.problems, "; ")
 	}
 	s.rules = rules
 	for _, r := range rules {
@@ -1985,9 +2086,23 @@ func (s *scheduler) tick(now time.Time) {
 		}
 		due = s.fireTime(due, r, at, now, "scheduled for "+s.when(at))
 	}
+	sends := s.outgoing(now)
 	s.mu.Unlock()
 	for _, r := range queries {
 		s.launch(func() { s.checkQuery(ctx, r, now) })
+	}
+	for _, b := range sends {
+		s.launch(func() {
+			res, ok := s.deliver(ctx, b.items, b.note)
+			why := plural(len(b.items), "notification") + " for " + b.items[0].Dest.Send
+			if b.note != "" {
+				why += ", " + b.note
+			}
+			s.mu.Lock()
+			s.addHistory(runRecord{T: now, Name: "Notifications", Why: why, OK: ok, Steps: []stepRun{{Step: "send", OK: ok, Result: res}}})
+			s.mu.Unlock()
+			s.report()
+		})
 	}
 	for _, f := range due {
 		if err := s.start(f.r, f.why, false); err != nil && !f.at.IsZero() {
@@ -2182,33 +2297,58 @@ func resultOf(rec runRecord) string {
 	return result
 }
 
-// notify shows a notice in the widget, or sends it through a notify source's send action.
+// notify shows a notice in the widget, or sends it through a notify source's send action, or
+// through the routes that match it. A silence keeps it in.
 func (s *scheduler) notify(ctx context.Context, r *rule, st step, vars map[string]any) (string, bool) {
 	text, err := st.render("notify", st.Notify, vars)
 	if err != nil {
 		return err.Error(), false
 	}
+	now := s.clock()
+	series, _ := vars["labels"].(map[string]string)
+	it := outItem{Rule: r.ID, Labels: alertLabels(r.ID, series, severityOf(st.Tone)), Text: text, Severity: severityOf(st.Tone)}
+	if id := s.silencedBy(it.Labels, now); id != "" {
+		return "silenced by " + id, true
+	}
 	if st.Send == "" {
 		s.mu.Lock()
-		s.notices = append([]notice{{T: time.Now(), Rule: r.ID, Name: r.title(), Text: text, Tone: st.Tone}}, s.notices...)
+		s.notices = append([]notice{{T: now, Rule: r.ID, Name: r.title(), Text: text, Tone: st.Tone}}, s.notices...)
 		s.notices = s.notices[:min(len(s.notices), keepNotices)]
 		s.mu.Unlock()
 		return "", true
 	}
-	title, err := st.render("title", cmp.Or(st.Title, r.title()), vars)
-	if err != nil {
+	if it.Title, err = st.render("title", cmp.Or(st.Title, r.title()), vars); err != nil {
 		return err.Error(), false
 	}
-	severity := map[string]string{"bad": "critical", "warn": "warning"}[st.Tone]
-	args := map[string]string{"title": title, "text": text, "severity": cmp.Or(severity, "info")}
-	if link := s.base + "/explore?q=" + url.QueryEscape(r.When.Query); r.When.Query != "" && len(link) <= 1024 {
-		args["link"] = link
+	if r.kind == "query" {
+		it.State, it.Key = vars["state"].(string), labelsText(series)
+		if vars["noData"] == true {
+			it.Key = noDataKey
+		}
+		if link := cmp.Or(s.public, s.base) + "/explore?q=" + url.QueryEscape(r.When.Query); len(link) <= 1024 {
+			it.Link = link
+		}
 	}
-	if st.Channels != "" {
-		args["channels"] = st.Channels
+	if st.Send != "route" {
+		it.Dest = dest{Send: st.Send, Channels: st.Channels}
+		return s.deliver(ctx, []outItem{it}, "")
 	}
-	res, ok := s.press(ctx, step{Press: st.Send, Button: "send", Args: args}, nil)
-	return strings.Replace(res, "pressed send", "sent to "+st.Send, 1), ok
+	var out []string
+	ok, matched := true, false
+	for _, rt := range s.routes {
+		if !matchAll(rt.match, it.Labels) {
+			continue
+		}
+		res, sent := s.route(ctx, rt.dest, it, vars["again"] == true, now)
+		out, ok, matched = append(out, res), ok && sent, true
+		if !rt.Continue {
+			break
+		}
+	}
+	if !matched {
+		return "no route matches " + labelsText(it.Labels), false
+	}
+	return strings.Join(out, "; "), ok
 }
 
 func (s *scheduler) addHistory(rec runRecord) {
@@ -2281,7 +2421,7 @@ type alertEvent struct {
 
 // vars is what a rule's templates can use when no alert in particular runs it.
 func (r *rule) vars() map[string]any {
-	return map[string]any{"labels": map[string]string{}, "value": 0.0, "rule": r.title(), "state": "", "query": r.When.Query, "noData": false}
+	return map[string]any{"labels": map[string]string{}, "value": 0.0, "rule": r.title(), "state": "", "query": r.When.Query, "noData": false, "again": false}
 }
 
 // checkQuery runs a query rule's query, moves its alerts on, and runs its actions for those that
@@ -2384,7 +2524,7 @@ func (s *scheduler) moveAlerts(r *rule, series []seriesValue, now time.Time) (ev
 // alertEvent is a run of a rule's actions for one alert; word is firing, still firing or resolved.
 func (s *scheduler) alertEvent(r *rule, a *alert, word string) alertEvent {
 	vars := r.vars()
-	vars["labels"], vars["value"], vars["state"], vars["noData"] = a.Labels, a.Value, a.State, a.NoData
+	vars["labels"], vars["value"], vars["state"], vars["noData"], vars["again"] = a.Labels, a.Value, a.State, a.NoData, word == "still firing"
 	what := labelsText(a.Labels) + " = " + strconv.FormatFloat(a.Value, 'g', 4, 64)
 	switch {
 	case a.NoData && a.State == "firing":
@@ -2453,6 +2593,457 @@ func (s *scheduler) runQuery(ctx context.Context, q string, from, to time.Time, 
 		return nil, errors.New("it gives lines, not numbers: count them, like count_over_time({…}[5m]) or rate({…}[5m])")
 	}
 	return out, nil
+}
+
+// ---- routes, groups, repeats, silences and quiet hours
+
+// alerting is how notifications go out, from the rules setting.
+type alerting struct {
+	routes   []*route
+	silences []*silence
+	quiet    []*quiet
+	problems []string
+}
+
+// matcher is one label test, as in LogQL: "critical" or "=critical", "!=info", "=~nginx.*", "!~test-.*".
+type matcher struct {
+	label, op, value string
+	re               *regexp.Regexp
+}
+
+var matchLabelRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
+
+func parseMatchers(m map[string]string) ([]matcher, error) {
+	var out []matcher
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		if !matchLabelRe.MatchString(k) {
+			return nil, fmt.Errorf("%q isn't a label name", k)
+		}
+		mt := matcher{label: k, op: "=", value: m[k]}
+		for _, op := range []string{"=~", "!~", "!=", "="} {
+			if v, ok := strings.CutPrefix(m[k], op); ok {
+				mt.op, mt.value = op, v
+				break
+			}
+		}
+		if mt.op == "=~" || mt.op == "!~" {
+			re, err := regexp.Compile("^(?:" + mt.value + ")$")
+			if err != nil {
+				return nil, fmt.Errorf("%s: %q isn't a regular expression", k, mt.value)
+			}
+			mt.re = re
+		}
+		out = append(out, mt)
+	}
+	return out, nil
+}
+
+// matchAll says whether labels pass every matcher; a missing label is empty.
+func matchAll(ms []matcher, labels map[string]string) bool {
+	for _, m := range ms {
+		v := labels[m.label]
+		var ok bool
+		switch m.op {
+		case "=":
+			ok = v == m.value
+		case "!=":
+			ok = v != m.value
+		case "=~":
+			ok = m.re.MatchString(v)
+		default:
+			ok = !m.re.MatchString(v)
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// route sends the notifications that match it (and reach it) to a notify source.
+type route struct {
+	Match         map[string]string `json:"match,omitempty"`
+	Send          string            `json:"send"`
+	Channels      string            `json:"channels,omitempty"`
+	Continue      bool              `json:"continue,omitempty"`
+	GroupBy       []string          `json:"groupBy,omitempty"`
+	GroupWait     string            `json:"groupWait,omitempty"`
+	GroupInterval string            `json:"groupInterval,omitempty"`
+	Repeat        string            `json:"repeat,omitempty"`
+	match         []matcher
+	dest          dest
+}
+
+// dest is where a notification goes, and how its route groups and repeats it.
+type dest struct {
+	Send     string        `json:"send"`
+	Channels string        `json:"channels,omitempty"`
+	Group    bool          `json:"group,omitempty"`
+	GroupBy  []string      `json:"groupBy,omitempty"`
+	Wait     time.Duration `json:"wait,omitempty"`
+	Interval time.Duration `json:"interval,omitempty"`
+	Repeat   time.Duration `json:"repeat,omitempty"`
+}
+
+func (rt *route) check(*time.Location) error {
+	var err error
+	if rt.match, err = parseMatchers(rt.Match); err != nil {
+		return fmt.Errorf("match: %v", err)
+	}
+	if !buttonRe.MatchString(rt.Send) {
+		return errors.New(`send is a server source of the notify module, like "server/alerts"`)
+	}
+	if rt.Channels != "" && (len(rt.Channels) > 200 || !channelsRe.MatchString(rt.Channels)) {
+		return errors.New(`channels are names with commas between them, like "phone,mail"`)
+	}
+	for _, k := range rt.GroupBy {
+		if !matchLabelRe.MatchString(k) {
+			return fmt.Errorf("groupBy: %q isn't a label name", k)
+		}
+	}
+	d := dest{Send: rt.Send, Channels: rt.Channels, GroupBy: rt.GroupBy, Group: rt.GroupBy != nil || rt.GroupWait != "", Wait: 30 * time.Second, Interval: 5 * time.Minute}
+	if !d.Group && rt.GroupInterval != "" {
+		return errors.New("groupInterval goes with groupBy or groupWait")
+	}
+	for _, x := range []struct {
+		s, name string
+		d       *time.Duration
+	}{{rt.GroupWait, "groupWait", &d.Wait}, {rt.GroupInterval, "groupInterval", &d.Interval}, {rt.Repeat, "repeat", &d.Repeat}} {
+		if x.s != "" {
+			if *x.d, err = optDuration(x.s, x.name); err != nil {
+				return err
+			}
+		}
+	}
+	rt.dest = d
+	return nil
+}
+
+// silence keeps matching notifications from going out until a time; their alerts still move on.
+type silence struct {
+	ID      string            `json:"id"`
+	Match   map[string]string `json:"match"`
+	Until   string            `json:"until"`
+	Comment string            `json:"comment,omitempty"`
+	By      string            `json:"by,omitempty"`
+	match   []matcher
+	until   time.Time
+}
+
+func (sl *silence) check(loc *time.Location) error {
+	if !idRuleRe.MatchString(sl.ID) {
+		return fmt.Errorf("bad id %q: use letters, digits, - and _", sl.ID)
+	}
+	if len(sl.Match) == 0 {
+		return errors.New("match needs a label, or it would silence everything")
+	}
+	var err error
+	if sl.match, err = parseMatchers(sl.Match); err != nil {
+		return fmt.Errorf("match: %v", err)
+	}
+	t, hasTime, err := whenOf(sl.Until, loc)
+	if err != nil {
+		return fmt.Errorf("until: %v", err)
+	}
+	if !hasTime {
+		t = endOfDay(t, loc)
+	}
+	sl.until = t
+	if len(sl.Comment) > 300 || len(sl.By) > 100 {
+		return errors.New("the comment is at most 300 characters, by at most 100")
+	}
+	return nil
+}
+
+// quiet is a time of day (on some days) when notifications wait, unless they match except.
+type quiet struct {
+	From   string            `json:"from"`
+	To     string            `json:"to"`
+	Days   []string          `json:"days,omitempty"`
+	Except map[string]string `json:"except,omitempty"`
+	from   int               // minutes of the day
+	to     int
+	days   [7]bool // the days it starts on
+	except []matcher
+	loc    *time.Location
+}
+
+func (q *quiet) check(loc *time.Location) error {
+	a, err1 := clockOf(q.From)
+	b, err2 := clockOf(q.To)
+	if err1 != nil || err2 != nil || a == b {
+		return errors.New(`quiet hours need from and to, like "22:00" and "07:00"`)
+	}
+	q.from, q.to, q.loc = a.h*60+a.m, b.h*60+b.m, loc
+	var err error
+	if q.days, err = weekdaySet(q.Days); err != nil {
+		return err
+	}
+	if len(q.Days) == 0 {
+		q.days = [7]bool{true, true, true, true, true, true, true}
+	}
+	if q.except, err = parseMatchers(q.Except); err != nil {
+		return fmt.Errorf("except: %v", err)
+	}
+	return nil
+}
+
+// active says whether t is in the quiet hours; past midnight, they belong to the day they started.
+func (q *quiet) active(t time.Time) bool {
+	lt := t.In(q.loc)
+	m, day := lt.Hour()*60+lt.Minute(), lt.Weekday()
+	if q.from < q.to {
+		return q.days[day] && m >= q.from && m < q.to
+	}
+	return q.days[day] && m >= q.from || q.days[(day+6)%7] && m < q.to
+}
+
+// outItem is one notification on its way out.
+type outItem struct {
+	Dest     dest              `json:"dest"`
+	Rule     string            `json:"rule"`
+	Key      string            `json:"key,omitempty"`   // the alert's, when it's one
+	State    string            `json:"state,omitempty"` // firing or resolved
+	Labels   map[string]string `json:"labels"`          // with rule and severity
+	Title    string            `json:"title"`
+	Text     string            `json:"text"`
+	Severity string            `json:"severity"`
+	Link     string            `json:"link,omitempty"`
+	Sent     time.Time         `json:"sent,omitzero"` // repeats: when it last went out
+}
+
+// outbox is what waits to go out: alerts gathering in groups, what quiet hours hold, and the
+// alerts routes repeat while they fire. It's kept with the engine's state.
+type outbox struct {
+	Groups  map[string]*group   `json:"groups,omitempty"`
+	Held    []outItem           `json:"held,omitempty"`
+	Repeats map[string]*outItem `json:"repeats,omitempty"`
+}
+
+type group struct {
+	Items    []outItem     `json:"items,omitempty"`
+	Due      time.Time     `json:"due,omitzero"`  // when the items go out
+	Last     time.Time     `json:"last,omitzero"` // when it last sent
+	Interval time.Duration `json:"interval"`
+}
+
+func (o *outbox) init() {
+	if o.Groups == nil {
+		o.Groups = map[string]*group{}
+	}
+	if o.Repeats == nil {
+		o.Repeats = map[string]*outItem{}
+	}
+}
+
+func severityOf(tone string) string {
+	return cmp.Or(map[string]string{"bad": "critical", "warn": "warning"}[tone], "info")
+}
+
+// alertLabels are what routes, silences and quiet hours match: the series' labels, the rule's id
+// and the notification's severity.
+func alertLabels(rule string, series map[string]string, severity string) map[string]string {
+	l := maps.Clone(series)
+	if l == nil {
+		l = map[string]string{}
+	}
+	l["rule"], l["severity"] = rule, severity
+	return l
+}
+
+// silencedBy returns the silence that keeps a notification with these labels in, or "".
+func (s *scheduler) silencedBy(labels map[string]string, now time.Time) string {
+	for _, sl := range s.silences {
+		if now.Before(sl.until) && matchAll(sl.match, labels) {
+			return sl.ID
+		}
+	}
+	return ""
+}
+
+// quietFor says whether quiet hours hold a notification with these labels now.
+func (s *scheduler) quietFor(labels map[string]string, now time.Time) bool {
+	return slices.ContainsFunc(s.quiet, func(q *quiet) bool {
+		return q.active(now) && (len(q.except) == 0 || !matchAll(q.except, labels))
+	})
+}
+
+// route takes a notification through a route: repeated while it fires, grouped, or sent now.
+// An alert's "again" doesn't go through a route that repeats it itself.
+func (s *scheduler) route(ctx context.Context, d dest, it outItem, again bool, now time.Time) (string, bool) {
+	it.Dest = d
+	if d.Repeat > 0 && it.Key != "" {
+		if again {
+			return "its route repeats it every " + human(d.Repeat), true
+		}
+		k := d.Send + "|" + d.Channels + "|" + it.Rule + "|" + it.Key
+		s.mu.Lock()
+		if it.State == "firing" {
+			c := it
+			c.Sent = now
+			s.box.Repeats[k] = &c
+		} else {
+			delete(s.box.Repeats, k)
+		}
+		s.mu.Unlock()
+	}
+	if d.Group {
+		s.mu.Lock()
+		s.enqueue(it, now)
+		s.mu.Unlock()
+		return "grouped for " + d.Send, true
+	}
+	return s.deliver(ctx, []outItem{it}, "")
+}
+
+// enqueue adds a notification to its group: a new group goes out after its wait, one that sent
+// lately after its interval. The same alert again takes its earlier place.
+func (s *scheduler) enqueue(it outItem, now time.Time) {
+	by := map[string]string{}
+	for _, k := range it.Dest.GroupBy {
+		by[k] = it.Labels[k]
+	}
+	key := it.Dest.Send + "|" + it.Dest.Channels + "|" + labelsText(by)
+	g := s.box.Groups[key]
+	if g == nil {
+		g = &group{}
+		s.box.Groups[key] = g
+	}
+	g.Interval = it.Dest.Interval
+	if len(g.Items) == 0 {
+		g.Due = now.Add(it.Dest.Wait)
+		if !g.Last.IsZero() && now.Sub(g.Last) < g.Interval {
+			g.Due = g.Last.Add(g.Interval)
+		}
+	}
+	g.Items = append(slices.DeleteFunc(g.Items, func(x outItem) bool { return it.Key != "" && x.Rule == it.Rule && x.Key == it.Key }), it)
+	g.Items = g.Items[max(0, len(g.Items)-200):]
+}
+
+// hold keeps a notification for the end of quiet hours. An alert resolved while its firing waits
+// takes both out: neither goes out.
+func (s *scheduler) hold(it outItem) {
+	n := len(s.box.Held)
+	s.box.Held = slices.DeleteFunc(s.box.Held, func(h outItem) bool {
+		return it.Key != "" && h.Key == it.Key && h.Rule == it.Rule && h.Dest.Send == it.Dest.Send && h.Dest.Channels == it.Dest.Channels
+	})
+	if it.State == "resolved" && len(s.box.Held) < n {
+		return
+	}
+	s.box.Held = append(s.box.Held, it)
+	s.box.Held = s.box.Held[max(0, len(s.box.Held)-500):]
+}
+
+// deliver sends notifications for one source as one, except those quiet hours hold.
+func (s *scheduler) deliver(ctx context.Context, items []outItem, note string) (string, bool) {
+	now := s.clock()
+	var send []outItem
+	s.mu.Lock()
+	for _, it := range items {
+		if s.quietFor(it.Labels, now) {
+			s.hold(it)
+		} else {
+			send = append(send, it)
+		}
+	}
+	s.mu.Unlock()
+	if len(send) == 0 {
+		return "held for the end of quiet hours", true
+	}
+	d := send[0].Dest
+	args := combine(send, note)
+	if d.Channels != "" {
+		args["channels"] = d.Channels
+	}
+	res, ok := s.press(ctx, step{Press: d.Send, Button: "send", Args: args}, nil)
+	return strings.Replace(res, "pressed send", "sent to "+d.Send, 1), ok
+}
+
+// combine makes notifications one: "3 alerts: <their titles>", their texts one after the other,
+// the highest severity.
+func combine(items []outItem, note string) map[string]string {
+	rank := map[string]int{"info": 0, "warning": 1, "critical": 2}
+	var titles, texts []string
+	severity, link := "info", ""
+	for _, it := range items {
+		if !slices.Contains(titles, it.Title) {
+			titles = append(titles, it.Title)
+		}
+		text := it.Text
+		if it.State == "resolved" && len(items) > 1 {
+			text = "resolved: " + text
+		}
+		texts = append(texts, text)
+		if rank[it.Severity] > rank[severity] {
+			severity = it.Severity
+		}
+		link = cmp.Or(link, it.Link)
+	}
+	title := items[0].Title
+	if len(items) > 1 {
+		title = fmt.Sprintf("%d alerts: %s", len(items), strings.Join(titles, ", "))
+	}
+	if note != "" {
+		title += " (" + note + ")"
+	}
+	args := map[string]string{"title": clip(title, 1024), "text": clip(strings.Join(texts, " · "), 1024), "severity": severity}
+	if link != "" {
+		args["link"] = link
+	}
+	return args
+}
+
+type batch struct {
+	items []outItem
+	note  string
+}
+
+// outgoing takes what's due to go out: alerts routes repeat, groups whose time came, and what
+// quiet hours held, once they're over.
+func (s *scheduler) outgoing(now time.Time) (out []batch) {
+	for _, k := range slices.Sorted(maps.Keys(s.box.Repeats)) {
+		it := s.box.Repeats[k]
+		r := s.byID[it.Rule]
+		switch {
+		case r == nil || r.st.Alerts[it.Key] == nil || r.st.Alerts[it.Key].State != "firing":
+			delete(s.box.Repeats, k)
+		case now.Sub(it.Sent) >= it.Dest.Repeat:
+			it.Sent = now
+			if it.Dest.Group {
+				s.enqueue(*it, now)
+			} else {
+				out = append(out, batch{[]outItem{*it}, "still firing"})
+			}
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(s.box.Groups)) {
+		switch g := s.box.Groups[k]; {
+		case len(g.Items) > 0 && !now.Before(g.Due):
+			out = append(out, batch{items: g.Items})
+			g.Items, g.Last = nil, now
+		case len(g.Items) == 0 && now.Sub(g.Last) >= g.Interval:
+			delete(s.box.Groups, k)
+		}
+	}
+	var still []outItem
+	byDest := map[string][]outItem{}
+	var order []string
+	for _, it := range s.box.Held {
+		if s.quietFor(it.Labels, now) {
+			still = append(still, it)
+			continue
+		}
+		k := it.Dest.Send + "|" + it.Dest.Channels
+		if byDest[k] == nil {
+			order = append(order, k)
+		}
+		byDest[k] = append(byDest[k], it)
+	}
+	s.box.Held = still
+	for _, k := range order {
+		out = append(out, batch{byDest[k], "held during quiet hours"})
+	}
+	return out
 }
 
 // ---- following feeds
@@ -2586,21 +3177,27 @@ func (s *scheduler) setLive(live bool, problem string) {
 // ---- state for the widget, and kept between restarts
 
 type ruleView struct {
-	ID       string    `json:"id"`
-	Name     string    `json:"name,omitempty"`
-	Enabled  bool      `json:"enabled"`
-	Paused   bool      `json:"paused"`
-	Kind     string    `json:"kind"`
-	Sentence string    `json:"sentence"`
-	State    string    `json:"state"` // broken, disabled, paused, running, firing, pending, met, watching, waiting or done
-	Next     time.Time `json:"next,omitzero"`
-	Skip     time.Time `json:"skip,omitzero"`
-	Last     time.Time `json:"last,omitzero"`
-	Result   string    `json:"result,omitempty"`
-	OK       bool      `json:"ok"`
-	Problem  string    `json:"problem,omitempty"`
-	Def      *ruleDef  `json:"def,omitempty"`    // the rule as JSON, when it reads, for the editor
-	Alerts   []*alert  `json:"alerts,omitempty"` // query rules: firing first, then pending, then resolved
+	ID       string      `json:"id"`
+	Name     string      `json:"name,omitempty"`
+	Enabled  bool        `json:"enabled"`
+	Paused   bool        `json:"paused"`
+	Kind     string      `json:"kind"`
+	Sentence string      `json:"sentence"`
+	State    string      `json:"state"` // broken, disabled, paused, running, firing, pending, met, watching, waiting or done
+	Next     time.Time   `json:"next,omitzero"`
+	Skip     time.Time   `json:"skip,omitzero"`
+	Last     time.Time   `json:"last,omitzero"`
+	Result   string      `json:"result,omitempty"`
+	OK       bool        `json:"ok"`
+	Problem  string      `json:"problem,omitempty"`
+	Def      *ruleDef    `json:"def,omitempty"`    // the rule as JSON, when it reads, for the editor
+	Alerts   []alertView `json:"alerts,omitempty"` // query rules: firing first, then pending, then resolved
+}
+
+type alertView struct {
+	*alert
+	Silenced string `json:"silenced,omitempty"` // the silence that keeps its notifications in
+	Held     bool   `json:"held,omitempty"`     // quiet hours hold its notification
 }
 
 func (s *scheduler) view(r *rule) ruleView {
@@ -2625,16 +3222,21 @@ func (s *scheduler) view(r *rule) ruleView {
 	}
 	v.Problem = cmp.Or(v.Problem, r.queryErr)
 	rank := map[string]int{"firing": 0, "pending": 1, "resolved": 2}
-	for _, a := range r.st.Alerts {
+	severity := "info" // what silences match: the tone of its first notice
+	if i := slices.IndexFunc(r.Do, func(st step) bool { return st.Notify != "" }); i >= 0 {
+		severity = severityOf(r.Do[i].Tone)
+	}
+	for key, a := range r.st.Alerts {
 		if r.enabled && r.problem == "" {
-			v.Alerts = append(v.Alerts, a)
+			v.Alerts = append(v.Alerts, alertView{alert: a, Silenced: s.silencedBy(alertLabels(r.ID, a.Labels, severity), s.clock()),
+				Held: slices.ContainsFunc(s.box.Held, func(h outItem) bool { return h.Rule == r.ID && h.Key == key })})
 		}
 	}
-	slices.SortFunc(v.Alerts, func(a, b *alert) int {
+	slices.SortFunc(v.Alerts, func(a, b alertView) int {
 		return cmp.Or(rank[a.State]-rank[b.State], a.Since.Compare(b.Since), strings.Compare(labelsText(a.Labels), labelsText(b.Labels)))
 	})
 	v.Alerts = v.Alerts[:min(len(v.Alerts), 50)]
-	firing := slices.ContainsFunc(v.Alerts, func(a *alert) bool { return a.State == "firing" })
+	firing := slices.ContainsFunc(v.Alerts, func(a alertView) bool { return a.State == "firing" })
 	switch {
 	case r.problem != "":
 		v.State = "broken"
@@ -2646,7 +3248,7 @@ func (s *scheduler) view(r *rule) ruleView {
 		v.State = "running"
 	case r.kind == "query" && firing:
 		v.State = "firing"
-	case r.kind == "query" && slices.ContainsFunc(v.Alerts, func(a *alert) bool { return a.State == "pending" }):
+	case r.kind == "query" && slices.ContainsFunc(v.Alerts, func(a alertView) bool { return a.State == "pending" }):
 		v.State = "pending"
 	case r.kind == "data" && r.met:
 		v.State = "met"
@@ -2668,7 +3270,17 @@ func (s *scheduler) report() {
 	for _, r := range s.rules {
 		views = append(views, s.view(r))
 	}
-	b, _ := json.Marshal(map[string]any{"rules": views, "history": s.history, "notices": s.notices, "problem": s.problem})
+	type silenceView struct {
+		*silence
+		Ends   time.Time `json:"ends"`
+		Active bool      `json:"active"`
+	}
+	silences := []silenceView{}
+	for _, sl := range s.silences {
+		silences = append(silences, silenceView{sl, sl.until, s.clock().Before(sl.until)})
+	}
+	b, _ := json.Marshal(map[string]any{"rules": views, "history": s.history, "notices": s.notices, "problem": s.problem,
+		"routes": s.routes, "silences": silences, "quiet": s.quiet, "held": len(s.box.Held)})
 	if bytes.Equal(b, s.printed) {
 		return
 	}
@@ -2682,6 +3294,7 @@ type savedState struct {
 	Rules   map[string]ruleState `json:"rules"`
 	History []runRecord          `json:"history"`
 	Notices []notice             `json:"notices"`
+	Out     outbox               `json:"out"`
 }
 
 func (s *scheduler) save() {
@@ -2694,7 +3307,7 @@ func (s *scheduler) saveLocked() {
 	if s.keep == "" {
 		return
 	}
-	st := savedState{Alive: time.Now(), Rules: map[string]ruleState{}, History: s.history, Notices: s.notices}
+	st := savedState{Alive: time.Now(), Rules: map[string]ruleState{}, History: s.history, Notices: s.notices, Out: s.box}
 	for _, r := range s.rules {
 		st.Rules[r.ID] = r.st
 	}
@@ -2723,6 +3336,8 @@ func (s *scheduler) load() {
 	if st.History != nil {
 		s.history, s.notices = st.History, st.Notices
 	}
+	s.box = st.Out
+	s.box.init()
 	for id, rs := range st.Rules {
 		if r := s.byID[id]; r != nil {
 			if rs.Result == "running" {

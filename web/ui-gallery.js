@@ -146,6 +146,72 @@ const logLine = () => { // mostly info, some debug, a few warnings and errors
 const serverLog = ui.logs(Array.from({ length: 80 }, logLine), { label: 'Server log', numbers: true });
 setInterval(() => serverLog.push(logLine()), 1500);
 
+// panels: machines over the last day, services' uptime by day, request times, a README, alerts and dashboards
+const hr = 3600e3, dayAgo = now - 24 * hr;
+const machines = Object.entries({
+  nas: [[0, 'online'], [13.2, 'updating'], [13.6, 'online']],
+  desk: [[0, 'sleeping'], [7.5, 'online'], [12.5, 'sleeping'], [13.4, 'online'], [19, 'offline'], [19.3, 'online'], [23.2, 'sleeping']],
+  laptop: [[0, 'offline'], [8.8, 'online'], [17.6, 'sleeping'], [20, 'online'], [22.5, 'offline']],
+  raspberry: [[0, 'online'], [3.1, 'offline'], [3.5, 'online']],
+  'gaming-pc': [[0, 'offline'], [18, 'online'], [23.6, 'offline']],
+}).map(([label, pts]) => ({ label, points: pts.map(([at, state]) => ({ t: dayAgo + at * hr, state })) }));
+const machineStates = { online: 'good', offline: 'bad', sleeping: 'neutral' };
+const month = Array.from({ length: 30 }, (_, i) => new Date(now - (29 - i) * 864e5));
+const uptime = ['web', 'api', 'auth', 'database', 'mail'].map((label, k) => ({ label, values: month.map((d, i) => {
+  const r = noise(i * 7 + k * 31 + 3);
+  return k === 4 && i === 12 ? null : r > 0.985 ? +(96 + (r - 0.985) * 180).toFixed(2) : r > 0.9 ? +(99.5 + (r - 0.9) * 4.9).toFixed(2) : 100;
+}) }));
+const hours = Array.from({ length: 24 }, (_, i) => new Date(now - (23 - i) * hr));
+const links = ['router', 'vpn', 'backup'].map((label, k) => ({ label, values: hours.map((d, i) => {
+  const r = noise(i * 3 + k * 17);
+  return k === 2 && i === 3 ? 'maintenance' : r > 0.95 ? 'down' : r > 0.85 ? 'degraded' : 'up';
+}) }));
+const latency = Array.from({ length: 1500 }, (_, i) => { // log-normal around 100 ms, with a slow tail
+  const g = Math.sqrt(-2 * Math.log(noise(i) || 1e-9)) * Math.cos(2 * Math.PI * noise(i + 5000));
+  return +Math.exp(4.6 + 0.45 * g + (noise(i + 9000) > 0.97 ? 1.2 : 0)).toFixed(1);
+});
+const pageSizes = [[12, 340], [18, 520], [25, 610], [33, 480], [41, 300], [56, 190], [72, 120], [95, 60], [130, 25], [180, 8]].map(([value, weight]) => ({ value, weight }));
+const readme = `# Home server
+
+The **nas** keeps the family's photos and the *nightly* backups. Ask in the \`#home\` chat before restarting it.
+
+## Restarting
+
+1. Stop the backup: \`systemctl stop backup.timer\`
+2. Press **Restart** on the power widget
+   - wait for the green light
+   - then check the disks
+3. Start the backup again
+
+\`\`\`sh
+sudo systemctl start backup.timer
+journalctl -u backup -f
+\`\`\`
+
+| Disk | Size | Use |
+|------|-----:|-----|
+| sda | 4 TB | photos |
+| sdb | 8 TB | backups |
+
+> Backups run at 03:00. Don't restart between 03:00 and 04:00.
+
+---
+
+More in the [UniDash docs](https://example.com/docs) or the [rules page](/rules). <b>HTML</b> and [this](javascript:alert(1)) stay text.`;
+const alertsNow = [
+  { name: 'Disk almost full', state: 'firing', since: now - 72 * 60e3, labels: { host: 'nas', mount: '/srv' }, value: '94 %', severity: 'critical' },
+  { name: 'High CPU', state: 'firing', since: now - 12 * 60e3, labels: { host: 'desk' }, value: 92.4, severity: 'warning' },
+  { name: 'Backup late', state: 'pending', since: now - 4 * 60e3, labels: { host: 'nas', job: 'nightly' }, severity: 'warning' },
+  { name: 'Temperature', state: 'pending', since: now - 90e3, labels: { host: 'raspberry' }, value: '71 °C', severity: 'info' },
+  { name: 'Agent offline', state: 'resolved', since: now - 26 * 60e3, labels: { host: 'laptop' }, severity: 'critical' },
+];
+const boards = [
+  { slug: 'home', name: 'Home', tags: ['home'], starred: true }, { slug: 'servers', name: 'Servers', tags: ['infra', 'linux'], starred: true },
+  { slug: 'network', name: 'Network', tags: ['infra'] }, { slug: 'energy', name: 'Energy', tags: ['home', 'power'] },
+  { slug: 'garden', name: 'Garden', tags: ['home'] }, { slug: 'logs', name: 'Logs', tags: ['infra', 'logs'] },
+  { slug: 'web-traffic', name: 'Web traffic', tags: ['web'] }, { slug: 'kitchen', name: 'Kitchen display', tags: [] },
+];
+
 // world maps: requests by country with routes between them, cities as points, a fixed and an auto scale
 const traffic = { US: 920, DE: 310, GB: 280, FR: 260, IN: 220, JP: 190, BR: 140, IT: 120, CA: 110, AU: 60 };
 const routes = [
@@ -278,6 +344,10 @@ document.getElementById('main').append(
       ui.chart(net, { type: 'area', x: 't', stacked: true, curve: 'smooth', unit: 'Mb/s', series: [{ key: 'down', label: 'Download' }, { key: 'up', label: 'Upload' }], label: 'Network' }),
       ui.text('Room temperature and set point (step)', { muted: true, size: 'sm' }),
       ui.chart(room, { x: 't', unit: '°C', series: [{ key: 'temp', label: 'Temperature', curve: 'smooth' }, { key: 'target', label: 'Set point', curve: 'step' }], label: 'Living room' })),
+    demo('Annotations', "ui.chart(rows, { x: 't', annotations: [\n  { t: deployed, text: 'Deployed web v2.4', tone: 'accent' },\n  { t: from, end: to, text: 'Nightly backup' }] })\nchart.setAnnotations(await ui.annotations(from, to))",
+      ui.text('Events on a time chart · hover or Tab to a marker', { muted: true, size: 'sm' }),
+      ui.chart(hour, { x: 't', series: [{ key: 'cpu', label: 'CPU' }], unit: '%', min: 0, max: 100, curve: 'smooth', label: 'CPU with events',
+        annotations: [{ t: now - 18 * minute, text: 'Deployed web v2.4', tone: 'accent' }, { t: now - 46 * minute, end: now - 37 * minute, text: 'Nightly backup', tone: 'warn' }] })),
     demo('Bar values', "ui.chart(rows, { type: 'bar', x: 'day', warn: 9,\n  values: 'over' })  // or 'inside', 'under'",
       ui.segmented([['off', 'Off'], ['over', 'Over'], ['inside', 'Inside'], ['under', 'Under']], 'over', place, { label: 'Values' }), placed,
       ui.text('Grouped, values inside', { muted: true, size: 'sm' }),
@@ -370,7 +440,22 @@ document.getElementById('main').append(
       ui.chart3d(spiral, { type: 'scatter', spin: true, label: 'Spiral', detail: true })),
     wide('Log viewer', "const log = ui.logs([], { label: 'nas', numbers: true })\nlog.push('12:00:01 ERROR backup: disk full')  // or a list, or { time, level, source, text }\n// levels, search, wrap, follow, copy, download, and ⤢ for a larger live view",
       serverLog),
-    wide('Filling a card', "ui.chart(rows, { height: 'fill' })  // also worldMap, sankey, treemap, network, chart3d and logs\n// in a widget it takes the height its card leaves free, and follows the card as it's resized",
+    two('State timeline', "ui.stateTimeline([{ label: 'desk', points: [{ t, state: 'online' }, …] }, …],\n  { states: { online: 'good', offline: 'bad', sleeping: 'neutral' }, detail: true })\n// a state lasts until the next point; states not listed take chart colors",
+      ui.stateTimeline(machines, { states: machineStates, label: 'Machines, last 24 hours', detail: true })),
+    two('Status history', "ui.statusHistory([{ label: 'api', values: [100, 99.7, null, …] }, …],\n  { buckets: days, warn: 99.9, bad: 99, unit: '%' })  // lower is worse here\nui.statusHistory(rows, { buckets: hours, states: { up: 'good', down: 'bad' } })",
+      ui.statusHistory(uptime, { buckets: month, warn: 99.9, bad: 99, unit: '%', digits: 2, label: 'Uptime, last 30 days', detail: true }),
+      ui.statusHistory(links, { buckets: hours, states: { up: 'good', degraded: 'warn', down: 'bad' }, label: 'Links, last 24 hours' })),
+    demo('Histogram', "ui.histogram(times, { unit: 'ms', marks: [50, 95, 99], warn: 300, bad: 600 })\nui.histogram([{ value: 12, weight: 340 }, …], { buckets: 8, unit: 'KB' })",
+      ui.histogram(latency, { unit: 'ms', marks: [50, 95, 99], warn: 300, bad: 600, label: 'Request time', detail: true }),
+      ui.histogram(pageSizes, { buckets: 8, unit: 'KB', height: 120, tone: 'good', label: 'Page size' })),
+    demo('Markdown', "ui.markdown(text)  // headings, lists, code, tables, quotes, links\n// HTML stays text; only http, https and relative links",
+      ui.markdown(readme)),
+    demo('Alerts', "ui.alertList([{ name: 'Disk almost full', state: 'firing', since,\n  labels: { host: 'nas' }, value: '94 %', severity: 'critical' }, …])\nui.alertList(alerts, { group: 'host' })",
+      ui.alertList(alertsNow), ui.label('Grouped by host'), ui.alertList(alertsNow.slice(0, 4), { group: 'host' }),
+      ui.alertList([], { empty: 'All quiet' })),
+    demo('Dashboard list', "ui.dashboardList([{ slug: 'home', name: 'Home', tags: ['home'], starred: true }, …])\n// search, tag chips, starred first; links to /d/<slug>",
+      ui.dashboardList(boards)),
+    wide('Filling a card', "ui.chart(rows, { height: 'fill' })  // also worldMap, sankey, treemap, network, chart3d, logs,\n// stateTimeline, statusHistory and histogram\n// in a widget it takes the height its card leaves free, and follows the card as it's resized",
       ui.text('Drag the card’s corner: the chart keeps filling it.', { muted: true, size: 'sm' }),
       h('section', { class: 'card gallery-fill' }, h('div', { class: 'body' }, ui.col(
         ui.stat(23, { label: 'CPU now', unit: '%' }),

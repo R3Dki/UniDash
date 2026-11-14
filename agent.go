@@ -394,16 +394,19 @@ func (m *meter) Read(p []byte) (int, error) {
 // ---- the agent
 
 type agent struct {
-	server, token string
-	ctx           context.Context
-	mods          map[string]*Module
-	env           []string
-	out           chan []byte             // frames for the upload
-	cfgPath       string                  // where the last config from the server is saved; "" for nowhere
-	cfg           map[string]*AgentModule // the last config; only the goroutine in run touches it
-	runs          map[string]*agentRun    // running modules; only the goroutine in run changes it, under runsMu
-	runsMu        sync.Mutex
-	wg            sync.WaitGroup
+	targets []agentTarget // the server's addresses, in order of preference
+	cur     atomic.Int32  // the one in use
+	back    atomic.Int32  // an earlier one that answers again, to move back to; -1 for none
+	token   string
+	ctx     context.Context
+	mods    map[string]*Module
+	env     []string
+	out     chan []byte             // frames for the upload
+	cfgPath string                  // where the last config from the server is saved; "" for nowhere
+	cfg     map[string]*AgentModule // the last config; only the goroutine in run touches it
+	runs    map[string]*agentRun    // running modules; only the goroutine in run changes it, under runsMu
+	runsMu  sync.Mutex
+	wg      sync.WaitGroup
 
 	started  time.Time
 	setup    atomic.Pointer[AgentSetup] // what the built-in agent module sends, and how often
@@ -412,7 +415,6 @@ type agent struct {
 	sent     atomic.Int64 // bytes uploaded since the agent started
 	received atomic.Int64 // bytes of commands received from the server since the agent started
 	status   atomic.Value // the agent module's "status": "running" until it leaves
-	from     string       // the configured server address, when it moved to HTTPS since
 	moving   atomic.Bool  // checking the server's HTTPS
 	restart  func()       // stops the agent and starts it again; nil in tests
 
@@ -427,6 +429,15 @@ type agent struct {
 	ip   string
 	ipAt time.Time
 }
+
+// An agentTarget is one of the agent's server addresses.
+type agentTarget struct {
+	from   string       // as configured
+	url    string       // where it is: https:// once the server moved it there (lifecycle.go)
+	client *http.Client // checks this address's pin, if it has one
+}
+
+func (a *agent) target() *agentTarget { return &a.targets[a.cur.Load()] }
 
 // agentRun is a module running with these settings.
 type agentRun struct {
@@ -446,31 +457,43 @@ var agentClient = &http.Client{Transport: &http.Transport{
 
 func agentCmd(args []string) {
 	fs := flag.NewFlagSet("agent", flag.ExitOnError)
-	server := fs.String("server", os.Getenv("UNIDASH_SERVER"), "server URL")
+	server := fs.String("server", os.Getenv("UNIDASH_SERVER"), "server URL, or several separated by commas to fail over between")
 	token := fs.String("token", os.Getenv("UNIDASH_TOKEN"), "agent token")
 	dir := fs.String("modules", "modules", "modules directory")
 	policy := fs.String("policy", defaultPolicy, "local policy file")
-	pin := fs.String("pin", os.Getenv("UNIDASH_PIN"), "the server's key pin (sha256/...), for its self-signed certificate")
+	pin := fs.String("pin", os.Getenv("UNIDASH_PIN"), "the server's key pin (sha256/...), for its self-signed certificate; one per server address, or one for all")
 	fs.Parse(args)
-	if *server == "" || *token == "" {
+	from := serverList(*server)
+	if len(from) == 0 || *token == "" {
 		log.Fatal("set the server URL and token (-server and -token, or UNIDASH_SERVER and UNIDASH_TOKEN)")
 	}
-	from := strings.TrimRight(*server, "/")
-	url, p := from, *pin
-	if p == "" {
-		url, p = loadSavedServer(from) // moved to HTTPS earlier
+	pins := strings.Split(*pin, ",")
+	if len(pins) > 1 && len(pins) != len(from) {
+		log.Fatal("give one pin, or one per server address in the same order")
 	}
-	if p != "" {
-		if !strings.HasPrefix(url, "https://") {
-			log.Fatal("a pin needs an https:// server URL")
+	urls, clients := make([]string, len(from)), make([]*http.Client, len(from))
+	for i, f := range from {
+		url, p := f, strings.TrimSpace(pins[min(i, len(pins)-1)])
+		if p == "" {
+			url, p = loadSavedServer(f) // moved to HTTPS earlier
 		}
-		agentClient.Transport.(*http.Transport).TLSClientConfig = pinnedTLS(p)
+		urls[i], clients[i] = url, agentClient
+		if p != "" {
+			if !strings.HasPrefix(url, "https://") {
+				log.Fatalf("a pin needs an https:// server URL, not %s", url)
+			}
+			t := agentClient.Transport.(*http.Transport).Clone()
+			t.TLSClientConfig = pinnedTLS(p)
+			clients[i] = &http.Client{Transport: t}
+		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	mods := onlyFor(loadModules(*dir), "agent")
 	applyPolicy(mods, *policy)
-	a := newAgent(ctx, url, *token, mods)
-	a.from = from
+	a := newAgent(ctx, strings.Join(urls, ","), *token, mods)
+	for i := range a.targets {
+		a.targets[i].from, a.targets[i].client = from[i], clients[i]
+	}
 	var restarting atomic.Bool
 	a.restart = func() {
 		restarting.Store(true)
@@ -490,12 +513,28 @@ func agentCmd(args []string) {
 	}
 }
 
+// serverList splits a list of server addresses separated by commas.
+func serverList(s string) []string {
+	var out []string
+	for _, u := range strings.Split(s, ",") {
+		if u = strings.TrimRight(strings.TrimSpace(u), "/"); u != "" {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// newAgent makes an agent for one server address, or several separated by commas.
 func newAgent(ctx context.Context, server, token string, mods map[string]*Module) *agent {
-	a := &agent{server: server, token: token, ctx: ctx, mods: mods,
+	a := &agent{token: token, ctx: ctx, mods: mods,
 		out: make(chan []byte, 4096), runs: map[string]*agentRun{}, errs: map[string]string{}, acked: make(chan int64, 1),
 		started: time.Now(), wake: make(chan struct{}, 1)}
+	for _, u := range serverList(server) {
+		a.targets = append(a.targets, agentTarget{from: u, url: u, client: agentClient})
+	}
+	a.back.Store(-1)
 	modURL := server
-	if strings.HasPrefix(server, "https://") {
+	if strings.HasPrefix(server, "https://") || len(a.targets) > 1 { // through the agent, which knows which address works
 		u, err := a.moduleProxy()
 		if err != nil {
 			log.Printf("modules can't reach the server: %v", err)
@@ -681,11 +720,14 @@ func (a *agent) send(ctx context.Context, b []byte) {
 	}
 }
 
-// loop keeps a session with the server going, reconnecting with backoff.
+// loop keeps a session with the server going. When one ends, it moves on to the next address
+// after a second, and backs off only once every address failed; an earlier address that answers
+// again is taken right away (see watchEarlier).
 func (a *agent) loop() {
 	delay := time.Second
 	for a.ctx.Err() == nil {
 		start := time.Now()
+		was := a.target().url
 		err := a.session()
 		if a.ctx.Err() != nil {
 			return
@@ -693,23 +735,74 @@ func (a *agent) loop() {
 		if time.Since(start) > time.Minute {
 			delay = time.Second
 		}
-		log.Printf("disconnected: %v (retrying in %s)", err, delay)
+		wait, backoff := delay, true
+		if back := a.back.Swap(-1); back >= 0 {
+			a.cur.Store(back)
+			wait, backoff = 0, false
+		} else if n := int32(len(a.targets)); n > 1 {
+			next := (a.cur.Load() + 1) % n
+			a.cur.Store(next)
+			if next != 0 {
+				wait, backoff = time.Second, false
+			}
+		}
+		log.Printf("disconnected from %s: %v (trying %s in %s)", was, err, a.target().url, wait)
 		select {
 		case <-a.ctx.Done():
 			return
-		case <-time.After(delay):
+		case <-time.After(wait):
 		}
-		delay = min(delay*2, 30*time.Second)
+		if backoff {
+			delay = min(delay*2, 30*time.Second)
+		}
 	}
 }
 
-func (a *agent) request(ctx context.Context, path string, body io.Reader) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, "POST", a.server+path, body)
+// failBackEvery is how often an agent on a later address checks whether an earlier one is back.
+var failBackEvery = 5 * time.Minute
+
+// watchEarlier checks every few minutes whether an address before cur answers again, and if one
+// does, ends the session so the agent moves back to it. The spool covers the switch.
+func (a *agent) watchEarlier(ctx context.Context, cur int32, cancel context.CancelCauseFunc) {
+	tick := time.NewTicker(failBackEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		for i := range cur {
+			if a.answers(ctx, &a.targets[i]) {
+				a.back.Store(i)
+				cancel(fmt.Errorf("%s answers again", a.targets[i].url))
+				return
+			}
+		}
+	}
+}
+
+// answers says whether the server at t is up: it answers at all (through its pin check, if any),
+// short of a proxy saying it's down.
+func (a *agent) answers(ctx context.Context, t *agentTarget) bool {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "GET", t.url+"/api/me", nil)
+	resp, err := t.client.Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return resp.StatusCode < 500
+}
+
+func (a *agent) request(ctx context.Context, t *agentTarget, path string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, "POST", t.url+path, body)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+a.token)
-	return agentClient.Do(req)
+	return t.client.Do(req)
 }
 
 func (a *agent) session() error {
@@ -720,7 +813,8 @@ func (a *agent) session() error {
 		manifests[id] = &m.Manifest
 	}
 	hello, _ := json.Marshal(map[string]any{"modules": manifests})
-	resp, err := a.request(ctx, "/api/agent/connect", bytes.NewReader(hello))
+	t := a.target()
+	resp, err := a.request(ctx, t, "/api/agent/connect", bytes.NewReader(hello))
 	if err != nil {
 		return err
 	}
@@ -729,14 +823,17 @@ func (a *agent) session() error {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("server said %s: %s", resp.Status, strings.TrimSpace(string(b)))
 	}
-	log.Printf("connected to %s", a.server)
+	log.Printf("connected to %s", t.url)
+	if i := a.cur.Load(); i > 0 {
+		go a.watchEarlier(ctx, i, cancel)
+	}
 	a.online.Store(true)
 	defer a.online.Store(false)
 	a.setupSeen.Store(false)
 
 	pr, pw := io.Pipe()
 	go func() {
-		resp, err := a.request(ctx, "/api/agent/upload", pr)
+		resp, err := a.request(ctx, t, "/api/agent/upload", pr)
 		if err == nil {
 			resp.Body.Close()
 			err = fmt.Errorf("upload ended: %s", resp.Status)

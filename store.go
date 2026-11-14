@@ -35,6 +35,14 @@ type State struct {
 	Backup     BackupSettings        `json:"backup"`
 	History    HistorySettings       `json:"history"`
 	Tokens     map[string]*APIToken  `json:"tokens"` // sha256 of the token → token
+	Audit      AuditSettings         `json:"audit"`
+	Recording  []RecordingRule       `json:"recording"`
+	Playlists  map[string]*Playlist  `json:"playlists,omitempty"` // by slug; see playlists.go
+	Groups     map[string]*Group     `json:"groups"`              // users get their groups' permissions on top of their own; see groups.go
+	ObjStore   ObjectStoreSettings   `json:"objectStore"`         // older log chunks in a bucket; see objstore.go
+
+	// Widgets shared by dashboards, by id; see library.go.
+	Library map[string]*LibraryWidget `json:"library,omitempty"`
 }
 
 // An APIToken lets a program use the API as a user: Grafana reading logs, a script, a log
@@ -57,6 +65,18 @@ type User struct {
 	// Dashboards the user may see ("view") or also change ("edit"), by slug; "*" is every shared
 	// dashboard (one without an owner). Their own dashboards they may always change.
 	Dashboards map[string]string `json:"dashboards"`
+	Favorites  []string          `json:"favorites,omitempty"` // starred dashboards, by slug: first on the dashboard list
+	Home       string            `json:"home,omitempty"`      // the dashboard / opens for them; "" = the list
+	Groups     []string          `json:"groups,omitempty"`    // their groups' permissions add to theirs; single sign-on can set them
+}
+
+// A Group gives its members (users whose Groups name it) its permissions on top of their own. Being an
+// admin isn't one of them: that stays per user.
+type Group struct {
+	Edit       bool              `json:"edit"`
+	Modules    []string          `json:"modules"`
+	Actions    []string          `json:"actions"`
+	Dashboards map[string]string `json:"dashboards"`
 }
 
 type Login struct {
@@ -64,11 +84,38 @@ type Login struct {
 	Expires int64  `json:"expires"` // unix seconds; 0 means never: automatic login on that device
 	Device  string `json:"device"`  // browser and address it logged in from
 	Created int64  `json:"created"`
+	Via     string `json:"via,omitempty"` // how: "" for a password, or "single sign-on (provider)"
 }
 
 type LoginSettings struct {
 	Disabled  bool `json:"disabled"`  // no login at all; only takes effect while the admin is the only user
 	AutoLogin bool `json:"autoLogin"` // the login form offers "log in automatically on this device"
+
+	PublicURL          string            `json:"publicUrl"`          // the address people open, like https://dash.example.com; "" = from each request
+	AdminPasswordsOnly bool              `json:"adminPasswordsOnly"` // only admins log in with a password; everyone else through single sign-on
+	OIDC               OIDCSettings      `json:"oidc"`
+	Proxy              ProxySettings     `json:"proxy"`
+	GroupMap           map[string]string `json:"groupMap"`    // the provider's or proxy's group → a UniDash group; empty = the same names
+	CreateUsers        bool              `json:"createUsers"` // single sign-on and proxy users without an account get one, with only their groups' permissions
+}
+
+// OIDCSettings are single sign-on with an OpenID Connect provider (Authentik, Keycloak, Google, Entra…); see oidc.go.
+type OIDCSettings struct {
+	Enabled      bool   `json:"enabled"`
+	Issuer       string `json:"issuer"` // its /.well-known/openid-configuration is read from here
+	ClientID     string `json:"clientId"`
+	ClientSecret string `json:"clientSecret,omitempty"` // never sent to browsers; kept in state.json (mode 600) like other secrets
+	Scopes       string `json:"scopes"`                 // "" = "openid profile email"
+	UserClaim    string `json:"userClaim"`              // the ID token claim with the user name; "" = preferred_username, else email
+	GroupsClaim  string `json:"groupsClaim"`            // "" = "groups"
+	Label        string `json:"label"`                  // the login button; "" = "Log in with single sign-on"
+}
+
+// ProxySettings let a reverse proxy that logs people in (Authelia, oauth2-proxy…) say who a request is from; see proxyauth.go.
+type ProxySettings struct {
+	Header       string   `json:"header"`       // with the user name, like Remote-User; "" = off
+	GroupsHeader string   `json:"groupsHeader"` // comma-separated groups, like Remote-Groups; "" = groups aren't taken from the proxy
+	Trusted      []string `json:"trusted"`      // the proxies' addresses or CIDRs; only their requests are believed, also for X-Forwarded-Host
 }
 
 // BackupSettings schedule backups of the log database (data/logdb.sqlite) and the settings.
@@ -109,6 +156,7 @@ type Instance struct {
 	Module   string            `json:"module"`
 	Settings map[string]string `json:"settings"`
 	RunAs    string            `json:"runAs,omitempty"` // its key has this user's permissions; "" = full access
+	Prov                       // from a provisioning file? See provision.go
 }
 
 type Dashboard struct {
@@ -121,18 +169,46 @@ type Dashboard struct {
 	CSS          string            `json:"css"`
 	Background   string            `json:"background,omitempty"` // content type of the uploaded image
 	Widgets      []*Widget         `json:"widgets"`
+	Time         *TimeRange        `json:"time,omitempty"`      // the time range it opens with; nil = the last 6 hours
+	Variables    []*Variable       `json:"variables,omitempty"` // pickers in its bar; widgets' feeds and titles use them as $name
+	Folder       string            `json:"folder,omitempty"`    // groups it on the dashboard list; "" = no folder
+	Tags         []string          `json:"tags,omitempty"`      // up to 10, to search and filter the list by
+	Saved        int64             `json:"saved,omitempty"`     // unix seconds of its last save; its versions (versions.go) keep it
+	SavedBy      string            `json:"savedBy,omitempty"`   // who saved it last
+	Prov                           // from a provisioning file? See provision.go
+}
+
+// TimeRange is a dashboard's time range: "now", "now-6h" (s, m, h, d or w) or an RFC 3339 time each.
+type TimeRange struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+// A Variable is a picker in a dashboard's bar. Its value replaces $name (or ${name}) in widgets' feeds and
+// titles, and widgets get it as this.vars.
+type Variable struct {
+	Name      string   `json:"name"`
+	Label     string   `json:"label,omitempty"`
+	Kind      string   `json:"kind"`                 // "agent" (the agents' names), "values" (a label's values), "custom" (Values) or "text"
+	Query     string   `json:"query,omitempty"`      // values: only label values of the lines this log query matches
+	LabelName string   `json:"label_name,omitempty"` // values: the label
+	Values    []string `json:"values,omitempty"`     // custom: the choices
+	Default   string   `json:"default,omitempty"`    // "" = the first choice
+	Multi     bool     `json:"multi,omitempty"`      // several values may be picked; a feed uses the first
 }
 
 type Widget struct {
-	ID     string `json:"id"`
-	Feed   string `json:"feed"` // "server/<instance>", "<agent>/<module>", or "*/<module>" for every machine
-	Title  string `json:"title"`
-	X      int    `json:"x"`
-	Y      int    `json:"y"`
-	W      int    `json:"w"`
-	H      int    `json:"h"`
-	Kind   string `json:"kind,omitempty"`   // which of the module's widgets; "" is its first
-	Module string `json:"module,omitempty"` // filled in for the browser, not saved
+	ID      string          `json:"id"`
+	Feed    string          `json:"feed"` // "server/<instance>", "<agent>/<module>", "*/<module>" for every machine, or "query" (a query panel); may use $variables
+	Title   string          `json:"title"`
+	X       int             `json:"x"`
+	Y       int             `json:"y"`
+	W       int             `json:"w"`
+	H       int             `json:"h"`
+	Kind    string          `json:"kind,omitempty"`    // which of the module's widgets; "" is its first
+	Options json.RawMessage `json:"options,omitempty"` // the widget's own settings: a JSON object, up to 16 KB
+	Module  string          `json:"module,omitempty"`  // filled in for the browser, not saved
+	Lib     string          `json:"lib,omitempty"`     // its library item (library.go): its feed, title, kind and options are the item's
 }
 
 // Rules are the failsafe limits on agents. A MaxRate of zero means unlimited.
@@ -153,13 +229,20 @@ type Rules struct {
 	MaxLogLine    int    `json:"maxLogLine"`    // bytes of a line kept; longer ones are cut
 	MaxStreams    int    `json:"maxStreams"`    // label combinations per feed
 	AgentSpool    int64  `json:"agentSpool"`    // bytes of log lines an agent keeps on disk while the server is away
+	QuerySplit    int64  `json:"querySplit"`    // seconds: a longer query runs as one part per this much time (logcache.go); 0 = never split
+	QueryParallel int    `json:"queryParallel"` // parts of one query run at once
+	QueryCache    int64  `json:"queryCache"`    // bytes of memory for metric results of past intervals; 0 = no cache
+	QueryCacheURL string `json:"queryCacheUrl"` // "redis://[:password@]host:6379" or "memcached://host:11211" keeps them there instead
 }
 
 // logProfiles are the presets for the log store's limits: a Raspberry Pi, a server, a cluster node.
 var logProfiles = map[string]Rules{
-	"small":   {MaxLogStore: 2 << 30, MaxLogMemory: 32 << 20, LogChunk: 256 << 10, LogDurability: "safe", MaxLogRate: 2_000, MaxLogLine: 16 << 10, MaxStreams: 1_000, AgentSpool: 64 << 20},
-	"server":  {MaxLogStore: 10 << 30, MaxLogMemory: 256 << 20, LogChunk: 1 << 20, LogDurability: "safe", MaxLogRate: 20_000, MaxLogLine: 64 << 10, MaxStreams: 5_000, AgentSpool: 256 << 20},
-	"cluster": {MaxLogStore: 100 << 30, MaxLogMemory: 2 << 30, LogChunk: 2 << 20, LogDurability: "safe", MaxLogRate: 100_000, MaxLogLine: 256 << 10, MaxStreams: 20_000, AgentSpool: 1 << 30},
+	"small": {MaxLogStore: 2 << 30, MaxLogMemory: 32 << 20, LogChunk: 256 << 10, LogDurability: "safe", MaxLogRate: 2_000, MaxLogLine: 16 << 10, MaxStreams: 1_000, AgentSpool: 64 << 20,
+		QuerySplit: 6 * 3600, QueryParallel: 2, QueryCache: 16 << 20},
+	"server": {MaxLogStore: 10 << 30, MaxLogMemory: 256 << 20, LogChunk: 1 << 20, LogDurability: "safe", MaxLogRate: 20_000, MaxLogLine: 64 << 10, MaxStreams: 5_000, AgentSpool: 256 << 20,
+		QuerySplit: 3600, QueryParallel: 8, QueryCache: 256 << 20},
+	"cluster": {MaxLogStore: 100 << 30, MaxLogMemory: 2 << 30, LogChunk: 2 << 20, LogDurability: "safe", MaxLogRate: 100_000, MaxLogLine: 256 << 10, MaxStreams: 20_000, AgentSpool: 1 << 30,
+		QuerySplit: 3600, QueryParallel: 32, QueryCache: 1 << 30},
 }
 
 var defaultRules = func() Rules {
@@ -189,6 +272,14 @@ func (r *Rules) check() error {
 		return errors.New(`durability is "safe" or "fast"`)
 	case r.Profile != "" && logProfiles[r.Profile].LogChunk == 0:
 		return errors.New(`the profile is "small", "server" or "cluster"`)
+	case r.QuerySplit != 0 && (r.QuerySplit < 60 || r.QuerySplit > 31*24*3600):
+		return errors.New("queries split into parts of 1 minute to 31 days, or 0 for never")
+	case r.QueryParallel < 1 || r.QueryParallel > 256 || r.QueryCache < 0:
+		return errors.New("1 to 256 parts of a query run at once, and the cache can't be negative")
+	case r.QueryCacheURL != "":
+		if _, _, err := cacheAddr(r.QueryCacheURL); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -231,8 +322,9 @@ func openStore(dir string) (*store, error) {
 // parseState reads a state.json (nil for none) with defaults for whatever it lacks.
 func parseState(b []byte) (*State, error) {
 	// Defaults first: fields missing from an older state.json keep them.
-	s := &State{Rules: defaultRules, Login: LoginSettings{AutoLogin: true},
-		Backup: BackupSettings{Every: "daily", MaxAge: 30 * 24 * 3600, Limit: 7}, History: defaultHistory}
+	s := &State{Rules: defaultRules, Login: LoginSettings{AutoLogin: true, CreateUsers: true},
+		Backup: BackupSettings{Every: "daily", MaxAge: 30 * 24 * 3600, Limit: 7}, History: defaultHistory, ObjStore: defaultObjectStore,
+		Audit: AuditSettings{Keep: 365 * 24 * 3600}}
 	s.History.Stages = slices.Clone(defaultHistory.Stages)
 	s.History.Rules = map[string]HistoryRule{}
 	if b != nil {
@@ -260,6 +352,9 @@ func parseState(b []byte) (*State, error) {
 	}
 	if s.Tokens == nil {
 		s.Tokens = map[string]*APIToken{}
+	}
+	if s.Groups == nil {
+		s.Groups = map[string]*Group{}
 	}
 	if s.History.Rules == nil {
 		s.History.Rules = map[string]HistoryRule{}

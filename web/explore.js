@@ -4,7 +4,7 @@
 // app.js imports this file when the page first opens.
 import * as ui from './ui.js';
 import { h, icon, addStyle } from './ui.js';
-import { api, toast, bytes } from '/static/app.js';
+import { api, toast, bytes, modal, buttons, cancel, attempt, field } from '/static/app.js';
 
 addStyle(`
 .ex { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; padding: 8px 24px 96px; }
@@ -147,6 +147,46 @@ async function copy(text, done) {
   } catch (e) {
     toast('Couldn’t copy: ' + e.message, true);
   }
+}
+
+// addToDashboard puts the query on a dashboard as a query panel, below its widgets: one you may change, or a new one.
+// kind is the shown result's kind ('lines' for a log query), so the panel starts as logs or a time series.
+async function addToDashboard(q, kind) {
+  if (!q) return toast('Write a query first', true);
+  const list = await attempt(() => api('/dashboards'));
+  if (!list) return;
+  const NEW = ' new'; // not a slug
+  const mine = list.filter(d => d.edit);
+  const pick = h('select', {}, mine.map(d => h('option', { value: d.slug }, d.name)), h('option', { value: NEW }, 'New dashboard…'));
+  const name = h('input', { maxlength: 100, placeholder: 'Logs', 'aria-label': 'New dashboard name' });
+  const newField = field('Name of the new dashboard', name);
+  const title = h('input', { maxlength: 100, placeholder: kind === 'lines' ? 'Latest lines' : 'Query panel' });
+  const open = h('input', { type: 'checkbox', checked: true });
+  const sync = () => (newField.hidden = pick.value !== NEW, name.required = pick.value === NEW);
+  pick.addEventListener('change', sync);
+  sync();
+  const box = modal('Add to dashboard', h('form', {
+    onsubmit: async e => {
+      e.preventDefault();
+      const added = await attempt(async () => {
+        const slug = pick.value === NEW ? (await api('/dashboards', { method: 'POST', body: { name: name.value.trim() } })).slug : pick.value;
+        const d = await api('/dashboards/' + slug);
+        const cols = +d.theme?.cols || 12, w = Math.min(cols, kind === 'lines' ? 12 : 6);
+        d.widgets.push({ id: Math.random().toString(36).slice(2, 10), feed: 'query', title: title.value.trim(), x: 0,
+          y: Math.max(0, ...d.widgets.map(x => x.y + x.h)), w, h: kind === 'lines' ? 5 : 4,
+          options: { query: q, viz: kind === 'lines' ? 'logs' : 'timeseries' } });
+        await api('/dashboards/' + slug, { method: 'PUT', body: d });
+        return d;
+      });
+      if (!added) return;
+      box.close();
+      if (open.checked) location.assign('/d/' + added.slug);
+      else toast(`Added to ${added.name}`);
+    },
+  }, h('p', { class: 'hint' }, 'A query panel shows this query with the dashboard’s time range; change how it looks with its Edit button.'),
+  field('Dashboard', pick), newField, field('Panel title', title, 'Optional'),
+  h('label', { class: 'check' }, open, 'Open the dashboard afterwards'),
+  buttons(cancel(() => box), h('button', { class: 'primary' }, 'Add'))));
 }
 
 // selectorOf finds a query's stream selector, the first {…}: where it is and its matchers.
@@ -463,7 +503,9 @@ export async function explore(main) {
     custom, out);
   main.replaceChildren(
     h('header', { class: 'home-head' }, h('span', { class: 'logo' }, icon('search')), h('h1', {}, 'Explore logs'),
-      h('div', { class: 'ex-tools' }, ui.button('Copy link', () => copy(location.href, 'Link copied'), { icon: 'copy', small: true, title: 'Copy a link to this view' }))),
+      h('div', { class: 'ex-tools' },
+        ui.button('Add to dashboard', () => addToDashboard(qbox.value.trim(), last?.q === qbox.value.trim() ? last.r.kind : undefined), { icon: 'plus', small: true, title: 'Put this query on a dashboard as a query panel' }),
+        ui.button('Copy link', () => copy(location.href, 'Link copied'), { icon: 'copy', small: true, title: 'Copy a link to this view' }))),
     root);
 
   try {
@@ -573,6 +615,9 @@ export async function explore(main) {
       : d => d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: step < 6e4 ? '2-digit' : undefined });
     const c = ui.chart(rows, { type: 'bar', x: 't', series, stacked: true, height: 110, label: 'Lines by level over time', xFormat });
     const box = c.querySelector('.box'), band = h('div', { class: 'ex-zoom', hidden: true });
+    let picked = null; // the bar clicked: where Add note puts a note
+    const add = noteButton(c, from, to, () => picked);
+    showNotes(c, from, to);
     box.append(band);
     let x0 = null;
     const geo = () => {
@@ -596,6 +641,10 @@ export async function explore(main) {
       const g = geo(), x = e.clientX - g.b.left, a = Math.min(x0, x), b = Math.max(x0, x);
       x0 = null;
       band.hidden = true;
+      if (e.type === 'pointerup' && b - a < 4) {
+        picked = from + Math.min(n, Math.max(0, Math.round((timeAt(x, g) - from) / step))) * step;
+        add.lastChild.textContent = 'Add note at ' + fmtShort(picked);
+      }
       if (e.type !== 'pointerup' || b - a < 4) return;
       const f = Math.max(from, timeAt(a, g)), t = Math.min(to, timeAt(b, g) + step);
       if (t - f < 1000) return;
@@ -604,7 +653,26 @@ export async function explore(main) {
     };
     box.addEventListener('pointerup', end);
     box.addEventListener('pointercancel', end);
-    return h('div', { class: 'ex-card' }, c, h('p', { class: 'hint' }, 'Drag across the bars to zoom in to that time.'));
+    return h('div', { class: 'ex-card' }, c, ui.spread(h('p', { class: 'hint' }, 'Drag across the bars to zoom in to that time, or click one to add a note there.'), add));
+  }
+
+  // ---- annotations: shown on the histogram and the metric chart; Add note marks a moment, now or the bar clicked
+  function showNotes(c, from, to) {
+    ui.annotations(from, to).then(c.setAnnotations, () => {});
+  }
+  function noteButton(c, from, to, pick) {
+    return ui.button('Add note', () => {
+      const t = pick() ?? Date.now(), text = h('input', { required: true, maxlength: 2048, placeholder: 'Deployed v2.4' });
+      const d = modal('Add a note at ' + fmtShort(t), h('form', {
+        onsubmit: async e => {
+          e.preventDefault();
+          if (!await attempt(() => api('/annotations', { method: 'POST', body: { time: t, text: text.value } }))) return;
+          d.close();
+          showNotes(c, from, to);
+        },
+      }, ui.field('Text', text), buttons(cancel(() => d), h('button', { class: 'primary' }, 'Add'))));
+      text.focus();
+    }, { icon: 'plus', small: true, title: 'Mark a moment on the charts: now, or the bar clicked' });
   }
 
   const stamp = ns => {
@@ -819,10 +887,13 @@ export async function explore(main) {
     });
     const rows = [...byT.values()].sort((a, b) => a.ns - b.ns);
     const st = r.stats || {};
+    const c = ui.chart(rows, { type: 'line', x: 't', series, legend: 'table', stats: ['last', 'mean', 'max'], height: 280, label: last.q });
+    showNotes(c, last.s.from, last.s.to);
     out.replaceChildren(
       h('div', { class: 'ex-card' },
-        h('header', {}, h('h2', {}, `${list.length} series`), h('span', { class: 'ex-stats' }, `${(st.lines ?? 0).toLocaleString()} lines read in ${st.ms ?? 0} ms`)),
-        ui.chart(rows, { type: 'line', x: 't', series, legend: 'table', stats: ['last', 'mean', 'max'], height: 280, label: last.q })),
+        h('header', {}, h('h2', {}, `${list.length} series`), ui.row(h('span', { class: 'ex-stats' }, `${(st.lines ?? 0).toLocaleString()} lines read in ${st.ms ?? 0} ms`),
+          noteButton(c, last.s.from, last.s.to, () => null))),
+        c),
       h('div', { class: 'ex-card' }, ui.table([{ key: 'ns', label: 'Time', align: 'left', format: v => stamp(v).join(' ') }, ...series],
         rows.slice().reverse(), { sort: true })));
   }

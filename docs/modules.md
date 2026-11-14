@@ -136,7 +136,9 @@ esac
 ```
 
 It also gets `$UNIDASH_URL`, `$UNIDASH_TOKEN` and `$UNIDASH_BIN` to talk to UniDash, and `$UNIDASH_STATE`, a folder
-to keep things in (see [Keeping things](#keeping-things)).
+to keep things in (see [Keeping things](#keeping-things)). `$UNIDASH_URL` is the address modules reach the server at,
+often a local one; for links people open (in a notification, say), a server source also gets `$UNIDASH_PUBLIC_URL`
+when the server has a public address (*Server settings → Login*).
 
 ## module.json
 
@@ -189,8 +191,12 @@ are missing until the next message.
 to the browser), `options` (a list to choose from; empty means the first), `role` (`server` or `agent`: only shown,
 and only passed to the script, in that place) and `lines` (a box for several lines).
 
-**Actions**: `name`, `label`, `confirm` (asks first) and `hidden` (no button; for other modules to call through the
-API). Users can be allowed or denied each action one by one under *Server settings → Users*.
+**Actions**: `name`, `label`, `confirm` (asks first), `hidden` (no button; for other modules to call through the
+API) and `returns: "json"` (its output is data for the widget, checked to be JSON, not a message to show: all of
+standard output, up to 2 MB, with standard error kept apart for errors; printing `{"error": "…"}` and exiting non-zero
+makes that text the error). `cache` (seconds, up to 3600) is for data actions that only read, like a data source's
+`query`: an answer is reused that long for the same arguments, so a dashboard on many screens asks once per refresh,
+and pressing it isn't written to the audit log, since panels run it on every refresh. Users can be allowed or denied each action one by one under *Server settings → Users*.
 
 ## Widgets
 
@@ -204,13 +210,16 @@ UniDash sets these before the element is added to the page, so they're ready in 
 
 | Property | |
 |---|---|
-| `this.feed` | the feed it shows: `server/weather`, `desk/system`, or `*/logs` for all machines |
+| `this.feed` | the feed it shows: `server/weather`, `desk/system`, or `*/logs` for all machines (a feed made of [variables](dashboards.md#time-range-and-variables), like `$host/system`, comes with their values: `desk/system`) |
 | `this.kind` | which of the module's widgets it is (see [Several widgets](#several-widgets)) |
 | `this.manifest` | the module's `module.json`, with only the actions this viewer may press |
 | `this.canControl` | whether the viewer may press buttons at all |
 | `this.size` | its size: `{ w, h }` in grid units and `{ width, height }` in pixels (0 until it's laid out) |
-| `this.act(name)` | presses one of the module's buttons; asks first if the action has `confirm` |
+| `this.act(name, args)` | presses one of the module's buttons (args, if any, arrive as `ARG_<KEY>`); asks first if the action has `confirm`. An action declared `"returns": "json"` gives its output back as data (a promise of it), with no notice: `const r = await this.act('query', { q, from, to })` |
 | `this.refresh()` | asks for a fresh reading (runs a script that exits again, now) |
+| `this.range` | the dashboard's time range: `{ from, to }` in milliseconds. For a range like *Last 6 hours* it moves on every minute |
+| `this.vars` | the dashboard's variables: `{ host: 'desk' }`, an array for a variable with several values picked |
+| `this.options` | the card's own options (`{}` if none), set in its *Edit* dialog with your [editor](#options) |
 
 And calls these, if the class has them:
 
@@ -218,6 +227,12 @@ And calls these, if the class has them:
 |---|---|
 | `push(data, feed)` | a message arrived. When it opens, it gets the last `keep` messages first. `feed` says which machine for `*/` feeds |
 | `resize(size)` | its card changed size, or was laid out for the first time; `size` is the same as `this.size` |
+| `range(r)` | the time range changed: the viewer picked another, or a minute passed. `r` is the new `this.range` |
+| `vars(v)` | a variable changed that its feed doesn't use (when its feed changes, the card starts again with a new widget) |
+| `options(o)` | its options were changed in the *Edit* dialog |
+
+`range`, `vars` and `options` are both: UniDash sets the property on the element, then calls the class's method of
+the same name. The property hides the method on the element itself, so the method is only for UniDash to call.
 
 A card shows *Offline* and dims the widget when its feed is offline, and shows the script's error under it when it
 fails, so widgets don't need to.
@@ -239,10 +254,55 @@ export default class extends HTMLElement {
 }
 ```
 
+### Options
+
+Each card can keep options for its widget, a JSON object of up to 16 KB: what to show, units, colors. They're saved
+with the dashboard and travel with its export. Give the class a `static editor(options)` that returns an element
+whose `value` is the new options; the card's *Edit* dialog shows it under the data, widget and title, and **Apply**
+saves `value` and calls `options(o)`. For [several widgets](#several-widgets), each class has its own editor.
+
+```js
+export default class extends HTMLElement {
+  static editor(o) {
+    const unit = ui.select([['c', '°C'], ['f', '°F']], o.unit || 'c');
+    return Object.defineProperty(ui.field('Unit', unit), 'value', { get: () => ({ ...o, unit: unit.value }) });
+  }
+  connectedCallback() { this.draw(); }
+  options() { this.draw(); } // this.options is the new object
+  range(r) { this.load(r.from, r.to); } // reload history for the dashboard's time range
+}
+```
+
 **Styling**: build widgets from the [standard UI elements](#standard-ui-elements) and they follow the dashboard's
 theme. For your own CSS, `addStyle(css)` from `/static/app.js` adds a stylesheet once; scope it with the widget's tag
 (`w-load .big { … }`) and use the theme's variables (`var(--accent)`, `var(--muted)`; see [Themes](themes.md))
 instead of fixed colors, so it works in light and dark themes. A widget is a block unless its CSS says otherwise.
+
+
+Dashboards can also show built-in query panels (`"feed": "query"`): a `<w-panel>` from `/static/panel.js`, drawn from a LogQL query with these same elements, so it needs no module. It uses the same contract as any widget: `this.options`, `this.range` and `this.vars`, with `options(o)`, `range(r)` and `vars(v)` called when they change, and a static `editor(options)`. The other built-in widgets are kinds of the same feed: `"kind": "text"` is a query panel made with `{"viz": "text", "text": "…"}`, and `"kind": "dashboards"` is a `<w-dashlist>`, the dashboard list, with options `{"tag": "home", "starred": true}`.
+
+### Data sources
+
+A server source becomes a choice in the query panel's *Source* when its module has a hidden action named `query` that
+`returns: "json"`, best with `cache` too:
+
+```json
+"actions": [{ "name": "query", "label": "Query", "hidden": true, "returns": "json", "cache": 10 }]
+```
+
+The panel presses it with these arguments (as `ARG_Q`, `ARG_FROM`, `ARG_TO` and `ARG_STEP`):
+
+| Argument | |
+|---|---|
+| `q` | the query, in the source's own language, on one line (line breaks become spaces), the dashboard's `$variables` filled in |
+| `from`, `to` | Unix seconds, rounded to whole steps |
+| `step` | seconds between points |
+
+It prints what UniDash's own `/api/query` gives, times in nanoseconds: `{"kind": "series", "series": [{"labels": {…},
+"points": [{"t": …, "v": …}]}]}`, `{"kind": "lines", "lines": [{"ts", "line", "labels"}]}`, or
+`{"kind": "table", "columns": ["name", …], "rows": [["x", …]]}` for rows with no time; or `{"error": "…"}` and a
+non-zero exit. Who may press `query` (*Server settings → Users*) is who may query that source. The prometheus, sql,
+influxdb and jsonapi modules in UniDash-Modules are examples.
 
 ### Several widgets
 
@@ -295,7 +355,7 @@ fixed layout, like a status, a gauge or a clock. Zoom is off on phones, where ca
 
 **Fill**: charts and graphs made with `height: 'fill'` take the height their card leaves free, and follow it as the
 card is resized. The rest of the widget keeps its height. Several filling elements in one widget share the space,
-and none gets less than 60 pixels. It works with `chart`, `worldMap`, `sankey`, `treemap`, `network`, `chart3d` and
+and none gets less than 60 pixels. It works with `chart`, `worldMap`, `sankey`, `treemap`, `network`, `chart3d`, `stateTimeline`, `statusHistory`, `histogram` and
 `logs`. Outside a widget, `'fill'` is the element's usual height.
 
 ```js
@@ -331,7 +391,8 @@ Every function in `/static/ui.js` returns a plain element that follows the dashb
 | Inputs | `button(text, onclick, { kind, icon, small, confirm })` (kind `primary`, `danger`, `soft`, `ghost`; busy while a returned promise runs) · `actions(widget)` (buttons for the module's actions, when the viewer may use them) · `toggle(text, on, cb)` · `checkbox(text, on, cb)` · `toggleButton(text, pressed, cb, { icon, on, round })` (stays pressed, like Mute; `on: { text, icon }` shows while pressed) · `radios(options, value, cb)` · `segmented(options, value, cb)` · `choice(options, value, cb, { round })` (separate buttons with icons, one pressed) · `select(options, value, cb)` · `input(value, cb, { type, unit, suggestions, live })` · `textarea(value, cb, { rows, mono, live })` · `slider(value, cb, { min, max, step, unit })` · `stepper(value, cb, { min, max, step, unit })` · `knob(value, cb, { min, max, step, unit, look })` (look `arc` or `dial`; steppers and knobs also turn with the mouse wheel, one step a notch) · `pad({ x, y }, cb, { x, y })` (a 2D area split in four, each axis with its own range, like `x: { min: -100, max: 100 }`; `curve: true` takes a list of points, like a fan curve) · `colorPicker('#rrggbb', cb, { swatches, inline })` · `upload(files => …, { accept, multiple, compact })` · `download(text, data, { filename })` |
 | Pickers | `wheel(options, value, cb)` (like a phone's: swipe, drag, or one option a notch of the mouse wheel) · `timePicker('07:30', cb, { format, step })` (format `h:m`, `h:m:s` or `h`) · `datePicker('2026-11-12', cb)` · `weekPicker('2026-W46', cb)` (ISO weeks, Monday to Sunday) · `monthPicker('2026-11', cb)` · `yearPicker('2026', cb)` · `calendar(day, cb, { marks })` (laid out like a phone's date picker: the date picked on top, the month and the year with ‹ › and a list each, the days, and Today; `marks` puts dots under days) · `weekdays(['mon', 'fri'], cb, { format, multiple })` (format `narrow` M T W, `short` Mon Tue Wed, `long` Monday…) · `monthDays([1, 15, 'last'], cb)` (days of the month) |
 | Menus and help | `menu(text, items)` (items `{ label, icon, onclick, checked, danger, disabled, items }`, `items` being a submenu, or `'-'`; no text makes a ⋯ button) · `splitButton(text, onclick, items)` · `tip(text)` (a ? button with an explanation, to put by a label: `field(['Every', tip('…')], control)`) · `tooltip(element, text)` (shown on hover and keyboard focus) |
-| Outputs | `bar(value, { label, max, unit, detail, warn, bad })` (`null` shows it busy) · `stackedBar(parts, { size, vertical, share })` (thick with `size`, standing up with `vertical`, shares in the legend) · `gauge(value, { label, max, unit, warn, bad, zones })` (a thin ring shows the levels: fine, high, critical) · `indicator(state, { shape, icon, label, pulse })` (shape `dot`, `square`, `ring`, `led`, `bar` or `icon`; state a tone, or `true`/`false`) · `badge(text, tone, { icon })` · `stat(value, { label, unit, sub, trend })` · `sparkline(values)` (and `.push(v)`) · `columns(values, { labels })` · `chart(rows, options)` (below) · `keyValue(object)` · `table(columns, rows, { sort, striped })` (column `type: 'check'` shows ✓ Yes and ✕ No badges, only ✓ and ✕ when the table is narrow; `type: 'badge'` a badge, `href(row)` a link; a table that still doesn't fit scrolls sideways) · `list(items)` (rows of `{ label, sub, icon, tone, value, onclick }`) · `output(text)` (read-only text with copy and open-larger buttons; `.push(line)` adds a line) · `steps(names, current, { failed, running })` (how far a process has got; `set(i)` moves it on one step after another, and `running` turns a ring around the current step) · `image(url, { caption, ratio, refresh })` (a click opens it over the page, to zoom and move around) · `carousel(elements, { auto })` (goes round, after the last comes the first) · `browser(url)` (a web page inside the widget; many public sites refuse it, devices on your network usually don't) · `spinner(label, { kind, size })` (kind `ring`, `dots`, `scan` (a dot going back and forth along a row), `spokes`) · `empty(text)` |
+| Outputs | `bar(value, { label, max, unit, detail, warn, bad })` (`null` shows it busy) · `stackedBar(parts, { size, vertical, share })` (thick with `size`, standing up with `vertical`, shares in the legend) · `gauge(value, { label, max, unit, warn, bad, zones })` (a thin ring shows the levels: fine, high, critical) · `indicator(state, { shape, icon, label, pulse })` (shape `dot`, `square`, `ring`, `led`, `bar` or `icon`; state a tone, or `true`/`false`) · `badge(text, tone, { icon })` · `stat(value, { label, unit, sub, trend })` · `sparkline(values)` (and `.push(v)`) · `columns(values, { labels })` · `chart(rows, options)` (below; `annotations` marks events on time charts, `ui.annotations(from, to)` loads them) · `keyValue(object)` · `table(columns, rows, { sort, striped })` (column `type: 'check'` shows ✓ Yes and ✕ No badges, only ✓ and ✕ when the table is narrow; `type: 'badge'` a badge, `href(row)` a link; a table that still doesn't fit scrolls sideways) · `list(items)` (rows of `{ label, sub, icon, tone, value, onclick }`) · `output(text)` (read-only text with copy and open-larger buttons; `.push(line)` adds a line) · `steps(names, current, { failed, running })` (how far a process has got; `set(i)` moves it on one step after another, and `running` turns a ring around the current step) · `image(url, { caption, ratio, refresh })` (a click opens it over the page, to zoom and move around) · `carousel(elements, { auto })` (goes round, after the last comes the first) · `browser(url)` (a web page inside the widget; many public sites refuse it, devices on your network usually don't) · `spinner(label, { kind, size })` (kind `ring`, `dots`, `scan` (a dot going back and forth along a row), `spokes`) · `empty(text)` |
+| Panels | `stateTimeline(rows, { states, start, end, detail })` (states over time as colored bands, a row each: rows `{ label, points: [{ t, state }], end }`, each state lasting until the next point; `states: { online: 'good' }` gives tones or CSS colors, others take chart colors; hover shows the state, start, end and how long, and a legend lists them, or `legend: [[tone, text], …]` instead) · `statusHistory(rows, { buckets, warn, bad, colors, states })` (a grid of cells, rows by time, like uptime by day: rows `{ label, values }`, `buckets` the columns' times; numbers colored by `warn` and `bad` or a `colors` ramp, other values as states, `null` no data; `legend` as in `stateTimeline`) · `histogram(values, { buckets, min, max, marks, unit })` (values, or `{ value, weight }`, in bars of round widths, or `buckets` of them; `marks: [50, 95, 99]` draws those percentiles; bars past `warn` and `bad` take those tones) · `markdown(text, { links })` (headings, lists, code, tables, quotes and links; HTML stays text, only http, https and relative links work, `links: false` shows them as text) · `alertList(alerts, { group, empty })` (alerts `{ name, state, since, labels, value, severity }`, firing first, with how long and labels as chips; `group: 'host'` puts them under a heading per host) · `dashboardList(list, { search, starred })` (dashboards `{ slug, name, tags, starred }` linked to `/d/<slug>`, with search and tag chips, starred first; `onstar(d)` adds a star button to each, for you to save and `set()` again) |
 | Maps and graphs | `worldMap(data, { links, flow, view, zoom, highlight, detail })` (countries lit up by value, or points at `{ lat, lon }`, with animated links between countries or points; zoom with the wheel, pinch or `zoomTo('europe' \| 'IT' \| [lon0, lat0, lon1, lat1])`, or keep it static; hover shows the value and its share of the total; [options below](#world-maps)) · `sankey(links, { nodes, columns })` (flows from sources to targets) · `treemap(items, { color, other })` (parts of a whole, nested in groups, or colored by value; click a group to open it) · `network({ nodes, links })` (services and the calls between them, with stats and flowing dots) · `chart3d(data, { type })` (3D `bars`, `surface` or `scatter`; drag to turn) · `logs(lines, { numbers, wrap })` (a log viewer: colors by level, filters, search, follow, download, and a larger live view) |
 | Messages | `toast(text, { tone, action })` (a few seconds at the bottom of the page, above everything) · `alert(text, { tone, title, actions, onclose })` (a box at the top of a widget or page) |
 | Text and layout | `label(text, icon)` · `text(text, { size, tone, muted, mono })` · `field(label, control, hint)` · `tabs([{ label, icon, content }])` (one page at a time; anything outside the tabs stays on every page) · `col(...)` · `row(...)` · `spread(...)` (to both ends) · `grid(n, ...)` · `divider()` · `icon(name, size)` (names in `ICONS`: general ones, and devices like `router`, `switch`, `firewall`, `nas` or `smartphone`; most devices also have a `-net` variant drawn as network diagrams do, like `router-net`; the gallery shows them all) · `format(value, { unit, digits })` · `level(value, { warn, bad })` · `h(tag, attrs, ...children)` |
@@ -363,6 +424,7 @@ ui.chart(rows, { x: 'time', series: [{ key: 'cpu', label: 'CPU', band: ['low', '
 | `zones` | bands behind the data, `[{ from, to, tone }]`, like heart-rate zones; `true` makes them from `warn` and `bad` |
 | `color` | `'value'` colors bars by their value and lines and areas along it: by `zones`, else `warn` and `bad`, else `colors` (tones or CSS colors from low to high, or `'heat'`, `'traffic'`, `'cool'`). Heatmaps take `colors` and `log: true` too |
 | `gradient` | `true` fades areas and bars from their color to see-through towards the axis, and gives lines a faded fill under them; with `color: 'value'` the colors also blend into each other instead of changing at an edge. Also on a series |
+| `annotations` | events on time charts (a `Date` x): `[{ t, end, text, tone }]` (t and end in ms or Dates), each a thin line, or a shaded band to `end`, behind the data, in its tone (default `neutral`), with a marker on top that shows the text on hover or keyboard focus; `setAnnotations(list)` replaces them. `ui.annotations(from, to, { tags, dashboard, feed })` returns a promise of the annotations the viewer may see: `chart.setAnnotations(await ui.annotations(from, to, { dashboard: slug }))` |
 | `sync` | a name: charts sharing it show the same moment when one is pointed at, like panels of one dashboard |
 | `values` | each value `over` the bar or point, `inside` the bar near its end, or `under` the chart; `true` on pies and heatmaps. Values that don't fit drop their unit, then are left to the hover readout |
 | `grid` | gridlines at round values that follow the data's range and the chart's height (on by default) |
@@ -419,7 +481,7 @@ curl -X POST -H "Authorization: Bearer $UNIDASH_TOKEN" -H 'Content-Type: applica
 
 A module can query the log store with LogQL, like a widget showing the errors of the last hour or a rule counting them: `GET $UNIDASH_URL/api/query?q=<query>&from=<time>&to=<time>` with the token. A log query (`{unit="nginx.service"} |= "error"`) returns `{"kind": "lines", "lines": [{"ts", "line", "labels", "stream"}]}`, newest first (`limit`, `direction=forward`); a metric query (`sum by (unit) (rate({module="logs"}[5m]))`) returns `{"kind": "series", "series": [{"labels", "points": [{"t", "v"}]}]}` every `step`. The README's [Searching logs](../README.md#searching-logs) lists the language and the other endpoints.
 
-Rules in the scheduler module can watch such queries and alert on them (the README's [The scheduler](../README.md#the-scheduler)), and send through the `notify` module: any module can too, by pressing its hidden `send` button with `{"args": {"title", "text", "severity", "link", "channels"}}`.
+Rules in the scheduler module can watch such queries and alert on them, with routes, grouping, silences and quiet hours (the README's [The scheduler](../README.md#the-scheduler)), and send through the `notify` module: any module can too, by pressing its hidden `send` button with `{"args": {"title", "text", "severity", "link", "channels"}}`.
 
 ### Following feeds live
 
@@ -443,7 +505,7 @@ A module gets `$UNIDASH_STATE`, a private folder of its own, for whatever it kee
 
 ### What a module may do
 
-each server source gets its own `$UNIDASH_TOKEN`. With *Runs as* set to a user in the source's settings, it may read and press only what that user may; without it, it has full access. Either way, what it presses is recorded in the audit log. Agents' modules can read and refresh feeds as long as the *Rules* allow it, but not press buttons.
+each server source gets its own `$UNIDASH_TOKEN`. With *Runs as* set to a user in the source's settings, it may read and press only what that user may; without it, it has full access. Either way, what it presses is recorded in the audit log. Agents' modules can read and refresh feeds as long as the *Rules* allow it, but not press buttons, and never read the audit feed `server/audit`. A module named `audit` is admin-only for the same reason.
 
 ## History tables
 
@@ -489,6 +551,7 @@ JSON, with no converting. Each is a key, or a dotted path into objects (`http.st
 | `level` | default `level`: a name (`error`, `WARNING`, `notice`…), its first letter, or a syslog priority 0 to 7. Without one, it's read from the text (`level=warn`, `"level":"debug"`, or `ERROR` and `[WARN]` in capitals). Levels become `critical`, `error`, `warn`, `info`, `debug`, `trace` or `unknown` |
 | `labels` | the module's labels, up to 15: label → path. An empty path takes the message's `labels.<label>`, else its `<label>` key |
 | `fields` | more paths kept with each line; `"*"` keeps every other key. A message's `fields` object is always kept |
+| `anyLabels` | `true` takes every key of a message's `labels` object as a label (up to 15), for sources whose labels aren't known ahead, like a receiver passing its senders' labels on; without it, undeclared labels become fields |
 
 The simplest log module prints plain text, one line per line, and declares `"logs": {}`: each line is kept as it
 is, with its level read from it and the time it arrived. A module printing its own format declares where things are:
@@ -524,6 +587,14 @@ arrive; lines a module prints with their own time keep that.
 **Ready-made readers**: `$UNIDASH_BIN tail [-state DIR] [-multiline REGEX] [-from end|start] GLOB...` follows log files for a module: globs with `**`, new files within 5 seconds, rotation by rename or copy-truncate, and multi-line entries (a line matching REGEX starts one; it's sent on the next start or after 2 seconds with nothing new). It prints `{"ts", "line", "labels": {"file": …}}` per entry and keeps each file's position in DIR/positions.json (default `$UNIDASH_STATE`). `$UNIDASH_BIN docker-logs [-socket PATH] [-state DIR] [-since 1h]` follows every running Docker or Podman container through the API socket, picking up ones that start, and prints `{"ts", "line", "labels": {"container", "image", "compose_project", "compose_service", "stream"}}` with Docker's own times, keeping each container's last time in DIR/containers.json so restarts don't repeat. The `files` and `docker` modules wrap them.
 
 **Receivers**: `$UNIDASH_BIN receive syslog|loki|otlp` listens on its own port and prints what it gets as log lines, for server sources that take logs pushed from elsewhere (the `syslog`, `loki` and `otlp` modules). `syslog` takes RFC 5424 and BSD syslog over UDP and TCP (`:5514`); `loki` takes Loki pushes, JSON or protobuf (`POST /loki/api/v1/push`, `:3100`), so Promtail, Alloy, Fluent Bit, Vector and Docker's Loki driver can send to it; `otlp` takes OpenTelemetry logs over HTTP, protobuf or JSON (`POST /v1/logs`, `:4318`). Flags: `-listen ADDR`, `-labels a,b,c` (labels kept; the rest become fields), `-key KEY` (or `$SETTING_KEY`: HTTP clients must send it as a bearer token or basic-auth password) and `-tls-cert`/`-tls-key`. Syslog has no key: limit who can send with a firewall or the listen address.
+
+**Shaping lines on the machine**: `$UNIDASH_BIN pipe [-config FILE | -stages JSON]` (default `$SETTING_PIPELINE`; empty passes lines through) reads entries, `{"lines": […]}` batches or text on stdin, runs them through a list of stages in order and prints what's left at once; unchanged entries go out as they came. Parse into fields with `{"json": {}}` (or `{"fields": ["a", "b.c"]}`; nested keys joined with `_`), `{"logfmt": {}}` or `{"regex": "(?P<status>\\d{3})"}`; set the level and time from a field with `{"level": "lvl"}` and `{"time": {"field": "t", "format": "rfc3339|unix|unixms|2006-01-02 15:04:05"}}`; `{"labels": ["service"]}` moves fields to labels (declare them in `logs.labels` too, or they're stored as fields). `{"drop": M}`, `{"keep": M}` and `{"sample": {"rate": 0.1, "match": M}}` filter, with M as `{"line": "regex", "field": {"level": "debug|trace"}}`. `{"redact": {"builtin": true, "patterns": […], "replace": "***", "emails": true}}` hides passwords, tokens, API and AWS keys, Authorization headers, private keys and card numbers. `{"limit": {"rate": 1000, "burst": 2000, "by": "labels.service"}}` drops lines over the rate and warns `pipe: dropped N lines over the limit` once a minute. `{"template": "{{.fields.method}} {{.fields.path}}"}` rewrites the line, and `{"multiline": {"start": "^\\d{4}-", "wait": "2s"}}` joins continuation lines. A bad config stops it at start, naming the stage:
+
+```sh
+"$UNIDASH_BIN" tail /var/log/myapp/*.log | "$UNIDASH_BIN" pipe -stages "$SETTING_PIPELINE"
+```
+
+with a `pipeline` setting (`"lines": true`) such as `[{"logfmt": {}}, {"labels": ["service"]}, {"drop": {"field": {"level": "debug"}}}, {"redact": {"builtin": true}}]`.
 
 **Keeping its place**: a module that reads from a source with a position, like the journal or a file, should save it
 in `$UNIDASH_STATE` and carry on from there when it starts again (the `logs` module uses `journalctl --cursor-file`),

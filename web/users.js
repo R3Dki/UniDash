@@ -1,82 +1,138 @@
-// Settings sections for users and their permissions, signed-in devices and the login options.
-// app.js imports this file late, as it does backups.js; each section gets fill() to redraw Settings after a change.
+// Settings sections for users, groups and their permissions, signed-in devices and the login options (passwords,
+// single sign-on, a logging-in proxy). app.js imports this file late, as it does backups.js; each section gets fill()
+// to redraw Settings after a change.
 import { h, api, attempt, modal, buttons, field, cancel } from '/static/app.js';
 
 const badge = text => h('span', { class: 'badge' }, text);
 const count = (list, what) => list.includes('*') ? `all ${what}s` : `${list.length} ${what}${list.length === 1 ? '' : 's'}`;
+const summary = p => `${count(p.modules || [], 'module')} · ${count(p.actions || [], 'action')}`;
 
 export async function usersSection(fill) {
-  const [list, perms, boards] = await Promise.all([api('/users'), api('/permissions'), api('/dashboards')]);
+  const [list, groups, perms, boards] = await Promise.all([api('/users'), api('/groups'), api('/permissions'), api('/dashboards')]);
   const mods = perms.modules || {};
-  const remove = async u => {
-    if (confirm(`Remove the user ${u.name}?`) && await attempt(() => api('/users/' + encodeURIComponent(u.name), { method: 'DELETE' })) !== undefined) fill();
+  const remove = async (what, name) => {
+    if (confirm(`Remove the ${what} ${name}?`) && await attempt(() => api(`/${what}s/` + encodeURIComponent(name), { method: 'DELETE' })) !== undefined) fill();
   };
   return h('section', {}, h('h3', {}, 'Users'),
-    h('p', { class: 'hint' }, 'Who can log in, and what each one may see and do.'),
+    h('p', { class: 'hint' }, 'Who can log in, and what each one may see and do. Their groups add to that.'),
     h('ul', { class: 'list' }, list.map(u => h('li', {},
       h('span', {}, u.name, u.admin ? badge('Admin')
-        : [u.edit && badge('Creates dashboards'), ' ', h('small', {}, `${count(u.modules || [], 'module')} · ${count(u.actions || [], 'action')}`)]),
-      h('button', { onclick: () => userDialog(u, mods, boards, fill) }, 'Edit'),
-      h('button', { onclick: () => remove(u) }, 'Remove')))),
-    h('div', {}, h('button', { onclick: () => userDialog(null, mods, boards, fill) }, 'Add user')));
+        : [u.edit && badge('Creates dashboards'), ' ', h('small', {}, summary(u) + (u.groups?.length ? ' · ' + u.groups.join(', ') : ''))],
+      !u.password && badge('single sign-on only')),
+      h('button', { onclick: () => userDialog(u, mods, boards, groups, fill) }, 'Edit'),
+      h('button', { onclick: () => remove('user', u.name) }, 'Remove')))),
+    h('div', {}, h('button', { onclick: () => userDialog(null, mods, boards, groups, fill) }, 'Add user')),
+    h('h3', {}, 'Groups'),
+    h('p', { class: 'hint' }, 'Permissions given to several users at once. Single sign-on and a logging-in proxy can put users in groups.'),
+    h('ul', { class: 'list' }, groups.map(g => h('li', {},
+      h('span', {}, g.name, g.edit && badge('Creates dashboards'), ' ', h('small', {}, `${summary(g)} · ${g.members.length} member${g.members.length === 1 ? '' : 's'}`)),
+      h('button', { onclick: () => groupDialog(g, mods, boards, list, fill) }, 'Edit'),
+      h('button', { onclick: () => remove('group', g.name) }, 'Remove')))),
+    h('div', {}, h('button', { onclick: () => groupDialog(null, mods, boards, list, fill) }, 'Add group')));
 }
 
-// userDialog adds (u null) or edits a user. mods is GET /api/permissions' modules, boards GET /api/dashboards.
-function userDialog(u, mods, boards, fill) {
-  const um = u ? u.modules || [] : ['*'], ua = u?.actions || []; // a new user sees everything and presses nothing
-  const on = l => l.firstChild.checked;
-  const val = l => l.firstChild.value;
-  const check = (text, checked, value) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked, value, onchange: () => show() }), text);
-  const name = h('input', { value: u?.name || '', required: true, maxlength: 64, autocomplete: 'off', autocapitalize: 'none', disabled: !!u });
-  const pw = h('input', { type: 'password', autocomplete: 'new-password', required: !u, minlength: 8 });
-  const admin = check('Administrator', u?.admin), edit = check('Can create their own dashboards', u?.edit);
-  const ud = u?.dashboards || { '*': 'view' }; // a new user sees the shared dashboards
+const on = l => l.firstChild.checked;
+const val = l => l.firstChild.value;
+const check = (text, checked, value, onchange) => h('label', { class: 'check' }, h('input', { type: 'checkbox', checked, value, onchange }), text);
+
+// permissionFields are the inputs for what a user or group p may do: create dashboards, dashboards, modules and actions.
+// mods is GET /api/permissions' modules, boards GET /api/dashboards; owner is the user's name, whose own dashboards
+// aren't listed. read() returns them for the API; hide(true) hides them all (for an admin).
+function permissionFields(p, mods, boards, owner) {
+  const um = p.modules || [], ua = p.actions || [], ud = p.dashboards || {};
+  const c = (text, checked, value) => check(text, checked, value, () => show());
+  const edit = c('Can create their own dashboards', p.edit);
   const access = (key, label, none) => field(label, h('select', { name: key },
     [['', none], ['view', 'Can view'], ['edit', 'Can view and change']].map(([v, t]) => h('option', { value: v, selected: (ud[key] || '') === v }, t))));
-  const allBoards = access('*', 'All shared dashboards', 'None');
-  const boardRows = boards.filter(b => !b.owner || b.owner !== u?.name).map(b =>
-    access(b.slug, b.name + (b.owner ? ` (${b.owner}'s)` : ''), b.owner ? 'No access' : 'As for all shared dashboards'));
   const boardBox = h('fieldset', {}, h('legend', {}, 'Dashboards'),
-    h('p', { class: 'hint' }, 'Which dashboards this user sees. Shared dashboards are those made by an admin; their own dashboards they can always change.'),
-    allBoards, boardRows);
-  const allMods = check('All modules', um.includes('*'));
-  const modRows = Object.entries(mods).map(([id, m]) => check(m.name || id, um.includes(id), id));
-  const allActs = check('All actions', ua.includes('*'));
+    h('p', { class: 'hint' }, 'Which dashboards they see. Shared dashboards are those made by an admin; their own dashboards they can always change.'),
+    access('*', 'All shared dashboards', 'None'),
+    boards.filter(b => !b.owner || b.owner !== owner).map(b =>
+      access(b.slug, b.name + (b.owner ? ` (${b.owner}'s)` : ''), b.owner ? 'No access' : 'As for all shared dashboards')));
+  const allMods = c('All modules', um.includes('*'));
+  const modRows = Object.entries(mods).map(([id, m]) => c(m.name || id, um.includes(id), id));
+  const allActs = c('All actions', ua.includes('*'));
   const actRows = Object.entries(mods).flatMap(([id, m]) => (m.actions || []).filter(a => !a.hidden).map(a => Object.assign(
-    check(`${m.name || id}: ${a.label || a.name}`, ua.includes(`${id}/${a.name}`) || ua.includes(id + '/*'), `${id}/${a.name}`), { mod: id })));
+    c(`${m.name || id}: ${a.label || a.name}`, ua.includes(`${id}/${a.name}`) || ua.includes(id + '/*'), `${id}/${a.name}`), { mod: id })));
   const noActs = h('p', { class: 'hint' }, 'None of these modules has actions.');
-  const modBox = h('fieldset', {}, h('legend', {}, 'Modules'), h('p', { class: 'hint' }, 'Whose widgets this user sees.'), allMods, modRows);
-  const actBox = h('fieldset', {}, h('legend', {}, 'Actions'), h('p', { class: 'hint' }, 'Buttons this user may press, such as turning a PC on.'),
+  const modBox = h('fieldset', {}, h('legend', {}, 'Modules'), h('p', { class: 'hint' }, 'Whose widgets they see.'), allMods, modRows);
+  const actBox = h('fieldset', {}, h('legend', {}, 'Actions'), h('p', { class: 'hint' }, 'Buttons they may press, such as turning a PC on.'),
     allActs, actRows, noActs);
   const allowed = () => new Set(on(allMods) ? Object.keys(mods) : modRows.filter(on).map(val));
+  let hidden = false;
   const show = () => {
-    for (const el of [edit, boardBox, modBox, actBox]) el.hidden = on(admin); // an admin can do everything
+    for (const el of [edit, boardBox, modBox, actBox]) el.hidden = hidden;
     for (const l of modRows) l.hidden = on(allMods);
     const ok = allowed();
     for (const l of actRows) l.hidden = on(allActs) || !ok.has(l.mod);
     noActs.hidden = on(allActs) || actRows.some(l => !l.hidden);
   };
   show();
-  // Entries the dialog doesn't list (a module not known right now, say an agent that is offline, or a hidden action) are kept as they are.
+  // Entries not listed here (a module not known right now, say an agent that is offline, or a hidden action) are kept as they are.
   const unknown = v => {
     const [id, act] = v.split('/');
     return v !== '*' && (!Object.hasOwn(mods, id) || !!mods[id].actions?.some(a => a.hidden && a.name === act));
   };
-  const d = modal(u ? `Edit ${u.name}` : 'Add user', h('form', {
-    onsubmit: async e => {
-      e.preventDefault();
+  return {
+    els: [edit, boardBox, modBox, actBox],
+    hide: v => { hidden = v; show(); },
+    read: () => {
       const ok = allowed();
-      const body = {
-        password: pw.value, admin: on(admin), edit: on(edit),
+      return {
+        edit: on(edit),
         dashboards: Object.fromEntries([...boardBox.querySelectorAll('select')].filter(s => s.value).map(s => [s.name, s.value])),
         modules: on(allMods) ? ['*'] : [...modRows.filter(on).map(val), ...um.filter(unknown)],
         actions: on(allActs) ? ['*'] : [...actRows.filter(l => on(l) && ok.has(l.mod)).map(val), ...ua.filter(unknown)],
       };
+    },
+  };
+}
+
+// picker is a fieldset of checkboxes, one per name; read() returns those ticked.
+function picker(legend, hint, names, picked) {
+  const rows = names.map(n => check(n, picked.includes(n), n));
+  return { el: h('fieldset', { hidden: !names.length }, h('legend', {}, legend), h('p', { class: 'hint' }, hint), rows), read: () => rows.filter(on).map(val) };
+}
+
+// userDialog adds (u null) or edits a user.
+function userDialog(u, mods, boards, groups, fill) {
+  // A new user sees everything and presses nothing, and sees the shared dashboards.
+  const perms = permissionFields(u || { modules: ['*'], actions: [], dashboards: { '*': 'view' } }, mods, boards, u?.name);
+  const name = h('input', { value: u?.name || '', required: true, maxlength: 64, autocomplete: 'off', autocapitalize: 'none', disabled: !!u });
+  const pw = h('input', { type: 'password', autocomplete: 'new-password', minlength: 8 });
+  const admin = check('Administrator', u?.admin, undefined, () => { perms.hide(on(admin)); groupBox.el.hidden = on(admin) || !groups.length; });
+  const groupBox = picker('Groups', 'Their permissions add to this user’s. Single sign-on replaces them at each login when the provider sends groups.',
+    groups.map(g => g.name), u?.groups || []);
+  perms.hide(on(admin));
+  groupBox.el.hidden ||= on(admin);
+  const d = modal(u ? `Edit ${u.name}` : 'Add user', h('form', {
+    onsubmit: async e => {
+      e.preventDefault();
+      const body = { password: pw.value, admin: on(admin), groups: groupBox.read(), ...perms.read() };
       if (await attempt(() => api('/users/' + encodeURIComponent(name.value.trim()), { method: 'PUT', body }), 'Saved') === undefined) return;
       d.close();
       fill();
     },
-  }, field('Username', name), field('Password', pw, u ? 'Leave empty to keep it.' : 'At least 8 characters'), admin, edit, boardBox, modBox, actBox,
+  }, field('Username', name), field('Password', pw, u ? 'Leave empty to keep it.' : 'At least 8 characters. Leave empty for a user who only logs in with single sign-on.'),
+  admin, groupBox.el, ...perms.els,
+  buttons(cancel(() => d), h('button', { class: 'primary' }, 'Save'))));
+}
+
+// groupDialog adds (g null) or edits a group and its members. users is GET /api/users.
+function groupDialog(g, mods, boards, users, fill) {
+  const perms = permissionFields(g || { modules: [], actions: [], dashboards: {} }, mods, boards);
+  const name = h('input', { value: g?.name || '', required: true, maxlength: 64, autocomplete: 'off', autocapitalize: 'none', disabled: !!g });
+  const members = picker('Members', 'Admins can do everything anyway.', users.filter(u => !u.admin).map(u => u.name), g?.members || []);
+  const d = modal(g ? `Edit group ${g.name}` : 'Add group', h('form', {
+    onsubmit: async e => {
+      e.preventDefault();
+      const body = { members: members.read(), ...perms.read() };
+      if (await attempt(() => api('/groups/' + encodeURIComponent(name.value.trim()), { method: 'PUT', body }), 'Saved') === undefined) return;
+      d.close();
+      fill();
+    },
+  }, field('Name', name, 'Lowercase. With single sign-on, a provider group of the same name puts users in it, unless the group map says otherwise.'),
+  members.el, ...perms.els,
   buttons(cancel(() => d), h('button', { class: 'primary' }, 'Save'))));
 }
 
@@ -89,15 +145,35 @@ export async function loginsSection(fill) {
   return h('section', {}, h('h3', {}, 'Signed-in devices'),
     h('p', { class: 'hint' }, 'Browsers that are logged in. Remove one to log it out.'),
     h('ul', { class: 'list' }, list.map(l => h('li', {},
-      h('span', {}, l.user, l.expires === 0 && badge('automatic login'), l.current && badge('this device'), ' ',
+      h('span', {}, l.user, l.expires === 0 && badge('automatic login'), l.via && badge(l.via), l.current && badge('this device'), ' ',
         h('small', {}, `${l.device || 'Unknown device'} · since ${new Date(l.created * 1000).toLocaleString()}`)),
       h('button', { onclick: () => remove(l) }, 'Remove')))));
 }
 
 export async function loginSection(fill) {
   const s = await api('/login-settings');
+  const o = s.oidc || {}, p = s.proxy || {};
+  const box = type => (checked, text) => h('label', { class: 'check' }, h('input', { type, checked }), text);
+  const input = (value, attrs = {}) => h('input', { value: value || '', autocomplete: 'off', spellcheck: false, ...attrs });
   const off = h('input', { type: 'checkbox', checked: s.disabled, disabled: !s.onlyAdmin && !s.disabled });
   const auto = h('input', { type: 'checkbox', checked: s.autoLogin });
+  const adminPw = box('checkbox')(s.adminPasswordsOnly, 'Only administrators log in with a password');
+  const create = box('checkbox')(s.createUsers, 'Make an account on first login, with only its groups’ permissions');
+  const publicUrl = input(s.publicUrl, { placeholder: 'https://dash.example.com' });
+  const sso = box('checkbox')(o.enabled, 'Single sign-on with OpenID Connect');
+  const issuer = input(o.issuer, { placeholder: 'https://auth.example.com/application/o/unidash/' });
+  const clientId = input(o.clientId);
+  const secret = h('input', { type: 'password', autocomplete: 'new-password', placeholder: s.hasSecret ? 'Saved; leave empty to keep it' : '' });
+  const scopes = input(o.scopes, { placeholder: 'openid profile email' });
+  const userClaim = input(o.userClaim, { placeholder: 'preferred_username, else email' });
+  const groupsClaim = input(o.groupsClaim, { placeholder: 'groups' });
+  const label = input(o.label, { placeholder: 'Log in with single sign-on', maxlength: 100 });
+  const header = input(p.header, { placeholder: 'Remote-User' });
+  const groupsHeader = input(p.groupsHeader, { placeholder: 'Remote-Groups' });
+  const trusted = input((p.trusted || []).join(', '), { placeholder: '127.0.0.1, 172.18.0.0/16' });
+  const groupMap = h('textarea', { rows: 3, spellcheck: false, placeholder: 'unidash-admins = ops\n7f3c…-…-… = family',
+    value: Object.entries(s.groupMap || {}).map(([k, v]) => `${k} = ${v}`).join('\n') });
+  const list = v => v.split(/[\s,]+/).filter(Boolean);
   return h('section', {}, h('h3', {}, 'Login'),
     h('form', {
       onsubmit: async e => {
@@ -105,7 +181,13 @@ export async function loginSection(fill) {
         const ask = off.checked && !s.disabled ? 'Turn off login? Anyone who can reach this server gets full admin control.'
           : !off.checked && s.disabled ? 'Turn login back on? Everyone, you too, then needs a password.' : '';
         if (ask && !confirm(ask)) return;
-        const body = { disabled: off.checked, autoLogin: auto.checked };
+        const body = {
+          disabled: off.checked, autoLogin: auto.checked, adminPasswordsOnly: on(adminPw), createUsers: on(create), publicUrl: publicUrl.value.trim(),
+          oidc: { enabled: on(sso), issuer: issuer.value.trim(), clientId: clientId.value.trim(), clientSecret: secret.value, scopes: scopes.value.trim(),
+            userClaim: userClaim.value.trim(), groupsClaim: groupsClaim.value.trim(), label: label.value.trim() },
+          proxy: { header: header.value.trim(), groupsHeader: groupsHeader.value.trim(), trusted: list(trusted.value) },
+          groupMap: Object.fromEntries(groupMap.value.split('\n').map(l => l.split('=').map(x => x.trim())).filter(([k, v]) => k && v)),
+        };
         if (await attempt(() => api('/login-settings', { method: 'PUT', body }), 'Login settings saved') !== undefined) fill();
       },
     },
@@ -118,5 +200,20 @@ export async function loginSection(fill) {
     h('label', { class: 'check' }, auto, 'Allow automatic login on devices'),
     h('p', { class: 'warn' }, 'For local setups only. Such a device stays logged in until it is removed under Signed-in devices, ' +
       "and anyone using it has that user's access."),
+    field('Public address', publicUrl, 'The address people open UniDash at. Empty: taken from each request (or from a trusted proxy).'),
+    h('fieldset', {}, h('legend', {}, 'Single sign-on'),
+      sso,
+      h('p', { class: 'hint' }, 'Register UniDash at your provider (Authentik, Keycloak, Google, Microsoft Entra…) as a web app with this redirect URI: ',
+        h('code', {}, s.callback)),
+      field('Issuer', issuer, 'The provider’s address; its /.well-known/openid-configuration is read from there.'),
+      field('Client ID', clientId), field('Client secret', secret, 'Kept on the server only, in its state file.'),
+      field('Scopes', scopes), field('User name claim', userClaim), field('Groups claim', groupsClaim), field('Button label', label)),
+    h('fieldset', {}, h('legend', {}, 'Logging in through a proxy'),
+      h('p', { class: 'hint' }, 'For a reverse proxy that logs people in itself (Authelia, Authentik’s outpost, oauth2-proxy) and passes the user name in a header.'),
+      field('User header', header), field('Groups header', groupsHeader, 'Comma-separated. When set, the user’s groups follow it on every request.'),
+      field('Trusted proxy addresses', trusted, 'Addresses or CIDRs. Only requests coming straight from these are believed.')),
+    field('Group map', groupMap, 'One "provider group = UniDash group" per line. Empty: groups with the same names.'),
+    create, adminPw,
+    h('p', { class: 'hint' }, 'With passwords for administrators only, everyone else logs in with single sign-on or through the proxy.'),
     buttons(h('button', { class: 'primary' }, 'Save login settings'))));
 }

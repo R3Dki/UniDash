@@ -18,13 +18,16 @@ import (
 // The query API's endpoints (/api/query…). Every one only sees the streams of feeds the
 // caller may read, the same rule as GET /api/feeds/….
 
-// visibleStreams returns the rule for which streams r may read.
+// visibleStreams returns the rule for which streams r may read. Parts of a query call it at once.
 func (s *Server) visibleStreams(r *http.Request) func(st *logStream) bool {
 	seen := map[string]bool{}
+	var mu sync.Mutex
 	return func(st *logStream) bool {
+		mu.Lock()
+		defer mu.Unlock()
 		ok, known := seen[st.feed]
 		if !known {
-			ok = s.allowed(r, st.feed, "")
+			ok = r == nil || s.allowed(r, st.feed, "") // no request: the server itself
 			seen[st.feed] = ok
 		}
 		return ok
@@ -187,7 +190,7 @@ func (s *Server) queryParams(w http.ResponseWriter, r *http.Request) (*runQuery,
 	if !ok {
 		return nil, nil, false
 	}
-	rq := &runQuery{ls: ls, see: s.visibleStreams(r), history: s.historyLines(r), from: from, to: to, limit: 100, forward: q.Get("direction") == "forward"}
+	rq := &runQuery{ls: ls, see: s.visibleStreams(r), history: s.historyLines(r), who: s.seeKey(r), from: from, to: to, limit: 100, forward: q.Get("direction") == "forward"}
 	if n, err := strconv.Atoi(q.Get("limit")); err == nil {
 		rq.limit = n
 	}
@@ -430,6 +433,7 @@ func (s *Server) postQueryDelete(w http.ResponseWriter, r *http.Request) {
 		return runSteps(filters, c)
 	}
 	n, err := ls.deleteLines(r.Context(), ls.streamsWhere(selectorMatch(le.Matchers)), from, to, drop)
+	ls.cacheDeleted(from, to)
 	if err != nil {
 		httpError(w, err)
 		return
@@ -445,10 +449,13 @@ func (s *Server) postQueryDelete(w http.ResponseWriter, r *http.Request) {
 // averages. Only feeds r may read.
 func (s *Server) historyLines(r *http.Request) func(ms []lqMatcher) moreLines {
 	seen := map[string]bool{}
+	var mu sync.Mutex // parts of a query read history at once
 	see := func(feed string) bool {
+		mu.Lock()
+		defer mu.Unlock()
 		ok, known := seen[feed]
 		if !known {
-			ok = s.allowed(r, feed, "")
+			ok = r == nil || s.allowed(r, feed, "")
 			seen[feed] = ok
 		}
 		return ok

@@ -918,6 +918,10 @@ func TestRuleNotifySend(t *testing.T) {
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("sent:\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
+	t.Setenv("UNIDASH_PUBLIC_URL", "https://dash.example.com/")
+	if p := newScheduler("", "", "", time.UTC, io.Discard).public; p != "https://dash.example.com" {
+		t.Errorf("public address for links: %q", p)
+	}
 	if h := s.history[0]; !h.OK || h.Steps[0].Result != "sent to server/alerts: sent to 2 channels" {
 		t.Errorf("run: %+v", h)
 	}
@@ -963,5 +967,292 @@ func TestRuleQueryAPI(t *testing.T) {
 	}
 	if _, err := run(`!parse error: unexpected }`); err == nil || !strings.Contains(err.Error(), "parse error: unexpected }") {
 		t.Errorf("error: %v", err)
+	}
+}
+
+func TestRuleSettingParse(t *testing.T) {
+	loc := rome(t)
+	q := `"query": "rate({a=\"b\"}[5m])", "op": ">", "value": 1`
+	rules, al, err := parseSetting(`{"rules": [{"id": "e", "when": {`+q+`}, "do": [{"notify": "x", "send": "route"}]},
+		{"when": {`+q+`}, "do": [{"notify": "x", "send": "route", "channels": "phone"}]}],
+	 "routes": [{"match": {"severity": "critical"}, "send": "server/pager", "channels": "phone"},
+		{"match": {"unit": "=~nginx.*"}, "send": "server/alerts", "continue": true, "groupBy": ["host"], "repeat": "4h"},
+		{"send": "server/mail", "groupWait": "1m", "groupInterval": "10m"},
+		{"send": "alerts"}, {"match": {"unit": "=~("}, "send": "server/x"}, {"send": "server/x", "groupInterval": "5m"}, {"send": "server/x", "colour": "red"}],
+	 "silences": [{"id": "s1", "match": {"unit": "a"}, "until": "2026-11-20T08:00", "comment": "fixing it", "by": "tony"},
+		{"id": "s2", "match": {}, "until": "2026-11-20"}, {"id": "s3", "match": {"unit": "a"}, "until": "soon"}, {"id": "s4", "match": {"unit": "a"}, "until": "2026-11-20"}],
+	 "quiet": [{"from": "22:00", "to": "07:00", "days": ["fri"], "except": {"severity": "critical"}}, {"from": "22:00", "to": "22:00"}]}`, loc)
+	if err != nil || len(rules) != 2 {
+		t.Fatal(rules, err)
+	}
+	if rules[0].problem != "" || !strings.Contains(rules[1].problem, "routes choose their own") || rules[0].sentence != `When rate({a="b"}[5m]) > 1 (checked every 1 minute), notify through the routes “x”` {
+		t.Errorf("rules: %q %q %q", rules[0].problem, rules[1].problem, rules[0].sentence)
+	}
+	if len(al.routes) != 3 || len(al.silences) != 2 || len(al.quiet) != 1 {
+		t.Fatalf("kept %d routes, %d silences, %d quiet times: %q", len(al.routes), len(al.silences), len(al.quiet), al.problems)
+	}
+	if d := al.routes[1].dest; !d.Group || d.Wait != 30*time.Second || d.Interval != 5*time.Minute || d.Repeat != 4*time.Hour || !al.routes[1].Continue {
+		t.Errorf("route 2: %+v", d)
+	}
+	if d := al.routes[2].dest; d.Wait != time.Minute || d.Interval != 10*time.Minute || al.routes[0].dest.Group {
+		t.Errorf("route 3: %+v", d)
+	}
+	if u := al.silences[0].until; !u.Equal(time.Date(2026, 11, 20, 8, 0, 0, 0, loc)) || !al.silences[1].until.Equal(endOfDay(time.Date(2026, 11, 20, 0, 0, 0, 0, loc), loc)) {
+		t.Errorf("until: %v %v", u, al.silences[1].until)
+	}
+	want := []string{"route 4: send is", "route 5: match: unit", "route 6: groupInterval goes with", `route 7: json: unknown field "colour"`,
+		"silence 2: match needs a label", "silence 3: until:", "quiet time 2: quiet hours need"}
+	if strings.Join(al.problems, "|") == "" || len(al.problems) != len(want) {
+		t.Fatalf("problems: %q", al.problems)
+	}
+	for i, w := range want {
+		if !strings.HasPrefix(al.problems[i], w) {
+			t.Errorf("problem %d: %q, want %q", i+1, al.problems[i], w)
+		}
+	}
+	for _, bad := range []string{`{"rulez": []}`, `{"rules": {}}`, `{"rules": [`} {
+		if _, _, err := parseSetting(bad, loc); err == nil {
+			t.Errorf("%s should be refused", bad)
+		}
+	}
+	if s := newScheduler("", "", `{"rules": [], "routes": [{"send": "x"}]}`, loc, io.Discard); !strings.HasPrefix(s.problem, "route 1: send is") {
+		t.Errorf("the engine shows what's left out: %q", s.problem)
+	}
+
+	labels := map[string]string{"unit": "nginx.service", "severity": "critical"}
+	for _, tc := range []struct {
+		match map[string]string
+		want  bool
+	}{
+		{map[string]string{"unit": "nginx.service"}, true},
+		{map[string]string{"unit": "=nginx.service"}, true},
+		{map[string]string{"unit": "!=nginx.service"}, false},
+		{map[string]string{"unit": "=~nginx.*"}, true},
+		{map[string]string{"unit": "=~nginx"}, false}, // the whole value, as in LogQL
+		{map[string]string{"unit": "!~ssh.*"}, true},
+		{map[string]string{"host": ""}, true}, // missing is empty
+		{map[string]string{"host": "!=x"}, true},
+		{map[string]string{"host": "=~.+"}, false},
+		{map[string]string{"unit": "=~nginx.*", "severity": "warning"}, false},
+		{map[string]string{}, true},
+	} {
+		ms, err := parseMatchers(tc.match)
+		if err != nil || matchAll(ms, labels) != tc.want {
+			t.Errorf("%v: %v %v", tc.match, !tc.want, err)
+		}
+	}
+
+	q1 := al.quiet[0]                                                                  // 22:00 to 07:00, starting on Fridays
+	day := func(d, h int) time.Time { return time.Date(2026, 11, d, h, 0, 0, 0, loc) } // 13 Nov 2026 is a Friday
+	for _, tc := range []struct {
+		t    time.Time
+		want bool
+	}{{day(13, 23), true}, {day(14, 3), true}, {day(14, 7), false}, {day(14, 23), false}, {day(13, 3), false}, {day(13, 21), false}} {
+		if q1.active(tc.t) != tc.want {
+			t.Errorf("quiet at %v: %v", tc.t, !tc.want)
+		}
+	}
+}
+
+// sendServer stands in for notify sources: it keeps what each was sent.
+type sent struct {
+	to   string
+	args map[string]string
+}
+
+func sendServer(t *testing.T, s *scheduler) *[]sent {
+	var got []sent
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var in struct{ Args map[string]string }
+		json.NewDecoder(req.Body).Decode(&in)
+		got = append(got, sent{strings.TrimSuffix(strings.TrimPrefix(req.URL.Path, "/api/feeds/"), "/actions/send"), in.Args})
+		io.WriteString(w, "ok")
+	}))
+	t.Cleanup(srv.Close)
+	s.base, s.client = srv.URL, srv.Client()
+	return &got
+}
+
+func sv(v float64, kv ...string) seriesValue {
+	l := map[string]string{}
+	for i := 0; i < len(kv); i += 2 {
+		l[kv[i]] = kv[i+1]
+	}
+	return seriesValue{l, v}
+}
+
+// fakeClock makes the engine's time t0 plus what at is given, and ticks then.
+func fakeClock(s *scheduler, t0 time.Time) (at func(d time.Duration)) {
+	now := t0
+	s.clock = func() time.Time { return now }
+	return func(d time.Duration) {
+		now = t0.Add(d)
+		s.tick(now)
+	}
+}
+
+func sentList(got []sent) string {
+	var out []string
+	for _, x := range got {
+		out = append(out, x.to+" "+x.args["channels"]+" "+x.args["title"]+": "+x.args["text"])
+	}
+	return strings.Join(out, "\n")
+}
+
+func TestRuleRoutes(t *testing.T) {
+	s := testScheduler(t, `{"rules": [{"id": "e", "name": "Errors", "when": {"query": "q", "op": ">", "value": 1},
+		"do": [{"notify": "{{.labels.unit}} at {{.value}}", "tone": "bad", "send": "route"}, {"notify": "{{.labels.unit}} fyi", "send": "route"}]}],
+	 "routes": [{"match": {"severity": "critical", "unit": "=~nginx.*"}, "send": "server/pager", "continue": true},
+		{"match": {"severity": "critical"}, "send": "server/alerts", "channels": "phone"},
+		{"match": {"unit": "!~nginx.*"}, "send": "server/mail"}]}`)
+	got := sendServer(t, s)
+	s.query = (&fakeQuery{series: []seriesValue{sv(2, "unit", "nginx.service"), sv(3, "unit", "ssh.service")}}).run
+	s.tick(time.Now())
+	want := `  Errors: nginx.service at 2
+server/alerts phone Errors: nginx.service at 2
+server/alerts phone Errors: ssh.service at 3
+server/mail  Errors: ssh.service fyi`
+	if got := sentList(*got); got != "server/pager"+want {
+		t.Errorf("sent:\n%s\nwant\nserver/pager%s", got, want)
+	}
+	if h := s.history[1]; h.OK || h.Steps[1].Result != `no route matches {rule="e", severity="info", unit="nginx.service"}` || !s.history[0].OK {
+		t.Errorf("nginx's info notice has no route: %+v", h)
+	}
+}
+
+func TestRuleGrouping(t *testing.T) {
+	s := testScheduler(t, `{"rules": [{"id": "e", "name": "Errors", "when": {"query": "q", "op": ">", "value": 1},
+		"do": [{"notify": "{{.labels.unit}} at {{.value}}", "send": "route"}]}],
+	 "routes": [{"send": "server/alerts", "groupBy": ["host"], "groupWait": "30s", "groupInterval": "5m"}]}`)
+	got := sendServer(t, s)
+	f := &fakeQuery{series: []seriesValue{sv(2, "host", "h1", "unit", "a"), sv(2, "host", "h1", "unit", "b"), sv(2, "host", "h2", "unit", "c")}}
+	s.query = f.run
+	at := fakeClock(s, time.Date(2026, 11, 14, 10, 0, 0, 0, time.UTC))
+	at(0)
+	at(29 * time.Second)
+	if len(*got) != 0 || s.history[0].Steps[0].Result != "grouped for server/alerts" {
+		t.Fatalf("waits for the group: %s %+v", sentList(*got), s.history[0])
+	}
+	at(30 * time.Second)
+	if want := "server/alerts  2 alerts: Errors: a at 2 · b at 2\nserver/alerts  Errors: c at 2"; sentList(*got) != want {
+		t.Errorf("sent:\n%s\nwant\n%s", sentList(*got), want)
+	}
+	if h := s.history[0]; h.Name != "Notifications" || h.Why != "1 notification for server/alerts" || !h.OK {
+		t.Errorf("history: %+v", h)
+	}
+	f.series = append(f.series, sv(5, "host", "h1", "unit", "d"))
+	at(time.Minute)
+	at(5 * time.Minute)
+	if len(*got) != 2 {
+		t.Fatalf("a later alert waits for the group's interval: %s", sentList(*got))
+	}
+	at(5*time.Minute + 30*time.Second)
+	if len(*got) != 3 || (*got)[2].args["text"] != "d at 5" {
+		t.Errorf("next batch: %s", sentList(*got))
+	}
+	at(20 * time.Minute)
+	if len(s.box.Groups) != 0 {
+		t.Errorf("idle groups go: %v", s.box.Groups)
+	}
+}
+
+func TestRuleRepeat(t *testing.T) {
+	s := testScheduler(t, `{"rules": [{"id": "e", "name": "Errors", "when": {"query": "q", "op": ">", "value": 1, "again": "1h"},
+		"do": [{"notify": "{{.labels.unit}}", "send": "route"}, {"notify": "again {{.labels.unit}}"}]}],
+	 "routes": [{"send": "server/alerts", "repeat": "4h"}]}`)
+	got := sendServer(t, s)
+	f := &fakeQuery{series: []seriesValue{sv(2, "unit", "a")}}
+	s.query = f.run
+	at := fakeClock(s, time.Date(2026, 11, 14, 10, 0, 0, 0, time.UTC))
+	at(0)
+	at(time.Hour)
+	if len(*got) != 1 || len(s.notices) != 2 || s.history[0].Steps[0].Result != "its route repeats it every 4 hours" {
+		t.Fatalf("again runs the rule, but the route repeats it itself: %s %d %+v", sentList(*got), len(s.notices), s.history[0])
+	}
+	at(4 * time.Hour)
+	if len(*got) != 2 || (*got)[1].args["title"] != "Errors (still firing)" {
+		t.Fatalf("repeated: %s", sentList(*got))
+	}
+	f.series = nil
+	at(4*time.Hour + time.Minute)
+	at(9 * time.Hour)
+	if len(*got) != 2 || len(s.box.Repeats) != 0 {
+		t.Errorf("resolved: no more repeats: %s %v", sentList(*got), s.box.Repeats)
+	}
+}
+
+func TestRuleSilences(t *testing.T) {
+	loc := rome(t)
+	s := testScheduler(t, `{"rules": [{"id": "e", "name": "Errors", "when": {"query": "q", "op": ">", "value": 1},
+		"do": [{"notify": "{{.labels.unit}}"}, {"notify": "{{.labels.unit}}", "send": "server/alerts", "tone": "bad"}]}],
+	 "silences": [{"id": "s1", "match": {"unit": "a"}, "until": "2026-11-14T11:00", "by": "tony"}]}`)
+	got := sendServer(t, s)
+	f := &fakeQuery{series: []seriesValue{sv(2, "unit", "a"), sv(2, "unit", "b")}}
+	s.query = f.run
+	at := fakeClock(s, time.Date(2026, 11, 14, 10, 0, 0, 0, loc))
+	var out bytes.Buffer
+	s.out = &out
+	at(0)
+	if sentList(*got) != "server/alerts  Errors: b" || len(s.notices) != 1 || s.notices[0].Text != "b" {
+		t.Fatalf("a is silenced: %s %+v", sentList(*got), s.notices)
+	}
+	if h := s.history[1]; h.Why != `firing: {unit="a"} = 2` || !h.OK || h.Steps[0].Result != "silenced by s1" || h.Steps[1].Result != "silenced by s1" {
+		t.Errorf("history: %+v", h)
+	}
+	if v := s.view(s.rules[0]); v.Alerts[0].Silenced != "s1" || v.Alerts[1].Silenced != "" {
+		t.Errorf("view: %+v %+v", v.Alerts[0], v.Alerts[1])
+	}
+	if !strings.Contains(out.String(), `"silences":[{"id":"s1","match":{"unit":"a"},"until":"2026-11-14T11:00","by":"tony","ends":"2026-11-14T11:00:00+01:00","active":true}]`) {
+		t.Errorf("state: %s", out.String())
+	}
+	f.series = append(f.series, sv(2, "unit", "a", "host", "x"))
+	at(2 * time.Hour)
+	if len(*got) != 2 || len(s.notices) != 2 {
+		t.Errorf("after the silence ends: %s %+v", sentList(*got), s.notices)
+	}
+}
+
+func TestRuleQuietHours(t *testing.T) {
+	loc := rome(t)
+	rules := `{"rules": [{"id": "e", "name": "Errors", "when": {"query": "q", "op": ">", "value": 1, "resolved": true},
+		"do": [{"notify": "warn {{.state}} {{.labels.unit}}", "tone": "warn", "send": "server/alerts"}, {"notify": "bad {{.state}} {{.labels.unit}}", "tone": "bad", "send": "server/alerts"}]}],
+	 "quiet": [{"from": "22:00", "to": "07:00", "except": {"severity": "critical"}}]}`
+	s := testScheduler(t, rules)
+	s.keep = t.TempDir()
+	got := sendServer(t, s)
+	f := &fakeQuery{series: []seriesValue{sv(2, "unit", "a")}}
+	s.query = f.run
+	at := fakeClock(s, time.Date(2026, 11, 14, 23, 0, 0, 0, loc))
+	at(0)
+	f.series = append(f.series, sv(2, "unit", "b"))
+	at(10 * time.Minute)
+	f.series = f.series[:1]
+	at(20 * time.Minute)
+	if want := "server/alerts  Errors: bad firing a\nserver/alerts  Errors: bad firing b\nserver/alerts  Errors: bad resolved b"; sentList(*got) != want {
+		t.Fatalf("critical goes out: \n%s\nwant\n%s", sentList(*got), want)
+	}
+	if len(s.box.Held) != 1 || s.box.Held[0].Text != "warn firing a" || s.history[0].Steps[0].Result != "held for the end of quiet hours" {
+		t.Fatalf("held, and b dropped as it was resolved: %+v", s.box.Held)
+	}
+	if v := s.view(s.rules[0]); !v.Alerts[0].Held {
+		t.Errorf("view: %+v", v.Alerts[0])
+	}
+	s.report() // what's held lasts through the engine restarting
+	s2 := testScheduler(t, rules)
+	s2.keep = s.keep
+	s2.load()
+	if len(s2.box.Held) != 1 {
+		t.Errorf("not kept: %+v", s2.box)
+	}
+	at(7*time.Hour + 59*time.Minute)
+	if len(*got) != 3 {
+		t.Fatalf("still quiet: %s", sentList(*got))
+	}
+	at(8 * time.Hour)
+	if last := (*got)[len(*got)-1]; len(*got) != 4 || last.args["title"] != "Errors (held during quiet hours)" || last.args["text"] != "warn firing a" || last.args["severity"] != "warning" {
+		t.Errorf("summary: %s", sentList(*got))
+	}
+	if len(s.box.Held) != 0 || s.history[0].Why != "1 notification for server/alerts, held during quiet hours" {
+		t.Errorf("after: %+v %+v", s.box.Held, s.history[0])
 	}
 }

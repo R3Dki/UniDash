@@ -65,6 +65,7 @@ export const ICONS = {
   thermometer: '<path d="M14 4v10.5a4 4 0 1 1-4 0V4a2 2 0 0 1 4 0Z"/>',
   clock: '<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
   bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.9 1.9 0 0 0 3.4 0"/>',
+  star: '<path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9z"/>',
   lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
   home: '<path d="m3 10 9-7 9 7v10a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1Z"/>',
   play: '<path d="M7 4v16l13-8Z"/>',
@@ -690,15 +691,17 @@ const stepKey = (c, k, n) => {
 //            them with stats (stats: ['mean', 'max', 'min'], also 'last' and 'sum'); 'share' shows each one's
 //            share of the total in big figures
 //   heatmap  colors (as above) and log: true for its scale; many narrow cells draw without gaps, empty ones blank
+//   annotations  events on time charts (a Date x): [{ t (ms or Date), end, text, tone }], each a thin line (a band
+//            for a range, to end) behind the data and a marker on top that shows the text on hover or focus
 //   min, max, unit, digits, warn and bad (bars past them take those tones), height (px, default 160), label (what
 //   it shows, for screen readers and the detail view), xFormat(x) for x labels, keep (rows kept, default 1000)
-// set(data) redraws it; push(row) adds a row.
+// set(data) redraws it; push(row) adds a row; setAnnotations(list) replaces the annotations.
 export function chart(data, o = {}) {
   const type = o.type || 'line', round = type === 'pie' || type === 'donut', X = o.x;
   const plot = svg('svg', { class: 'plot', role: 'img' }), tip = h('div', { class: 'ui-tip', hidden: true, 'aria-live': 'polite' });
   const box = tall(h('div', { class: 'box' }, plot, tip), o.height, 160), keys = h('div', { class: 'ui-legend' });
   const el = h('div', { class: 'ui-chart' }, box, keys);
-  let rows = [], S = [], G = null, cur = null, hov = null, span = 0;
+  let rows = [], S = [], G = null, cur = null, hov = null, span = 0, notes = o.annotations || [];
   const off = new Set();
   const shown = () => S.filter(s => !off.has(s.key));
   const fv = (v, s) => format(v, { unit: s?.unit ?? o.unit ?? '', digits: o.digits });
@@ -810,6 +813,20 @@ export function chart(data, o = {}) {
     if (B) B.out.forEach((v, i) => add('text', { class: 'tick', x: right + 6, y: yB(v) + 4, 'text-anchor': 'start' }, B.labels[i]));
     if (zero) add('line', { class: 'axis', x1: left, x2: right, y1: base, y2: base });
     if (X != null) xLabels(P, left, right, H - 6);
+    // annotations on a time axis: a line, or a band for a range, behind the data; their markers go on top, below
+    const xAt = t => { // x of time t, past the ends spaced like the rows next to them
+      let i = 1;
+      while (i < n - 1 && xn[i] < t) i++;
+      return xn[i] === xn[i - 1] ? NaN : P[i - 1] + (t - xn[i - 1]) / (xn[i] - xn[i - 1]) * (P[i] - P[i - 1]);
+    };
+    const marks = n > 1 && xs.every(v => v instanceof Date) ? notes.flatMap((a, k) => {
+      const a0 = xAt(+a.t), a1 = a.end != null ? xAt(+a.end) : a0;
+      if (!(a1 >= left && a0 <= right)) return [];
+      const x0 = clamp(a0, left, right), x1 = clamp(a1, left, right), c = colorOf(a.tone || 'neutral');
+      if (x1 - x0 >= 1) add('rect', { x: x0, y: top, width: x1 - x0, height: bottom - top, style: `fill: ${c}; opacity: 0.14` });
+      else add('line', { x1: x0, x2: x0, y1: top, y2: bottom, 'stroke-dasharray': '3 3', style: `stroke: ${c}` });
+      return [[a, x0, c, k]];
+    }) : [];
     // fill colors a line or area (faint) along its values, a gradient from the bottom of the chart to the top: by value
     // with color: 'value', and with gradient fading out towards the zero line
     const defs = add('defs'), soft = s => s.gradient ?? o.gradient;
@@ -894,6 +911,18 @@ export function chart(data, o = {}) {
       }
       else pts.forEach(p => Number.isFinite(p[1]) && add('circle', { class: 'pt', style: c, cx: p[0], cy: p[1], r: 4 }));
       if (V) for (let i = n - 1; i >= 0; i -= every) if (Number.isFinite(pts[i][1])) val(P[i], V === 'under' ? bottom + 14 : pts[i][1] - 8, fv(num(rows[i][s.key]), s));
+    }
+    for (const [a, x, c, k] of marks) { // a marker at the top, its text shown on hover or keyboard focus
+      const when = xText(new Date(+a.t)) + (a.end != null ? ' – ' + xText(new Date(+a.end)) : '');
+      const show = () => note(when, a.text, c, x);
+      const g = add('g', { class: 'note', tabindex: 0, role: 'img', 'aria-label': `Annotation, ${when}: ${a.text}`, 'data-k': k });
+      for (const ev of ['pointerenter', 'focus']) g.addEventListener(ev, show);
+      g.addEventListener('pointerleave', e => e.pointerType === 'mouse' && hide()); // a tap keeps it shown
+      g.addEventListener('blur', () => hide());
+      g.addEventListener('pointermove', e => e.stopPropagation()); // keeps the data readout away
+      g.addEventListener('pointerdown', e => (e.stopPropagation(), show()));
+      put(g, 'rect', { x: x - 7, y: top - 9, width: 14, height: 12, style: 'fill: transparent' });
+      put(g, 'path', { d: `M${x - 5} ${top - 7}h10l-5 7z`, style: `fill: ${c}` });
     }
 
     return {
@@ -1169,6 +1198,15 @@ export function chart(data, o = {}) {
     tip.style.top = clamp(m.y - th / 2, 0, Math.max(0, box.clientHeight - th)) + 'px';
     if (quiet !== true && m.at != null) tell(m.at);
   };
+  // note shows an annotation's time and text by its marker at x, in place of the data readout
+  const note = (when, text, color, x) => {
+    hide();
+    tip.replaceChildren(h('small', {}, when), h('div', { style: `--c: ${color}; white-space: normal; max-width: 260px; overflow-wrap: anywhere` }, h('i'), String(text ?? '')));
+    tip.hidden = false;
+    const w = tip.offsetWidth;
+    tip.style.left = Math.max(0, x + 10 + w > box.clientWidth ? x - 10 - w : x + 10) + 'px';
+    tip.style.top = '0px';
+  };
   // follow shows the row nearest x (from a synced chart), or hides the readout
   el.follow = x => {
     if (!G || round || type === 'heatmap' || type === 'radar') return;
@@ -1185,6 +1223,7 @@ export function chart(data, o = {}) {
   const draw = () => {
     const W = box.clientWidth, H = box.clientHeight;
     if (!W || !H) return;
+    const focused = plot.querySelector('.note:focus')?.dataset.k; // a redraw keeps a focused annotation focused
     plot.setAttribute('viewBox', `0 0 ${W} ${H}`);
     plot.replaceChildren();
     G = rows.length && S.length ? (round ? pie : type === 'radar' ? radar : type === 'heatmap' ? heat : type === 'hbar' ? hbars : cartesian)(W, H) : null;
@@ -1193,6 +1232,7 @@ export function chart(data, o = {}) {
     legend();
     plot.setAttribute('aria-label', summary());
     cur != null && G ? show(cur, true) : hide(true); // a redraw doesn't move the synced charts
+    if (focused != null) plot.querySelector(`.note[data-k="${focused}"]`)?.focus();
   };
   new ResizeObserver(draw).observe(box);
 
@@ -1222,7 +1262,7 @@ export function chart(data, o = {}) {
     box.append(more);
   }
   const openDetail = async () => {
-    const title = o.label ?? 'Chart', big = chart([], { ...o, detail: false, height: Math.round(clamp(innerHeight * 0.55, 200, 460)) });
+    const title = o.label ?? 'Chart', big = chart([], { ...o, annotations: notes, detail: false, height: Math.round(clamp(innerHeight * 0.55, 200, 460)) });
     const list = h('div', { class: 'ui-detail-table', hidden: true });
     const d = h('dialog', { class: 'modal ui-detail', 'aria-label': title, onclose: () => leave(d), onclick: e => e.target === d && d.close() },
       h('div', { class: 'ui-spread' }, h('h2', {}, title), row(
@@ -1268,7 +1308,25 @@ export function chart(data, o = {}) {
     return el;
   };
   el.push = r => el.set([...rows, r]);
+  el.setAnnotations = list => {
+    notes = list || [];
+    draw();
+    return el;
+  };
   return el.set(data);
+}
+
+// annotations fetches the annotations from from to to (Dates or ms) that the viewer may see, ready for a chart's
+// annotations option; { tags: ['deploy'], dashboard: slug, feed: 'desk/system' } narrows them to those tags and
+// to that dashboard's or that feed's (plus the ones for everywhere).
+export async function annotations(from, to, { tags, dashboard, feed } = {}) {
+  const q = new URLSearchParams({ from: +from, to: +to });
+  if (tags?.length) q.set('tags', [].concat(tags).join(','));
+  if (dashboard) q.set('dashboard', dashboard);
+  if (feed) q.set('feed', feed);
+  const r = await fetch('/api/annotations?' + q);
+  if (!r.ok) throw new Error((await r.text()).trim() || r.statusText);
+  return (await r.json()).map(a => ({ ...a, t: a.time }));
 }
 
 // stat is a big number with its unit, a label above and a line below. trend shows a change with an arrow.
@@ -3141,7 +3199,7 @@ export function browser(url, { title = 'Web page', height = 320 } = {}) {
   return el.set(url);
 }
 
-// ---- shared with the element files below (ui-graphs.js, ui-map.js, ui-3d.js, ui-logs.js), which ui.js passes on
+// ---- shared with the element files below (ui-graphs.js, ui-map.js, ui-3d.js, ui-logs.js, ui-panels.js), which ui.js passes on
 
 // expand opens content over the page in a large dialog with a title and a ×: the "open larger" view of graphs, maps
 // and logs. tools are elements put by the ×. Closing it takes it away. It returns the dialog.
@@ -3189,9 +3247,10 @@ function fitFills() {
   }
 }
 
-export const _ = { tall, svg, paint, ticks, tickText, textW, num, clamp, curvePath, segments, TONES, isOpts, setTone, still, wheelSteps, stepKey, compact, level };
+export const _ = { tall, svg, paint, ticks, tickText, textW, num, clamp, curvePath, segments, TONES, isOpts, setTone, still, wheelSteps, stepKey, compact, level, ramp };
 
 export * from './ui-map.js';
 export * from './ui-graphs.js';
 export * from './ui-3d.js';
 export * from './ui-logs.js';
+export * from './ui-panels.js';

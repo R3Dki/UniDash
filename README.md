@@ -8,7 +8,7 @@ Everything shown comes from **modules**: small scripts that print JSON. The prog
 - Multiple dashboards, each public or login-only, with its own layout, background, colors and custom CSS.
 - Live updates: whatever a module prints reaches the browser immediately.
 - Controls: modules can have actions, such as turning a PC on (Wake-on-LAN) or off.
-- Modules are installed separately, from the [UniDash-Modules](http://192.168.1.51:3000/tony/UniDash-Modules) repository: `system` (CPU, memory, disk, temperatures), `weather`, `power`, `logs` (systemd journal, one machine or all of them), `files` (log files), `docker` (container logs), `syslog`, `loki` and `otlp` (logs pushed from routers, log shippers and OpenTelemetry), `notify` (ntfy, Telegram, email, Discord, Slack, Gotify, webhooks), `scheduler` (rules that press buttons, wait, notify and alert on log queries: once, on a repeating schedule, on a weekly plan or when data changes, with conditions), or your own. Only the agent's built-in `agent` module comes with UniDash.
+- Modules are installed separately, from the [UniDash-Modules](http://192.168.1.51:3000/tony/UniDash-Modules) repository: `system` (CPU, memory, disk, temperatures), `weather`, `power`, `logs` (systemd journal, one machine or all of them), `files` (log files), `docker` (container logs), `syslog`, `loki` and `otlp` (logs pushed from routers, log shippers and OpenTelemetry), `notify` (ntfy, Telegram, email, Discord, Slack, Matrix, Pushover, Gotify, webhooks), `prometheus`, `influxdb`, `sql` and `jsonapi` (data sources: values polled into the log store and queries for query panels), `scheduler` (rules that press buttons, wait, notify and alert on log queries: once, on a repeating schedule, on a weekly plan or when data changes, with conditions), or your own. Only the agent's built-in `agent` module comes with UniDash.
 - Keeps the history of everything, compressed as it ages, with charts.
 
 ## Documentation
@@ -16,6 +16,7 @@ Everything shown comes from **modules**: small scripts that print JSON. The prog
 - [Dashboards](docs/dashboards.md): widgets, the grid, editing, settings, sharing, export and import.
 - [Making modules](docs/modules.md): how modules work and how to write one, with its widgets.
 - [Themes](docs/themes.md): the theme template, every variable, import and export.
+- [Provisioning](docs/provisioning.md): dashboards, sources (also notification channels) and recording rules from files, kept in sync.
 - [Security design](docs/security.md).
 
 ## Build
@@ -53,6 +54,8 @@ sudo ./install.sh agent https://192.168.1.10:8080 TOKEN sha256/PIN
 ```
 
 The last part pins the server's key: the agent refuses to talk to any other server, even one pretending to be it. An agent installed with an `http://` address, or before the server had HTTPS, moves over by itself: the server offers its key over the plain connection, the agent checks the same address answers over HTTPS with that key, remembers it and reconnects. Browsers that open `http://` are sent to `https://`. The agent runs as a `unidash-agent` user. It gets permission to shut down and restart the machine (for the power module) and nothing else.
+
+An agent can have **several server addresses**, separated by commas, in the install command or later as `UNIDASH_SERVER` in `/etc/unidash/agent.env` (or one address behind a load balancer). It uses the first; when that fails it moves to the next one a second later, and only waits longer, up to 30 seconds, once every address has failed. While it's on a later address, it checks every 5 minutes whether an earlier one answers again and moves back to it. Its log queue covers the switch, so no lines are lost. Pins go the same way, `UNIDASH_PIN=sha256/A,sha256/B`, one per address in the same order (one pin alone applies to all), and each address moves to HTTPS on its own.
 
 To remove either one (add `--purge` to also delete the data and modules):
 
@@ -99,16 +102,61 @@ The installer creates the `admin` account. Under **Server settings → Users** y
 - **Dashboards**: *All shared dashboards* (the ones admins make) can be *Can view*, *Can view and change* or *None*, and each dashboard can be given its own access on top. So a user can see only the Living room, or change the Kitchen dashboard but only view the rest.
 - **Modules**: which modules' widgets and data the user sees. Widgets of other modules don't appear for them.
 - **Actions**: which buttons the user may press, one by one. For example *Power: Turn on* but not *Power: Shut down*.
+- **Groups**: the groups the user is in. Each group (*Server settings → Users → Groups*) has the same choices as a user, except Administrator, which stays per user, and its members get them on top of their own. Removing a group takes it off its members.
 
 A dashboard's owner, or an admin, chooses who else sees or changes it under *Dashboard settings → Who can see it*; admins can also hand a dashboard to another owner. Changing a dashboard doesn't allow deleting it: only its owner or an admin can. Public dashboards can be viewed by anyone without logging in.
 
 **Audit**: *Server settings → Audit* lists what each user did, newest first: logins and failed logins, every button pressed (with its result), and every change to dashboards, sources, agents, users, rules and backups, with the device and address it came from. It's kept in `/var/lib/unidash/audit.sqlite` and copied into backups, but restoring a backup never rolls it back.
+
+Each entry is also a line of the built-in log feed `server/audit`, labeled `user`, `kind` (`login`, `action` or `change`) and `ok`, with the target, device, the source it came through and the error as fields. So admins can search it in Explore (`{feed="server/audit", ok="false"}`) and alert on it with query rules (`sum(count_over_time({feed="server/audit", kind="login", ok="false"}[10m])) > 5`). Only admins see that feed, even users allowed every module, and agents never read it. It keeps its lines a year by default, apart from other logs (*Keep in the log store*; the log store's size limit still applies). *Send on to a SIEM* forwards every entry as it happens: `udp://host:514`, `tcp://host:514` or `tls://host:6514` sends RFC 5424 syslog (facility *log audit*, severity *warning* for failures, the entry as JSON in the message), and an `http(s)://` address gets the entry as JSON in a POST, with an optional `Authorization` header (like `Splunk …`) that's never sent back to a browser. Sending never holds up a request: entries wait in a queue of 1,000, and the settings show the last error.
 
 **Automatic login**: when it's allowed (*Server settings → Login*), the login form offers *Log in automatically on this device*, for a wall tablet for example. That device stays logged in until you remove it under *Server settings → Signed-in devices*.
 
 **Turning login off**: while `admin` is the only account, *Server settings → Login → Turn off login* lets anyone who opens UniDash use it as admin. It's off by default, and it stops applying as soon as another account exists.
 
 > Automatic login and turning login off are for home networks only. Anyone who can reach the server, or pick up a device with automatic login, gets that access, including shutting machines down.
+
+**Single sign-on**: *Server settings → Login → Single sign-on* logs people in with any OpenID Connect provider. Register UniDash at the provider as a web app (a confidential client) with the redirect URI shown there, `https://<your address>/login/oidc/callback`, and fill in the issuer, client ID and secret. The login form then shows the button (*Button label*, like "Log in with Authentik"). The user name comes from `preferred_username` (else `email`), the groups from `groups`; both claims can be changed. Groups with the same names as the provider's are used, or list them in *Group map* (`provider group = UniDash group`, one per line). *Make an account on first login* (on by default) gives new people an account with only their groups' permissions; when the provider sends groups, a user's groups follow them at each login. *Public address* sets the address the provider sends people back to, and the one links in notifications use; empty, it's taken from the request (and notification links use the server's own address). *Only administrators log in with a password* makes everyone else use single sign-on, and keeps admins a way in if the provider is down.
+
+| Provider | Issuer | Notes |
+|---|---|---|
+| Authentik | `https://auth.example.com/application/o/unidash/` | An *OAuth2/OpenID Provider* (confidential) and an application with slug `unidash`. Its default `profile` scope sends `groups`. |
+| Keycloak | `https://kc.example.com/realms/home` | A client with *Client authentication* and *Standard flow* on. For groups, add a *Group Membership* mapper with the claim name `groups` and *Full group path* off. |
+| Google | `https://accounts.google.com` | An OAuth client of type *Web application*. Names are email addresses; there are no groups, so give them by hand. Turn off *Make an account on first login*: any Google account could log in otherwise. Make the accounts (named by their email) beforehand, without a password. |
+| Microsoft Entra | `https://login.microsoftonline.com/<tenant id>/v2.0` | An app registration with a *Web* redirect URI and a client secret. For groups, *Token configuration → Add groups claim*; they arrive as object IDs, so map them: `3f2a…-…-… = family`. |
+
+**Logging in through a reverse proxy**: when a proxy logs people in itself (Authelia, Authentik's outpost, oauth2-proxy), *Server settings → Login → Logging in through a proxy* takes the user from its header. Set the *User header*, optionally the *Groups header* (comma- or `|`-separated; the user's groups then follow it on every request), and the proxy's addresses under *Trusted proxy addresses* (addresses or CIDRs, like `127.0.0.1` or the Docker network `172.18.0.0/16`). Only requests coming straight from those addresses are believed; the same list makes UniDash trust their `X-Forwarded-Host` and `X-Forwarded-Proto`. Run UniDash on plain HTTP behind the proxy (`-tls=false`), and make sure its port can't be reached around the proxy. Logging out happens at the proxy.
+
+| Proxy | User header | Groups header |
+|---|---|---|
+| Authelia (behind Caddy, Traefik or nginx) | `Remote-User` | `Remote-Groups` |
+| Authentik outpost (proxy provider, forward auth) | `X-authentik-username` | `X-authentik-groups` |
+| oauth2-proxy (`--pass-user-headers`) | `X-Forwarded-Preferred-Username` or `X-Forwarded-User` | `X-Forwarded-Groups` |
+
+Caddy, with Authelia:
+
+```
+dash.example.com {
+	forward_auth authelia:9091 {
+		uri /api/authz/forward-auth
+		copy_headers Remote-User Remote-Groups
+	}
+	reverse_proxy unidash:8080
+}
+```
+
+Traefik, with Authelia (the router of UniDash uses this middleware):
+
+```yaml
+http:
+  middlewares:
+    authelia:
+      forwardAuth:
+        address: http://authelia:9091/api/authz/forward-auth
+        authResponseHeaders: [Remote-User, Remote-Groups]
+```
+
+Both replace whatever a browser sends in those headers. See [docs/security.md](docs/security.md) for what single sign-on and proxy login trust.
 
 To reset a password from the command line, stop the server first:
 
@@ -138,9 +186,13 @@ Modules that declare a table in their `module.json` have every message saved in 
 
 Modules that write logs, like `logs` (the journal), keep their lines in the **log store** instead, `/var/lib/unidash/logs.sqlite`: lines grouped by their labels (machine, unit, level…) and compressed together, usually 5 to 10 times smaller than as text. New lines wait in memory and are written within a second (or, with *Durability: Fast*, only once compressed, for busy servers). *Server settings → Rules → Logs* sets its limits, with profiles for a Raspberry Pi, a server or a cluster node: disk space (10 GB by default; the oldest lines go first), memory for recent lines, lines a second per feed (faster sources are slowed down, not cut off) and how much each agent keeps on its own disk (256 MB): agents keep every log line until the server confirms it saved it, so none are lost when the server restarts or the network drops.
 
+Long searches and charts run **in parts**: a query over more than an hour (6 hours with the *Small* profile, the *Split queries every* setting) is cut into one part per hour, several at once (*Parts of a query at once*: 2 on a Pi, 8 on a server), and the parts are joined, with the same result as in one go. Charts over hours or days that are wholly past, more than 10 minutes ago, are kept in the **results cache** (*Results cache*: 16 MB on a Pi, 256 MB on a server, the least recently used go first), so a dashboard opened again, or Grafana refreshing it, only counts the last part. Cached results are per permissions: a user only ever gets results built from what they may see. Lines that arrive late (an agent catching up), deletes and lines past their time make cached results over those times be counted again. *Keep cached results in* puts them in Redis (`redis://:password@host:6379`) or memcached (`memcached://host:11211`) instead of memory; if it can't be reached, queries just run without it. A chart's times only match the cache when they start on a whole step, as Grafana's do.
+
+**Object storage** (*Server settings → History → Object storage*, off by default) moves older log lines to an S3-compatible bucket: AWS S3, MinIO, Ceph, Cloudflare R2, Backblaze B2, or Google Cloud Storage through its S3 API. Chunks whose newest line is older than a day (a setting, at least an hour) are uploaded; `logs.sqlite` keeps their labels, times and sizes and the object's key, so queries find them as before and read them back through a cache in `/var/lib/unidash/logs-cache` (1 GB by default; the least recently used go first). A chunk stays on local disk until the bucket confirms it has it, and failed uploads are tried again, waiting longer each time, up to 15 minutes. When a chunk's time is up, its object is deleted too. Set the endpoint (`https://s3.eu-west-1.amazonaws.com`, `http://nas:9000`), the region (empty means `us-east-1`; R2 uses `auto`), the bucket, an optional prefix (`unidash/`), path-style addresses for MinIO and Ceph, the access and secret key (kept in the settings like other secrets, never sent to a browser; a new endpoint needs them again) and optional server-side encryption (`AES256` or `aws:kms`). *Test connection* writes, reads, lists and deletes a small object. Objects are named `<prefix>chunks/1/<day>/<stream>/<chunk>-<hash>`: the organization, the day of their first line, so a day can be listed together. The storage limit under *Rules* counts local disk only; the bucket keeps chunks for their feed's time. Turning it off stops moving chunks; those already in the bucket are still read from it and deleted from it.
+
 *Server settings → Backups* backs up on a schedule: daily, weekly, monthly or every so many minutes, hours or days. It also sets how long backups are kept, and how many: with a limit of 3, the fourth backup replaces the oldest. *Back up now* makes one immediately.
 
-Each backup holds the history, the log store, the availability log and the settings: users, dashboards and their backgrounds, sources, agents, rules, and the server's HTTPS key (so agents still trust a server restored on a new machine). They're kept in `/var/lib/unidash/backups`; copy that folder elsewhere to survive a broken disk.
+Each backup holds the history, the log store, the availability log and the settings (with object storage, the log store's part is the lines still on local disk and the list of chunks in the bucket, not the bucket's chunks themselves: those stay in the bucket, so turn on its versioning or replication to protect them; restoring an older backup can't bring back chunks deleted from the bucket since, because their time was up): users, dashboards and their backgrounds, sources, agents, rules, and the server's HTTPS key (so agents still trust a server restored on a new machine). They're kept in `/var/lib/unidash/backups`; copy that folder elsewhere to survive a broken disk.
 
 *Restore* always rolls back the log data. Tick *Also restore the settings* to roll those back too: devices signed in now stay signed in if their user existed then, agents added since have to be added again, and the server restarts to load them. Before restoring, it backs up the current data and settings, so a restore can be undone. Backups made before module tables (including all from before SQLite) can't be restored.
 
@@ -161,9 +213,12 @@ Metric queries read numeric history too: each feed with a table is a stream labe
 - **The API**: `GET /api/query?q=…&from=…&to=…` (`limit`, `direction`, `step`) returns lines or series; `/api/query/volume`, `/patterns`, `/fields`, `/labels`, `/labels/<name>/values`, `/context` and `/tail` (live, server-sent events) do what their names say. Admins can delete lines, for a secret logged by mistake: `POST /api/query/delete` with `{"query": "{feed=\"desk/app\"} |= \"password=\"", "from": …, "to": …}` (a selector and line filters only).
 - **Grafana**: UniDash answers Loki's API (`/loki/api/v1/query_range`, `query`, `labels`, `label/<name>/values`, `series`, `index/stats`, `index/volume_range`). In Grafana, add a *Loki* data source with UniDash's address, and under *Authentication* basic auth with any user name and an API token as the password.
 - **Pushing logs to UniDash**: Loki clients (Promtail, Alloy, Fluent Bit, Vector, Docker's Loki driver) and OpenTelemetry exporters can send straight to UniDash's own address: `POST /loki/api/v1/push` (JSON or protobuf) and `POST /v1/logs` (OTLP over HTTP, JSON or protobuf), with an API token of full access as the basic-auth password or bearer token, for a user who may see *Pushed logs*. The lines land in the feed `server/push`, labeled by `service_name`, `job`, `host`, `container`, `app` and `namespace` (other labels become fields). To take pushes on a port of their own, or syslog from routers and NAS boxes, add a server source with the `loki`, `otlp` or `syslog` module.
+- **Annotations** mark events on time charts (Explore shows them, and *Add note* adds one): `GET /api/annotations?from=…&to=…` (`tags=a,b`, `dashboard=slug`, `feed=src/name`), `POST /api/annotations` with `{"time", "end", "text", "tags", "dashboard", "feed", "tone"}` (time defaults to now) returns `{"id"}`, `DELETE /api/annotations/<id>` (its author or an admin). Anyone logged in, or a token with full access, can add them; on a dashboard only its editors. They go after the history's *Delete* time.
 - **API tokens** (*Server settings → Tokens*, or `POST /api/tokens` with `{"name", "user", "scope": "read" or "full", "days"}`) let programs use the API as a user: sent as `Authorization: Bearer udt_…` or as a basic-auth password. A read token can't change anything. The secret is shown once.
 
-The server watches itself too: the built-in feed `server/unidash` reports the log store's lines a second, how far writing is behind, memory, disk space, and queries, every 10 seconds; it's kept as history, so it can be charted on a dashboard.
+**Recording rules** (*Server settings → Recording rules*) run a metric query every so often and save each series' value in the feed `server/recorded`, labeled `rule` and with the series' labels, the value as the field `value`. Charts and alerts over weeks then read a few points instead of every line again: `last_over_time({feed="server/recorded", rule="errors"} | unwrap value [5m]) by (unit)`. They're kept like other log lines, so give the `recorded` module a longer time under *History → Exceptions* to look further back. Anyone allowed the recorded feed sees all its rules' values, so record only what they may see.
+
+The server watches itself too: the built-in feed `server/unidash` reports the log store's lines a second, how far writing is behind, memory, disk space, and queries, every 10 seconds (with object storage, also uploads, upload bytes and failures, and cache hits, misses and bytes fetched in those 10 seconds); it's kept as history, so it can be charted on a dashboard.
 
 ## Availability
 
@@ -215,7 +270,10 @@ Add a server source with the scheduler module, put its widget on a dashboard and
 - **If**: checks on live values (above, below, between, is, changed), a device that has sent nothing for a while, the time of day, days of the week and dates, grouped as *all of* or *any of*, nested as deep as needed, and *not*.
 - **Do**: press buttons of other server sources (with retries), wait, and show notices in the widget or send them through the notify module.
 - **Alerts on log queries**: a rule can watch a LogQL metric query, like `sum by (unit) (rate({module="logs"} | level="error" [5m])) > 0.1 for 5m`, checked every minute (or as often as `every` says). Each series (each `unit` here) is an alert of its own: *pending*, then *firing* once it has held for `for`, then *resolved*. The actions run once for each series that starts firing, again every `again` while it fires, and when it's resolved if asked. `noData` fires when the query returns nothing for a while, like a feed gone silent. The widget shows what's firing and pending, and the History tab keeps every firing and resolution.
-- **Notifications**: a notify step can go through a source of the `notify` module (ntfy, Telegram, email, Discord, Slack, Gotify or a webhook) instead of the widget, with a title, the channels to use, a severity from its tone, and a link to Explore with the query. Text and title are templates: `Errors on {{.labels.unit}}: {{.value}}/s`. The scheduler's *Runs as* user needs the notify source's `send` button and must be allowed to see the feeds it queries.
+- **Notifications**: a notify step can go through a source of the `notify` module (ntfy, Telegram, email, Discord, Slack, Matrix, Pushover, Gotify or a webhook) instead of the widget, with a title, the channels to use, a severity from its tone, and a link to Explore with the query. Text and title are templates: `Errors on {{.labels.unit}}: {{.value}}/s`. The scheduler's *Runs as* user needs the notify source's `send` button and must be allowed to see the feeds it queries.
+- **Routing**: a notify step set to send *through the routes* goes to the first route whose labels match (the alert's labels plus `rule` and `severity`, with `=`, `!=`, `=~`, `!~` as in LogQL). A route can continue to the next ones, group notices that come together into one ("3 alerts: …"), and repeat a firing alert every few hours.
+- **Silences**: from a firing alert, *Silence* keeps its notices in for an hour, a day, a week or until a time. Its alert still fires and shows in the widget, marked silenced.
+- **Quiet hours**: at night (or any time on chosen days), notices to phones, mail and chat wait, except those that match an exception like `severity=critical`. When quiet hours end, they go out as one summary; an alert that was resolved meanwhile is dropped. Routes, silences and quiet hours are on the widget's *Alerting* tab and saved with the rules (admins only).
 
 Every rule appears as a plain sentence with its next and last run, and a History tab lists what ran and why. Anyone allowed to use the source's buttons can run a rule now, pause it or skip its next run. Times follow the server's clock, including daylight saving. A rule can be limited to once in a while (`cooldown`) and can make up a run missed while the scheduler was stopped (`catchUp`). Set the source's *Runs as* to a user with only the buttons it needs; everything it presses shows in the audit log. Rules are kept as JSON in the source's *Rules* setting (the format is described at the top of `schedule.go`), and the old one-rule-per-line format still works.
 

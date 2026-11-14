@@ -25,7 +25,7 @@ const who = e => e.via ? [e.user, e.user ? `through ${e.via}` : `${e.via} (full 
 export async function auditSection() {
   const STEP = 200;
   let limit = STEP, seq = 0;
-  const [entries, users] = await Promise.all([api('/audit?limit=' + STEP), api('/users')]);
+  const [entries, users, set] = await Promise.all([api('/audit?limit=' + STEP), api('/users'), api('/audit/settings')]);
   const user = h('select', { onchange: () => { limit = STEP; load(); } },
     h('option', { value: '' }, 'Everyone'), users.map(u => h('option', { value: u.name }, u.name)));
   const box = h('div');
@@ -43,9 +43,24 @@ export async function auditSection() {
     if (r && n === seq) show(r);
   };
   show(entries);
+  const keep = h('input', { type: 'number', min: 0, step: 1, value: Math.round(set.keep / 86400), required: true });
+  const fwd = h('input', { value: set.forward, placeholder: 'udp://siem:514, tls://siem:6514 or https://siem/hook' });
+  const auth = h('input', { type: 'password', autocomplete: 'off', placeholder: set.hasAuth ? 'unchanged' : 'none' });
+  const settings = h('form', {
+    onsubmit: e => {
+      e.preventDefault();
+      const body = { keep: keep.value * 86400, forward: fwd.value.trim() };
+      if (auth.value) body.auth = auth.value;
+      attempt(() => api('/audit/settings', { method: 'PUT', body }), 'Audit settings saved');
+    },
+  }, field('Keep in the log store (days)', keep, 'As the feed server/audit, which admins can search in Explore and alert on with query rules. 0 means until the log store is full.'),
+  field('Send on to a SIEM', fwd, 'Each entry as RFC 5424 syslog over UDP, TCP or TLS, or as JSON to a webhook. Empty sends nothing.'),
+  field('Webhook Authorization header', auth, 'Like Bearer … or Splunk …, if the webhook needs one.'),
+  set.error && h('p', { class: 'warn' }, 'The last entry could not be sent: ' + set.error),
+  buttons(h('button', { class: 'primary' }, 'Save audit settings')));
   return h('section', {}, h('h3', {}, 'Audit'),
     h('p', { class: 'hint' }, 'What each user did: logins, buttons pressed and settings changed. Restoring a backup never removes these entries.'),
-    field('Show', user), box, h('div', {}, more));
+    field('Show', user), box, h('div', {}, more), settings);
 }
 
 const KINDS = { error: 'Error', ok: 'Working', off: 'Turned off', action: 'Button', change: 'Change', online: 'Online', offline: 'Offline' };

@@ -60,7 +60,7 @@ func (s *Server) lokiParams(w http.ResponseWriter, r *http.Request, instant bool
 		lokiError(w, http.StatusBadRequest, "bad start, end or time")
 		return nil, nil, false
 	}
-	rq := &runQuery{ls: ls, see: s.visibleStreams(r), history: s.historyLines(r), from: from, to: to, limit: 100, forward: q.Get("direction") == "forward"}
+	rq := &runQuery{ls: ls, see: s.visibleStreams(r), history: s.historyLines(r), who: s.seeKey(r), from: from, to: to, limit: 100, forward: q.Get("direction") == "forward"}
 	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 {
 		rq.limit = n
 	}

@@ -159,18 +159,23 @@ func pinnedTLS(pin string) *tls.Config {
 
 // moduleProxy gives an agent's modules a plain-HTTP address on this machine that forwards to the
 // HTTPS server over the agent's checked connection, so their scripts don't need the certificate.
+// With several server addresses, it forwards to the one the agent uses at the time.
 func (a *agent) moduleProxy() (string, error) {
-	target, err := url.Parse(a.server)
-	if err != nil {
-		return "", err
+	for _, t := range a.targets {
+		if _, err := url.Parse(t.url); err != nil {
+			return "", err
+		}
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", err
 	}
 	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: &httputil.ReverseProxy{
-		Rewrite:   func(r *httputil.ProxyRequest) { r.SetURL(target) },
-		Transport: agentClient.Transport,
+		Rewrite: func(r *httputil.ProxyRequest) {
+			u, _ := url.Parse(a.target().url)
+			r.SetURL(u)
+		},
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) { return a.target().client.Transport.RoundTrip(r) }),
 	}}
 	go srv.Serve(ln)
 	go func() {
@@ -179,6 +184,10 @@ func (a *agent) moduleProxy() (string, error) {
 	}()
 	return "http://" + ln.Addr().String(), nil
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // mixedListener serves HTTPS and, on the same port, plain HTTP for agents installed before the
 // server had HTTPS: the server sends them its pin and they move over (see agent.moveToHTTPS).

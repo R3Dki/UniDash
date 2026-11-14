@@ -10,6 +10,7 @@ machine remotely (SSH, terminal, remote desktop) exists.
 | Built-in HTTPS, agents pinning the server's key, plain-HTTP agents moved over | built |
 | Audit log of what users and server sources do | built |
 | A key per server source, limited to a user's permissions (Runs as) | built |
+| Groups, single sign-on (OpenID Connect) and login through a trusted proxy | built |
 | Second key for remote sessions (password choice) | decided, built with the first remote module |
 | Remote session protections, each one optional | decided, built with the first remote module |
 | Network limits, per-machine grants, panic button, token rotation | planned |
@@ -120,8 +121,10 @@ Two-factor login was dropped from the plan; it can be added on top later.
 Built as *Server settings → Audit*: logins and failed logins, every button pressed, every settings change, by
 whom (a user, or a server source "through" its key), from which device. It lives in `audit.sqlite` in the data
 folder, outside the log database, so restoring a backup never rolls it back. Both database files are readable
-only by the server's own user. Planned on top: entries in each
-agent's own journal, and remote session starts and ends.
+only by the server's own user. Each entry is also a line of the log feed `server/audit`, which only admins can
+read (not users allowed every module, and not agents), and can be forwarded to a SIEM as RFC 5424 syslog (UDP,
+TCP or TLS, checked against the system's authorities) or as JSON to a webhook, whose `Authorization` header is
+never sent to browsers. Planned on top: entries in each agent's own journal, and remote session starts and ends.
 
 Each server source's module gets its own API key. With *Runs as* set to a user, the key has exactly that
 user's permissions, so a scheduler can be limited to "Power: Shut down"; without it, it has full access, as
@@ -149,6 +152,8 @@ also writes its own entries to the local journal, where the server can't erase t
   agents.
 - **Modules don't need the certificate.** The server's modules reach it over plain HTTP on loopback; an
   agent's modules go through a small loopback proxy in the agent, which uses the pinned connection.
+- **Several server addresses** each have their own pin and their own move to HTTPS; an agent failing over
+  never trusts one address's key for another.
 - **Agents on plain HTTP move over.** The port also accepts plain HTTP, but only for the agent API;
   browsers are redirected. An agent connecting that way is sent the pin, checks that the same address
   answers over HTTPS with that key, saves the move in its state folder and restarts on HTTPS. The pin
@@ -180,6 +185,50 @@ Each protection is a setting the admin can turn on or off, all on by default:
 - **Hash pins** are part of the local policy (built).
 - **Later:** signed module bundles for community modules, and a per-module sandbox. For example, a `read`
   module gets no network and a read-only filesystem.
+
+### 8. Groups, single sign-on and proxy login (built)
+
+Set up under *Server settings → Users* (groups) and *Server settings → Login*; the README shows provider setups.
+
+- **Groups** give their members modules, actions, dashboards and creating dashboards, on top of the user's own:
+  the union, per dashboard the best access any of them gives. Being an admin is never given by a group: it stays
+  per user, so a provider's group claim or a proxy header can't make anyone an admin, and the "at least one
+  admin" rule keeps holding.
+- **OpenID Connect** works with any provider that has discovery (`/.well-known/openid-configuration`, cached an
+  hour). The flow is the authorization code flow with PKCE (S256), `state` and `nonce`; those three live in a
+  cookie for that one path, HttpOnly, SameSite=Lax (the provider's redirect back is a cross-site top-level GET),
+  ten minutes long, deleted on the way back. The ID token's signature is checked against the provider's JWKS
+  (RS256/384/512, ES256/384, EdDSA; `none`, HMAC and a key of another type are refused; an unknown key id reads
+  the JWKS again at most once a minute, for key rotation), then `iss`, `aud`, `azp`, `exp`, `iat` (a minute of
+  clock difference) and `nonce`; state and nonce compare in constant time. Nothing from the token but the
+  user name and groups is kept. The session it ends in is an ordinary login: in the logins list with
+  "single sign-on (provider)", in the audit, with failures and their reason.
+- **The client secret** is kept in `state.json` like the server's other secrets: plain, in a file only the
+  server's user can read (mode 600). It's never sent to a browser (the settings say only that one is saved),
+  and changing the issuer drops it, so it can't be sent to another provider. Object storage's access and secret
+  key are kept and shown the same way; changing the endpoint drops them. They only ever sign requests (AWS
+  Signature Version 4): the secret itself is never sent, not even to the bucket.
+- **User names** come from the claim set (default `preferred_username`, else `email`), in lowercase, and must
+  be a valid UniDash name (letters, digits, `.`, `_`, `-`, `@`); nothing is rewritten, so two provider names can't
+  become one account. An email is refused when the provider says `email_verified: false`. A provider name that
+  matches an existing account logs in as that account, admins included: **the provider decides who is who**, so
+  use a claim users can't choose themselves, and turn off *Make an account on first login* with providers
+  anyone can sign up at (Google, a multi-tenant Entra app); then only accounts made beforehand can log in.
+- **Accounts made on first login** have no permissions of their own, only their groups'. When the provider
+  sends a groups claim, the user's groups become those (mapped, unknown ones dropped) at every login.
+- **Proxy login** believes the user header only from the trusted addresses (CIDRs), straight from the TCP
+  connection, never from `X-Forwarded-For`; other requests are treated as if the header weren't there. The same
+  list decides whose `X-Forwarded-Host` and `X-Forwarded-Proto` count for the redirect address. A header with
+  a name that can't be an account, or no account when making them is off, refuses the request instead of
+  falling back to a session. The proxy must overwrite the header on every request (Authelia, Caddy's
+  `forward_auth` with `copy_headers`, Traefik's `authResponseHeaders` and oauth2-proxy do), and UniDash's own
+  port must not be reachable around it, or the trusted list must not include the addresses that could. Header
+  logins carry the proxy's own cookie, so cross-site requests are stopped by the cross-origin protection every
+  change already goes through.
+- **Passwords for admins only** keeps a way in when the provider is down, while everyone else must use single
+  sign-on or the proxy.
+- **Not logged:** codes, tokens and the secret never reach the audit or the server log; errors name the step
+  that failed and the provider's error code.
 
 ## What's next
 

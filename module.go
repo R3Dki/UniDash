@@ -119,7 +119,9 @@ type Action struct {
 	Name    string `json:"name"`
 	Label   string `json:"label"`
 	Confirm bool   `json:"confirm,omitempty"`
-	Hidden  bool   `json:"hidden,omitempty"` // no button, but callable through the feeds API
+	Hidden  bool   `json:"hidden,omitempty"`  // no button, but callable through the feeds API
+	Returns string `json:"returns,omitempty"` // "json": its output is data for the widget, not a message
+	Cache   int    `json:"cache,omitempty"`   // seconds an answer is reused for the same arguments; only for actions that just read
 }
 
 // check validates a manifest, which may come from an agent, and fills in defaults.
@@ -164,6 +166,14 @@ func (m *Manifest) check(id string) error {
 		}
 		if k.Scale != "zoom" && k.Scale != "" {
 			return fmt.Errorf("widget %q: scale must be zoom or left out, not %q", k.Name, k.Scale)
+		}
+	}
+	for _, a := range m.Actions {
+		if a.Returns != "" && a.Returns != "json" {
+			return fmt.Errorf("action %s: returns must be json or left out", a.Name)
+		}
+		if a.Cache != 0 && (a.Returns != "json" || a.Cache < 0 || a.Cache > 3600) {
+			return fmt.Errorf("action %s: cache is up to 3600 seconds, and only for actions that return json", a.Name)
 		}
 	}
 	if m.Logs != nil {
@@ -491,6 +501,26 @@ func (m *Module) act(ctx context.Context, env []string, action string, args map[
 	var out tail
 	cmd := m.command(ctx, env, action)
 	cmd.Stdout, cmd.Stderr = &out, &out
+	if m.returnsJSON(action) { // data for a widget: all of stdout, up to a limit, with errors kept apart
+		data := &cappedOutput{max: maxActionData}
+		cmd.Stdout = data
+		err := cmd.Run()
+		if err == nil && data.over {
+			err = fmt.Errorf("its answer is over %d MB", maxActionData>>20)
+		}
+		if err != nil {
+			var e struct{ Error string }
+			if json.Unmarshal(data.b, &e) == nil && e.Error != "" { // the module's own reason, like a query's syntax error
+				return e.Error, errors.New(clip(e.Error, 2048))
+			}
+			msg := out.String()
+			if msg == "" {
+				msg = clip(strings.TrimSpace(string(data.b)), 2048)
+			}
+			return msg, fmt.Errorf("%v: %s", err, msg)
+		}
+		return string(data.b), nil
+	}
 	if err := cmd.Run(); err != nil {
 		if msg := out.String(); msg != "" {
 			return msg, fmt.Errorf("%v: %s", err, msg)
@@ -659,6 +689,45 @@ func toJSON(line []byte) []byte {
 }
 
 // tail keeps the last 2 KB written to it.
+// maxActionData is the most an action that returns data may print: under the 4 MB message
+// limit even once quoted, as an agent sends it back.
+const maxActionData = 2 << 20
+
+func (m *Manifest) returnsJSON(action string) bool {
+	for _, a := range m.Actions {
+		if a.Name == action {
+			return a.Returns == "json"
+		}
+	}
+	return false
+}
+
+// cacheFor is how long an action's answers may be reused: 0 for most.
+func (m *Manifest) cacheFor(action string) time.Duration {
+	for _, a := range m.Actions {
+		if a.Name == action {
+			return time.Duration(a.Cache) * time.Second
+		}
+	}
+	return 0
+}
+
+// cappedOutput keeps what's written up to max bytes, and notes when there was more.
+type cappedOutput struct {
+	b    []byte
+	max  int
+	over bool
+}
+
+func (c *cappedOutput) Write(p []byte) (int, error) {
+	if room := c.max - len(c.b); len(p) > room {
+		c.b, c.over = append(c.b, p[:max(room, 0)]...), true
+	} else {
+		c.b = append(c.b, p...)
+	}
+	return len(p), nil
+}
+
 type tail struct{ b []byte }
 
 func (t *tail) Write(p []byte) (int, error) {

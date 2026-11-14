@@ -7,6 +7,8 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/netip"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -14,9 +16,22 @@ import (
 	"time"
 )
 
-// who returns the logged-in user, or, while login is turned off, the admin for everyone without a
+// userRe is what user and group names look like: lowercase, and also email addresses, which single
+// sign-on often uses as names.
+var userRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._@-]{0,63}$`)
+
+// who returns the logged-in user with their groups' permissions added (see account and withGroups).
+func (s *Server) who(r *http.Request) (string, *User) {
+	name, u := s.account(r)
+	if u != nil && len(u.Groups) > 0 {
+		s.st.view(func(st *State) { u = withGroups(st, u) })
+	}
+	return name, u
+}
+
+// account returns the logged-in user, or, while login is turned off, the admin for everyone without a
 // valid login. Users are replaced on change, never edited, so u can be read after unlocking.
-func (s *Server) who(r *http.Request) (name string, u *User) {
+func (s *Server) account(r *http.Request) (name string, u *User) {
 	if src := s.sourceOf(r); src != "" { // a server source's key: its Runs as user, never anyone else
 		s.st.view(func(st *State) {
 			if in := st.Instances[src]; in != nil && in.RunAs != "" && st.Users[in.RunAs] != nil {
@@ -40,6 +55,9 @@ func (s *Server) who(r *http.Request) (name string, u *User) {
 		if u != nil {
 			return name, u
 		}
+	}
+	if name, u, ok := s.proxyUser(r); ok { // a trusted reverse proxy that logged them in
+		return name, u
 	}
 	c, err := r.Cookie("session")
 	now := time.Now().Unix()
@@ -99,7 +117,7 @@ func (u *User) access(name string, d *Dashboard) string {
 
 // canSee says whether the user may see a module's widgets and data.
 func (u *User) canSee(module string) bool {
-	return u != nil && (u.Admin || slices.Contains(u.Modules, "*") || slices.Contains(u.Modules, module))
+	return u != nil && (u.Admin || module != auditModule && (slices.Contains(u.Modules, "*") || slices.Contains(u.Modules, module)))
 }
 
 // canRun says whether the user may run a module's action. Only modules the user may see count.
@@ -133,10 +151,16 @@ func isHTTPS(r *http.Request) bool {
 
 func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	name, u := s.who(r)
-	var off, auto bool
-	s.st.view(func(st *State) { off, auto = loginOff(st), st.Login.AutoLogin })
+	var off, auto, adminPw bool
+	sso := ""
+	s.st.view(func(st *State) {
+		off, auto, adminPw = loginOff(st), st.Login.AutoLogin, st.Login.AdminPasswordsOnly
+		if st.Login.OIDC.Enabled {
+			sso = cmp.Or(st.Login.OIDC.Label, "Log in with single sign-on")
+		}
+	})
 	writeJSON(w, map[string]any{"user": name, "admin": u != nil && u.Admin, "create": u != nil && (u.Admin || u.Edit),
-		"noLogin": off, "autoLogin": auto})
+		"noLogin": off, "autoLogin": auto, "sso": sso, "adminPasswordsOnly": adminPw})
 }
 
 // dummyHash is checked for unknown user names, so the time taken doesn't tell which names exist.
@@ -156,10 +180,10 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.loginMu.Unlock()
-	hash, auto := "", false
+	hash, auto, adminOnly := "", false, false
 	s.st.view(func(st *State) {
 		if u := st.Users[in.User]; u != nil {
-			hash = u.Password
+			hash, adminOnly = u.Password, !u.Admin && st.Login.AdminPasswordsOnly
 		}
 		auto = st.Login.AutoLogin
 	})
@@ -169,17 +193,49 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "wrong user name or password", http.StatusUnauthorized)
 		return
 	}
+	if adminOnly {
+		s.logAudit(auditEntry{User: in.User, Device: device(r), What: "Failed to log in", Error: "passwords are for admins only"})
+		http.Error(w, "passwords are for admins only here; log in with single sign-on", http.StatusForbidden)
+		return
+	}
+	l, err := s.session(w, r, in.User, "", in.Remember && auto, func(st *State) error {
+		if st.Users[in.User].Password != hash {
+			return errors.New("the user just changed, try again")
+		}
+		return nil
+	})
+	if err != nil {
+		httpError(w, err)
+		return
+	}
+	what := "Logged in"
+	if l.Expires == 0 {
+		what += ", automatically from now on on this device"
+	}
+	s.logAudit(auditEntry{User: in.User, Device: l.Device, What: what, OK: true})
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// session logs r's browser in as user: a session cookie and an entry in the logins list. via says how
+// ("" for a password); forever is automatic login on that device. check, if given, runs under the state
+// lock first and can refuse.
+func (s *Server) session(w http.ResponseWriter, r *http.Request, user, via string, forever bool, check func(*State) error) (*Login, error) {
 	tok, now := rand.Text(), time.Now()
-	l := &Login{User: in.User, Device: device(r), Created: now.Unix()}
+	l := &Login{User: user, Device: device(r), Created: now.Unix(), Via: via}
 	c := &http.Cookie{Name: "session", Value: tok, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: isHTTPS(r)}
-	if in.Remember && auto {
+	if forever {
 		c.MaxAge = 10 * 365 * 24 * 3600
 	} else {
 		l.Expires = now.Add(7 * 24 * time.Hour).Unix()
 	}
 	err := s.st.update(func(st *State) error {
-		if u := st.Users[in.User]; u == nil || u.Password != hash {
+		if st.Users[user] == nil {
 			return errors.New("the user just changed, try again")
+		}
+		if check != nil {
+			if err := check(st); err != nil {
+				return err
+			}
 		}
 		maps.DeleteFunc(st.Logins, func(_ string, x *Login) bool {
 			return x.Expires != 0 && x.Expires < now.Unix() || st.Users[x.User] == nil
@@ -188,16 +244,10 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return nil
 	})
 	if err != nil {
-		httpError(w, err)
-		return
+		return nil, err
 	}
 	http.SetCookie(w, c)
-	what := "Logged in"
-	if l.Expires == 0 {
-		what += ", automatically from now on on this device"
-	}
-	s.logAudit(auditEntry{User: in.User, Device: l.Device, What: what, OK: true})
-	w.WriteHeader(http.StatusNoContent)
+	return l, nil
 }
 
 var (
@@ -299,11 +349,14 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
 		Modules    []string          `json:"modules"`
 		Actions    []string          `json:"actions"`
 		Dashboards map[string]string `json:"dashboards"`
+		Groups     []string          `json:"groups"`
+		Password   bool              `json:"password"` // has one; single sign-on users may not
 	}
 	out := []view{}
 	s.st.view(func(st *State) {
 		for name, u := range st.Users {
-			out = append(out, view{name, u.Admin, u.Edit, append([]string{}, u.Modules...), append([]string{}, u.Actions...), maps.Clone(u.Dashboards)})
+			out = append(out, view{name, u.Admin, u.Edit, append([]string{}, u.Modules...), append([]string{}, u.Actions...), maps.Clone(u.Dashboards),
+				append([]string{}, u.Groups...), u.Password != ""})
 		}
 	})
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -317,6 +370,7 @@ func (s *Server) putUser(w http.ResponseWriter, r *http.Request) {
 		Admin, Edit      bool
 		Modules, Actions []string
 		Dashboards       map[string]string
+		Groups           []string // nil keeps them
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -332,21 +386,36 @@ func (s *Server) putUser(w http.ResponseWriter, r *http.Request) {
 	err := s.st.update(func(st *State) error {
 		old := st.Users[name]
 		switch {
-		case old == nil && hash == "":
+		case old == nil && hash == "" && !st.Login.OIDC.Enabled && st.Login.Proxy.Header == "":
 			return errors.New("a new user needs a password")
 		case old != nil && old.Admin && !in.Admin && admins(st) == 1:
 			return errors.New("there must be at least one admin")
 		}
-		u := &User{Password: hash, Admin: in.Admin, Edit: in.Edit,
-			Modules: append([]string{}, in.Modules...), Actions: append([]string{}, in.Actions...), Dashboards: map[string]string{}}
+		u := &User{}
+		if old != nil {
+			*u = *old // what this form doesn't set, like their favorites, stays
+		}
+		u.Password, u.Admin, u.Edit = hash, in.Admin, in.Edit
+		u.Modules, u.Actions, u.Dashboards = append([]string{}, in.Modules...), append([]string{}, in.Actions...), map[string]string{}
 		for slug, a := range in.Dashboards {
 			if slug == "*" || st.Dashboards[slug] != nil { // a dashboard deleted meanwhile drops out
 				u.Dashboards[slug] = a
 			}
 		}
-		if hash == "" {
+		if in.Groups != nil {
+			u.Groups = []string{}
+			for _, g := range in.Groups {
+				if st.Groups[g] == nil {
+					return errors.New("no group " + g)
+				}
+				u.Groups = append(u.Groups, g)
+			}
+			slices.Sort(u.Groups)
+			u.Groups = slices.Compact(u.Groups)
+		}
+		if hash == "" && old != nil {
 			u.Password = old.Password
-		} else {
+		} else if hash != "" {
 			dropLogins(st, name)
 		}
 		st.Users[name] = u
@@ -360,8 +429,8 @@ func (s *Server) putUser(w http.ResponseWriter, r *http.Request) {
 }
 
 func checkUser(name, password string, modules, actions []string, dashboards map[string]string) error {
-	if !nameRe.MatchString(name) {
-		return errors.New("use lowercase letters, digits and dashes for the name")
+	if !userRe.MatchString(name) {
+		return errors.New("use lowercase letters, digits, dashes, dots, underscores and @ for the name")
 	}
 	if password != "" && len(password) < 8 {
 		return errors.New("the password needs at least 8 characters")
@@ -443,6 +512,7 @@ func (s *Server) listLogins(w http.ResponseWriter, r *http.Request) {
 		Created int64  `json:"created"`
 		Expires int64  `json:"expires"`
 		Current bool   `json:"current"`
+		Via     string `json:"via"`
 	}
 	cur := ""
 	if c, err := r.Cookie("session"); err == nil {
@@ -453,7 +523,7 @@ func (s *Server) listLogins(w http.ResponseWriter, r *http.Request) {
 	s.st.view(func(st *State) {
 		for id, l := range st.Logins {
 			if l.Expires == 0 || now < l.Expires {
-				out = append(out, view{id, l.User, l.Device, l.Created, l.Expires, id == cur})
+				out = append(out, view{id, l.User, l.Device, l.Created, l.Expires, id == cur, l.Via})
 			}
 		}
 	})
@@ -472,9 +542,13 @@ func (s *Server) deleteLogin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) getLoginSettings(w http.ResponseWriter, r *http.Request) {
 	var v struct {
 		LoginSettings
-		OnlyAdmin bool `json:"onlyAdmin"`
+		OnlyAdmin bool   `json:"onlyAdmin"`
+		HasSecret bool   `json:"hasSecret"` // the client secret itself never leaves the server
+		Callback  string `json:"callback"`  // the redirect URI to register at the provider
 	}
 	s.st.view(func(st *State) { v.LoginSettings, v.OnlyAdmin = st.Login, onlyAdmin(st) })
+	v.HasSecret, v.OIDC.ClientSecret = v.OIDC.ClientSecret != "", ""
+	v.Callback = baseURL(r, v.LoginSettings) + "/login/oidc/callback"
 	writeJSON(w, v)
 }
 
@@ -483,9 +557,16 @@ func (s *Server) putLoginSettings(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
+	if err := in.check(); err != nil {
+		httpError(w, err)
+		return
+	}
 	err := s.st.update(func(st *State) error {
 		if in.Disabled && !st.Login.Disabled && !onlyAdmin(st) {
 			return errors.New("login can only be turned off while the admin is the only user")
+		}
+		if in.OIDC.ClientSecret == "" && in.OIDC.Issuer == st.Login.OIDC.Issuer { // empty keeps it, but never for another provider
+			in.OIDC.ClientSecret = st.Login.OIDC.ClientSecret
 		}
 		st.Login = in
 		return nil
@@ -495,6 +576,41 @@ func (s *Server) putLoginSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+var headerRe = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
+
+// check says what's wrong with the login settings, if anything.
+func (l *LoginSettings) check() error {
+	o, p := l.OIDC, l.Proxy
+	if l.PublicURL != "" && !webURL(l.PublicURL) {
+		return errors.New("the public address must look like https://dash.example.com")
+	}
+	if o.Enabled && (!webURL(o.Issuer) || o.ClientID == "") {
+		return errors.New("single sign-on needs the provider's issuer address and a client ID")
+	}
+	if o.Scopes != "" && !slices.Contains(strings.Fields(o.Scopes), "openid") {
+		return errors.New("the scopes must include openid")
+	}
+	if len(o.Label) > 100 || len(o.UserClaim) > 100 || len(o.GroupsClaim) > 100 || len(l.GroupMap) > 1000 {
+		return errors.New("a single sign-on setting is too long")
+	}
+	for _, h := range []string{p.Header, p.GroupsHeader} {
+		if h != "" && !headerRe.MatchString(h) {
+			return errors.New("bad header name " + clip(h, 64))
+		}
+	}
+	if p.Header != "" && len(p.Trusted) == 0 {
+		return errors.New("logging in through a proxy needs the proxy's addresses")
+	}
+	for _, t := range p.Trusted {
+		if _, err := netip.ParsePrefix(t); err != nil {
+			if _, err := netip.ParseAddr(t); err != nil {
+				return errors.New("not an address or CIDR: " + clip(t, 64))
+			}
+		}
+	}
+	return nil
 }
 
 // ---- server sources' keys

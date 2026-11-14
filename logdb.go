@@ -157,8 +157,10 @@ func (s *Server) openLogDB() {
 
 // defineTables brings the tables of this server's modules and the connected agents' up to date.
 func (s *Server) defineTables(db *logDB) {
-	if err := db.define(selfModule, &selfManifest); err != nil {
-		log.Printf("log database: %v", err)
+	for id, m := range builtinModules {
+		if err := db.define(id, m); err != nil {
+			log.Printf("log database: %v", err)
+		}
 	}
 	for id, m := range s.mods {
 		if err := db.define(id, &m.Manifest); err != nil {

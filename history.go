@@ -202,11 +202,13 @@ func (s *Server) historyLoop() {
 		if err := s.compactHistory(time.Now().Unix()); err != nil {
 			log.Printf("history: %v", err)
 		}
+		s.pruneAnnotations(time.Now().Unix())
 		if ls := s.hub.logs.Load(); ls != nil {
-			set := s.historySettings()
-			if err := ls.retain(time.Now().Unix(), set.logsOf); err != nil {
+			keep := s.logsKeep(s.historySettings())
+			if err := ls.retain(time.Now().Unix(), keep); err != nil {
 				log.Printf("log store: %v", err)
 			}
+			ls.cacheRetained(time.Now().Unix(), keep)
 		}
 		backupMu.Unlock()
 	}

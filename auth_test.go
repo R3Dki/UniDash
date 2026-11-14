@@ -151,7 +151,10 @@ func TestPermissionsHTTP(t *testing.T) {
 		st.Instances["tick"] = &Instance{Module: "tick"}
 		st.Instances["other"] = &Instance{Module: "other"}
 		st.Dashboards["home"] = &Dashboard{Slug: "home", Name: "Home", Widgets: widgets}
-		st.Dashboards["pub"] = &Dashboard{Slug: "pub", Name: "Pub", Public: true, Widgets: widgets}
+		st.Dashboards["pub"] = &Dashboard{Slug: "pub", Name: "Pub", Public: true, Widgets: append(slices.Clone(widgets), // guests get the query widgets that query nothing
+			&Widget{ID: "text", Feed: "query", Kind: "text", Options: json.RawMessage(`{"viz":"text","text":"hi"}`)},
+			&Widget{ID: "list", Feed: "query", Kind: "dashboards"},
+			&Widget{ID: "q", Feed: "query", Kind: "text", Options: json.RawMessage(`{"viz":"logs","query":"{module=\"x\"}"}`)})}
 	})
 	s.mods = loadModules(dir)
 	ts := httptest.NewServer(s.handler())
@@ -207,7 +210,7 @@ func TestPermissionsHTTP(t *testing.T) {
 	if b := getBoard("home", kid); b.widgets != "a" || b.actions != "tick/hello" || b.Edit || b.Admin || !b.CanControl {
 		t.Errorf("restricted user's dashboard: %+v", b)
 	}
-	if b := getBoard("pub", ""); b.widgets != "a,b" || b.actions != "" || b.CanControl {
+	if b := getBoard("pub", ""); b.widgets != "a,b,text,list" || b.actions != "" || b.CanControl {
 		t.Errorf("anonymous viewer's dashboard: %+v", b)
 	}
 	if b := getBoard("home", admin); b.widgets != "a,b" || b.actions != "other/poke,tick/bye,tick/hello" || !b.Edit || !b.Admin {
@@ -241,12 +244,12 @@ func TestPermissionsHTTP(t *testing.T) {
 		{"PUT", "/api/users/new", admin, `{"password":"password2","actions":["tick/x y"]}`, 400, "bad action"},
 		{"PUT", "/api/users/Bad", admin, `{"password":"password2"}`, 400, "name"},
 		{"PUT", "/api/users/kid", admin, `{"edit":true,"modules":["tick"],"actions":["tick/hello"],"dashboards":{"*":"edit","gone":"view"}}`, 204, ""},
-		{"GET", "/api/users", admin, "", 200, `{"name":"kid","admin":false,"edit":true,"modules":["tick"],"actions":["tick/hello"],"dashboards":{"*":"edit"}}`},
+		{"GET", "/api/users", admin, "", 200, `{"name":"kid","admin":false,"edit":true,"modules":["tick"],"actions":["tick/hello"],"dashboards":{"*":"edit"},"groups":[],"password":true}`},
 		{"PUT", "/api/users/new", admin, `{"password":"password2","dashboards":{"home":"own"}}`, 400, "view or edit"},
 		{"GET", "/api/permissions", admin, "", 200, `"other":{"name":"Other","actions":[{"name":"poke","label":"Poke"}]}`},
 		{"GET", "/api/logins", admin, "", 200, `"current":true`},
 		{"PUT", "/api/login-settings", admin, `{"disabled":true,"autoLogin":true}`, 400, "only user"},
-		{"GET", "/api/login-settings", admin, "", 200, `{"disabled":false,"autoLogin":true,"onlyAdmin":false}`},
+		{"GET", "/api/login-settings", admin, "", 200, `"onlyAdmin":false,"hasSecret":false`},
 
 		// Now an editor: kid still only sees tick, and saving the dashboard keeps the widget kid can't see.
 		{"GET", "/api/feeds", kid, "", 200, `"server/tick"`},

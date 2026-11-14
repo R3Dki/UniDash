@@ -7,15 +7,17 @@ import (
 )
 
 // The server watches itself: every 10 seconds the built-in feed server/unidash says how the log
-// store is doing (lines in, how far behind writing is, memory, disk) and how much memory the
-// server uses. It's saved like any module's data, so it can be charted and alerted on.
+// store is doing (lines in, how far behind writing is, memory, disk, and with object storage
+// uploads, failures and cache hits in those 10 seconds) and how much memory the server uses.
+// It's saved like any module's data, so it can be charted and alerted on.
 
 const selfModule = "unidash"
 
 var selfManifest = Manifest{Name: "UniDash", Description: "The server itself: its log store, memory and queries.", Keep: 1,
 	Size: [2]int{4, 3}, Interval: 10, Capabilities: []string{"read"},
 	Table: Columns{"logs.lines": "int", "logs.rate": "real", "logs.streams": "int", "logs.memory": "int", "logs.behind": "int",
-		"logs.store": "int", "logs.chunks": "int", "logs.queries": "int", "logs.queryMs": "real", "memory": "int", "goroutines": "int"}}
+		"logs.store": "int", "logs.chunks": "int", "logs.queries": "int", "logs.queryMs": "real", "memory": "int", "goroutines": "int",
+		"logs.uploads": "int", "logs.uploadBytes": "int", "logs.uploadErrors": "int", "logs.cacheHits": "int", "logs.cacheMisses": "int", "logs.fetchBytes": "int"}}
 
 func init() {
 	if err := selfManifest.check(selfModule); err != nil {
@@ -52,6 +54,7 @@ func (s *Server) selfLoop() {
 				st["queryMs"] = float64(ms-lastMs) / float64(n)
 			}
 			lastLines, lastQueries, lastMs = lines, queries, ms
+			ls.bucketStats(st)
 			msg["logs"] = st
 		}
 		last = time.Now()

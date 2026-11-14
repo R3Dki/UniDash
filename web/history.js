@@ -1,10 +1,13 @@
 // How long history is kept (a Settings section), and a chart of one feed's history.
-import { h, addStyle, api, attempt, buttons, field } from '/static/app.js';
+import { h, addStyle, api, attempt, buttons, bytes, field, provLocked, provBadge } from '/static/app.js';
 
 addStyle(`
 .hs-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 0.5rem; align-items: end; }
 .hs-rule { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr auto auto; gap: 0.5rem; align-items: end; }
 .hs-rule .check { margin-bottom: 0.5rem; white-space: nowrap; }
+.hs-rec { display: grid; grid-template-columns: 1fr 3fr 1fr auto; gap: 0.5rem; align-items: end; }
+.hs-rec .mono { font-family: var(--mono); }
+@media (max-width: 700px) { .hs-rec { grid-template-columns: 1fr 1fr; } .hs-rec label:nth-child(2) { grid-column: 1 / -1; } }
 .hs-chart { display: grid; gap: 0.4rem; }
 .hs-chart .bar { display: flex; gap: 0.4rem; flex-wrap: wrap; }
 .hs-chart .bar select { width: auto; flex: 1; }
@@ -67,7 +70,49 @@ export async function historySection() {
     h('fieldset', {}, h('legend', {}, 'Exceptions'),
       h('p', { class: 'hint' }, 'For a module everywhere (logs), or one feed (desk/logs, server/weather). Empty boxes follow the settings above; a feed\'s exception wins over its module\'s.'),
       ruleBox, h('button', { type: 'button', onclick: () => ruleRow('') }, 'Add an exception')),
-    buttons(h('button', { class: 'primary' }, 'Save history settings'))));
+    buttons(h('button', { class: 'primary' }, 'Save history settings'))), await objectStorePart());
+}
+
+// Object storage: older log chunks in an S3-compatible bucket, read back through a cache on disk.
+async function objectStorePart() {
+  const o = await api('/logs/objectstore');
+  const GB = 1 << 30;
+  const text = (v, attrs) => h('input', { value: v ?? '', ...attrs });
+  const on = h('input', { type: 'checkbox', checked: o.enabled }), pathStyle = h('input', { type: 'checkbox', checked: o.pathStyle });
+  const endpoint = text(o.endpoint, { placeholder: 'https://s3.eu-west-1.amazonaws.com' }), region = text(o.region, { placeholder: 'us-east-1' });
+  const bucket = text(o.bucket), prefix = text(o.prefix, { placeholder: 'unidash/' });
+  const kept = o.hasKeys ? 'Saved; leave empty to keep it' : '';
+  const access = text('', { placeholder: kept, autocomplete: 'off' }), secret = text('', { type: 'password', placeholder: kept, autocomplete: 'new-password' });
+  const sse = h('select', {}, [['', 'None'], ['AES256', 'AES256: keys kept by the bucket'], ['aws:kms', 'aws:kms: the default KMS key']]
+    .map(([v, t]) => h('option', { value: v, selected: v === (o.encryption || '') }, t)));
+  const after = num(days(o.after), { min: 0.042, required: true }), cache = num(+(o.cache / GB).toFixed(3), { required: true });
+  const body = () => ({ enabled: on.checked, endpoint: endpoint.value.trim(), region: region.value.trim(), bucket: bucket.value.trim(),
+    prefix: prefix.value.trim(), pathStyle: pathStyle.checked, accessKey: access.value.trim(), secretKey: secret.value,
+    encryption: sse.value, after: Math.round(after.value * DAY), cache: Math.round(cache.value * GB) });
+  const st = o.status;
+  return h('form', {
+    onsubmit: async e => {
+      e.preventDefault();
+      await attempt(() => api('/logs/objectstore', { method: 'PUT', body: body() }), 'Object storage settings saved');
+    },
+  }, h('fieldset', {}, h('legend', {}, 'Object storage'),
+    h('p', { class: 'hint' }, 'Moves older log chunks to an S3-compatible bucket: AWS S3, MinIO, Ceph, Cloudflare R2, Backblaze B2, or Google Cloud Storage through its S3 API. Their labels stay on this disk, and their lines are read back through a cache here. A chunk stays here until the bucket confirms it has it.'),
+    st && h('p', { class: 'hint' }, `In the bucket: ${st.moved} chunks (${bytes(st.movedBytes)} of lines). Waiting to move: ${st.waiting}. To delete: ${st.deleting}. Cache: ${bytes(st.cacheBytes)}.${st.error ? ' Last error: ' + st.error : ''}`),
+    h('label', { class: 'check' }, on, 'Move older chunks to the bucket'),
+    field('Endpoint', endpoint, 'Like https://s3.eu-west-1.amazonaws.com, https://<account>.r2.cloudflarestorage.com or http://nas:9000.'),
+    field('Region', region, 'Empty means us-east-1. R2 uses auto.'),
+    field('Bucket', bucket),
+    field('Prefix', prefix, 'Folders the keys start with, ending in /. Empty uses the whole bucket.'),
+    h('label', { class: 'check' }, pathStyle, 'Path-style addresses (endpoint/bucket), as MinIO and Ceph usually want'),
+    field('Access key', access),
+    field('Secret key', secret, 'Never shown again. A new endpoint needs both keys again.'),
+    field('Server-side encryption', sse),
+    field('Move chunks older than (days)', after, 'At least an hour (0.042 days).'),
+    field('Cache on this disk (GB)', cache, 'For chunks read back from the bucket; the least recently used go first. 0 means no cache.'),
+    buttons(h('button', {
+      type: 'button',
+      onclick: () => attempt(() => api('/logs/objectstore/test', { method: 'POST', body: body() }), 'Connected: UniDash can write, read, list and delete in the bucket'),
+    }, 'Test connection'), h('button', { class: 'primary' }, 'Save object storage'))));
 }
 
 const RANGES = [['1 hour', 3600], ['1 day', DAY], ['1 week', 7 * DAY], ['1 month', 30 * DAY], ['1 year', 365 * DAY]];
@@ -121,4 +166,32 @@ export function chart(feed) {
   };
   load();
   return box;
+}
+
+// Recording rules (a Settings section): metric queries saved every so often as the feed
+// server/recorded, so long charts and alerts read a few points instead of every line again.
+export async function recordingSection() {
+  const { rules } = await api('/recording');
+  const box = h('div');
+  const row = (r = { name: '', query: '', every: 60 }) => {
+    const ro = provLocked(r); // from a provisioning file: sent back as it is
+    const el = h('div', { class: 'hs-rec' },
+      field('Name', h('input', { value: r.name, required: true, pattern: '[a-zA-Z_][a-zA-Z0-9_:\\-]{0,63}', class: 'name', placeholder: 'errors', disabled: ro })),
+      field('Query', h('input', { value: r.query, required: true, class: 'query mono', placeholder: 'sum by (unit) (rate({module="logs"} | level="error" [5m]))', disabled: ro })),
+      field('Every (seconds)', num(r.every, { required: true, min: 15, max: 86400, class: 'every', disabled: ro })),
+      h('button', { type: 'button', 'aria-label': 'Remove this rule', onclick: () => el.remove(), disabled: ro }, '✕'), provBadge(r));
+    box.append(el);
+  };
+  (rules || []).forEach(row);
+  return h('section', {}, h('h3', {}, 'Recording rules'),
+    h('p', { class: 'hint' }, 'Metric queries the server runs every so often, saving each series\' value in the feed server/recorded (labeled rule, with the series\' labels, and the value as the field value). Charts and alerts over weeks then read a few points: last_over_time({feed="server/recorded", rule="errors"} | unwrap value [5m]) by (unit). Recorded lines are kept like other log lines; give the recorded module a longer time under History → Exceptions to chart further back.'),
+    h('form', {
+      onsubmit: async e => {
+        e.preventDefault();
+        const val = (r, c) => r.querySelector('.' + c).value;
+        const body = { rules: [...box.children].map(r => ({ name: val(r, 'name').trim(), query: val(r, 'query'), every: Math.round(+val(r, 'every')) })) };
+        await attempt(() => api('/recording', { method: 'PUT', body }), 'Recording rules saved');
+      },
+    }, box, h('button', { type: 'button', onclick: () => row() }, 'Add a rule'),
+    buttons(h('button', { class: 'primary' }, 'Save recording rules'))));
 }

@@ -1,8 +1,8 @@
 package main
 
-// Exporting and importing dashboards: a dashboard as one JSON file, with its name, look, widgets and
-// background, to keep as a copy or to bring to another UniDash server. Sharing (public, open controls) and
-// the owner stay behind; the importer owns the copy, like a dashboard they made.
+// Exporting and importing dashboards: a dashboard as one JSON file, with its name, look, widgets (and their
+// options), time range, variables, folder, tags and background, to keep as a copy or to bring to another
+// UniDash server. Versions stay behind too. Sharing (public, open controls) and the owner stay behind; the importer owns the copy, like one they made.
 
 import (
 	"encoding/base64"
@@ -23,7 +23,11 @@ type dashboardFile struct {
 	Name       string            `json:"name"`
 	Theme      map[string]string `json:"theme"`
 	CSS        string            `json:"css,omitempty"`
-	Widgets    []*Widget         `json:"widgets"`
+	Widgets    []*Widget         `json:"widgets"` // with their options
+	Time       *TimeRange        `json:"time,omitempty"`
+	Variables  []*Variable       `json:"variables,omitempty"`
+	Folder     string            `json:"folder,omitempty"`
+	Tags       []string          `json:"tags,omitempty"`
 	Background *fileBackground   `json:"background,omitempty"`
 }
 
@@ -43,7 +47,8 @@ func (s *Server) exportDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f := dashboardFile{Kind: "dashboard", Version: 1, Exported: time.Now().UTC().Truncate(time.Second),
-		Name: d.Name, Theme: d.Theme, CSS: d.CSS, Widgets: d.Widgets}
+		Name: d.Name, Theme: d.Theme, CSS: d.CSS, Widgets: unlinked(d.Widgets), Time: d.Time, Variables: d.Variables, // library widgets as copies
+		Folder: d.Folder, Tags: d.Tags}
 	if d.Background != "" {
 		if b, err := os.ReadFile(s.backgroundPath(d.Slug)); err == nil {
 			f.Background = &fileBackground{Type: d.Background, Data: base64.StdEncoding.EncodeToString(b)}
@@ -69,9 +74,11 @@ func (s *Server) importDashboard(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err)
 		return
 	}
-	if name, u := s.who(r); !u.Admin {
+	name, u := s.who(r)
+	if !u.Admin {
 		d.Owner = name
 	}
+	d.Saved, d.SavedBy = time.Now().Unix(), name
 	err = s.st.update(func(st *State) error {
 		base := slugify(d.Name)
 		d.Slug = base
@@ -101,12 +108,13 @@ func (f *dashboardFile) dashboard() (*Dashboard, []byte, error) {
 	if f.Version > 1 {
 		return nil, nil, errors.New("this dashboard file is from a newer UniDash; update this server first")
 	}
-	d := &Dashboard{Name: f.Name, Theme: f.Theme, CSS: f.CSS, Widgets: f.Widgets}
+	d := &Dashboard{Name: f.Name, Theme: f.Theme, CSS: f.CSS, Widgets: unlinked(f.Widgets), Time: f.Time, Variables: f.Variables,
+		Folder: f.Folder, Tags: f.Tags}
 	if d.Widgets == nil {
 		d.Widgets = []*Widget{}
 	}
 	for _, wd := range d.Widgets {
-		if wd != nil && !strings.Contains(wd.Feed, "/") {
+		if wd != nil && wd.Feed != "query" && !strings.Contains(wd.Feed, "/") {
 			return nil, nil, fmt.Errorf("widget %q has a bad source", wd.ID)
 		}
 	}
