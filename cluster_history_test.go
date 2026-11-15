@@ -47,7 +47,7 @@ func histSQL(db *logDB, query string) string {
 // TestPGSharedHistory runs the history tests with the history in PostgreSQL.
 func TestPGSharedHistory(t *testing.T) {
 	for name, test := range map[string]func(*testing.T){"compaction": TestHistoryCompaction, "off": TestHistoryOff,
-		"replay": TestLogDBReplay, "tables": TestLogDBTables, "query": TestQueryHistory} {
+		"replay": TestLogDBReplay, "tables": TestLogDBTables, "query": TestQueryHistory, "orgs": TestHistoryOrgs} {
 		t.Run(name, func(t *testing.T) {
 			testPG, testShared = pgURL(t), true
 			defer func() { testPG, testShared = "", false }()

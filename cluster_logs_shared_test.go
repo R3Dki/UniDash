@@ -16,16 +16,17 @@ import (
 	"time"
 )
 
-// sharedSetup shortens the cluster's timings and leases, and stops the compact holder's own rounds so tests run
-// them. It returns the test database's URL, a connection to it, and a bucket (newTestS3).
+// sharedSetup shortens the cluster's timings and leases, and stops the instances' own rounds after their first so
+// tests run them; covered held chunks go at the next round. It returns the test database's URL, a connection to it,
+// and a bucket (newTestS3).
 func sharedSetup(t *testing.T) (string, *sql.DB, *fakeS3) {
 	t.Helper()
 	u := pgURL(t)
 	fastGossip(t)
 	noStreamCache(t)
-	oldFor, oldEvery, oldShared := leaseFor, leaseEvery, sharedEvery
-	leaseFor, leaseEvery, sharedEvery = time.Second, 100*time.Millisecond, time.Hour
-	t.Cleanup(func() { leaseFor, leaseEvery, sharedEvery = oldFor, oldEvery, oldShared })
+	oldFor, oldEvery, oldShared, oldDelay := leaseFor, leaseEvery, sharedEvery, coverDelay
+	leaseFor, leaseEvery, sharedEvery, coverDelay = time.Second, 100*time.Millisecond, time.Hour, 0
+	t.Cleanup(func() { leaseFor, leaseEvery, sharedEvery, coverDelay = oldFor, oldEvery, oldShared, oldDelay })
 	pg, err := sql.Open("pgx", u)
 	if err != nil {
 		t.Fatal(err)
@@ -68,6 +69,100 @@ func indexCount(t *testing.T, pg *sql.DB, query string) (n int64) {
 		t.Fatal(err)
 	}
 	return n
+}
+
+// settle runs two upload rounds on each of nodes, as their loops would: owners upload, then every instance drops the
+// held chunks the index covers.
+func settle(t *testing.T, nodes ...*node) {
+	t.Helper()
+	for range 2 {
+		for _, n := range nodes {
+			ls := n.s.hub.logs.Load()
+			ls.cluster.moveLogs(ls) // its loop did at start: quietly done
+			if err := ls.cluster.uploadShared(ls); err != nil {
+				t.Fatalf("%s: %v", n.s.cluster.name, err)
+			}
+		}
+	}
+}
+
+// stored counts the lines in the chunks the index lists, read through n's cache.
+func stored(t *testing.T, n *node, pg *sql.DB) map[string]int {
+	t.Helper()
+	rows, err := pg.Query(pgQuery("SELECT key FROM _log_chunks"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var keys []string
+	for rows.Next() {
+		var k string
+		rows.Scan(&k)
+		keys = append(keys, k)
+	}
+	rows.Close()
+	out := map[string]int{}
+	for _, k := range keys {
+		data, err := n.s.hub.logs.Load().objectData(t.Context(), k)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries, _ := decodeChunk(data)
+		for _, e := range entries {
+			out[e.line]++
+		}
+	}
+	return out
+}
+
+// heldCount is how many held chunks n has.
+func heldCount(n *node) (k int) {
+	n.s.hub.logs.Load().sql.QueryRow("SELECT count(*) FROM chunks").Scan(&k)
+	return k
+}
+
+// writer is the instance that wrote the one chunk of the stream whose unit is unit.
+func writer(t *testing.T, pg *sql.DB, unit string) (w string) {
+	t.Helper()
+	err := pg.QueryRow(pgQuery("SELECT c.writer FROM _log_chunks c JOIN _log_streams s ON s.id = c.stream WHERE s.labels LIKE $1"), "%"+unit+"%").Scan(&w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// appendTo adds lines of desk/logs to some instances alone, as a quorum write that missed the others would.
+func appendTo(t *testing.T, msgs [][]byte, nodes ...*node) {
+	t.Helper()
+	var lines []parsedLine
+	for _, m := range msgs {
+		lines = append(lines, journalSpec.parse(m, time.Now().UnixNano(), 0)...)
+	}
+	for _, n := range nodes {
+		ls := n.s.hub.logs.Load()
+		if _, err := ls.appendLocal(1, "desk/logs", "logs", lines, 0); err != nil {
+			t.Fatal(err)
+		}
+		ls.sync()
+	}
+}
+
+// ownersOf is the instances keeping the stream of desk/logs whose unit is unit, in ring order.
+func ownersOf(t *testing.T, unit string, nodes ...*node) []*node {
+	t.Helper()
+	ls := nodes[0].s.hub.logs.Load()
+	st := ls.localStreams(func(l map[string]string) bool { return l["unit"] == unit })
+	if len(st) != 1 {
+		t.Fatalf("%d streams of %s", len(st), unit)
+	}
+	var out []*node
+	for _, name := range nodes[0].s.cluster.owners(ringKey(st[0]), len(nodes)) {
+		for _, n := range nodes {
+			if n.s.cluster.name == name {
+				out = append(out, n)
+			}
+		}
+	}
+	return out
 }
 
 // compactAt runs n's compact work at now, as its loop would.
@@ -164,8 +259,9 @@ func TestClusterLogsShared(t *testing.T) {
 	}
 	endTail() // else stopping a waits for b's tail of it
 
-	// Flushed: chunks in the bucket, rows in the index, and nothing left in a's logs.sqlite but streams.
+	// Flushed and uploaded: chunks in the bucket, rows in the index, and nothing left in a's logs.sqlite but streams.
 	a.s.hub.logs.Load().flushDue(true)
+	settle(t, a)
 	if n := indexCount(t, pg, "SELECT count(*) FROM _log_chunks"); n != 7 {
 		t.Errorf("%d chunks in the index, want one for each of the 7 streams", n)
 	}
@@ -263,8 +359,9 @@ func TestClusterLogsSharedReplicas(t *testing.T) {
 	for _, n := range []*node{a, b, c} {
 		n.s.hub.logs.Load().flushDue(true)
 	}
-	if streams, chunks := indexCount(t, pg, "SELECT count(*) FROM _log_streams"), indexCount(t, pg, "SELECT count(*) FROM _log_chunks"); chunks != 2*streams || streams == 0 {
-		t.Fatalf("%d chunks of %d streams, want one from each of 2 replicas", chunks, streams)
+	settle(t, a, b, c)
+	if streams, chunks := indexCount(t, pg, "SELECT count(*) FROM _log_streams"), indexCount(t, pg, "SELECT count(*) FROM _log_chunks"); chunks != streams || streams == 0 {
+		t.Fatalf("%d chunks of %d streams, want one each, from its owner", chunks, streams)
 	}
 
 	run := func(ls *logStore, q string) *queryResult {
@@ -403,9 +500,9 @@ func TestClusterLogsSharedMove(t *testing.T) {
 	}
 	sendLogs(t, a, "desk/logs", journal(now-10, "6", "u1", "shared one"))
 	ls.flushDue(true)
-	if n := indexCount(t, pg, "SELECT count(*) FROM _log_chunks"); n != 5 {
-		t.Errorf("%d chunks after a flush in shared storage", n)
-	}
+	waitForT(t, "its loop to upload the new chunk", func() bool {
+		return indexCount(t, pg, "SELECT count(*) FROM _log_chunks") == 5 && heldCount(a) == 0
+	})
 
 	// Back to local only once shared storage is empty.
 	put := func() (int, string) {
@@ -427,4 +524,153 @@ func TestClusterLogsSharedMove(t *testing.T) {
 	if code, body := put(); code != http.StatusOK || indexCount(t, pg, "SELECT count(*) FROM _log_moved") != 0 {
 		t.Errorf("switching back once it's empty: %d %s", code, body)
 	}
+}
+
+// sharedTrio is three instances keeping every stream, with 20 lines of desk/logs on each, of units u0 and u1.
+func sharedTrio(t *testing.T) (pg *sql.DB, f *fakeS3, nodes []*node, now int64) {
+	t.Helper()
+	u, pg, f := sharedSetup(t)
+	a := sharedLogNode(t, "a", u, f, "shared", nodeOpts{})
+	b := sharedLogNode(t, "b", u, f, "shared", nodeOpts{peers: []string{a.host()}})
+	c := sharedLogNode(t, "c", u, f, "shared", nodeOpts{peers: []string{a.host()}})
+	nodes = []*node{a, b, c}
+	for _, n := range nodes {
+		n.s.st.update(func(st *State) error { st.Cluster.Replicas = 3; return nil })
+	}
+	clusterUp(t, nodes...)
+	now = time.Now().Unix()
+	var msgs [][]byte
+	for i := range 20 {
+		msgs = append(msgs, journal(now-100+int64(i), "6", fmt.Sprintf("u%d.service", i%2), fmt.Sprint("line ", i)))
+	}
+	sendLogs(t, a, "desk/logs", msgs...)
+	waitForT(t, "every instance to have every line", func() bool {
+		for _, n := range nodes {
+			if len(localLines(t, n)) != 20 {
+				return false
+			}
+		}
+		return true
+	})
+	return pg, f, nodes, now
+}
+
+// onceEach checks the bucket holds want lines, each once.
+func onceEach(t *testing.T, n *node, pg *sql.DB, want int) {
+	t.Helper()
+	got := stored(t, n, pg)
+	if len(got) != want {
+		t.Errorf("%d lines stored, want %d", len(got), want)
+	}
+	for l, k := range got {
+		if k != 1 {
+			t.Errorf("%q stored %d times", l, k)
+		}
+	}
+}
+
+// TestClusterLogsSharedOwner checks each stream is uploaded once, by its owner, with a line a quorum write left it
+// without, and the replicas then drop their held copies.
+func TestClusterLogsSharedOwner(t *testing.T) {
+	pg, f, nodes, now := sharedTrio(t)
+	owners := ownersOf(t, "u0.service", nodes...)
+	appendTo(t, [][]byte{journal(now-50, "6", "u0.service", "missed by the owner")}, owners[1:]...)
+	for _, n := range nodes {
+		n.s.hub.logs.Load().flushDue(true)
+	}
+	settle(t, nodes...)
+	if streams, chunks := indexCount(t, pg, "SELECT count(*) FROM _log_streams"), indexCount(t, pg, "SELECT count(*) FROM _log_chunks"); streams != 2 || chunks != 2 || len(f.keys()) != 2 {
+		t.Errorf("%d chunks of %d streams, %d objects: want one each", chunks, streams, len(f.keys()))
+	}
+	if w := writer(t, pg, "u0.service"); w != owners[0].s.cluster.name {
+		t.Errorf("written by %s, not the owner %s", w, owners[0].s.cluster.name)
+	}
+	onceEach(t, nodes[0], pg, 21)
+	for _, n := range nodes {
+		if k := heldCount(n); k != 0 {
+			t.Errorf("%s still holds %d chunks", n.s.cluster.name, k)
+		}
+	}
+	if got := lineTexts(query(t, nodes[1], "sess", `{feed="desk/logs"}`).Lines); len(got) != 21 {
+		t.Errorf("queried %d lines: %v", len(got), got)
+	}
+}
+
+// TestClusterLogsSharedOwnerStops checks the next live owner uploads a stream whose owner stopped before it did,
+// with a line only the owner and the last replica kept.
+func TestClusterLogsSharedOwnerStops(t *testing.T) {
+	pg, _, nodes, now := sharedTrio(t)
+	owners := ownersOf(t, "u0.service", nodes...)
+	appendTo(t, [][]byte{journal(now-50, "6", "u0.service", "missed by the next")}, owners[0], owners[2])
+	for _, n := range nodes {
+		n.s.hub.logs.Load().flushDue(true)
+	}
+	gone := owners[0].s.cluster.name
+	owners[0].stop()
+	waitForT(t, "the owner to be gone", func() bool { return owners[1].state(gone) != "alive" && owners[2].state(gone) != "alive" })
+	settle(t, owners[1:]...)
+	if w := writer(t, pg, "u0.service"); w != owners[1].s.cluster.name {
+		t.Errorf("written by %s, not the next owner %s", w, owners[1].s.cluster.name)
+	}
+	onceEach(t, owners[1], pg, 21)
+	for _, n := range owners[1:] {
+		if k := heldCount(n); k != 0 {
+			t.Errorf("%s still holds %d chunks", n.s.cluster.name, k)
+		}
+	}
+	if got := lineTexts(query(t, owners[2], "sess", `{feed="desk/logs"}`).Lines); len(got) != 21 {
+		t.Errorf("queried %d lines: %v", len(got), got)
+	}
+}
+
+// TestClusterLogsSharedHeld checks a replica holds its copy while the owner hasn't uploaded, takes over once the
+// copy waited heldGrace, and uploads its own as it is once its held chunks pass heldMax.
+func TestClusterLogsSharedHeld(t *testing.T) {
+	u, pg, f := sharedSetup(t)
+	a := sharedLogNode(t, "a", u, f, "shared", nodeOpts{})
+	b := sharedLogNode(t, "b", u, f, "shared", nodeOpts{peers: []string{a.host()}})
+	clusterUp(t, a, b)
+	now := time.Now().Unix()
+	send := func(from, to int) {
+		t.Helper()
+		var msgs [][]byte
+		for i := from; i < to; i++ {
+			msgs = append(msgs, journal(now-100+int64(i), "6", "u0.service", fmt.Sprint("line ", i)))
+		}
+		sendLogs(t, a, "desk/logs", msgs...) // both write them: 2 of 2
+		a.s.hub.logs.Load().flushDue(true)
+		b.s.hub.logs.Load().flushDue(true)
+	}
+	send(0, 10)
+	owners := ownersOf(t, "u0.service", a, b)
+	owner, replica := owners[0], owners[1]
+	settle(t, replica)
+	if n := indexCount(t, pg, "SELECT count(*) FROM _log_chunks"); n != 0 || heldCount(replica) != 1 {
+		t.Fatalf("while the owner hasn't uploaded, the replica uploaded %d chunks and holds %d", n, heldCount(replica))
+	}
+
+	old := heldGrace
+	t.Cleanup(func() { heldGrace = old })
+	heldGrace = 0
+	settle(t, replica)
+	heldGrace = old
+	settle(t, owner) // it drops its copy, covered by the replica's chunk
+	if w := writer(t, pg, "u0.service"); w != replica.s.cluster.name {
+		t.Errorf("past heldGrace, written by %s, not the replica %s", w, replica.s.cluster.name)
+	}
+	onceEach(t, replica, pg, 10)
+	if k := heldCount(owner) + heldCount(replica); k != 0 {
+		t.Errorf("%d chunks still held", k)
+	}
+
+	send(10, 15)
+	r := *replica.s.rule()
+	r.MaxLogStore = 4 // heldMax 1
+	replica.s.rules.Store(&r)
+	settle(t, replica)
+	q := fmt.Sprintf("SELECT count(*) FROM _log_chunks WHERE writer = '%s'", replica.s.cluster.name)
+	if n := indexCount(t, pg, q); n != 2 || heldCount(replica) != 0 || heldCount(owner) != 1 {
+		t.Errorf("over heldMax: %d chunks from the replica, which holds %d and the owner %d", n, heldCount(replica), heldCount(owner))
+	}
+	onceEach(t, replica, pg, 15)
 }

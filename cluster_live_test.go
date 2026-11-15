@@ -2,7 +2,9 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -649,6 +651,160 @@ func TestClusterSourceMovesBack(t *testing.T) {
 	if both.Load() {
 		t.Error("the source ran on two instances at once")
 	}
+}
+
+// TestClusterSourceFolderParts: a source's folder goes to the database in parts, so a big file follows it to another
+// instance; a file that didn't change isn't copied again; a folder over the cluster's limit isn't copied; and a table
+// made before parts gets them.
+func TestClusterSourceFolderParts(t *testing.T) {
+	u := pgURL(t)
+	open := func() *sql.DB {
+		db, err := sql.Open("pgx", u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		return db
+	}
+	db := open()
+	if _, err := db.Exec(`CREATE TABLE unidash_source_files (source text NOT NULL, path text NOT NULL, data bytea NOT NULL,
+		PRIMARY KEY (source, path)); INSERT INTO unidash_source_files VALUES ('old', 'state', 'kept')`); err != nil {
+		t.Fatal(err)
+	}
+	a := newNode(t, "a", nodeOpts{pg: open()})
+	waitForT(t, "a to hold the rules lease, its tables made", func() bool { return a.s.holds("rules") })
+	if err := a.s.loadSource("old"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(a.s.stateDir("old"), "state")); string(b) != "kept" {
+		t.Errorf("a copy from before parts: %q", b)
+	}
+
+	a.s.st.update(func(st *State) error { // a source of a module no instance has, so it runs nowhere; its folder is copied
+		if st.Instances == nil {
+			st.Instances = map[string]*Instance{}
+		}
+		st.Instances["job"] = &Instance{Module: "nowhere"}
+		return nil
+	})
+	dir := a.s.stateDir("job")
+	big, small := filepath.Join(dir, "big"), filepath.Join(dir, "sub", "small")
+	data := make([]byte, 2*sourcePart+5)
+	rand.Read(data)
+	os.MkdirAll(filepath.Dir(small), 0o700)
+	os.WriteFile(big, data, 0o600)
+	os.WriteFile(small, []byte("one"), 0o600)
+	a.s.saveSource(t.Context(), "job")
+	rows := func(p string) (n int, xmins string) {
+		t.Helper()
+		if err := db.QueryRow(`SELECT count(*), coalesce(string_agg(xmin::text, ',' ORDER BY part), '') FROM unidash_source_files
+			WHERE source = 'job' AND path = $1`, p).Scan(&n, &xmins); err != nil {
+			t.Fatal(err)
+		}
+		return n, xmins
+	}
+	n, before := rows("big")
+	if n != 3 {
+		t.Errorf("the big file is in %d rows, not 3", n)
+	}
+	os.WriteFile(small, []byte("two!"), 0o600)
+	a.s.saveSource(t.Context(), "job")
+	if _, after := rows("big"); after != before {
+		t.Error("the big file was copied again, though it didn't change")
+	}
+
+	b := newNode(t, "b", nodeOpts{pg: open()})
+	if err := b.s.loadSource("job"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(b.s.stateDir("job"), "big")); !bytes.Equal(got, data) {
+		t.Errorf("the big file came back as %d bytes, not the %d written", len(got), len(data))
+	}
+	if got, _ := os.ReadFile(filepath.Join(b.s.stateDir("job"), "sub", "small")); string(got) != "two!" {
+		t.Errorf("the small file came back as %q", got)
+	}
+
+	// Shrunk to one part, then the folder is over the cluster's limit, so it stays as last copied.
+	os.WriteFile(big, data[:10], 0o600)
+	a.s.saveSource(t.Context(), "job")
+	if n, _ := rows("big"); n != 1 {
+		t.Errorf("the shrunk file is in %d rows", n)
+	}
+	a.s.st.update(func(st *State) error { st.Cluster.FolderMax = 8; return nil })
+	os.WriteFile(small, []byte("three"), 0o600)
+	a.s.saveSource(t.Context(), "job")
+	var got []byte
+	db.QueryRow(`SELECT data FROM unidash_source_files WHERE source = 'job' AND path = 'sub/small'`).Scan(&got)
+	if string(got) != "two!" {
+		t.Errorf("a folder over the limit was copied: %q", got)
+	}
+}
+
+// TestClusterSourceSlowCopy: a copy of one source's folder that's held up doesn't hold up starting another source.
+func TestClusterSourceSlowCopy(t *testing.T) {
+	u := pgURL(t)
+	open := func() *sql.DB {
+		db, err := sql.Open("pgx", u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		return db
+	}
+	oldFor, oldEvery, oldSave := leaseFor, leaseEvery, sourceSaveEvery
+	leaseFor, leaseEvery, sourceSaveEvery = time.Second, 100*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() { leaseFor, leaseEvery, sourceSaveEvery = oldFor, oldEvery, oldSave })
+	fastGossip(t)
+	liveTimings(t)
+	mods := filepath.Join(t.TempDir(), "mods")
+	writeModule(t, mods, "job", `{"name":"Job"}`)
+	os.WriteFile(filepath.Join(mods, "job", "run"), []byte("#!/bin/sh\necho started >> \"$UNIDASH_STATE/runs\"\n"+
+		"while :; do echo '{\"up\":1}'; sleep 0.05; done\n"), 0o755)
+	a := newNode(t, "a", nodeOpts{pg: open(), mods: loadModules(mods)})
+	a.s.st.update(func(st *State) error {
+		st.Instances["slow"] = &Instance{Module: "job", Settings: map[string]string{}}
+		return nil
+	})
+	startLive(a)
+	running := func(name string) bool {
+		a.s.mu.Lock()
+		defer a.s.mu.Unlock()
+		return a.s.runners[name] != nil
+	}
+	db := open()
+	copied := func(want string) func() bool {
+		return func() bool {
+			var data []byte
+			db.QueryRow(`SELECT data FROM unidash_source_files WHERE source = 'slow' AND path = 'runs'`).Scan(&data)
+			return string(data) == want
+		}
+	}
+	waitForT(t, "slow's folder in the database", copied("started\n"))
+
+	// slow's next copy waits for this lock on its rows, as on a slow database.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`SELECT 1 FROM unidash_source_files WHERE source = 'slow' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	f, _ := os.OpenFile(filepath.Join(a.s.stateDir("slow"), "runs"), os.O_APPEND|os.O_WRONLY, 0)
+	f.WriteString("more\n")
+	f.Close()
+	time.Sleep(3 * sourceSaveEvery) // its copy is under way, and stuck
+
+	a.s.st.update(func(st *State) error {
+		st.Instances["fast"] = &Instance{Module: "job", Settings: map[string]string{}}
+		return nil
+	})
+	waitForT(t, "fast to start while slow's copy is stuck", func() bool { return running("fast") })
+	if copied("started\nmore\n")() {
+		t.Error("slow's copy wasn't held up")
+	}
+	tx.Rollback()
+	waitForT(t, "slow's copy to go through", copied("started\nmore\n"))
 }
 
 // TestClusterLiveAgents: the agents list, an agent's settings and the feed list on b show an agent connected to a,

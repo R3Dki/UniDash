@@ -143,7 +143,7 @@ func (s *Server) ssoAccount(r *http.Request, raw string, groups []string, sync b
 	same := false
 	s.st.view(func(st *State) {
 		u = st.Users[name]
-		same = u != nil && (!sync || sameGroups(st, u, mapGroups(st, groups)))
+		same = u != nil && (!sync || u.locked() != nil || sameGroups(st, u, mapGroups(st, groups))) // a provisioned user's groups are its file's
 	})
 	if same {
 		return name, u, nil

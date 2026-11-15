@@ -36,6 +36,7 @@ The cluster settings live in the shared state as `State.Cluster`. Admins change 
 - `replicas`: how many ingesters keep each log stream. The default is 3, and the value is capped at the number of
   ingesters.
 - `storage`: `local` or `shared`. `shared` needs object storage to be set up.
+- `folderMax`: the most bytes of a server module's state folder that are copied to follow it; 0 means 64 MB.
 
 ## Requests between instances
 
@@ -59,7 +60,8 @@ Requests between instances use the main port, under `/api/cluster/…`.
 
 - **Rounds.** Every second, each instance POSTs `/api/cluster/gossip` to up to 3 random live members, and to a seed
   while it knows fewer members than seeds. The body is its whole member list: name, address, roles, pin, version,
-  start time, incarnation, heartbeat, state and the server modules it can run. The reply is the receiver's list.
+  start time, incarnation, heartbeat, state, the server modules it can run, and its quota counts (see Quotas). The
+  reply is the receiver's list.
 - **Merging.** For each name, the higher (incarnation, heartbeat) wins.
 - **Liveness.** A member whose heartbeat hasn't grown for 5 s is *suspect*, and after 15 s it's *dead*. Dead entries
   are dropped after an hour. An instance that stops cleanly gossips `left` first.
@@ -78,8 +80,10 @@ Requests between instances use the main port, under `/api/cluster/…`.
   lease first. The others try only once the lease has expired, so a module never runs twice. The holder stops a module
   while a fifth of its lease is left, and a clean stop frees module leases only after that time, so the module's
   process is gone before another member starts it. A holder that isn't the first choice hands the module over once
-  the first choice has been up for 30 s (`settleFor`): it stops it, copies its folder, and frees the lease the same
-  way; once per incarnation of the first choice, so one that doesn't take it doesn't get it again.
+  the first choice has been up for 30 s (`settleFor`): it stops it, copies its folder while still renewing the lease,
+  and only then frees the lease the same way; once per incarnation of the first choice, so one that doesn't take it
+  doesn't get it again. Folder copies, both ways, run on goroutines of their own (one per module, two in all), so
+  placement never waits for one; a module starts once its folder is written back.
 
 ## Shared state (72)
 
@@ -144,9 +148,10 @@ Requests between instances use the main port, under `/api/cluster/…`.
   module, the holder of its lease. The request is forwarded signed and acting for the user, with
   `X-Unidash-Forwarded`: the receiver doesn't audit it (the sender did) or forward it again.
 - **Server modules.** A server module runs on the holder of its `module:<instance>` lease, and its feed reaches
-  the others the same way. Its `$UNIDASH_STATE` folder goes with it, in `unidash_source_files(source, path, data)`:
-  the holder copies changed files every 5 s and once the module stops, and the next holder writes them back before
-  starting it.
+  the others the same way. Its `$UNIDASH_STATE` folder goes with it, in `unidash_source_files(source, path, part,
+  data)`, each file in parts of up to 1 MB: the holder looks every second and copies the files whose size or time
+  changed, and once more when the module stops, up to `folderMax` for the folder, and the next holder writes them
+  back before starting it.
 - **Agents in lists.** The agents and feed lists ask every member (GET `/api/cluster/agents`) which agents are
   connected to it, with their byte counts, addresses, latest info and manifests.
 
@@ -174,8 +179,21 @@ Requests between instances use the main port, under `/api/cluster/…`.
 
 ### `shared` mode
 
-- **Ingesters.** They write chunks to the bucket and the chunk index (streams, labels, chunks with t0, t1, lines,
-  bytes and token filter) to PostgreSQL. They keep only the head and a disk cache.
+- **Ingesters.** A flushed head becomes a chunk held in `logs.sqlite`. Chunks go to the bucket and the chunk index
+  (streams, labels, chunks with t0, t1, lines, bytes and token filter) to PostgreSQL. Ingesters keep only the head,
+  held chunks and a disk cache.
+- **Owners upload** (decided 2026-11-15), so each line is stored once:
+  - Every 5 s, a stream's first live owner on the ring holds its head too, and sends every other live instance POST
+    `/api/cluster/held` with the hashes (sha256 of time, line and fields, 8 bytes) of its held lines. Each holds its
+    head and answers with the held lines the owner lacks and its last held chunk read. The owner uploads one chunk
+    with all of them.
+  - The chunk's row and, in the same transaction, a row of `unidash_log_covered` per instance (writer, its stream id,
+    last held chunk id, that chunk's t1) go in. Each instance deletes its covered held chunks once the row is a minute
+    (the query timeout) old, if the chunk's t1 still matches. No bucket reads.
+  - Failover: the next live owner in ring order uploads at once if the owner is suspect, dead or gone; if a held
+    chunk waits 30 minutes anyway, it takes over, the one after it waits an hour. Held chunks over a quarter of
+    `maxLogStore` (1 GB without one) are uploaded as they are. These may store a line twice; reads drop repeats.
+  - Chunks from before stay, one per copy, until retention removes them.
 - **Queriers.** Streams come from the PostgreSQL index plus the ingesters' heads. Lines come from the bucket (through
   the chunk cache) plus the heads, with repeats dropped.
 - **Retention.** Retention and deletes run on the `compact` lease holder.
@@ -225,7 +243,19 @@ The page shows:
   0 means no limit.
 - **Enforcement.** Limits are checked where lines come in, where queries run and where things are created, and the
   answer says which limit was hit.
-- **Usage.** Usage is shown next to each limit in Settings.
+- **In a cluster.** Each member gossips its counts: for each key with any, `[now, over the last minute]` of lines and
+  bytes a second (`lines org 2`, `bytes user ann`) or of queries running and started (`org 2`). A member adds those of
+  the other alive members heard from in the last 3 rounds to its own. A rate limit gives a member what the others
+  leave, and at least the limit divided by the live members, so a busy one doesn't starve the rest. Queries passed
+  on for a user count where they run.
+- **Usage.** Usage is shown next to each limit in Settings, as the cluster's totals. Streams and stored bytes: in
+  `local` mode every ingester's (GET `/api/cluster/kept`, cached 5 s) added up and divided by the copies
+  (replicas, capped at the ingesters); in `shared` mode the PostgreSQL index's.
+- **Retention.** In `local` mode each ingester applies an organization's retention, and keeps its stored bytes at
+  its own times limit ÷ the cluster's total; in `shared` mode the `compact` lease holder deletes the index rows (their
+  objects go through `_log_gone`). The streams limit counts the cluster's streams of
+  the organization (counted in the background every 5 s, from the same numbers as usage) plus those new on the
+  instance; past 90 % of it, the instance takes the cluster's stream list (`allStreams`) so existing streams go on.
 
 ## Tests
 

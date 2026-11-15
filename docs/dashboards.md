@@ -155,24 +155,37 @@ panel*) and write the query in its *Edit* dialog; **Run** (or Ctrl+Enter) shows 
 - **Source**: *UniDash (LogQL)*, the server's own log store, or a data-source module installed as a server source:
   [prometheus](../../UniDash-Modules/modules/prometheus) (PromQL), [sql](../../UniDash-Modules/modules/sql)
   (PostgreSQL, MySQL, SQLite), [influxdb](../../UniDash-Modules/modules/influxdb) (InfluxQL, Flux, SQL) or
-  [jsonapi](../../UniDash-Modules/modules/jsonapi). The query is then in that source's language and sent on one line
-  (line breaks become spaces, at most 1024 bytes). Rows without a time column show as a table, whatever the
-  visualization. Any module with a hidden `query` action that `returns: "json"` is listed
-  (see [Making modules](modules.md#data-sources)).
+  [jsonapi](../../UniDash-Modules/modules/jsonapi). The query is then in that source's language, keeping its lines
+  (at most 4096 bytes). Rows without a time column show as a table, whatever the visualization. Any module with a
+  hidden `query` action that `returns: "json"` is listed (see [Making modules](modules.md#data-sources)).
 - **Query**: `$name` and `${name}` are the dashboard's variables. *Step* is the seconds between points (empty:
   automatic); *Lines* limits log queries.
 - **Display**: unit, decimals, min and max; *One value per series* (last, mean, max, min, total, count) for stats,
   gauges, pies and tables; the legend (none, list, or a table with last, mean and max); a series name like
-  `{{level}} on {{host}}`.
+  `{{level}} on {{host}}`; *Annotations*: time series and bars over time show the
+  [annotations](../README.md#searching-logs) of this dashboard and those for every dashboard, as lines or bands with
+  their text on hover, unless set to *Hidden*. Only logged-in viewers see them, not visitors of a public dashboard.
 - **Thresholds** color values from a number up (bands behind charts); **value mappings** show text instead of a number,
   like `0` → "Off" in gray.
 - **Overrides** pick series by name, `/regex/` or labels (`level=error`) and change their color, unit or axis, or hide
   them.
 - **Transformations** run in order: reduce, rename, filter by name, join by time (a table row per moment), calculate
   field (`errors / total * 100`), group by label, sort and limit.
-- **Data links** open from a click on a point, stat or table row. `${__series.name}`, `${__series.labels.host}`,
-  `${__value}`, `${__value.time}`, `${__from}`, `${__to}` and `${__vars.host}` are filled in; links start with `/`,
-  `http://` or `https://`.
+- **Data links** open as a menu from a click on what the panel shows, or Enter on what the arrow keys picked.
+  `${__series.name}`, `${__series.labels.host}`, `${__value}`, `${__value.time}`, `${__from}`, `${__to}` and
+  `${__vars.host}` are filled in; links start with `/`, `http://` or `https://`. Where they open:
+  - time series, bars over time and heatmap: a moment, with a submenu for each series that has a value there when
+    there are several;
+  - bars by series and pie: a bar or slice, its series' one value at its last point's time;
+  - stat, gauge and bar gauge: a tile, gauge or bar, the same way;
+  - state timeline: a band, with the value and time of the point it starts at;
+  - status history: a cell, with its value and time;
+  - histogram: a bar, of no one series (unless there's only one) or moment: `${__value}` is how many values it
+    holds, and `${__bucket.from}` and `${__bucket.to}` are where it starts and ends;
+  - table: the links button at the end of each row, also for log lines.
+
+  The logs visualization has none (show the lines as a table for links), and text has no data to point at: write
+  links in its Markdown instead.
 - The ⋯ button shows the data as a table with a CSV download, the query with its stats and timing, and opens it in
   Explore.
 - It refreshes every step (at least every 10 seconds) while the page is in sight, and when the time range or variables
@@ -254,8 +267,10 @@ A snapshot is a dashboard frozen with its data for a time range, at a link anyon
 the time range and variables shown, and lists the dashboard's snapshots, for whoever may change it.
 
 - **What it holds**: the dashboard as its maker sees it, with each widget's latest messages, each feed's history for
-  the range, and each query panel's answer for the range. It's taken as its maker, so it never holds more than they
-  may see: widgets of modules they may not see aren't in it at all.
+  the range, each query panel's answer for the range, and the [annotations](../README.md#searching-logs) in the range
+  its charts may show: this dashboard's and those for every dashboard, about none of its feeds or one of them,
+  without who added them. It's taken as its maker, so it never holds more than they may see: widgets of modules they
+  may not see aren't in it at all, and nor are annotations they may not see.
 - **Opening it** shows the dashboard read-only, with a note of its time range, when it was taken and by whom. The page
   asks the server for nothing but the snapshot: no live updates, buttons or editing, and widgets show what was taken.
 - **Expiry**: never, 1 hour, 1 day, 7 days (the default) or 30 days. An expired snapshot's link stops working and it

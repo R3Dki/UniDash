@@ -300,7 +300,7 @@ func TestClusterSettings(t *testing.T) {
 	a := newNode(t, "a", nodeOpts{})
 	sess := map[string]string{"Cookie": "session=sess"}
 	code, body := a.get(t, "/api/cluster/status", sess)
-	if code != http.StatusOK || strings.Contains(body, "test-key") || !strings.Contains(body, `"replicas":3`) {
+	if code != http.StatusOK || strings.Contains(body, "test-key") || !strings.Contains(body, `"replicas":3`) || !strings.Contains(body, `"folderMax":67108864`) {
 		t.Fatalf("status: %d %s", code, body)
 	}
 	if code, _ := a.get(t, "/api/cluster/status", nil); code != http.StatusUnauthorized {
@@ -322,6 +322,9 @@ func TestClusterSettings(t *testing.T) {
 	}
 	if code, body := put(`{"replicas":2,"storage":"shared"}`); code != http.StatusBadRequest {
 		t.Errorf("shared storage without object storage: %d %s", code, body)
+	}
+	if code, body := put(`{"replicas":2,"storage":"local","folderMax":-1}`); code != http.StatusBadRequest {
+		t.Errorf("a negative folder size: %d %s", code, body)
 	}
 	a.s.st.view(func(st *State) {
 		if st.Cluster != (ClusterSettings{Key: "test-key", Replicas: 2, Storage: "local"}) {

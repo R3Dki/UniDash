@@ -124,7 +124,7 @@ func TestDockerLogsReal(t *testing.T) {
 	run("unidash-test-plain", "alpine:3.22", "sh", "-c", `echo out1; echo err1 >&2; printf 'multi\nline\n'; `+
 		`echo '2026-01-02T03:04:05Z the app writes its own time'; printf 'ünïcode ✓\r\n'; head -c 100000 /dev/zero | tr '\0' x; echo; `+
 		`echo err2 >&2; exec sleep 600`)
-	run("unidash-test-tty", "-t", "alpine:3.22", "sh", "-c", `echo out1; echo err1 >&2; printf 'multi\nline\n'; exec sleep 600`)
+	run("unidash-test-tty", "-t", "alpine:3.22", "sh", "-c", `echo out1; echo err1 >&2; printf 'multi\nline\n'; head -c 100000 /dev/zero | tr '\0' x; echo; exec sleep 600`)
 	run("unidash-test-ticker", "alpine:3.22", "sh", "-c", ticker)
 	run("unidash-test-down", "alpine:3.22", "sh", "-c", ticker)
 	run("unidash-test-gone", "alpine:3.22", "sh", "-c", ticker)
@@ -136,10 +136,10 @@ func TestDockerLogsReal(t *testing.T) {
 	if got := text(of(out1, "unidash-test-plain")); !slices.Equal(sorted(got), sorted(wantPlain)) {
 		t.Errorf("plain container: got %.300q\nwant %.300q", got, wantPlain)
 	}
-	wantTTY := []string{"stdout out1", "stdout err1", "stdout multi", "stdout line"}
+	wantTTY := []string{"stdout out1", "stdout err1", "stdout multi", "stdout line", "stdout " + long}
 	wait("the tty container", func() bool { return len(of(out1, "unidash-test-tty")) >= len(wantTTY) })
 	if got := text(of(out1, "unidash-test-tty")); !slices.Equal(got, wantTTY) {
-		t.Errorf("tty container: got %q\nwant %q", got, wantTTY)
+		t.Errorf("tty container: got %.300q\nwant %.300q", got, wantTTY)
 	}
 	for _, name := range []string{"unidash-test-ticker", "unidash-test-down", "unidash-test-gone"} {
 		wait(name, func() bool { return len(of(out1, name)) >= 5 })

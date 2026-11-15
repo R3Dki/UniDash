@@ -13,7 +13,7 @@ func (s *Server) logRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/query/patterns", s.getQueryPatterns)
 	mux.HandleFunc("GET /api/query/fields", s.getQueryFields)
 	mux.HandleFunc("GET /api/query/tail", s.getQueryTail)
-	mux.HandleFunc("POST /api/query/delete", s.serverAdmin(s.postQueryDelete)) // any organization's lines
+	mux.HandleFunc("POST /api/query/delete", s.admin(s.postQueryDelete)) // an organization's admins delete its lines only
 	s.lokiRoutes(mux)
 	mux.HandleFunc("POST /loki/api/v1/push", s.pushHandler("loki"))
 	mux.HandleFunc("POST /v1/logs", s.pushHandler("otlp"))

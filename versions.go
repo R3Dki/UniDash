@@ -48,11 +48,20 @@ func (s *Server) keepVersion(d *Dashboard) {
 	db, err := s.versionDB()
 	if err == nil {
 		b, _ := json.Marshal(d)
-		// shortcut: two instances saving one dashboard at the same moment can pick the same n, and one of those
-		// versions is lost (logged); take an advisory lock per dashboard if that ever matters.
-		_, err = db.Exec(`INSERT INTO _versions (slug, n, t, "user", name, widgets, data)
-			VALUES (?, (SELECT coalesce(max(n), 0) + 1 FROM _versions WHERE slug = ?), ?, ?, ?, ?, ?)`,
-			d.Slug, d.Slug, d.Saved, d.SavedBy, d.Name, len(d.Widgets), string(b))
+		// Saves of one dashboard at once, on two instances, can pick the same n: each that loses picks again, so it
+		// waits only for the others that won.
+		for {
+			var res sql.Result
+			if res, err = db.Exec(`INSERT INTO _versions (slug, n, t, "user", name, widgets, data)
+				VALUES (?, (SELECT coalesce(max(n), 0) + 1 FROM _versions WHERE slug = ?), ?, ?, ?, ?, ?) ON CONFLICT (slug, n) DO NOTHING`,
+				d.Slug, d.Slug, d.Saved, d.SavedBy, d.Name, len(d.Widgets), string(b)); err != nil {
+				break
+			}
+			if n, rerr := res.RowsAffected(); n > 0 || rerr != nil {
+				err = rerr
+				break
+			}
+		}
 	}
 	if err == nil {
 		_, err = db.Exec(`DELETE FROM _versions WHERE slug = ? AND n <= (SELECT max(n) FROM _versions WHERE slug = ?) - ?`, d.Slug, d.Slug, maxVersions)

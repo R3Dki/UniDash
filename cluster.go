@@ -48,6 +48,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -56,6 +57,8 @@ type ClusterSettings struct {
 	Key      string `json:"key,omitempty"` // signs requests between instances; made on first start, never sent to browsers
 	Replicas int    `json:"replicas"`      // ingesters that keep each log stream; capped at how many there are
 	Storage  string `json:"storage"`       // "local" or "shared"
+	// FolderMax is the most bytes of a server source's folder copied to follow it (cluster_sources.go); 0: 64 MB.
+	FolderMax int64 `json:"folderMax,omitempty"`
 }
 
 // clusterTimes are a cluster's timings, copied when it starts, so tests can shorten them for the next cluster
@@ -91,6 +94,8 @@ type member struct {
 	Beat    int64    `json:"beat"`           // heartbeat: grows every round while it runs
 	State   string   `json:"state"`          // alive, suspect, dead or left
 	Mods    []string `json:"mods,omitempty"` // the server modules it can run: installed, and allowed by its policy
+	// Use is its counts of what limits hold (quota.go's report), so limits hold for the cluster as a whole.
+	Use map[string][2]float64 `json:"use,omitempty"`
 
 	heard time.Time // when its heartbeat last grew, here
 	up    time.Time // when it came up, as seen here: its start, or its return from dead or left
@@ -120,6 +125,13 @@ type cluster struct {
 	poke    chan struct{}           // wakes the lease loop for a lease newly wanted
 	live    *live                   // live data from the other members (cluster_live.go)
 	tm      clusterTimes
+	use     atomic.Pointer[clusterUse] // the others' counts, added up, for quota.go
+}
+
+// clusterUse is what the other live members last said of their counts (member.Use), added up.
+type clusterUse struct {
+	sum     map[string][2]float64
+	members int // the live members, this one included
 }
 
 // startCluster turns on cluster mode. It runs before handler(), which adds the cluster's routes.
@@ -273,10 +285,12 @@ func (c *cluster) leave() {
 // members than there are seeds, and merges their lists.
 func (c *cluster) round(ctx context.Context) {
 	now := time.Now()
+	use := c.s.quota.report(now)
 	c.mu.Lock()
 	me := c.members[c.name]
 	me.Beat++
 	me.heard = now
+	me.Use = use
 	c.refresh(now)
 	var live []member
 	for _, m := range c.members {
@@ -291,7 +305,8 @@ func (c *cluster) round(ctx context.Context) {
 	mrand.Shuffle(len(live), func(i, j int) { live[i], live[j] = live[j], live[i] })
 	live = live[:min(3, len(live))]
 	c.mu.Unlock()
-	// shortcut: the whole member list goes in every round, fine up to a few hundred members; send only changes beyond that.
+	// shortcut: the whole member list, quota counts included, goes in every round, fine up to a few hundred members
+	// and busy organizations and users; send only changes beyond that.
 	body, _ := json.Marshal(c.list())
 	var wg sync.WaitGroup
 	for _, m := range live {
@@ -409,6 +424,18 @@ func (c *cluster) refresh(now time.Time) {
 	if c.ring == nil || !slices.Equal(c.ring.members, ingesters) {
 		c.ring = newRing(ingesters)
 	}
+	use := &clusterUse{sum: map[string][2]float64{}, members: 1}
+	for name, m := range c.members {
+		if name == c.name || m.State != "alive" || now.Sub(m.heard) > 3*c.tm.gossipEvery { // its counts are stale
+			continue
+		}
+		use.members++
+		for k, v := range m.Use {
+			sum := use.sum[k]
+			use.sum[k] = [2]float64{sum[0] + v[0], sum[1] + v[1]}
+		}
+	}
+	c.use.Store(use)
 }
 
 // resolve turns -peers into seed URLs. A name with several addresses is a seed at each.
@@ -631,6 +658,7 @@ func (s *Server) clusterRoutes(mux *http.ServeMux) {
 		return
 	}
 	mux.HandleFunc("POST /api/cluster/gossip", s.postGossip)
+	mux.HandleFunc("GET /api/cluster/kept", s.getKept) // quota.go
 	mux.HandleFunc("GET /api/cluster/status", s.serverAdmin(s.getClusterStatus))
 	mux.HandleFunc("PUT /api/cluster/settings", s.serverAdmin(s.putClusterSettings))
 	s.liveRoutes(mux)           // cluster_live.go: feeds from the other members, and requests for feeds they hold
@@ -689,7 +717,7 @@ func (s *Server) getClusterStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	var set ClusterSettings
 	s.st.view(func(st *State) { set = st.Cluster })
-	set.Key = ""
+	set.Key, set.FolderMax = "", set.folderMax()
 	out["settings"] = set
 	writeJSON(w, out)
 }
@@ -705,6 +733,10 @@ func (s *Server) putClusterSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if in.Storage != "local" && in.Storage != "shared" {
 		http.Error(w, `storage is "local" or "shared"`, http.StatusBadRequest)
+		return
+	}
+	if in.FolderMax < 0 {
+		http.Error(w, "the largest source folder copied can't be negative", http.StatusBadRequest)
 		return
 	}
 	err := s.st.update(func(st *State) error {

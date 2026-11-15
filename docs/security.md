@@ -240,8 +240,10 @@ Off by default; see [Organizations and limits](organizations.md).
 - **The user as they are there**: every handler gets the user with that organization's permissions, so the checks
   written before organizations still decide; an organization's administrator is an admin there and nowhere else.
 - **Server admins only**: users and logins, login and single sign-on settings, the server's rules and log profiles,
-  backups, history and object storage settings, audit settings, deleting log lines, the cluster, organizations and
-  limits. Everything else an organization's administrator may do, on its own things only.
+  backups, the server's history settings, object storage settings, audit settings, deleting log lines of every
+  organization, the cluster, organizations and limits. Everything
+  else an organization's administrator may do, on its own things only: that includes its own history settings, whose
+  exceptions may name only its feeds, and deleting its log lines, which reaches only its streams on every instance.
 - **Isolation**: every item carries its organization, and another organization's is *not found*; names are unique
   across the server and a taken one says so without saying where. Feeds, live streams, `*/<module>` widgets, log
   streams (their organization is saved with them, also on other ingesters and in shared storage), query results

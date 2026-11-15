@@ -5,7 +5,12 @@ import (
 	"bytes"
 	"container/list"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"math"
@@ -14,6 +19,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -276,7 +282,9 @@ func TestRemoteCaches(t *testing.T) {
 			t.Errorf("redis should log in first: %v", *seen)
 		}
 	}
-	for raw, ok := range map[string]bool{"redis://h/3": true, "redis://h/": true, "redis://h/x": false, "redis://h/3/4": false, "memcached://h/1": false, "memcached://h": true} {
+	for raw, ok := range map[string]bool{"redis://h/3": true, "redis://h/": true, "redis://h/x": false, "redis://h/3/4": false, "memcached://h/1": false, "memcached://h": true,
+		"rediss://h/2?ca=/c.pem": true, "memcacheds://a:b@h?ca=/c.pem": true, "redis://h?ca=/c.pem": false, "rediss://h?x=1": false,
+		"memcached://a@h": false, "memcached://:b@h": false, "memcached://a:b@h": true, "redi://h": false} {
 		if _, _, err := cacheAddr(raw); (err == nil) != ok {
 			t.Errorf("%s: %v", raw, err)
 		}
@@ -610,4 +618,54 @@ func TestCacheRealConcurrent(t *testing.T) {
 
 func TestCacheRealQuery(t *testing.T) {
 	eachRealCache(t, func(t *testing.T, scheme, addr string) { testQueryCache(t, scheme+"://"+addr) })
+}
+
+// TestCacheRealTLS runs Redis and memcached with TLS and logins in containers (UNIDASH_TEST_DOCKER=1, with the
+// redis:7-alpine and memcached images), and checks the cache URLs that reach them, and that the wrong ones miss.
+func TestCacheRealTLS(t *testing.T) {
+	if os.Getenv("UNIDASH_TEST_DOCKER") != "1" {
+		t.Skip("UNIDASH_TEST_DOCKER is not set")
+	}
+	dir := t.TempDir()
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ca := filepath.Join(dir, "cert.pem")
+	if _, err := issueCert(ca, key, []string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}); err != nil {
+		t.Fatal(err)
+	}
+	der, _ := x509.MarshalECPrivateKey(key)
+	cert, _ := os.ReadFile(ca)
+	files := map[string]string{"cert.pem": string(cert), "key.pem": string(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der})),
+		"auth": "ann:s3cret\n"}
+	testContainer(t, "redis-tls", "redis:7-alpine", files, []string{"-p", "127.0.0.1:56380:6380"}, "redis-server", "--port", "0", "--tls-port", "6380",
+		"--tls-cert-file", "/data/cert.pem", "--tls-key-file", "/data/key.pem", "--tls-ca-cert-file", "/data/cert.pem",
+		"--tls-auth-clients", "no", "--requirepass", "s3cret")
+	testContainer(t, "memcached-tls", "memcached", files, []string{"-p", "127.0.0.1:51212:11211"}, "memcached", "-Z",
+		"-o", "ssl_chain_cert=/data/cert.pem,ssl_key=/data/key.pem", "-Y", "/data/auth")
+
+	e := &cacheEntry{At: time.Now().UnixNano(), Series: []metricSeries{{Points: []metricPoint{{1, 1}}}}}
+	for _, c := range []struct {
+		url string
+		ok  bool
+	}{
+		{"rediss://:s3cret@127.0.0.1:56380/2?ca=" + ca, true},
+		{"memcacheds://ann:s3cret@127.0.0.1:51212?ca=" + ca, true},
+		{"rediss://:wrong@127.0.0.1:56380?ca=" + ca, false},
+		{"memcacheds://ann:wrong@127.0.0.1:51212?ca=" + ca, false},
+		{"rediss://:s3cret@127.0.0.1:56380", false},      // its certificate isn't from a CA the system knows
+		{"redis://:s3cret@127.0.0.1:56380", false},       // no TLS where it's wanted
+		{"memcacheds://127.0.0.1:51212?ca=" + ca, false}, // no login
+	} {
+		var hit bool
+		for range 50 { // the containers take a moment to start
+			cc := urlCache(t, c.url)
+			cc.set("k", e)
+			if _, hit = cc.get("k"); hit || !c.ok {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if hit != c.ok {
+			t.Errorf("%s: kept %v, want %v", c.url, hit, c.ok)
+		}
+	}
 }

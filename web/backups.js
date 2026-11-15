@@ -53,7 +53,7 @@ export async function backupsSection(fill) {
   return h('section', {}, h('h3', {}, 'Backups'),
     h('p', { class: 'hint' }, 'Each backup holds the log history, the availability log and the settings (users, dashboards, sources, agents and the server\'s HTTPS key). They are stored on this server: copy the backups folder elsewhere to survive a broken disk.'),
     h('form', {
-      class: 'bk-form',
+      class: 'bk-form', 'data-setting': 'backup',
       onsubmit: e => {
         e.preventDefault();
         const body = { enabled: enabled.checked, every: every.value, interval: interval.hidden ? 0 : interval.secs(), maxAge: maxAge.secs(), limit: +limit.value };

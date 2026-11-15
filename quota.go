@@ -7,8 +7,14 @@ package main
 // store's retention (retainOrgs, from the history loop), queries by orgGate and the query handlers (queryRange),
 // and counts where things are made. A user's limits that make sense for one person apply to them: lines and
 // bytes they push, queries, and dashboards they own.
+//
+// In a cluster, the rates and queries are counted by each instance and shared in the gossip (report), and the
+// streams and stored bytes are asked of the ingesters or read from shared storage's index (orgKept), so the limits
+// hold for the cluster as a whole.
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -66,23 +72,34 @@ func overLimit(whose, what string, n int64) error {
 	return quotaError(fmt.Sprintf("over %s limit of %d %s", whose, n, what))
 }
 
-// quotas is what limits are counted against, in memory: queries running and started, and lines taken in.
-// shortcut: each instance of a cluster counts its own, so a limit holds per instance; count them in PostgreSQL or
-// share them by gossip if clusters need one total.
+// quotas is what limits are counted against, in memory: queries running and started, and lines taken in. In a
+// cluster, each instance gossips its counts every second (report) and adds the other live members' to its own
+// (others), so a limit may be overshot by about a second's traffic.
 type quotas struct {
-	mu      sync.Mutex
-	running map[string]int          // "org 2", "user ann" → its queries running now
-	started map[string][]int64      // → when its queries of the last minute started, unix ns
-	gates   map[string]*rateGate    // "lines org 2", "bytes user ann" → its rate
-	meters  map[string]*minuteMeter // the same → what came, for usage
-	limits  map[int]Limits          // each organization's, as last read from the state
-	read    time.Time
+	mu       sync.Mutex
+	running  map[string]int          // "org 2", "user ann" → its queries running now
+	started  map[string][]int64      // → when its queries of the last minute started, unix ns
+	gates    map[string]*rateGate    // "lines org 2", "bytes user ann" → its rate
+	meters   map[string]*minuteMeter // the same → what came, for usage
+	limits   map[int]Limits          // each organization's, as last read from the state
+	read     time.Time
+	reported time.Time // when report last ran
+
+	kmu    sync.Mutex       // held while asking the other ingesters what they keep
+	kept   map[int][2]int64 // what they keep of each organization, [streams, stored bytes], added up
+	keptAt time.Time
+
+	smu       sync.Mutex  // the cluster's streams of each organization with a limit on them (orgStreamsNow)
+	streams   map[int]int // as last counted
+	streamsAt time.Time
+	counting  bool
 }
 
-// A minuteMeter counts what came in the current and the last minute.
-type minuteMeter struct{ minute, cur, last int64 }
+// A minuteMeter counts what came in the current and the last minute, and since the last report.
+type minuteMeter struct{ minute, cur, last, fresh int64 }
 
 func (m *minuteMeter) add(n int64, now time.Time) {
+	m.fresh += n
 	if t := now.Unix() / 60; t != m.minute {
 		m.last = 0
 		if t == m.minute+1 {
@@ -103,6 +120,66 @@ func (m *minuteMeter) perSec(now time.Time) float64 {
 		return float64(m.cur) * (1 - gone) / 60
 	}
 	return 0
+}
+
+// report is this instance's counts, for the other members of a cluster (cluster.go's round, every second): each
+// key's [now, over the last minute], as lines or bytes a second ("lines org 2") or queries running and started
+// ("org 2"), for the keys with any.
+func (q *quotas) report(now time.Time) map[string][2]float64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	secs := max(now.Sub(q.reported), time.Millisecond).Seconds() // since the last report; long at the first, which says 0
+	q.reported = now
+	out := map[string][2]float64{}
+	add := func(key string, i int, v float64) {
+		if v > 0 {
+			x := out[key]
+			x[i] = v
+			out[key] = x
+		}
+	}
+	for k, m := range q.meters {
+		add(k, 0, float64(m.fresh)/secs)
+		add(k, 1, m.perSec(now))
+		m.fresh = 0
+	}
+	for k, n := range q.running {
+		add(k, 0, float64(n))
+	}
+	cut := now.Add(-time.Minute).UnixNano()
+	for k, ts := range q.started {
+		n := 0
+		for _, t := range ts {
+			if t > cut {
+				n++
+			}
+		}
+		add(k, 1, float64(n))
+	}
+	return out
+}
+
+var alone = &clusterUse{members: 1}
+
+// others is what the other live members of a cluster last said of their counts, added up (cluster.go); outside
+// cluster mode, nothing.
+func (s *Server) others() *clusterUse {
+	if s.cluster != nil {
+		if u := s.cluster.use.Load(); u != nil {
+			return u
+		}
+	}
+	return alone
+}
+
+// share is how much of rate, a limit a second (0: none), key ("lines org 2") may take here now: what the other live
+// members of a cluster leave of it, and at least an equal share, so a busy instance can't hold the others up.
+func (s *Server) share(key string, rate int64) int64 {
+	if rate <= 0 {
+		return rate
+	}
+	o := s.others()
+	return max(rate-int64(o.sum[key][0]), rate/int64(o.members), 1)
 }
 
 func (q *quotas) limitsChanged() {
@@ -167,15 +244,16 @@ func (g *rateGate) take(n int64, rate int64) bool {
 func (s *Server) intake(f *feed, org int, lines, bytes int) {
 	lim := s.orgLimits()[org]
 	now := time.Now()
+	o := " org " + strconv.Itoa(org)
 	s.quota.mu.Lock()
-	lg, lm := s.quota.gate("lines org " + strconv.Itoa(org))
-	bg, bm := s.quota.gate("bytes org " + strconv.Itoa(org))
+	lg, lm := s.quota.gate("lines" + o)
+	bg, bm := s.quota.gate("bytes" + o)
 	lm.add(int64(lines), now)
 	bm.add(int64(bytes), now)
 	s.quota.mu.Unlock()
 	if !perOrgFeed(f.id) {
-		lg.wait(lines, lim.LinesPerSec)
-		bg.wait(bytes, lim.BytesPerSec)
+		lg.wait(lines, s.share("lines"+o, lim.LinesPerSec))
+		bg.wait(bytes, s.share("bytes"+o, lim.BytesPerSec))
 	}
 }
 
@@ -187,28 +265,30 @@ func (s *Server) pushQuota(org int, name string, u *User, lines, bytes int) erro
 	if u != nil && u.Limits != nil {
 		ul = *u.Limits
 	}
+	o, us := " org "+strconv.Itoa(org), " user "+name
+	olr, obr := s.share("lines"+o, lim.LinesPerSec), s.share("bytes"+o, lim.BytesPerSec)
+	ulr, ubr := s.share("lines"+us, ul.LinesPerSec), s.share("bytes"+us, ul.BytesPerSec)
 	q := &s.quota
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	o := " org " + strconv.Itoa(org)
 	olg, _ := q.gate("lines" + o)
 	obg, _ := q.gate("bytes" + o)
-	ulg, ulm := q.gate("lines user " + name)
-	ubg, ubm := q.gate("bytes user " + name)
+	ulg, ulm := q.gate("lines" + us)
+	ubg, ubm := q.gate("bytes" + us)
 	switch { // taking nothing says whether a gate is behind; then all of them count the push
-	case !olg.take(0, lim.LinesPerSec):
+	case !olg.take(0, olr):
 		return overLimit("the organization's", "lines a second", lim.LinesPerSec)
-	case !obg.take(0, lim.BytesPerSec):
+	case !obg.take(0, obr):
 		return overLimit("the organization's", "bytes a second", lim.BytesPerSec)
-	case !ulg.take(0, ul.LinesPerSec):
+	case !ulg.take(0, ulr):
 		return overLimit("your", "lines a second", ul.LinesPerSec)
-	case !ubg.take(0, ul.BytesPerSec):
+	case !ubg.take(0, ubr):
 		return overLimit("your", "bytes a second", ul.BytesPerSec)
 	}
-	olg.take(int64(lines), lim.LinesPerSec)
-	obg.take(int64(bytes), lim.BytesPerSec)
-	ulg.take(int64(lines), ul.LinesPerSec)
-	ubg.take(int64(bytes), ul.BytesPerSec)
+	olg.take(int64(lines), olr)
+	obg.take(int64(bytes), obr)
+	ulg.take(int64(lines), ulr)
+	ubg.take(int64(bytes), ubr)
 	now := time.Now()
 	ulm.add(int64(lines), now)
 	ubm.add(int64(bytes), now)
@@ -232,10 +312,11 @@ func countsAsQuery(p string) bool {
 	return p == "query" || p == "query_range" || p == "index/volume_range"
 }
 
-// queryQuota counts a query against its organization's and its user's queries at once and a minute, or says
-// which limit it's over. It returns what ends the query.
+// queryQuota counts a query against its organization's and its user's queries at once and a minute, with the
+// cluster's other live members' counts, or says which limit it's over. It returns what ends the query.
 func (s *Server) queryQuota(r *http.Request) (func(), error) {
-	if !countsAsQuery(r.URL.Path) || s.peerAuth(r) != "" {
+	// A query another instance passed on for a user counts here: roles.go's forward sends it before orgGate counts.
+	if !countsAsQuery(r.URL.Path) || s.peerAuth(r) != "" && s.actingAs(r) == "" {
 		return func() {}, nil
 	}
 	org := s.orgOf(r)
@@ -251,6 +332,7 @@ func (s *Server) queryQuota(r *http.Request) (func(), error) {
 	if u != nil && u.Limits != nil && name != "" {
 		list = append(list, limited{"user " + name, "your", *u.Limits})
 	}
+	o := s.others().sum
 	q := &s.quota
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -261,9 +343,9 @@ func (s *Server) queryQuota(r *http.Request) (func(), error) {
 	for _, l := range list {
 		q.started[l.key] = slices.DeleteFunc(q.started[l.key], func(t int64) bool { return t <= now-int64(time.Minute) })
 		switch {
-		case l.lim.Queries > 0 && q.running[l.key] >= l.lim.Queries:
+		case l.lim.Queries > 0 && q.running[l.key]+int(o[l.key][0]) >= l.lim.Queries:
 			return nil, overLimit(l.whose, "queries at once", int64(l.lim.Queries))
-		case l.lim.QueriesPerMin > 0 && len(q.started[l.key]) >= l.lim.QueriesPerMin:
+		case l.lim.QueriesPerMin > 0 && len(q.started[l.key])+int(o[l.key][1]) >= l.lim.QueriesPerMin:
 			return nil, overLimit(l.whose, "queries a minute", int64(l.lim.QueriesPerMin))
 		}
 	}
@@ -395,33 +477,140 @@ func (s *Server) orgUsage(org int) Usage {
 	})
 	s.meterUsage(&u, "org "+strconv.Itoa(org))
 	if ls := s.hub.logs.Load(); ls != nil {
-		ls.mu.Lock()
-		u.Streams = ls.perOrg[org]
-		ls.mu.Unlock()
-		// shortcut: in a cluster, the streams and bytes are this instance's; ask the ingesters if that matters.
-		ls.sql.QueryRow("SELECT coalesce(sum(c.bytes), 0) FROM chunks c JOIN streams s ON s.id = c.stream WHERE s.org = ?", org).Scan(&u.StoredBytes)
+		u.Streams, u.StoredBytes = s.orgKept(ls, org)
 	}
 	return u
 }
 
-// meterUsage fills in the rates and queries of key ("org 2", "user ann").
+// meterUsage fills in the rates and queries of key ("org 2", "user ann"), with the cluster's other live members'.
 func (s *Server) meterUsage(u *Usage, key string) {
 	now := time.Now()
+	o := s.others().sum
+	u.LinesPerSec, u.BytesPerSec = o["lines "+key][1], o["bytes "+key][1]
+	u.Queries, u.QueriesPerMin = int(o[key][0]), int(o[key][1])
 	q := &s.quota
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if m := q.meters["lines "+key]; m != nil {
-		u.LinesPerSec = m.perSec(now)
+		u.LinesPerSec += m.perSec(now)
 	}
 	if m := q.meters["bytes "+key]; m != nil {
-		u.BytesPerSec = m.perSec(now)
+		u.BytesPerSec += m.perSec(now)
 	}
-	u.Queries = q.running[key]
+	u.Queries += q.running[key]
 	for _, t := range q.started[key] {
 		if t > now.Add(-time.Minute).UnixNano() {
 			u.QueriesPerMin++
 		}
 	}
+}
+
+// orgKept is org's log streams and stored bytes. Alone, the log store's. In a cluster's local storage, every
+// ingester's, added up and divided by the copies kept of each stream: right while each has all its copies. In
+// shared storage, the index's.
+func (s *Server) orgKept(ls *logStore, org int) (streams int, bytes int64) {
+	c := ls.cluster
+	if c != nil && c.shared() {
+		if c.tables() == nil {
+			c.pgRow(s.ctx, `SELECT (SELECT count(*) FROM _log_streams WHERE org = ?1), (SELECT coalesce(sum(c.bytes), 0)
+				FROM _log_chunks c JOIN _log_streams s ON s.id = c.stream WHERE s.org = ?1)`, org).Scan(&streams, &bytes)
+		}
+		return streams, bytes
+	}
+	ls.mu.Lock()
+	streams = ls.perOrg[org]
+	ls.mu.Unlock()
+	bytes, _, _ = ownBytes(ls, org)
+	if c == nil {
+		return streams, bytes
+	}
+	k, n := s.keptElsewhere()[org], s.logCopies(c)
+	return int((int64(streams) + k[0]) / n), (bytes + k[1]) / n
+}
+
+// logCopies is how many copies a cluster keeps of each log line: its replicas, at most as many as there are ingesters.
+func (s *Server) logCopies(c *logCluster) int64 {
+	return int64(max(len(s.cluster.owners("", c.replicas())), 1))
+}
+
+// ownBytes is what org's chunks in this instance's log store hold, and how many there are.
+func ownBytes(ls *logStore, org int) (bytes, n int64, err error) {
+	err = ls.sql.QueryRow("SELECT coalesce(sum(c.bytes), 0), count(*) FROM chunks c JOIN streams s ON s.id = c.stream WHERE s.org = ?", org).Scan(&bytes, &n)
+	return bytes, n, err
+}
+
+// keptElsewhere is what the cluster's other live ingesters keep of each organization, [streams, stored bytes], added
+// up, as they said at most 5 seconds ago. One that doesn't answer in time is left out.
+func (s *Server) keptElsewhere() map[int][2]int64 {
+	q := &s.quota
+	q.kmu.Lock()
+	defer q.kmu.Unlock()
+	if time.Since(q.keptAt) < 5*time.Second {
+		return q.kept
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sum := map[int][2]int64{}
+	for _, m := range s.cluster.alive("ingest") {
+		if m.Name == s.cluster.name {
+			continue
+		}
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
+			defer cancel()
+			resp, err := s.cluster.call(ctx, m, "GET", "/api/cluster/kept", nil)
+			if err != nil {
+				return
+			}
+			defer resp.Body.Close()
+			var kept map[int][2]int64
+			if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&kept) != nil {
+				return
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			for org, k := range kept {
+				x := sum[org]
+				sum[org] = [2]int64{x[0] + k[0], x[1] + k[1]}
+			}
+		})
+	}
+	wg.Wait()
+	q.kept, q.keptAt = sum, time.Now()
+	return sum
+}
+
+// getKept answers another instance (keptElsewhere) with what this one's log store keeps of each organization:
+// [streams, stored bytes].
+func (s *Server) getKept(w http.ResponseWriter, r *http.Request) {
+	if s.peerAuth(r) == "" {
+		http.Error(w, "not signed", http.StatusUnauthorized)
+		return
+	}
+	out := map[int][2]int64{}
+	if ls := s.hub.logs.Load(); ls != nil {
+		ls.mu.Lock()
+		for org, n := range ls.perOrg {
+			out[org] = [2]int64{int64(n), 0}
+		}
+		ls.mu.Unlock()
+		rows, err := ls.sql.Query("SELECT s.org, sum(c.bytes) FROM chunks c JOIN streams s ON s.id = c.stream GROUP BY s.org")
+		if err != nil {
+			httpError(w, err)
+			return
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var org int
+			var b int64
+			if err := rows.Scan(&org, &b); err != nil {
+				httpError(w, err)
+				return
+			}
+			out[org] = [2]int64{out[org][0], b}
+		}
+	}
+	writeJSON(w, out)
 }
 
 func (s *Server) getUserLimits(w http.ResponseWriter, r *http.Request) {
@@ -486,30 +675,118 @@ func (s *Server) putUserLimits(w http.ResponseWriter, r *http.Request) {
 // ---- the log store
 
 // retainOrgs deletes what organizations' limits say is due: lines older than their retention, then their oldest
-// while they keep more than their stored bytes. The history loop runs it after the log store's own retention.
-// shortcut: it sees this instance's store, so in a cluster the stored bytes hold per ingester, and chunks already in
-// shared storage keep to its own retention (cluster_logs_shared.go); apply the limits there if clusters need them.
+// while they keep more than their stored bytes. The history loop runs it after the log store's own retention. In a
+// cluster's local storage, each ingester applies them to what it keeps, holding its part of the stored bytes: what it
+// has, scaled down as far as the cluster's total is over. In shared storage, the holder of the compact lease applies
+// them to the chunks in the bucket, and the chunks an ingester keeps until they're there are left alone.
 func (s *Server) retainOrgs(ls *logStore, now int64) {
+	c := ls.cluster
+	if c != nil && c.shared() {
+		if !s.holds("compact") {
+			return
+		}
+		if err := s.retainOrgsShared(c, now); err != nil {
+			log.Printf("log store: organizations' limits in shared storage: %v", err)
+		}
+		return
+	}
 	for org, lim := range s.orgLimits() {
 		if lim.Retention > 0 {
 			if _, err := ls.sql.Exec("DELETE FROM chunks WHERE t1 < ? AND stream IN (SELECT id FROM streams WHERE org = ?)", (now-lim.Retention)*1e9, org); err != nil {
 				log.Printf("log store: organization %d's retention: %v", org, err)
 			}
 		}
-		for i := 0; lim.StoredBytes > 0 && i < 100; i++ {
-			var used, n int64
-			ls.sql.QueryRow("SELECT coalesce(sum(c.bytes), 0), count(*) FROM chunks c JOIN streams s ON s.id = c.stream WHERE s.org = ?", org).Scan(&used, &n)
-			if used <= lim.StoredBytes || n == 0 {
-				break
-			}
-			_, err := ls.sql.Exec("DELETE FROM chunks WHERE id IN (SELECT c.id FROM chunks c JOIN streams s ON s.id = c.stream WHERE s.org = ? ORDER BY c.t1 LIMIT ?)",
-				org, max(1, (used-lim.StoredBytes)*n/used+1))
-			if err != nil {
-				log.Printf("log store: organization %d's stored bytes: %v", org, err)
-				break
+		if lim.StoredBytes <= 0 {
+			continue
+		}
+		keep := lim.StoredBytes
+		if c != nil {
+			own, _, _ := ownBytes(ls, org)
+			keep = own
+			if _, total := s.orgKept(ls, org); total > lim.StoredBytes {
+				keep = int64(float64(own) * float64(lim.StoredBytes) / float64(total))
 			}
 		}
+		err := trimOldest(keep, func() (int64, int64, error) { return ownBytes(ls, org) }, func(n int64) error {
+			_, err := ls.sql.Exec("DELETE FROM chunks WHERE id IN (SELECT c.id FROM chunks c JOIN streams s ON s.id = c.stream WHERE s.org = ? ORDER BY c.t1 LIMIT ?)", org, n)
+			return err
+		})
+		if err != nil {
+			log.Printf("log store: organization %d's stored bytes: %v", org, err)
+		}
 	}
+}
+
+// retainOrgsShared applies organizations' retention and stored bytes to the chunks in shared storage: their rows go,
+// and their objects to _log_gone, for the compact holder's next round (compactShared) to delete.
+func (s *Server) retainOrgsShared(c *logCluster, now int64) error {
+	if err := c.tables(); err != nil {
+		return err
+	}
+	ctx := s.ctx
+	del := func(chunks string, args ...any) error {
+		_, err := c.pgExec(ctx, `WITH d AS (DELETE FROM _log_chunks WHERE id IN (`+chunks+`) RETURNING key)
+			INSERT INTO _log_gone (key) SELECT DISTINCT key FROM d ON CONFLICT DO NOTHING`, args...)
+		return err
+	}
+	const ofOrg = "SELECT c.id FROM _log_chunks c JOIN _log_streams s ON s.id = c.stream WHERE s.org = ?1"
+	for org, lim := range s.orgLimits() {
+		if lim.Retention > 0 {
+			if err := del(ofOrg+" AND c.t1 < ?2", org, (now-lim.Retention)*1e9); err != nil {
+				return err
+			}
+		}
+		if lim.StoredBytes <= 0 {
+			continue
+		}
+		err := trimOldest(lim.StoredBytes, func() (b, n int64, err error) {
+			err = c.pgRow(ctx, "SELECT coalesce(sum(c.bytes), 0), count(*) FROM _log_chunks c JOIN _log_streams s ON s.id = c.stream WHERE s.org = ?", org).Scan(&b, &n)
+			return b, n, err
+		}, func(n int64) error { return del(ofOrg+" ORDER BY c.t1 LIMIT ?2", org, n) })
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// trimOldest deletes the oldest chunks, the n oldest with del(n), while used says they hold more than keep bytes.
+func trimOldest(keep int64, used func() (bytes, n int64, err error), del func(n int64) error) error {
+	for range 100 {
+		b, n, err := used()
+		if err != nil || b <= keep || n == 0 {
+			return err
+		}
+		if err := del(max(1, (b-keep)*n/b+1)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// orgStreamsNow is org's streams in the whole cluster as last counted, at most about 5 seconds ago, without waiting:
+// a stale count is refreshed in the background. Only organizations with a streams limit are counted.
+func (s *Server) orgStreamsNow(org int) int {
+	q := &s.quota
+	q.smu.Lock()
+	defer q.smu.Unlock()
+	if time.Since(q.streamsAt) > 5*time.Second && !q.counting {
+		q.counting = true
+		go func() {
+			n := map[int]int{}
+			if ls := s.hub.logs.Load(); ls != nil {
+				for id, lim := range s.orgLimits() {
+					if lim.Streams > 0 {
+						n[id], _ = s.orgKept(ls, id)
+					}
+				}
+			}
+			q.smu.Lock()
+			q.streams, q.streamsAt, q.counting = n, time.Now(), false
+			q.smu.Unlock()
+		}()
+	}
+	return q.streams[org]
 }
 
 // orgStreams is the most streams org may have (0: no limit), for the log store.

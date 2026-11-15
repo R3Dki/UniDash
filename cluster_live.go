@@ -87,7 +87,8 @@ func (ps *peerStream) end() { ps.once.Do(func() { close(ps.done) }) }
 func newLive(s *Server) *live {
 	l := &live{s: s, local: map[string]liveStatus{}, says: map[string]map[string]liveStatus{}, seen: map[string]time.Time{},
 		feeds: map[string]bool{}, modules: map[string]bool{}, streams: map[string]*peerStream{}, following: map[string]bool{},
-		placed: map[string]bool{}, gave: map[string]string{}, folders: sourceFolders{saved: map[string]map[string]fileSig{}, tooBig: map[string]bool{}}}
+		placed: map[string]bool{}, gave: map[string]string{}}
+	l.folders.init()
 	combine := l.combine
 	s.hub.combine.Store(&combine)
 	return l
@@ -774,7 +775,7 @@ func (l *live) holder(ctx context.Context, id string) (member, bool) {
 // ---- where server sources run
 
 // placeLoop runs each server source on the holder of its lease, module:<name>, and nowhere else, and copies the
-// folders of those running here (cluster_sources.go).
+// folders of those running here (cluster_sources.go), on goroutines of their own, so a slow copy doesn't hold it up.
 func (s *Server) placeLoop() {
 	l := s.cluster.live
 	saved := time.Now()
@@ -783,36 +784,32 @@ func (s *Server) placeLoop() {
 		if time.Since(saved) >= sourceSaveEvery {
 			saved = time.Now()
 			for _, name := range l.placedNames() {
-				s.cluster.mu.Lock()
-				until := s.cluster.held["module:"+name]
-				s.cluster.mu.Unlock()
-				if time.Now().Before(until.Add(-sourceStop())) {
-					ctx, cancel := context.WithDeadline(s.ctx, until)
-					s.saveSource(ctx, name)
-					cancel()
-				}
+				s.saveRunning(name)
 			}
 		}
 		select {
 		case <-s.ctx.Done():
-			until := time.Now().Add(sourceStop()) // when lease.go's release lets other instances have them
+			ctx, cancel := context.WithTimeout(context.Background(), sourceStop()) // till lease.go's release lets others have them
 			var wg sync.WaitGroup
 			for _, name := range l.placedNames() {
 				done := s.runnerDone(name)
-				wg.Go(func() { s.saveStopped(name, done, until) })
+				wg.Go(func() { s.saveStopped(ctx, name, done) })
 			}
 			wg.Wait()
+			cancel()
 			return
+		case <-l.folders.wake:
 		case <-time.After(time.Until(next)):
 		}
 	}
 }
 
 // place wants each source's lease, first if this instance is the source's first choice; starts the sources whose
-// lease it got, and stops those whose lease it may lose or hands over to a first choice that came back or joined.
-// It returns when to look again: at the latest when a source must stop.
+// lease it got, once their folder is written back, and stops those whose lease it may lose or hands over to a first
+// choice that came back or joined. It returns when to look again: at the latest when a source must stop.
 func (s *Server) place() time.Time {
 	c, l := s.cluster, s.cluster.live
+	f := &l.folders
 	next := time.Now().Add(liveEvery)
 	insts := map[string]*Instance{}
 	s.st.view(func(st *State) { maps.Copy(insts, st.Instances) })
@@ -831,33 +828,45 @@ func (s *Server) place() time.Time {
 		until := c.held[lease].Add(-sourceStop())
 		c.mu.Unlock()
 		held := time.Now().Before(until)
+		if gone := f.leaving[name]; gone != nil {
+			select {
+			case <-gone:
+				delete(f.leaving, name)
+			default:
+				continue // handed over: its lease goes once its folder is copied
+			}
+		}
+		if !held {
+			delete(f.loads, name) // a folder written back counts only while the lease stays here
+		}
 		// Once per incarnation of the first choice: if it doesn't take the source, whoever does keeps it.
 		if to := first.Name + "#" + strconv.FormatInt(first.Inc, 10); held && first.Name != "" && first.Name != c.name &&
 			time.Since(first.up) >= settleFor && l.gave[name] != to {
 			l.gave[name] = to
 			log.Printf("source %s: handing it over to %s, its first choice", name, first.Name)
-			c.handOver(lease)
-			held, until = false, time.Now() // the lease runs out in sourceStop
+			s.handOverSource(name, lease)
+			continue
 		}
 		switch placed := l.runs(name); {
 		case held && !placed:
-			if err := s.loadSource(name); err != nil {
+			done, err := s.loaded(name)
+			if !done {
+				continue
+			}
+			if err != nil {
 				log.Printf("source %s: not started here yet: getting its folder: %v", name, err)
 				continue
 			}
 			l.place(name, true)
 			s.startRunner(name, inst)
 		case !held && placed:
-			l.place(name, false)
-			done := s.runnerDone(name)
-			s.stopRunner(name)
-			if f := s.hub.lookup("server/" + name); f != nil {
-				s.hub.setStatus(f, true, "")
-			}
+			done := s.stopHere(name)
 			s.wg.Add(1)
 			go func() {
 				defer s.wg.Done()
-				s.saveStopped(name, done, until.Add(sourceStop()))
+				ctx, cancel := context.WithDeadline(context.Background(), until.Add(sourceStop()))
+				defer cancel()
+				s.saveStopped(ctx, name, done)
 			}()
 		}
 		if held && until.Before(next) {
@@ -875,12 +884,51 @@ func (s *Server) place() time.Time {
 	for _, name := range gone {
 		if l.runs(name) {
 			l.place(name, false)
-			s.dropSource(name)
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				s.dropSource(name)
+			}()
 		}
 		c.drop("module:" + name)
 		delete(l.gave, name)
+		delete(f.loads, name)
 	}
 	return next
+}
+
+// stopHere stops a server source running here, and returns what's closed once it has stopped.
+func (s *Server) stopHere(name string) <-chan struct{} {
+	s.cluster.live.place(name, false)
+	done := s.runnerDone(name)
+	s.stopRunner(name)
+	if f := s.hub.lookup("server/" + name); f != nil {
+		s.hub.setStatus(f, true, "")
+	}
+	return done
+}
+
+// handOverSource hands a source over to its first choice: it stops here, and this instance keeps renewing its lease
+// until its folder is copied, then lets it go, so the first choice starts with all of it. The copy runs on its own
+// goroutine; if the lease is lost meanwhile, the first choice starts with what was copied before.
+func (s *Server) handOverSource(name, lease string) {
+	l := s.cluster.live
+	if !l.runs(name) {
+		s.cluster.handOver(lease)
+		return
+	}
+	done := s.stopHere(name)
+	gone := make(chan struct{})
+	l.folders.leaving[name] = gone
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer close(gone)
+		ctx, cancel := s.cluster.leaseCtx(lease)
+		s.saveStopped(ctx, name, done)
+		cancel()
+		s.cluster.handOver(lease)
+	}()
 }
 
 // firstChoice is the member a server source should run on: by rendezvous hashing over the live rules members that
@@ -923,8 +971,9 @@ func (l *live) placedNames() []string {
 
 // sourceStop is how much of its lease a server source has left when it's stopped, so it's gone before another
 // instance can take the lease. It's less than a renewal, so one slow renewal doesn't stop it.
-// shortcut: 3 s, while module.go gives a module 5 s to stop after SIGTERM; one that takes longer may overlap its
-// next start elsewhere by up to 2 s; renew more often than every 5 s if a module needs that time.
+// shortcut: 3 s, while module.go gives a module 5 s to stop after SIGTERM; one that takes longer when its lease is
+// lost or its instance stops may overlap its next start elsewhere by up to 2 s (a hand-over waits for it); renew more
+// often than every 5 s if a module needs that time.
 func sourceStop() time.Duration { return leaseFor / 5 }
 
 // rendezvous picks a member for key: the same on every instance that sees the same members, and when one comes

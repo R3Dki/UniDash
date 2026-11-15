@@ -480,7 +480,7 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 	case "POST /api/logout":
 		return "Logged out", ""
 	case "POST /api/query/delete":
-		return "Deleted log lines", ""
+		return "Deleted log lines" + s.deleteScope(r), "" // logapi.go
 	case "POST /api/annotations":
 		return "Added an annotation", ""
 	case "DELETE /api/annotations/{id}":

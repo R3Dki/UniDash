@@ -135,6 +135,7 @@ type (
 	deleteRequest struct {
 		Query    string
 		From, To int64
+		Org      int // only this organization's streams; 0: every one's
 	}
 	markWire struct {
 		Feed     string
@@ -268,13 +269,21 @@ func (c *logCluster) append(org int, feed, module string, lines []parsedLine) (i
 	var streams []*stream
 	index := map[string]int{}
 	stripped := 0
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	org = orgID(org)
 	orgMax := c.s.orgStreams(org) // quota.go
+	var inCluster int
+	var known map[string]bool
+	if orgMax > 0 { // its streams on every instance; near the limit, which they are, so streams that exist go on
+		if inCluster = c.s.orgStreamsNow(org); inCluster >= orgMax*9/10 {
+			known = c.orgKeys(org)
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	for _, l := range lines {
 		key := streamKey(org, streamLabels(feed, module, l.labels))
-		if !c.admit(feed, key, r.MaxStreams) || !c.admit("\x00org "+strconv.Itoa(org), key, orgMax) { // the organization's, as a feed no feed is named
+		// the organization's, as a feed no feed is named, counting those elsewhere too
+		if !c.admit(feed, key, r.MaxStreams, 0, nil) || !c.admit("\x00org "+strconv.Itoa(org), key, orgMax, inCluster, known) {
 			stripLabels(&l)
 			key = streamKey(org, streamLabels(feed, module, l.labels))
 			stripped++
@@ -331,15 +340,18 @@ func (c *logCluster) append(org int, feed, module string, lines []parsedLine) (i
 	return w.seq, nil
 }
 
-// admit says whether a feed may have a stream, under its limit (0: none). The caller holds mu.
-// shortcut: counts the streams that came in through this instance since it started, so a feed whose agent moves
-// between instances may get up to the limit on each; ask the ingesters for the feed's count if that matters.
-func (c *logCluster) admit(feed, key string, limit int) bool {
+// admit says whether a feed may have a stream, under its limit (0: none): one that came in here before, or one of
+// known, always; a new one while those here, or elsewhere (as last counted), are fewer than the limit. The caller
+// holds mu.
+// shortcut: a feed's own limit counts the streams that came in through this instance since it started, so a feed
+// whose agent moves between instances may get up to the limit on each; count them as organizations' are if that
+// matters.
+func (c *logCluster) admit(feed, key string, limit, elsewhere int, known map[string]bool) bool {
 	keys := c.keys[feed]
 	switch {
 	case limit <= 0 || keys[key]:
 		return true
-	case len(keys) >= limit:
+	case !known[key] && max(len(keys), elsewhere) >= limit:
 		return false
 	case keys == nil:
 		keys = map[string]bool{}
@@ -523,7 +535,7 @@ type logSource interface {
 }
 
 // sources are every live ingester. Shared storage joins its own source here, the index in PostgreSQL with the
-// bucket, and the ingesters then answer for their heads only (cluster_logs_shared.go).
+// bucket, and the ingesters then answer for their heads and held chunks only (cluster_logs_shared.go).
 func (c *logCluster) sources() []logSource {
 	var out []logSource
 	for _, m := range c.s.cluster.alive("ingest") {
@@ -534,6 +546,17 @@ func (c *logCluster) sources() []logSource {
 		}
 	}
 	return append(out, c.sharedSources()...)
+}
+
+// orgKeys is the stream keys org has in the cluster, from allStreams.
+func (c *logCluster) orgKeys(org int) map[string]bool {
+	keys := map[string]bool{}
+	for _, st := range c.allStreams() {
+		if st.org == org {
+			keys[streamKey(org, st.labels)] = true
+		}
+	}
+	return keys
 }
 
 // allStreams is every source's streams, one per label set.
@@ -654,8 +677,8 @@ func (c *logCluster) lines(ctx context.Context, streams []*logStream, from, to i
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// Shared storage's index is read once each ingester took its heads, which it does before answering, so a chunk
-	// flushed meanwhile is in one or the other.
+	// Shared storage's index is read once each ingester took its heads and held chunks, which it does before
+	// answering, so a chunk uploaded meanwhile is in one or the other: a held chunk stays coverDelay after it's in.
 	var heads sync.WaitGroup
 	for name := range ids {
 		if name != sharedName {
@@ -905,13 +928,13 @@ func (ls *logStore) localStats(ids []int64) [][3]int64 {
 
 // delete runs a delete query on every live ingester and returns how many copies of lines went. Ingesters that
 // are down keep theirs, and the error names them.
-func (c *logCluster) delete(ctx context.Context, query string, from, to int64) (int, error) {
+func (c *logCluster) delete(ctx context.Context, in deleteRequest) (int, error) {
 	srcs := c.sources()
 	counts, errs := make([]int, len(srcs)), make([]error, len(srcs))
 	var wg sync.WaitGroup
 	for i, src := range srcs {
 		wg.Go(func() {
-			if counts[i], errs[i] = src.delete(ctx, deleteRequest{query, from, to}); errs[i] != nil {
+			if counts[i], errs[i] = src.delete(ctx, in); errs[i] != nil {
 				errs[i] = fmt.Errorf("%s: %w", src.name(), errs[i])
 			}
 		})
@@ -922,7 +945,7 @@ func (c *logCluster) delete(ctx context.Context, query string, from, to int64) (
 			errs = append(errs, fmt.Errorf("%s is %s and keeps its copies: delete again once it's back", m.Name, m.State))
 		}
 	}
-	c.broadcast([]markWire{{"", from, to}})
+	c.broadcast([]markWire{{"", in.From, in.To}})
 	n := 0
 	for _, k := range counts {
 		n += k
@@ -1153,7 +1176,8 @@ func (l localSource) delete(ctx context.Context, in deleteRequest) (int, error) 
 	if err != nil {
 		return 0, err
 	}
-	n, err := l.ls.deleteLines(ctx, l.ls.localStreams(selectorMatch(le.Matchers)), in.From, in.To, drop)
+	streams := slices.DeleteFunc(l.ls.localStreams(selectorMatch(le.Matchers)), func(st *logStream) bool { return !sameOrg(in.Org, orgID(st.org)) })
+	n, err := l.ls.deleteLines(ctx, streams, in.From, in.To, drop)
 	l.ls.cacheDeleted(in.From, in.To)
 	return n, err
 }
@@ -1237,6 +1261,7 @@ func (s *Server) clusterLogRoutes(mux *http.ServeMux) {
 	for path, h := range map[string]func(http.ResponseWriter, *http.Request, *logStore){
 		"push": s.postClusterPush, "streams": s.postClusterStreams, "lines": s.postClusterLines, "tail": s.postClusterTail,
 		"stats": s.postClusterStats, "delete": s.postClusterDelete, "mark": s.postClusterMark, "query": s.postClusterQuery,
+		"held": s.postClusterHeld, // cluster_logs_shared.go
 	} {
 		mux.HandleFunc("POST /api/cluster/"+path, func(w http.ResponseWriter, r *http.Request) {
 			if s.peerAuth(r) == "" {

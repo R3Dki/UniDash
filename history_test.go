@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -147,8 +148,8 @@ func TestHistoryOff(t *testing.T) {
 	s := newTestServer(t)
 	s.openLogDB()
 	defer s.closeLogDB()
-	off := map[string]bool{"chatty": true}
-	s.hub.noHistory.Store(&off)
+	s.st.update(func(st *State) error { st.History.Rules = map[string]HistoryRule{"chatty": {Off: true}}; return nil })
+	s.hub.noHistory.Store(s.noHistory())
 	define(t, s, "chatty", Manifest{Table: Columns{"n": "int"}})
 	define(t, s, "system", Manifest{Table: Columns{"n": "int"}})
 	f := s.hub.ensure("pc/chatty", "chatty", false)
@@ -158,5 +159,134 @@ func TestHistoryOff(t *testing.T) {
 	s.hub.db.Load().flush()
 	if count(t, s, "SELECT count(*) FROM chatty") != 0 || count(t, s, "SELECT count(*) FROM system") != 1 {
 		t.Error("a module turned off isn't saved, others are")
+	}
+}
+
+// TestHistoryOrgs: an organization's admins give it history settings of its own, which apply to its feeds only:
+// keeping, compressing, deleting and not saving them.
+func TestHistoryOrgs(t *testing.T) {
+	s, do := orgsRig(t)
+	d := int64(day)
+	s.st.update(func(st *State) error {
+		st.History.Rules = map[string]HistoryRule{"pc1/logs": {Logs: &d}, "weather": {Raw: &d}}
+		return nil
+	})
+	if code, b := do("GET", "/api/org/history", "bob", ""); code != 200 || !strings.Contains(b, `"own":false`) ||
+		!strings.Contains(b, `"weather"`) || strings.Contains(b, "pc1/logs") {
+		t.Errorf("organization 2's settings before it has its own, without 1's feeds: %d %s", code, b)
+	}
+	own := `{"raw":86400,"stages":[{"after":86400,"every":300}],"delete":259200,"logs":86400,"rules":{%s}}`
+	for _, c := range []struct {
+		who, rules string
+		want       int
+	}{
+		{"alice", ``, 403},
+		{"bob", `"pc1/system":{"raw":0}`, 400}, // organization 1's feed
+		{"bob", `"chatty":{"off":true},"pc2/system":{"raw":86400}`, 204},
+	} {
+		if code, b := do("PUT", "/api/org/history", c.who, fmt.Sprintf(own, c.rules)); code != c.want {
+			t.Errorf("%s setting {%s}: %d %s, want %d", c.who, c.rules, code, b, c.want)
+		}
+	}
+	do("PUT", "/api/orgs/2", "admin", `{"name":"Customers"}`) // editing the organization keeps them
+	if _, b := do("GET", "/api/org/history", "bob", ""); !strings.Contains(b, `"own":true`) || !strings.Contains(b, "chatty") {
+		t.Errorf("organization 2's own settings: %s", b)
+	}
+	if _, b := do("GET", "/api/org/history", "dave", ""); !strings.Contains(b, `"own":false`) || !strings.Contains(b, "pc1/logs") {
+		t.Errorf("organization 1 keeps the server's: %s", b)
+	}
+
+	// Annotations go after their organization's Delete time: 3 days for organization 2, the server's 730 for 1.
+	adb, err := s.annotationDB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().Unix()
+	for _, org := range []any{nil, 2} {
+		if _, err := adb.Exec(`INSERT INTO _annotations (t, text, tags, "user", org) VALUES (?, 'old', '[]', 'x', ?)`, (at-5*day)*1e9, org); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.pruneAnnotations(at)
+	var left []string
+	rows, _ := adb.Query(`SELECT coalesce(org, 1) FROM _annotations WHERE text = 'old'`)
+	for rows.Next() {
+		var o string
+		rows.Scan(&o)
+		left = append(left, o)
+	}
+	rows.Close()
+	if strings.Join(left, ",") != "1" {
+		t.Errorf("annotations left by organization: %v, want organization 1's only", left)
+	}
+	if _, b := do("GET", "/api/history/settings", "admin", ""); strings.Contains(b, "chatty") || !strings.Contains(b, `"raw":604800`) {
+		t.Errorf("the server's settings stay: %s", b)
+	}
+
+	define(t, s, "system", Manifest{Table: Columns{"cpu": "real"}})
+	now := time.Now().Unix()
+	now -= now % 300
+	insert(t, s, now, 2*day, "pc1/system", "system", `{"cpu":1}`) // the server's: as received for 7 days
+	insert(t, s, now, 2*day, "pc2/system", "system", `{"cpu":2}`) // 2's: a point after a day
+	insert(t, s, now, 5*day, "pc2/system", "system", `{"cpu":3}`) // and gone after 3
+	if _, err := s.hub.db.Load().hist.Exec("INSERT INTO _points VALUES ('pc1/system', 'cpu', 300, ?, 1, 1, 1, 1)", now-100*day); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.compactHistory(now); err != nil {
+		t.Fatal(err)
+	}
+	got := fmt.Sprint(count(t, s, "SELECT count(*) FROM system WHERE feed = 'pc1/system'"), count(t, s, "SELECT count(*) FROM system WHERE feed = 'pc2/system'"),
+		count(t, s, "SELECT count(*) FROM _points WHERE feed = 'pc2/system' AND every = 300"), count(t, s, "SELECT count(*) FROM _points WHERE feed = 'pc1/system' AND every = 3600"))
+	if got != "1 0 1 1" {
+		t.Errorf("rows of 1 and 2, 2's points, 1's point in the server's hourly stage: %s, want 1 0 1 1", got)
+	}
+
+	define(t, s, "chatty", Manifest{Table: Columns{"n": "int"}})
+	publish := func() string {
+		for _, id := range []string{"pc1/chatty", "pc2/chatty"} {
+			s.hub.publish(s.hub.ensure(id, "chatty", false), []byte(`{"n":1}`))
+		}
+		s.hub.db.Load().flush()
+		return fmt.Sprint(count(t, s, "SELECT count(*) FROM chatty WHERE feed = 'pc1/chatty'"), count(t, s, "SELECT count(*) FROM chatty WHERE feed = 'pc2/chatty'"))
+	}
+	if got := publish(); got != "1 0" {
+		t.Errorf("2 doesn't save chatty, 1 does: %s", got)
+	}
+	if code, _ := do("DELETE", "/api/org/history", "bob", ""); code != 204 {
+		t.Errorf("back to the server's: %d", code)
+	}
+	if got := publish(); got != "2 1" {
+		t.Errorf("following the server's again, 2 saves chatty: %s", got)
+	}
+}
+
+// TestOrgLogRetention: each organization's log lines, its pushed ones too, go when the settings it follows say.
+func TestOrgLogRetention(t *testing.T) {
+	s, do := orgsRig(t)
+	if code, b := do("PUT", "/api/org/history", "bob", `{"raw":86400,"stages":[],"delete":0,"logs":86400,"rules":{}}`); code != 204 {
+		t.Fatalf("organization 2's settings: %d %s", code, b)
+	}
+	old := time.Now().Add(-48 * time.Hour).UnixNano()
+	for _, token := range []string{"udt_alice", "udt_bob"} {
+		body := fmt.Sprintf(`{"streams":[{"stream":{"job":"x"},"values":[["%d","two days old"]]}]}`, old)
+		if code, b := do("POST", "/loki/api/v1/push", token, body, "Content-Type", "application/json"); code != 204 {
+			t.Fatalf("push with %s: %d %s", token, code, b)
+		}
+	}
+	ls := s.hub.logs.Load()
+	ls.sync()
+	ls.flushDue(true)
+	chunks := func(org int) (n int) {
+		ls.sql.QueryRow("SELECT count(*) FROM chunks c JOIN streams s ON s.id = c.stream WHERE s.org = ? AND s.feed = 'server/push'", org).Scan(&n)
+		return n
+	}
+	if chunks(1) == 0 || chunks(2) == 0 {
+		t.Fatalf("chunks: %d in 1, %d in 2", chunks(1), chunks(2))
+	}
+	if _, err := retainLogs(ls, time.Now().Unix(), s.logsKeepIn()); err != nil {
+		t.Fatal(err)
+	}
+	if chunks(1) == 0 || chunks(2) != 0 {
+		t.Errorf("2 keeps lines a day, 1 the server's 30: %d in 1, %d in 2 left", chunks(1), chunks(2))
 	}
 }

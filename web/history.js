@@ -5,6 +5,8 @@ addStyle(`
 .hs-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 0.5rem; align-items: end; }
 .hs-rule { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr auto auto; gap: 0.5rem; align-items: end; }
 .hs-rule .check { margin-bottom: 0.5rem; white-space: nowrap; }
+.hs-box { border: 0; padding: 0; margin: 0; min-width: 0; }
+.hs-box:disabled { opacity: 0.55; } /* the server's apply until the organization has its own */
 .hs-rec { display: grid; grid-template-columns: 1fr 3fr 1fr auto; gap: 0.5rem; align-items: end; }
 .hs-rec .mono { font-family: var(--mono); }
 @media (max-width: 700px) { .hs-rec { grid-template-columns: 1fr 1fr; } .hs-rec label:nth-child(2) { grid-column: 1 / -1; } }
@@ -21,8 +23,32 @@ const DAY = 86400;
 const days = s => +(s / DAY).toFixed(2);
 const num = (v, attrs) => h('input', { type: 'number', min: 0, step: 'any', value: v ?? '', ...attrs });
 
-export async function historySection() {
-  const set = await api('/history/settings');
+// historySection is the server's settings for its admins (server), and, with organizations on, the settings of
+// the organization they're in (orgName), which its admins may make its own.
+export async function historySection(server, orgName) {
+  const hint = h('p', { class: 'hint' }, 'Every message of a module with a table is saved as a row of it. After a while the numbers are averaged into fewer points (keeping the lowest and highest), and later averaged again, until they are deleted. Other text is deleted when its time as received is up. Modules that write logs, like the journal, keep their lines in the log store instead, for their own time. The storage limits under Rules can push data out earlier.');
+  const parts = [h('h3', {}, 'History'), hint];
+  if (server) {
+    if (orgName) parts.push(h('h4', {}, 'The server\'s settings'), h('p', { class: 'hint' }, 'For every organization without settings of its own.'));
+    const form = historyForm(await api('/history/settings'), body => api('/history/settings', { method: 'PUT', body }));
+    form.dataset.setting = 'history'; // a provisioning file may set it (app.js)
+    parts.push(form, await objectStorePart());
+  }
+  if (orgName) {
+    const o = await api('/org/history');
+    const own = h('input', { type: 'checkbox', checked: o.own, onchange: () => { form.querySelector('.hs-box').disabled = !own.checked; } });
+    const form = historyForm(o.settings, body => own.checked ? api('/org/history', { method: 'PUT', body }) : api('/org/history', { method: 'DELETE' }),
+      h('label', { class: 'check' }, own, `Settings of its own for ${orgName}`));
+    form.querySelector('.hs-box').disabled = !o.own;
+    if (provLocked(o)) for (const i of form.elements) i.disabled = true; // the organization is from a provisioning file
+    parts.push(h('h4', {}, `Settings for ${orgName}`, ' ', provBadge(o)),
+      h('p', { class: 'hint' }, 'Until it has its own, the server\'s apply. Exceptions for a feed name this organization\'s own feeds. Its limits still cap how long log lines are kept.'), form);
+  }
+  return h('section', {}, ...parts);
+}
+
+// historyForm edits history settings (set), saving them with save(settings); lead goes above them.
+function historyForm(set, save, lead) {
   const raw = num(days(set.raw), { required: true }), del = num(days(set.delete), { required: true });
   const logs = num(days(set.logs), { required: true });
   const stageBox = h('div'), ruleBox = h('div');
@@ -46,22 +72,20 @@ export async function historySection() {
   (set.stages || []).forEach(stageRow);
   Object.entries(set.rules || {}).sort().forEach(([k, r]) => ruleRow(k, r));
   const val = (row, cls) => row.querySelector('.' + cls).value;
-  return h('section', {}, h('h3', {}, 'History'),
-    h('p', { class: 'hint' }, 'Every message of a module with a table is saved as a row of it. After a while the numbers are averaged into fewer points (keeping the lowest and highest), and later averaged again, until they are deleted. Other text is deleted when its time as received is up. Modules that write logs, like the journal, keep their lines in the log store instead, for their own time. The storage limits under Rules can push data out earlier.'),
-    h('form', {
-      onsubmit: async e => {
-        e.preventDefault();
-        const opt = v => v === '' ? undefined : Math.round(v * DAY);
-        const body = {
-          raw: Math.round(raw.value * DAY), delete: Math.round(del.value * DAY), logs: Math.round(logs.value * DAY),
-          stages: [...stageBox.children].map(r => ({ after: Math.round(val(r, 'after') * DAY), every: Math.round(val(r, 'every') * 60) }))
-            .sort((a, b) => a.after - b.after),
-          rules: Object.fromEntries([...ruleBox.children].map(r => [val(r, 'key').trim(),
-            { raw: opt(val(r, 'raw')), delete: opt(val(r, 'del')), logs: opt(val(r, 'logs')), off: r.querySelector('.off').checked }])),
-        };
-        await attempt(() => api('/history/settings', { method: 'PUT', body }), 'History settings saved');
-      },
+  return h('form', {
+    onsubmit: async e => {
+      e.preventDefault();
+      const opt = v => v === '' ? undefined : Math.round(v * DAY);
+      const body = {
+        raw: Math.round(raw.value * DAY), delete: Math.round(del.value * DAY), logs: Math.round(logs.value * DAY),
+        stages: [...stageBox.children].map(r => ({ after: Math.round(val(r, 'after') * DAY), every: Math.round(val(r, 'every') * 60) }))
+          .sort((a, b) => a.after - b.after),
+        rules: Object.fromEntries([...ruleBox.children].map(r => [val(r, 'key').trim(),
+          { raw: opt(val(r, 'raw')), delete: opt(val(r, 'del')), logs: opt(val(r, 'logs')), off: r.querySelector('.off').checked }])),
+      };
+      await attempt(() => save(body), 'History settings saved');
     },
+  }, lead || '', h('fieldset', { class: 'hs-box' },
     field('Keep as received for (days)', raw),
     h('fieldset', {}, h('legend', {}, 'Then compress'), stageBox,
       h('button', { type: 'button', onclick: () => stageRow({ after: 30 * DAY, every: 3600 }) }, 'Add a stage')),
@@ -69,8 +93,8 @@ export async function historySection() {
     field('Keep log lines for (days)', logs, 'For modules that write logs. 0 keeps them until the log store is full.'),
     h('fieldset', {}, h('legend', {}, 'Exceptions'),
       h('p', { class: 'hint' }, 'For a module everywhere (logs), or one feed (desk/logs, server/weather). Empty boxes follow the settings above; a feed\'s exception wins over its module\'s.'),
-      ruleBox, h('button', { type: 'button', onclick: () => ruleRow('') }, 'Add an exception')),
-    buttons(h('button', { class: 'primary' }, 'Save history settings'))), await objectStorePart());
+      ruleBox, h('button', { type: 'button', onclick: () => ruleRow('') }, 'Add an exception'))),
+    buttons(h('button', { class: 'primary' }, 'Save history settings')));
 }
 
 // Object storage: older log chunks in an S3-compatible bucket, read back through a cache on disk.
@@ -91,6 +115,7 @@ async function objectStorePart() {
     encryption: sse.value, after: Math.round(after.value * DAY), cache: Math.round(cache.value * GB) });
   const st = o.status;
   return h('form', {
+    'data-setting': 'objectStore', // a provisioning file may set it (app.js)
     onsubmit: async e => {
       e.preventDefault();
       await attempt(() => api('/logs/objectstore', { method: 'PUT', body: body() }), 'Object storage settings saved');

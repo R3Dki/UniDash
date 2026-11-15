@@ -912,7 +912,7 @@ func TestRuleNotifySend(t *testing.T) {
 	s.tick(time.Now())
 	q := url.QueryEscape(`rate({a="b c"}[5m])`)
 	want := []string{
-		`POST /api/feeds/server/alerts/actions/send Bearer tok {"args":{"channels":"phone,mail","link":"` + srv.URL + `/explore?q=` + q + `","severity":"critical","text":"Errors on nginx: 2.2/s now","title":"nginx errors"}}`,
+		`POST /api/feeds/server/alerts/actions/send Bearer tok {"args":{"channels":"phone,mail","link":"` + srv.URL + `/explore?q=` + q + `","severity":"critical","text":"Errors on nginx: 2.2/s\nnow","title":"nginx errors"}}`,
 		`POST /api/feeds/server/desk-power/actions/restart Bearer tok {"args":{"mode":"soft","unit":"nginx"}}`,
 	}
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
@@ -1134,7 +1134,7 @@ func TestRuleGrouping(t *testing.T) {
 		t.Fatalf("waits for the group: %s %+v", sentList(*got), s.history[0])
 	}
 	at(30 * time.Second)
-	if want := "server/alerts  2 alerts: Errors: a at 2 · b at 2\nserver/alerts  Errors: c at 2"; sentList(*got) != want {
+	if want := "server/alerts  2 alerts: Errors: a at 2\nb at 2\nserver/alerts  Errors: c at 2"; sentList(*got) != want {
 		t.Errorf("sent:\n%s\nwant\n%s", sentList(*got), want)
 	}
 	if h := s.history[0]; h.Name != "Notifications" || h.Why != "1 notification for server/alerts" || !h.OK {

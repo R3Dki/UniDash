@@ -1,7 +1,7 @@
 // Settings sections for organizations (orgs.go): server admins turn them on, make, rename and delete them and set
 // their limits; an organization's admins manage its members and see its usage. Also each user's limits (quota.go),
 // which users.js opens. app.js imports this file late, as it does users.js.
-import { h, api, attempt, modal, buttons, field, cancel, bytes } from '/static/app.js';
+import { h, api, attempt, modal, buttons, field, cancel, bytes, provLocked, provBadge } from '/static/app.js';
 import { permissionFields, picker } from '/static/users.js';
 
 const badge = text => h('span', { class: 'badge' }, text);
@@ -41,9 +41,10 @@ const usageList = (lim, use) => h('ul', { class: 'list' }, LIMITS.filter(([key])
     lim[key] ? 'limit ' + (unit === 'days' ? amount(key, 'n', lim[key] / 86400) + ' days' : amount(key, unit, lim[key])) : 'no limit'].filter(Boolean).join(' · '))))));
 
 export async function orgsSection(fill) {
-  const { on, orgs } = await api('/orgs');
+  const [{ on, orgs }, prov] = await Promise.all([api('/orgs'), api('/provisioning').catch(() => ({}))]); // provisioning files (provision_server.go)
+  const pOrgs = prov.orgs || {}, pOn = prov.settings?.orgsOn;
   const toggle = h('input', {
-    type: 'checkbox', checked: on, disabled: on && orgs.length > 1,
+    type: 'checkbox', checked: on, disabled: on && orgs.length > 1 || provLocked(pOn),
     onchange: async () => {
       if (await attempt(() => api('/orgs/settings', { method: 'PUT', body: { on: toggle.checked } })) === undefined) toggle.checked = !toggle.checked;
       else location.reload(); // the menu and the settings change with them
@@ -58,13 +59,14 @@ export async function orgsSection(fill) {
   };
   return h('section', {}, h('h3', {}, 'Organizations'),
     h('p', { class: 'hint' }, 'Separate teams or customers on one server. Each organization has its own dashboards, sources, agents, groups, tokens and logs, and its own members; a user can be in several and switches in the menu.'),
-    h('label', { class: 'check' }, toggle, 'Turn on organizations'),
+    h('label', { class: 'check' }, toggle, 'Turn on organizations', provBadge(pOn)),
     on && orgs.length > 1 && h('p', { class: 'hint' }, 'To turn them off, delete the other organizations first.'),
     h('p', { class: 'hint' }, 'Limits apply with organizations off too, as organization 1’s.'),
     h('ul', { class: 'list' }, orgs.map(o => h('li', {},
-      h('span', {}, o.name, ' ', h('small', {}, `#${o.id} · ${o.counts.members || 0} members · ${o.counts.dashboards || 0} dashboards · ${o.counts.agents || 0} agents · ${o.counts.sources || 0} sources`)),
-      h('button', { onclick: () => orgDialog(o, fill) }, 'Edit'),
-      o.id !== 1 && h('button', { onclick: () => remove(o) }, 'Delete')))),
+      h('span', {}, o.name, ' ', h('small', {}, `#${o.id} · ${o.counts.members || 0} members · ${o.counts.dashboards || 0} dashboards · ${o.counts.agents || 0} agents · ${o.counts.sources || 0} sources`),
+        provBadge(pOrgs[o.id])),
+      h('button', { onclick: () => orgDialog(o, fill), disabled: provLocked(pOrgs[o.id]) }, 'Edit'),
+      o.id !== 1 && h('button', { onclick: () => remove(o), disabled: provLocked(pOrgs[o.id]) }, 'Delete')))),
     on && h('form', {
       onsubmit: async e => {
         e.preventDefault();
@@ -109,9 +111,9 @@ export async function membersSection(fill) {
     h('p', { class: 'hint' }, 'Who may use this organization, and what each may see and do in it. Administrators of the server are administrators here too.'),
     h('ul', { class: 'list' }, list.map(m => h('li', {},
       h('span', {}, m.name, m.serverAdmin ? badge('Server admin') : m.admin ? badge('Admin')
-        : [m.edit && badge('Creates dashboards'), ' ', h('small', {}, summary(m) + (m.groups?.length ? ' · ' + m.groups.join(', ') : ''))]),
-      h('button', { onclick: () => dialog(m) }, 'Edit'),
-      m.modules && h('button', { onclick: () => remove(m) }, 'Remove')))),
+        : [m.edit && badge('Creates dashboards'), ' ', h('small', {}, summary(m) + (m.groups?.length ? ' · ' + m.groups.join(', ') : ''))], provBadge(m)),
+      h('button', { onclick: () => dialog(m), disabled: provLocked(m) }, 'Edit'),
+      m.modules && h('button', { onclick: () => remove(m), disabled: provLocked(m) }, 'Remove')))),
     h('div', {}, h('button', { onclick: () => dialog(null) }, 'Add member')));
 }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/tls"
 	"database/sql"
 	"encoding/hex"
 	"encoding/xml"
@@ -712,6 +713,9 @@ func (c *s3Client) do(ctx context.Context, method, key string, q url.Values, bod
 	signV4(req, hex.EncodeToString(sum[:]), c.access, c.secret, c.region, "s3")
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if errors.As(err, new(*tls.CertificateVerificationError)) {
+			err = fmt.Errorf("its certificate isn't trusted here: add its CA to this machine's certificates, or point SSL_CERT_FILE at it (%w)", err)
+		}
 		return nil, nil, err
 	}
 	defer resp.Body.Close()

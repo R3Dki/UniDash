@@ -429,12 +429,13 @@ func checkSettings(m *Manifest, in, old map[string]string, role string) (map[str
 }
 
 // checkArgs validates an action's arguments, which come from the API and, on an agent, from the server.
+// Line breaks are "\n" only: values arrive as environment variables, where those are safe.
 func checkArgs(args map[string]string) error {
 	if len(args) > 16 {
 		return errors.New("at most 16 arguments")
 	}
 	for k, v := range args {
-		if !keyRe.MatchString(k) || len(v) > 1024 || strings.ContainsAny(v, "\x00\r\n") {
+		if !keyRe.MatchString(k) || len(v) > 4096 || strings.ContainsAny(v, "\x00\r") {
 			return fmt.Errorf("bad argument %q", k)
 		}
 	}

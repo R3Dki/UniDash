@@ -8,6 +8,7 @@ const ago = t => {
   return s < 60 ? `${s} s ago` : s < 3600 ? `${Math.floor(s / 60)} min ago` : new Date(t * 1000).toLocaleString();
 };
 const STATES = { alive: 'good', suspect: 'warn', dead: 'bad', left: 'neutral' };
+const MB = 1 << 20;
 
 export async function clusterSection() {
   const c = await api('/cluster/status').catch(() => null); // 404 outside cluster mode
@@ -15,6 +16,7 @@ export async function clusterSection() {
   const storage = h('select', {}, [['local', 'Local: each ingester keeps its own'], ['shared', 'Shared: object storage and PostgreSQL']]
     .map(([v, t]) => h('option', { value: v, selected: c.settings.storage === v }, t)));
   const replicas = h('input', { type: 'number', min: 1, max: 100, step: 1, required: true, value: c.settings.replicas });
+  const folderMax = h('input', { type: 'number', min: 1, step: 1, required: true, value: Math.round(c.settings.folderMax / MB) });
   return h('section', {}, h('h3', {}, 'Cluster'),
     h('p', { class: 'hint' }, `The UniDash instances working together. This one is ${c.self}.`),
     table([{ key: 'name', label: 'Instance' }, { key: 'addr', label: 'Address' }, { key: 'roles', label: 'Roles' },
@@ -31,12 +33,14 @@ export async function clusterSection() {
       : table([{ key: 'name', label: 'Lease' }, { key: 'holder', label: 'Holder' }, { key: 'until', label: 'Held until', format: t => new Date(t * 1000).toLocaleTimeString() }],
         c.leases, { empty: 'No leases yet.' }),
     h('form', {
+      'data-setting': 'cluster',
       onsubmit: e => {
         e.preventDefault();
-        attempt(() => api('/cluster/settings', { method: 'PUT', body: { storage: storage.value, replicas: +replicas.value } }), 'Cluster settings saved');
+        attempt(() => api('/cluster/settings', { method: 'PUT', body: { storage: storage.value, replicas: +replicas.value, folderMax: Math.round(folderMax.value * MB) } }), 'Cluster settings saved');
       },
     },
     field('Storage', storage, 'Where logs and chart history are kept. Shared needs object storage, set up under Logs.'),
     field('Copies of each log stream', replicas, 'How many ingesters keep each log stream; at most as many as there are.'),
+    field('Largest source folder copied (MB)', folderMax, "A server source's state folder goes with it to the instance it moves to, up to this size."),
     buttons(h('button', { class: 'primary' }, 'Save cluster settings'))));
 }

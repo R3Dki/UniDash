@@ -6,7 +6,7 @@
 // Options, all optional (the editor writes them; anything else is dropped):
 //   query       LogQL. $name and ${name} are replaced by the dashboard's variables (a list joins with |)
 //   source      a data-source feed (like server/prom) whose module has a query action that returns json: the query is
-//               sent to it instead (PromQL, SQL, Flux…), on one line, and it answers like /api/query, or with a table
+//               sent to it instead (PromQL, SQL, Flux…), and it answers like /api/query, or with a table
 //   step        seconds between points; left out it's automatic, about one point per 4 pixels
 //   limit       lines for a log query (default 100)
 //   viz         timeseries · bars · stat · gauge · bargauge · table · logs · heatmap · pie · timeline (state timeline) ·
@@ -30,8 +30,11 @@
 //               { type: 'filter', match (regex), exclude } · { type: 'join' } (tables: a row per time) ·
 //               { type: 'calc', name, expr: 'a / b * 100' } (series names; "quote" names with spaces) ·
 //               { type: 'group', label, reduce } · { type: 'sort', by: 'name' | 'value', desc } · { type: 'limit', n }
-//   links       [{ title, url }]: data links, a menu on a click on a point, a series or a row. Placeholders:
-//               ${__series.name} ${__series.labels.x} ${__value} ${__value.time} ${__from} ${__to} ${__vars.x}
+//   annotations 'off' hides the dashboard's annotations, which time charts (time series, bars over time) show
+//               to those logged in, as ui.annotations fetches them
+//   links       [{ title, url }]: data links, a menu on a click (or Enter) on a point, a series, a band, a cell, a bar or a
+//               row. Placeholders: ${__series.name} ${__series.labels.x} ${__value} ${__value.time} ${__from} ${__to}
+//               ${__vars.x}, and on a histogram's bar ${__bucket.from} ${__bucket.to} (${__value} is how many it holds)
 import * as ui from './ui.js';
 import { h, addStyle, api, attempt, bytes, toast } from './app.js';
 
@@ -75,6 +78,7 @@ export function clean(src) {
   put('viz', VIZ[o.viz] && o.viz);
   put('style', ['line', 'area', 'donut'].includes(o.style) && o.style);
   put('by', o.by === 'series' && 'series');
+  put('annotations', o.annotations === 'off' && 'off');
   put('legend', ['none', 'list', 'table'].includes(o.legend) && o.legend);
   put('reduce', CALCS[o.reduce] && o.reduce);
   put('stacked', o.stacked === true || o.stacked === 'true' || o.stacked === 'percent' && 'percent'); // 'true' from a select
@@ -301,7 +305,7 @@ w-panel > .pn-more { position: absolute; z-index: 2; top: 0; right: 0; opacity: 
 w-panel:hover > .pn-more, w-panel > .pn-more:focus-visible, w-panel > .pn-more[aria-expanded=true] { opacity: 1; }
 w-panel.pn-text > .pn-more { display: none; }
 w-panel > .pn-anchor { position: absolute; top: 0; left: 0; width: 1px; height: 1px; padding: 0; border: 0; opacity: 0; pointer-events: none; }
-w-panel.pn-links svg.plot { cursor: pointer; }
+w-panel.pn-links svg.plot, w-panel.pn-links .track [data-r] { cursor: pointer; }
 .pn-center { display: grid; place-items: center; height: 100%; min-height: 60px; }
 .pn-stats { display: grid; gap: 8px; height: 100%; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); grid-auto-rows: minmax(70px, 1fr); }
 .pn-tile { position: relative; container-type: size; display: grid; align-content: center; min-width: 0; overflow: hidden; padding: 4px 6px; border-radius: var(--radius-control); }
@@ -456,19 +460,23 @@ export default class QueryPanel extends HTMLElement {
     const step = o.step || Math.max(1, Math.ceil((to - from) / 1000 / Math.max(20, Math.min(250, this.#box().width / px))));
     // from on a whole step, so a moving range ("last 6 hours") hits the server's cache of past intervals
     const params = { q, from: String(Math.floor(from / 1000 / step) * step), to: (to / 1000).toFixed(3), step, limit: o.limit || 100 };
+    // the dashboard's annotations, for the vizzes #chart draws over time; a guest may not read them, which shows none
+    const overTime = ['timeseries', 'bars'].includes(o.viz || 'timeseries') && o.by !== 'series';
+    const notes = overTime && o.annotations !== 'off' && this.dashboard ? ui.annotations(from, to, { dashboard: this.dashboard }).catch(() => null) : null;
     if (!this.#last) this.#show(h('div', { class: 'pn-center' }, ui.spinner('Running the query')), true);
     this.classList.toggle('pn-wait', !!wait);
     const t0 = performance.now();
     let res;
     try {
-      // a data source takes one-line arguments, times in whole steps so screens showing the same panel share answers
+      // to a data source, times in whole steps so screens showing the same panel share answers
       res = { r: o.source
-        ? await api(`/feeds/${o.source}/actions/query`, { method: 'POST', body: { args: { q: q.replace(/\s*\n\s*/g, ' '),
+        ? await api(`/feeds/${o.source}/actions/query`, { method: 'POST', body: { args: { q,
           from: String(Math.floor(from / 1000 / step) * step), to: String(Math.ceil(to / 1000 / step) * step), step: String(step) } } })
         : await api('/query?' + new URLSearchParams(params)) };
     } catch (error) {
       res = { error };
     }
+    res.notes = await notes; // before the check below, so a newer load's answer isn't overwritten
     if (n !== this.#seq) return;
     this.classList.remove('pn-wait');
     this.#last = { ...res, params, from, to, step, ms: Math.round(performance.now() - t0), at: new Date() };
@@ -556,7 +564,9 @@ export default class QueryPanel extends HTMLElement {
         return !r ? [] : series.flatMap((sp, i) => names.some(n => n === sp.label || n.startsWith(sp.label + ' ')) && r[sp.key] != null ? [{ s: S[i], v: r[sp.key], t: +r.t }] : []);
       };
     }
-    return this.#keep('chart' + JSON.stringify(opts) + JSON.stringify(o), () => this.#chartLinks(ui.chart(rows, opts)), c => c.set(rows));
+    const c = this.#keep('chart' + JSON.stringify(opts) + JSON.stringify(o), () => this.#chartLinks(ui.chart(rows, opts)), c => c.set(rows));
+    if (!byName && viz !== 'heatmap') c.setAnnotations(L.notes || []);
+    return c;
   }
 
   // chartLinks opens the data links for what a click (or Enter) on a chart points at: the moment and series in its readout
@@ -569,7 +579,7 @@ export default class QueryPanel extends HTMLElement {
       if (targets.length) this.#openLinks((e.clientX ?? r.left) - b.left, (e.clientY ?? r.top) - b.top, targets);
     };
     chart.querySelector('svg.plot')?.addEventListener('click', open);
-    chart.querySelector('.box')?.addEventListener('keydown', e => e.key === 'Enter' && open({}));
+    chart.querySelector('.box')?.addEventListener('keydown', e => e.key === 'Enter' && (e.preventDefault(), open({}))); // else its keypress picks the menu's first link
     return chart;
   }
 
@@ -609,6 +619,7 @@ export default class QueryPanel extends HTMLElement {
 
   #timeline(S) {
     const L = this.#last, { rows, tones, legend } = toStates(S, this.#o);
+    this.#pick = band => this.#at(S[band.dataset.r], +band.dataset.t); // a band starts at its first point
     return this.#lanes('timeline', ui.stateTimeline, rows, tones, { legend, start: L.from, end: L.to });
   }
 
@@ -618,6 +629,7 @@ export default class QueryPanel extends HTMLElement {
       const at = new Map(r.points.map(p => [p.t, p.state]));
       return { label: r.label, values: times.map(t => at.get(t) ?? null) };
     });
+    this.#pick = cell => this.#at(S[cell.dataset.r], times[cell.dataset.i]);
     return this.#lanes('status', ui.statusHistory, data, tones, { legend, buckets: times });
   }
 
@@ -625,7 +637,7 @@ export default class QueryPanel extends HTMLElement {
   // kept one's options in place (its states object too, which it keeps colors by) and the time range moves on.
   #lanes(kind, make, rows, tones, more) {
     const o = this.#o, opts = { states: tones, ...more, height: 'fill', label: o.query };
-    return this.#keep(kind + JSON.stringify(o), () => Object.assign(make(rows, opts), { opts }), el => {
+    return this.#keep(kind + JSON.stringify(o), () => this.#cellLinks(Object.assign(make(rows, opts), { opts }), '.on'), el => {
       Object.assign(el.opts.states, tones);
       Object.assign(el.opts, more);
       el.set(rows);
@@ -637,7 +649,9 @@ export default class QueryPanel extends HTMLElement {
     const values = S.flatMap(s => s.points.map(p => p[1]));
     const opts = { unit: o.unit || '', digits: o.decimals, min: o.min, max: o.max, buckets: o.buckets, marks: o.marks, warn: at('warn'), bad: at('bad'),
       tone: th[0]?.value === -Infinity ? th[0].tone : undefined, height: 'fill', label: o.query };
-    return this.#keep('histogram' + JSON.stringify(o), () => ui.histogram(values, opts), el => el.set(values));
+    // a bar is no one moment, and of every series: the series only when there's one
+    this.#pick = bar => [{ s: S.length === 1 ? S[0] : undefined, v: +bar.dataset.n, b: { from: +bar.dataset.from, to: +bar.dataset.to } }];
+    return this.#keep('histogram' + JSON.stringify(o), () => this.#cellLinks(ui.histogram(values, opts), '.wash'), el => el.set(values));
   }
 
   #text() {
@@ -702,13 +716,31 @@ export default class QueryPanel extends HTMLElement {
   #linksButton(targets) {
     return ui.menu('', () => this.#linkItems(targets), { title: 'Data links', small: true, icon: 'external', kind: 'ghost' });
   }
+  // openAt opens the links menu by the pointer, or for the keyboard by the middle of el
+  #openAt(e, el, targets) {
+    const b = this.getBoundingClientRect(), r = el.getBoundingClientRect();
+    this.#openLinks((e.clientX || r.left + r.width / 2) - b.left, (e.clientY || r.top + r.height / 2) - b.top, targets);
+  }
+  // at is the target of series s at time t, if it has a point then
+  #at(s, t) {
+    const p = s?.points.find(p => p[0] === t);
+    return p ? [{ s, v: p[1], t }] : [];
+  }
+  // cellLinks opens the links of what a state timeline, status history or histogram highlights (sel) on a click, or on
+  // Enter once the arrow keys picked it; this.#pick reads its target from it, with the data shown now
+  #cellLinks(el, sel) {
+    const box = el.querySelector('.box'), open = e => {
+      const cell = this.#o.links && box.querySelector(sel), targets = cell ? this.#pick(cell) : [];
+      if (targets.length) this.#openAt(e, cell, targets);
+    };
+    box.addEventListener('click', open);
+    box.addEventListener('keydown', e => e.key === 'Enter' && e.target === box && (e.preventDefault(), open({})));
+    return el;
+  }
   // linkable makes a stat, gauge or bar open its series' links when clicked
   #linkable(el, s, v) {
     if (!this.#o.links) return el;
-    const open = e => {
-      const b = this.getBoundingClientRect(), r = el.getBoundingClientRect();
-      this.#openLinks((e.clientX || r.left + r.width / 2) - b.left, (e.clientY || r.top + r.height / 2) - b.top, [{ s, v, t: s.points.at(-1)?.[0] }]);
-    };
+    const open = e => this.#openAt(e, el, [{ s, v, t: s.points.at(-1)?.[0] }]);
     Object.assign(el, { tabIndex: 0, title: `Links for ${s.name}` });
     el.classList.add('pn-link');
     el.setAttribute('role', 'button');
@@ -719,7 +751,8 @@ export default class QueryPanel extends HTMLElement {
   // follow opens a data link with its placeholders filled in: only links in UniDash (/…) or on the web (http, https)
   #follow(url, t) {
     const L = this.#last || {}, enc = encodeURIComponent;
-    const vals = { '__series.name': t.s?.name, __value: t.v, '__value.time': t.t != null ? Math.round(t.t) : null, __from: Math.round(L.from), __to: Math.round(L.to) };
+    const vals = { '__series.name': t.s?.name, __value: t.v, '__value.time': t.t != null ? Math.round(t.t) : null, __from: Math.round(L.from), __to: Math.round(L.to),
+      '__bucket.from': t.b?.from, '__bucket.to': t.b?.to };
     url = fill(url.replace(/\$\{(__[\w.]+)\}/g, (m, k) => {
       const v = k.startsWith('__series.labels.') ? t.s?.labels?.[k.slice(16)] : k.startsWith('__vars.') ? this.#vars[k.slice(7)] : vals[k];
       return v == null ? '' : enc(String(v));
@@ -804,7 +837,7 @@ export default class QueryPanel extends HTMLElement {
       ui.textarea(o.text, v => (o.text = v), { label: 'Text', rows: 8, live: true, placeholder: '## Notes\nThe backup runs at 02:00 on $host.' }));
     const forQuery = [ // what text, which runs no query, has no use for
       ui.field(['Source', ui.tip('Where the query runs: UniDash\'s own log store (LogQL), or a data-source module such as Prometheus, SQL or InfluxDB, in its own language.')], source),
-      ui.field(['Query', ui.tip('LogQL, as in Explore: a log query shows lines, a metric query numbers over time. A data source takes its own language, on one line. $name and ${name} are the dashboard variables. Ctrl+Enter runs it.')], q),
+      ui.field(['Query', ui.tip('LogQL, as in Explore: a log query shows lines, a metric query numbers over time. A data source takes its own language. $name and ${name} are the dashboard variables. Ctrl+Enter runs it.')], q),
       h('div', { class: 'pn-q' },
         ui.button('Run', run, { icon: 'play', kind: 'primary' }),
         input('step', 'Step (seconds, empty: automatic)', { type: 'number', min: 1 }),
@@ -828,6 +861,7 @@ export default class QueryPanel extends HTMLElement {
         pickOne('style', 'Style', { '': 'Lines', area: 'Areas', donut: 'Donut (pie)' }),
         pickOne('stacked', 'Stacking', { '': 'Off', true: 'Stacked', percent: '100%' }),
         pickOne('by', 'Bars', { '': 'Over time', series: 'One per series' }),
+        pickOne('annotations', 'Annotations', { '': 'Shown on time charts', off: 'Hidden' }),
         input('name', 'Series name', { placeholder: '{{level}} on {{host}}' }),
         input('buckets', 'Buckets (histogram)', { type: 'number', min: 1, max: 500, placeholder: 'Automatic' }),
         input('marks', 'Percentiles (histogram)', { placeholder: '50, 95, 99' }))),
@@ -836,7 +870,7 @@ export default class QueryPanel extends HTMLElement {
       section('Overrides', listEditor(o, 'overrides', () => LISTS.overrides, () => ({}), update)),
       section('Transformations', ui.text('Applied in order, top to bottom.', { muted: true }),
         listEditor(o, 'transform', x => [['type', 'Transformation', Object.fromEntries(Object.entries(STEPS).map(([k, [t]]) => [k, t]))], ...STEPS[x.type]?.[1] || []], () => ({ type: 'reduce' }), update)),
-      section('Data links', ui.text('Opened from a menu on a click on a point, series or row. ${__series.name}, ${__series.labels.x}, ${__value}, ${__value.time}, ${__from}, ${__to} and ${__vars.x} are filled in.', { muted: true }),
+      section('Data links', ui.text('Opened from a menu on a click on a point, series, band, cell, bar or row. ${__series.name}, ${__series.labels.x}, ${__value}, ${__value.time}, ${__from}, ${__to} and ${__vars.x} are filled in, and on a histogram\'s bar ${__bucket.from} and ${__bucket.to}.', { muted: true }),
         listEditor(o, 'links', () => LISTS.links, () => ({}), update)));
     let later = 0;
     el.addEventListener('input', e => e.target !== q && !card.contains(e.target) && (clearTimeout(later), later = setTimeout(update, 500)));

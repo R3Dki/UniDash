@@ -170,9 +170,10 @@ func TestActionArgsAndRole(t *testing.T) {
 		{"pc/probe/actions/peek", "sess", "", 200, "peek role=agent"},
 		{"pc/probe/actions/peek", "pc-token", "", 403, ""},
 		{"server/p/actions/show", g.s.internal, `{"args":{"Mac":"x"}}`, 400, "bad argument"},
-		{"pc/probe/actions/show", g.s.internal, `{"args":{"mac":"a\nb"}}`, 400, "bad argument"},
+		{"pc/probe/actions/show", g.s.internal, `{"args":{"mac":"a\nb"}}`, 200, "mac=a"}, // line breaks are fine
+		{"pc/probe/actions/show", g.s.internal, `{"args":{"mac":"a\rb"}}`, 400, "bad argument"},
 		{"pc/probe/actions/show", g.s.internal, `{"args":{"mac":"a\u0000b"}}`, 400, "bad argument"},
-		{"pc/probe/actions/show", g.s.internal, `{"args":{"mac":"` + strings.Repeat("a", 1025) + `"}}`, 400, "bad argument"},
+		{"pc/probe/actions/show", g.s.internal, `{"args":{"mac":"` + strings.Repeat("a", 4097) + `"}}`, 400, "bad argument"},
 		{"pc/probe/actions/show", g.s.internal, `{"args":{` + strings.Join(many, ",") + `}}`, 400, "at most 16"},
 		{"pc/probe/actions/show", g.s.internal, `{"args":"x"}`, 400, "bad request"},
 		{"server/p/actions/data", g.s.internal, args, 200, `{"mac":"aa:bb:cc:dd:ee:ff","role":"server"}`}, // returns: json

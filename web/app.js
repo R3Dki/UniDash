@@ -682,7 +682,7 @@ function card(w) {
   const mod = modOf(w), kind = kindOf(mod, w.kind), name = cardName(w), feed = w.feed === 'query' ? 'query' : resolve(w.feed);
   const tag = w.feed === 'query' ? (customElements.get(kind.tag || 'w-panel') ? kind.tag || 'w-panel' : 'w-json') : mod.widget ? tagFor(w.module, kind.name) : 'w-json';
   const el = Object.assign(document.createElement(tag), {
-    feed, kind: kind.name || '', manifest: { ...mod, actions: mod.actions?.filter(a => !a.hidden) }, canControl: cur.d.canControl, // hidden actions get no button
+    feed, kind: kind.name || '', manifest: { ...mod, actions: mod.actions?.filter(a => !a.hidden) }, canControl: cur.d.canControl, dashboard: cur.d.slug, // hidden actions get no button
     act: (a, args) => runAction(w, a, args), refresh: () => refreshWidget(w), size: { w: w.w, h: w.h, width: 0, height: 0 },
     options: structuredClone(w.options || {}), range: { ...cur.range }, vars: { ...cur.vars },
   });
@@ -1463,8 +1463,9 @@ async function settingsDialog() {
     body.replaceChildren(...await Promise.all([sourcesSection(fill), agentsSection(fill),
       server ? users.usersSection(changed, me.orgsOn) : users.groupsSection(fill), me.orgsOn && orgs.membersSection(fill),
       server && users.loginsSection(changed), server && users.loginSection(changed), tokensSection(), server && rulesSection(),
-      server && historySection(), recordingSection(), server && backupsSection(fill), availabilitySection(), server && clusterSection(), auditSection(),
+      (server || me.orgsOn) && historySection(server, me.orgsOn && me.orgName), recordingSection(), server && backupsSection(fill), availabilitySection(), server && clusterSection(), auditSection(),
       server ? orgs.orgsSection(fill) : me.orgsOn && orgs.usageSection()].filter(Boolean)));
+    if (server) await markProvisioned(body);
   };
   // changed: users or login settings changed, so me may have too (logged out, login turned off or on).
   const changed = async () => {
@@ -1497,8 +1498,20 @@ async function sourcesSection(fill) {
 }
 
 // Items from provisioning files (docs/provisioning.md) are read-only unless their file says editable.
-export const provLocked = x => !!x.provisioned && !x.editable;
-export const provBadge = x => x.provisioned && h('span', { class: 'badge neutral', title: `From ${x.provisioned}${x.editable ? ': changes last until the file changes' : ': change the file instead'}` }, 'Provisioned');
+export const provLocked = x => !!x?.provisioned && !x.editable;
+export const provBadge = x => x?.provisioned && h('span', { class: 'badge neutral', title: `From ${x.provisioned}${x.editable ? ': changes last until the file changes' : ': change the file instead'}` }, 'Provisioned');
+
+// markProvisioned badges the settings forms (data-setting: their name in state.json) a provisioning file sets, and
+// locks them unless it says editable.
+async function markProvisioned(el) {
+  const set = (await api('/provisioning').catch(() => ({}))).settings || {};
+  for (const f of el.querySelectorAll('form[data-setting]')) {
+    const p = set[f.dataset.setting];
+    if (!p) continue;
+    f.prepend(provBadge(p));
+    if (provLocked(p)) for (const i of f.elements) i.disabled = true;
+  }
+}
 
 const showLogs = async what => (await import('/static/logs.js')).logsDialog(what);
 
@@ -1559,10 +1572,10 @@ async function agentsSection(fill) {
   return h('section', {}, h('h3', {}, 'Agents'),
     h('p', { class: 'hint' }, 'Other machines that run modules and stream them to this server.'),
     h('ul', { class: 'list' }, list.map(a => h('li', {},
-      h('span', {}, h('i', { class: 'dot' + (a.online ? ' on' : '') }), a.name, ' ', agentSummary(a)),
+      h('span', {}, h('i', { class: 'dot' + (a.online ? ' on' : '') }), a.name, ' ', agentSummary(a), provBadge(a)),
       h('button', { onclick: () => showLogs({ agent: a.name, modules: a.modules }) }, 'Logs'),
-      h('button', { onclick: () => agentConfigDialog(a, fill) }, 'Configure'),
-      h('button', { onclick: () => remove(a) }, 'Remove')))),
+      h('button', { onclick: () => agentConfigDialog(a, fill), disabled: provLocked(a) }, 'Configure'),
+      h('button', { onclick: () => remove(a), disabled: provLocked(a) }, 'Remove')))),
     h('div', {}, h('button', { onclick: () => agentDialog(fill) }, 'Add agent')));
 }
 
@@ -1694,7 +1707,7 @@ async function rulesSection() {
     ['agentSpool', num(r.agentSpool), MB], ['querySplit', num(r.querySplit, { step: 1 }, 60), 60],
     ['queryParallel', num(r.queryParallel, { min: 1, max: 256, step: 1 }, 1), 1], ['queryCache', num(r.queryCache), MB]];
   const logIn = Object.fromEntries(logs.map(([k, el]) => [k, el]));
-  const cacheUrl = h('input', { value: r.queryCacheUrl || '', placeholder: 'redis://user:password@host:6379/0 or memcached://host:11211' });
+  const cacheUrl = h('input', { value: r.queryCacheUrl || '', placeholder: 'redis://user:password@host:6379/0 or memcached://user:password@host:11211' });
   const durability = h('select', {}, h('option', { value: 'safe', selected: r.logDurability !== 'fast' }, 'Safe: on disk within a second'),
     h('option', { value: 'fast', selected: r.logDurability === 'fast' }, 'Fast: on disk once compressed'));
   const profile = h('select', {
@@ -1707,6 +1720,7 @@ async function rulesSection() {
   return h('section', {}, h('h3', {}, 'Rules'),
     h('p', { class: 'hint' }, 'Failsafe limits for agents. Within them, data is sent the moment a module prints it.'),
     h('form', {
+      'data-setting': 'rules',
       onsubmit: e => {
         e.preventDefault();
         const body = { maxRate: Math.round(rate.value * MB), maxMessage: Math.round(msg.value * MB), maxKeep: Math.round(keep.value * MB),
@@ -1734,7 +1748,7 @@ async function rulesSection() {
       field('Split queries every (minutes)', logIn.querySplit, 'A longer search or chart runs in parts of this much time, several at once. 0 means never split.'),
       field('Parts of a query at once', logIn.queryParallel, 'More is faster on a machine with more cores.'),
       field('Results cache (MB)', logIn.queryCache, "Charts over past hours and days are kept here, so they don't have to be counted again. 0 turns it off."),
-      field('Keep cached results in', cacheUrl, 'Empty keeps them in memory. A Redis or memcached address keeps them there instead.')),
+      field('Keep cached results in', cacheUrl, 'Empty keeps them in memory. A Redis or memcached address keeps them there instead, shared by all the servers of a cluster. rediss:// and memcacheds:// connect with TLS; add ?ca=/path/to/ca.pem when its certificate is from your own CA.')),
     buttons(h('button', { class: 'primary' }, 'Save rules'))));
 }
 

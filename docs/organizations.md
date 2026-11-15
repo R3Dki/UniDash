@@ -9,19 +9,21 @@ lines it takes in, how much it keeps, how hard it queries, how many dashboards a
 - [Members and roles](#members-and-roles)
 - [Switching](#switching)
 - [Programs and Grafana](#programs-and-grafana)
+- [History and deleting log lines](#history-and-deleting-log-lines)
 - [Limits](#limits)
 - [In a cluster](#in-a-cluster)
 
 ## What an organization has
 
 Each organization has its own dashboards (with their folders, versions and snapshots), playlists, library widgets,
-groups, agents, server sources, tokens, recording rules, annotations, audit entries, and log lines. Nobody sees
+groups, agents, server sources, tokens, recording rules, annotations, audit entries, log lines, and, if it wants,
+[history settings](#history-and-deleting-log-lines). Nobody sees
 another organization's: they aren't listed, and asking for one by name answers *not found*. The live data of its
 agents and sources only reaches its own dashboards, and a `*/<module>` widget merges its own machines only.
 
 Some things stay the server's, for its administrators: users and how they log in (passwords, single sign-on, a
-logging-in proxy), signed-in devices, the server's rules and log store limits, history settings, backups, object
-storage, audit settings, the cluster, and organizations themselves.
+logging-in proxy), signed-in devices, the server's rules and log store limits, the server's history settings,
+backups, object storage, audit settings, the cluster, and organizations themselves.
 
 Names stay unique across the server: an agent, source, group or dashboard name used in one organization can't be
 used in another. Making one with a name that's in use says *that name is taken*, without saying where.
@@ -47,7 +49,8 @@ Users are the server's. Each user is a **member** of some organizations, with a 
 - **Administrator of the server** (*Server settings → Users*): everything, everywhere. They act as administrators in
   every organization, member or not, and switch to any.
 - **Administrator of an organization**: in that organization, what an admin did before: its sources, agents, groups,
-  tokens, recording rules, every dashboard, and its members. Their settings are *Organization settings* in the menu.
+  tokens, recording rules, every dashboard, its history settings, its log lines, and its members. Their settings are
+  *Organization settings* in the menu.
 - **Members**: what their permissions there say: creating dashboards, which dashboards, modules and buttons, and
   their groups. Stars and the home dashboard are per organization too.
 
@@ -81,6 +84,21 @@ and a token of that organization as the password, and, if the token's user is in
 `X-Scope-OrgID` with the organization's name. A request naming an organization its user isn't a member of, or
 another than its token's, gets *403 not a member of that organization*.
 
+## History and deleting log lines
+
+How long history and log lines are kept, and how history is compressed as it ages, is the server's (*Server
+settings → History*, see the [README](../README.md#history-and-backups)) until an organization has settings of its
+own. Its administrators give it some under *Organization settings → History* by ticking *Settings of its own*; its
+feeds follow them from then on, and the rest the server's. Unticking goes back to the server's. The server's
+administrators find the server's settings under *Server settings → History*, and below them the own settings of the
+organization they're switched into. An exception for a module covers the organization's feeds of that module; one for a feed must name one of its own
+feeds. The longest retention among its [limits](#limits) still caps how long its log lines are kept.
+
+An organization's administrators can also delete its log lines, for a secret logged by mistake (`POST
+/api/query/delete`, see the [README](../README.md)): only its own, the lines pushed with its tokens included. The
+server's administrators delete in every organization. The audit entry says whose: *Deleted log lines in
+organization Customers*, or *in every organization*.
+
 ## Limits
 
 Each organization has limits (*Server settings → Organizations → Edit*), and each user (*Server settings → Users →
@@ -110,6 +128,28 @@ and live tails don't count.
 
 Every instance applies the same organizations (they're in the shared state), and a request passed on to another
 instance keeps its organization (`X-Unidash-Org`, signed along with `X-Unidash-As`). Log streams carry their
-organization to the ingesters that keep them, and into shared storage. Rate limits and running queries are counted
-by each instance on its own, and an organization's streams and stored bytes are counted where they're kept, so in a
-cluster they hold per instance rather than in total. See [Running several instances](cluster.md).
+organization to the ingesters that keep them, and into shared storage.
+
+Limits hold for the cluster as a whole, with these differences:
+
+- **Lines, bytes and queries.** Each instance counts what comes to it and passes its counts on in the gossip it
+  sends every second, and adds the other live instances' latest counts to its own before it checks a limit. So a
+  limit can be overshot by about a second's worth. Each instance may always take an equal part of a lines or bytes
+  limit (the limit divided by the live instances), so one busy instance can't hold the others up. A query passed on
+  to another instance counts where it runs.
+- **Usage** shows the cluster's numbers. With local log storage, each ingester's streams and stored bytes are added
+  up and divided by the copies of each stream, as each line is kept that many times: that's exact while every stream
+  has all its copies, and a little off for a while after an ingester joins or is lost for good. With shared storage,
+  they're what the index in PostgreSQL holds.
+- **Longest retention and stored bytes.** With local storage, each ingester applies them to what it keeps, holding
+  its part of the stored bytes: what it has, cut back as far as the cluster's total is over. With shared storage,
+  the holder of the *compact* lease applies them to the chunks in the bucket.
+- **Log streams** count the whole cluster's, as last counted (at most about 5 seconds ago), so lines coming in on
+  several instances at once can make a few more new streams than the limit for those seconds. Near the limit, each
+  instance checks the cluster's list of streams, so lines of streams that already exist keep their labels when their
+  agent moves to another instance.
+
+Each instance compacts the history it keeps as each feed's organization's settings say, and with shared storage the
+one holding the lease does, and lines in shared storage are kept as their organization's settings say. A delete by
+an organization's administrator reaches its lines on every ingester, and in shared storage. See
+[Running several instances](cluster.md).

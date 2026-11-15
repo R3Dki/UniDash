@@ -22,8 +22,10 @@ import (
 )
 
 type Org struct {
-	Name   string `json:"name"`
-	Limits Limits `json:"limits"` // quota.go
+	Name    string           `json:"name"`
+	Limits  Limits           `json:"limits"`            // quota.go
+	History *HistorySettings `json:"history,omitempty"` // its own (history.go), nil: the server's; replaced, never changed in place
+	Prov                     // from a provisioning file? See provision_server.go
 }
 
 // A Membership is what a user may do in an organization other than 1.
@@ -435,6 +437,9 @@ func (s *Server) orgRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/org/members", s.admin(s.listMembers))
 	mux.HandleFunc("PUT /api/org/members/{name}", s.admin(s.putMember))
 	mux.HandleFunc("DELETE /api/org/members/{name}", s.admin(s.deleteMember))
+	mux.HandleFunc("GET /api/org/history", s.admin(s.getOrgHistory)) // history.go
+	mux.HandleFunc("PUT /api/org/history", s.admin(s.putOrgHistory))
+	mux.HandleFunc("DELETE /api/org/history", s.admin(s.deleteOrgHistory))
 	mux.HandleFunc("GET /api/users/{name}/limits", s.serverAdmin(s.getUserLimits)) // quota.go
 	mux.HandleFunc("PUT /api/users/{name}/limits", s.serverAdmin(s.putUserLimits))
 }
@@ -646,6 +651,8 @@ func (s *Server) putOrg(w http.ResponseWriter, r *http.Request) {
 		if st.Orgs == nil {
 			st.Orgs = map[string]*Org{}
 		}
+		in.History = orgByID(st, id).History // set on Settings → History only
+		in.Prov = orgByID(st, id).Prov       // provision_server.go
 		st.Orgs[strconv.Itoa(id)] = &in
 		return nil
 	})
@@ -674,6 +681,7 @@ func (s *Server) putOrgSettings(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err)
 		return
 	}
+	s.hub.noHistory.Store(s.noHistory()) // organizations' own history settings apply only while they're on
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -779,6 +787,7 @@ type memberView struct {
 	Name        string `json:"name"`
 	ServerAdmin bool   `json:"serverAdmin,omitempty"` // admin everywhere, member or not
 	Membership
+	Prov // the user's, from a provisioning file (provision_server.go)
 }
 
 // listMembers lists the members of the organization r acts in, with what each may do there.
@@ -788,7 +797,7 @@ func (s *Server) listMembers(w http.ResponseWriter, r *http.Request) {
 	s.st.view(func(st *State) {
 		for name, u := range st.Users {
 			if m := membershipOf(u, org); m != nil {
-				out = append(out, memberView{name, u.Admin, *m})
+				out = append(out, memberView{name, u.Admin, *m, u.Prov})
 			} else if u.Admin {
 				out = append(out, memberView{Name: name, ServerAdmin: true})
 			}

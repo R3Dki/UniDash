@@ -110,8 +110,13 @@ func (c *cluster) leaseLoop() {
 			_, err := c.s.pg.ExecContext(c.s.ctx, `DO $$ BEGIN
 				PERFORM pg_advisory_xact_lock(hashtext('unidash_leases'));
 				CREATE TABLE IF NOT EXISTS unidash_leases (name text PRIMARY KEY, holder text NOT NULL, until timestamptz NOT NULL);
-				CREATE TABLE IF NOT EXISTS unidash_source_files (source text NOT NULL, path text NOT NULL, data bytea NOT NULL,
-					PRIMARY KEY (source, path)); -- server sources' folders (cluster_sources.go), there before any module lease
+				CREATE TABLE IF NOT EXISTS unidash_source_files (source text NOT NULL, path text NOT NULL, part integer NOT NULL,
+					data bytea NOT NULL, PRIMARY KEY (source, path, part)); -- server sources' folders (cluster_sources.go), there before any module lease
+				IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema()
+					AND table_name = 'unidash_source_files' AND column_name = 'part') THEN -- made before files went in parts
+					ALTER TABLE unidash_source_files ADD COLUMN part integer NOT NULL DEFAULT 0, DROP CONSTRAINT unidash_source_files_pkey,
+						ADD PRIMARY KEY (source, path, part);
+				END IF;
 			END $$`)
 			if made = err == nil; !made && c.s.ctx.Err() == nil {
 				log.Printf("cluster: leases: %v", err)

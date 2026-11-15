@@ -1,7 +1,7 @@
 // Settings sections for users, groups and their permissions, signed-in devices and the login options (passwords,
 // single sign-on, a logging-in proxy). app.js imports this file late, as it does backups.js; each section gets fill()
 // to redraw Settings after a change.
-import { h, api, attempt, modal, buttons, field, cancel } from '/static/app.js';
+import { h, api, attempt, modal, buttons, field, cancel, provLocked, provBadge } from '/static/app.js';
 
 const badge = text => h('span', { class: 'badge' }, text);
 const count = (list, what) => list.includes('*') ? `all ${what}s` : `${list.length} ${what}${list.length === 1 ? '' : 's'}`;
@@ -23,10 +23,10 @@ export async function usersSection(fill, orgsOn) {
     h('ul', { class: 'list' }, list.map(u => h('li', {},
       h('span', {}, u.name, u.admin ? badge('Admin')
         : [u.edit && badge('Creates dashboards'), ' ', h('small', {}, summary(u) + (u.groups?.length ? ' · ' + u.groups.join(', ') : ''))],
-      !u.password && badge('single sign-on only')),
-      h('button', { onclick: () => userDialog(u, mods, boards, groups, fill, orgsOn) }, 'Edit'),
-      h('button', { onclick: () => limits(u.name) }, 'Limits'),
-      h('button', { onclick: () => remove('user', u.name) }, 'Remove')))),
+      !u.password && badge('single sign-on only'), provBadge(u)),
+      h('button', { onclick: () => userDialog(u, mods, boards, groups, fill, orgsOn), disabled: provLocked(u) }, 'Edit'),
+      h('button', { onclick: () => limits(u.name), disabled: provLocked(u) }, 'Limits'),
+      h('button', { onclick: () => remove('user', u.name), disabled: provLocked(u) }, 'Remove')))),
     h('div', {}, h('button', { onclick: () => userDialog(null, mods, boards, groups, fill, orgsOn) }, 'Add user')),
     groupsPart(groups, mods, boards, list, fill));
 }
@@ -43,9 +43,9 @@ function groupsPart(groups, mods, boards, list, fill) {
     h('h3', {}, 'Groups'),
     h('p', { class: 'hint' }, 'Permissions given to several users at once. Single sign-on and a logging-in proxy can put users in groups.'),
     h('ul', { class: 'list' }, groups.map(g => h('li', {},
-      h('span', {}, g.name, g.edit && badge('Creates dashboards'), ' ', h('small', {}, `${summary(g)} · ${g.members.length} member${g.members.length === 1 ? '' : 's'}`)),
-      h('button', { onclick: () => groupDialog(g, mods, boards, list, fill) }, 'Edit'),
-      h('button', { onclick: () => remove('group', g.name) }, 'Remove')))),
+      h('span', {}, g.name, g.edit && badge('Creates dashboards'), ' ', h('small', {}, `${summary(g)} · ${g.members.length} member${g.members.length === 1 ? '' : 's'}`), provBadge(g)),
+      h('button', { onclick: () => groupDialog(g, mods, boards, list, fill), disabled: provLocked(g) }, 'Edit'),
+      h('button', { onclick: () => remove('group', g.name), disabled: provLocked(g) }, 'Remove')))),
     h('div', {}, h('button', { onclick: () => groupDialog(null, mods, boards, list, fill) }, 'Add group'))];
 }
 
@@ -195,6 +195,7 @@ export async function loginSection(fill) {
   const list = v => v.split(/[\s,]+/).filter(Boolean);
   return h('section', {}, h('h3', {}, 'Login'),
     h('form', {
+      'data-setting': 'login',
       onsubmit: async e => {
         e.preventDefault();
         const ask = off.checked && !s.disabled ? 'Turn off login? Anyone who can reach this server gets full admin control.'

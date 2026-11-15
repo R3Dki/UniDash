@@ -366,6 +366,7 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
 		Dashboards map[string]string `json:"dashboards"`
 		Groups     []string          `json:"groups"`
 		Password   bool              `json:"password"` // has one; single sign-on users may not
+		Prov                         // provision_server.go
 	}
 	out := []view{}
 	_, me := s.who(r)
@@ -378,7 +379,7 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
 				u = effective(u, me.inOrg())
 			}
 			out = append(out, view{name, u.Admin, u.Edit, append([]string{}, u.Modules...), append([]string{}, u.Actions...), maps.Clone(u.Dashboards),
-				append([]string{}, u.Groups...), u.Password != ""})
+				append([]string{}, u.Groups...), u.Password != "", u.Prov})
 		}
 	})
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })

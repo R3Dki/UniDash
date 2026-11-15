@@ -175,15 +175,19 @@ once per cluster, not once per instance.
 
 **Coming back.** When an instance comes back, or joins, the sources it's the first choice for move to it once it has
 been up for 30 seconds, so one that keeps restarting doesn't pull them back and forth: the instance running each one
-stops it, copies its folder (below), and frees its lease 3 seconds later, for the first choice to take. If that one
-doesn't take it, another does within about 15 seconds, and the source isn't handed to it again until it restarts.
+stops it, copies its folder (below) while it keeps the lease, however long that takes, and frees the lease 3 seconds
+after, for the first choice to take: so it starts there with all of the folder. If that one doesn't take it, another
+does within about 15 seconds, and the source isn't handed to it again until it restarts.
 
 **Its folder goes with it.** A source's `$UNIDASH_STATE` folder, where the scheduler keeps its alerts' states, is
-copied into PostgreSQL (`unidash_source_files`) by the instance running it: within 5 seconds of a file changing, and
-once more when the source stops there. The next instance to run it writes the folder back before starting it, so
-alerts carry on instead of starting over or firing again. When an instance dies, what changed in its last 5 seconds
-is lost. A folder over 8 MB isn't copied, and the log says so: an instance the source moves to starts with whatever
-it had of it. Removing the source removes its copy.
+copied into PostgreSQL (`unidash_source_files`) by the instance running it: within a second of a file changing, and
+once more when the source stops there. Only the files whose size or time changed are copied, each in parts of up to
+1 MB, so a big file needs no more memory than that. Copies run in the background, one at a time for a source and two
+at a time in all, so a big or slow one doesn't hold up starting or moving other sources. The next instance to run it
+writes the folder back before starting it, so alerts carry on instead of starting over or firing again. When an instance dies, what changed in its
+last second is lost. A folder over *Largest source folder copied* (64 MB unless set under
+[Settings → Cluster](#settings--cluster)) isn't copied, and the log says so: an instance the source moves to starts
+with what it last got of it. Removing the source removes its copy.
 
 ## Storage modes
 
@@ -207,9 +211,12 @@ stream's owners on the ring.
   can be down. Writing goes on while more than half of a stream's owners answer. With 2 copies, the streams of an
   ingester that stopped answering can't be written for the 15 seconds until it's *dead* and off the ring; agents
   keep those lines meanwhile and send them again.
-- **Deletes** (*Explore*, or `POST /api/query/delete`) run on every live ingester, and the number deleted counts each
-  copy. An ingester that's down keeps its copies: the delete says which, and should be run again once it's back.
-- **Retention** and the size limit under *Rules* apply on each ingester, to what it keeps.
+- **Deletes** (`POST /api/query/delete`) run on every live ingester, and the number deleted counts each copy; an
+  organization's administrator's reach only its streams. An ingester that's down keeps its copies: the delete says
+  which, and should be run again once it's back.
+- **Retention** and the size limit under *Rules* apply on each ingester, to what it keeps. So do an organization's
+  [longest retention and stored bytes](organizations.md#in-a-cluster), with each ingester keeping its part of the
+  stored bytes.
 - **Object storage.** Chunks moved to the bucket go under `<prefix>members/<name>/`, so instances can share a bucket
   and their stream numbers never clash. Chunks moved before an instance joined a cluster keep their names, and are
   still read.
@@ -230,36 +237,54 @@ In **shared** storage, chunks are kept in the bucket and their index in PostgreS
 line without the ingesters. It needs object storage set up (under *Logs*; any S3-compatible server, such as Garage
 beside the cluster, set up as in the README), which every instance uses and whose endpoint and bucket stay set while
 storage is shared, and the cluster's PostgreSQL, where UniDash makes the tables `unidash_log_streams`, `unidash_log_chunks`,
-`unidash_log_deletes`, `unidash_log_gone` and `unidash_log_moved`. Lines come in and are copied to a stream's owners
-as in local storage, with the same quorum. When a stream's recent lines become a chunk (big enough, 15 minutes old,
-5 minutes quiet, or memory short), each ingester keeping it uploads its own chunk under
-`<prefix>shared/chunks/<organization>/<day>/<stream>/` and adds its row to the index. An ingester then keeps only the
-recent lines that aren't in a chunk yet, and a disk cache of chunks (*cache* under object storage).
+`unidash_log_covered`, `unidash_log_deletes`, `unidash_log_gone` and `unidash_log_moved`. Lines come in and are
+copied to a stream's owners as in local storage, with the same quorum. When a stream's recent lines become a chunk
+(big enough, 15 minutes old, 5 minutes quiet, or memory short), each ingester keeping it holds that chunk in its
+`logs.sqlite` until the stream is in the bucket.
 
+**Each line is stored once.** Within 5 seconds, the stream's owner (the first of its owners on the ring that's
+alive) asks every other live instance for the lines they hold of it and it lacks, such as a line that reached 2 of 3
+copies without it, and uploads them with its own as one chunk under `<prefix>shared/chunks/<organization>/<day>/<stream>/`,
+adding its row to the index. Instances compare lines by a hash first, so only missing lines cross the network. The
+others then delete their held copies, a minute after the index shows them covered, so queries that already listed
+them still find them. No instance reads the bucket to check.
+
+- **The owner down.** If the owner is suspect, dead or gone when a chunk is due, the next owner in ring order takes
+  its place at once, with the same merge. If a held chunk waits longer than 30 minutes anyway (the owner is up but
+  never uploads it), the next owner takes over; the one after that waits an hour. An instance holding chunks over a
+  quarter of the store's size limit under *Rules* (1 GB without one) uploads its oldest as they are, so a broken owner
+  can't fill its disk. These cases, and an instance that doesn't answer the owner, may store some lines twice; reads
+  drop the repeats.
 - **Queries** read the chunks through the index and the bucket, via the instance's own cache, and ask the live
-  ingesters for their recent lines only. Each line comes once: the copies' chunks hold the same lines, and the
-  repeats are dropped as they're read. Label lists, series, volume, stats, patterns, context and live tails work as
-  in local storage, and the instance you're using checks what you may see.
-- **An ingester down** leaves its chunks readable by every instance; only its recent lines are missing, and with 2
-  copies or more they're on another. **Lost for good**, it loses only recent lines that no other copy has: with 1
-  copy, up to 15 minutes of its streams. A new instance in its place starts with no recent lines.
+  ingesters for their recent and held lines only. Each line comes once: repeats are dropped as they're read. Label
+  lists, series, volume, stats, patterns, context and live tails work as in local storage, and the instance you're
+  using checks what you may see.
+- **An ingester down** leaves its chunks readable by every instance; only its recent and held lines are missing, and
+  with 2 copies or more they're on another. **Lost for good**, it loses only lines that no other copy has: with 1
+  copy, up to 15 minutes of its streams. A new instance in its place starts with none.
 - **Deletes** are recorded in PostgreSQL, and queries leave their lines out at once. The live ingesters delete from
-  their recent lines at once, and the holder of the *compact* lease rewrites or deletes the chunks within seconds,
-  logging `applied the delete of …`. The number deleted counts only recent lines. An ingester that's down keeps its
-  recent lines: delete again once it's back.
+  their recent and held lines at once, and the holder of the *compact* lease rewrites or deletes the chunks within
+  seconds, logging `applied the delete of …`. The number deleted counts only recent and held lines. An ingester
+  that's down keeps its own: delete again once it's back. An organization's administrator's delete reaches only its
+  own streams.
 - **Retention** runs every 10 minutes on the holder of the compact lease, which deletes the chunks past each feed's
-  time from the index, then their objects from the bucket. The size limit under *Rules* applies to each instance's
-  own disk, not to the bucket. While no instance with the `compact` role is up, deletes and retention wait (queries
-  still leave deleted lines out).
-- **Costs.** Each copy writes its own chunk, so the bucket and the index hold every line once per copy: 2 copies, twice.
-  PostgreSQL has a row for each chunk and stream, a few hundred bytes. A chunk read that isn't in the instance's cache
-  is downloaded. An ingester uploads chunks one at a time as they're made, so a slow bucket holds up its writing.
+  time, as its organization's history settings say, from the index, then their objects from the bucket.
+  Organizations' longest retention and stored bytes
+  ([limits](organizations.md#limits)) apply there too, every 10 minutes on the same instance. The size limit under
+  *Rules* applies to each instance's own disk, not to the bucket. While no instance with the `compact` role is up,
+  deletes and retention wait (queries still leave deleted lines out).
+- **Costs.** The bucket and the index hold each line once, whatever the copies. Chunks uploaded before UniDash did
+  this hold a line once per copy until retention removes them, and count that often in stats meanwhile. PostgreSQL
+  has a row for each chunk and stream, a few hundred bytes. A chunk read that isn't in the instance's cache is
+  downloaded. Each ingester's disk holds its recent lines and held chunks, usually a few minutes' worth. Owners
+  upload in the background, a stream at a time, so a slow bucket holds up uploads but not writing.
 - **Backups** don't hold the chunks or their index: back up the bucket, and the database with `pg_dump`.
 
 **Switching to shared** (*Settings → Cluster*): each instance copies the chunks in its `logs.sqlite`, those it moved
 to the bucket included, into shared storage once, as soon as it learns of the change or on its next start. It then
 deletes them from `logs.sqlite` and logs `log store: copied this instance's chunks into shared storage: … chunks`. If
-the copy fails, it logs why, keeps answering for those chunks itself, and tries again on its next start. A delete made
+the copy fails, it logs why, keeps answering for those chunks itself, holds new ones too without uploading, and
+tries again on its next start. A delete made
 while an instance copies may miss the chunks it copies afterwards: delete again once the copy is logged.
 
 **Switching back to local** is refused while shared storage holds chunks, since local storage doesn't read them and
@@ -307,5 +332,7 @@ In cluster mode, admins find *Server settings → Cluster*. It shows:
 - **Storage** and **Copies of each log stream**, which apply to the whole cluster: see
   [Storage modes](#storage-modes). Shared storage needs object storage set up first. The copies are capped at the
   number of ingesters.
+- **Largest source folder copied**: how big a server source's folder may be and still go with it to another
+  instance; see [Where server sources run](#where-server-sources-run).
 
 The cluster key isn't shown here or anywhere else, and a backup restore keeps the running cluster's key.

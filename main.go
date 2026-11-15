@@ -71,6 +71,7 @@ func usage() {
                  comma-separated lists, to fail over between servers)
   unidash passwd [-data DIR] [-db URL] [-user admin]
                  reads the user's new password from stdin; a new user is an admin
+  unidash passwd -hash           reads a password from stdin and prints its hash, for provisioning
   unidash wol MAC [ADDRESS]      sends a Wake-on-LAN packet (default address 255.255.255.255)
   unidash wol -check MAC [IP]    exits 0 if the PC seems to be on one of this machine's networks
   unidash watch FEED...          inside a module: prints the feeds' data as it arrives, one
@@ -100,7 +101,7 @@ func serveCmd(args []string) {
 	mods := fs.String("modules", "modules", "modules directory")
 	policy := fs.String("policy", defaultPolicy, "local policy file")
 	useTLS := fs.Bool("tls", true, "serve HTTPS with a self-signed certificate; turn off behind an HTTPS reverse proxy")
-	provision := fs.String("provision", "", "folder of dashboards, sources and recording rules to keep in sync (default "+defaultProvision+" if it exists)")
+	provision := fs.String("provision", "", "folder of dashboards, sources, users, agents and settings to keep in sync (default "+defaultProvision+" if it exists)")
 	provDelete := fs.Bool("provision-delete-removed", true, "delete items gone from the provisioning files; false keeps them, made editable")
 	db := fs.String("db", os.Getenv("UNIDASH_DB"), "PostgreSQL URL (postgres://user:pass@host/db): the state lives there instead of state.json; see docs/cluster.md")
 	peers := fs.String("peers", os.Getenv("UNIDASH_PEERS"), "other instances, host:port separated by commas, or a DNS name with all their addresses: turns on cluster mode, which needs -db")
@@ -226,13 +227,10 @@ func passwdCmd(args []string) {
 	data := fs.String("data", "data", "data directory")
 	user := fs.String("user", "admin", "user name")
 	db := fs.String("db", os.Getenv("UNIDASH_DB"), "PostgreSQL URL, to set the password there")
+	only := fs.Bool("hash", false, "print the hash, for a users file's passwordHash (docs/provisioning.md), instead of setting it")
 	fs.Parse(args)
 	if !nameRe.MatchString(*user) {
 		log.Fatal("use lowercase letters, digits and dashes for the user name")
-	}
-	st, err := openStoreDB(*data, *db)
-	if err != nil {
-		log.Fatal(err)
 	}
 	line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
 	pw := strings.TrimRight(line, "\r\n")
@@ -240,6 +238,14 @@ func passwdCmd(args []string) {
 		log.Fatal("the password needs at least 8 characters")
 	}
 	hash := hashPassword(pw)
+	if *only {
+		fmt.Println(hash)
+		return
+	}
+	st, err := openStoreDB(*data, *db)
+	if err != nil {
+		log.Fatal(err)
+	}
 	err = st.update(func(s *State) error {
 		u := &User{Password: hash, Admin: true, Edit: true, Modules: []string{"*"}, Actions: []string{"*"}}
 		if old := s.Users[*user]; old != nil {

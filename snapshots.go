@@ -2,9 +2,9 @@ package main
 
 // Snapshots: a dashboard frozen with its data for a time range, at an unguessable link (/s/<key>) that anyone can
 // open without logging in. The data is recorded as its maker gets it, by running the same handlers as them: the
-// dashboard, what its event stream sends first (each feed's latest messages), each feed's history for the range and
-// each query panel's answer. So a snapshot never holds more than its maker may see. Its page draws the dashboard from
-// that alone; nothing on it asks the server for data.
+// dashboard, what its event stream sends first (each feed's latest messages), each feed's history for the range, each
+// query panel's answer and the annotations for the range. So a snapshot never holds more than its maker may see. Its
+// page draws the dashboard from that alone; nothing on it asks the server for data.
 //
 // They live in the log database's _snapshots table (compressed; with -db, in PostgreSQL), so backups carry them, and go when they expire or
 // their dashboard is deleted. Those who may change a dashboard take, list and delete its snapshots; only the maker and
@@ -97,6 +97,7 @@ type snapshot struct {
 	Frames     []json.RawMessage          `json:"frames"`               // what the event stream sent first
 	History    map[string]json.RawMessage `json:"history"`              // feed → GET /api/history for the range
 	Queries    map[string]answer          `json:"queries"`              // query panel answers, by "q:<query>" or "s:<source> <query>"
+	Notes      []annotation               `json:"annotations"`          // GET /api/annotations for the range and the dashboard, about its feeds or none
 	Background string                     `json:"background,omitempty"` // its uploaded background's type, at /api/snapshots/{key}/background
 }
 
@@ -205,7 +206,7 @@ func (s *Server) takeSnapshot(r *http.Request, d *Dashboard, key string, from, t
 			q.Add("var-"+k, v)
 		}
 	}
-	sn := &snapshot{From: from, To: to, Vars: vars, Frames: []json.RawMessage{}, History: map[string]json.RawMessage{}, Queries: map[string]answer{}}
+	sn := &snapshot{From: from, To: to, Vars: vars, Frames: []json.RawMessage{}, History: map[string]json.RawMessage{}, Queries: map[string]answer{}, Notes: []annotation{}}
 	if sn.Vars == nil {
 		sn.Vars = map[string][]string{}
 	}
@@ -267,6 +268,21 @@ func (s *Server) takeSnapshot(r *http.Request, d *Dashboard, key string, from, t
 		}
 	}
 
+	// The annotations its charts may ask for (ui.annotations): this dashboard's and everyone's, as its maker may see
+	// them, leaving out those about feeds it doesn't show, since the link is public.
+	aq := url.Values{"from": {strconv.FormatInt(from, 10)}, "to": {strconv.FormatInt(to, 10)}, "dashboard": {d.Slug}}
+	if t, err = c.run(s.getAnnotations, "GET", "/api/annotations?"+aq.Encode(), nil); err != nil {
+		return nil, nil, err
+	}
+	if t.code == http.StatusOK && json.Unmarshal(t.body.Bytes(), &sn.Notes) == nil { // else none: the log database may be closed
+		sn.Notes = slices.DeleteFunc(sn.Notes, func(a annotation) bool { return a.Feed != "" && !slices.Contains(feeds, a.Feed) })
+		for i := range sn.Notes {
+			sn.Notes[i].User = "" // charts don't show who added it
+		}
+		kept, _ := json.Marshal(sn.Notes)
+		c.budget += int64(t.body.Len() - len(kept)) // only what's kept counts
+	}
+
 	var bg []byte
 	if d.Background != "" {
 		if bg, _ = os.ReadFile(s.backgroundPath(d.Slug)); len(bg) > 0 {
@@ -279,17 +295,14 @@ func (s *Server) takeSnapshot(r *http.Request, d *Dashboard, key string, from, t
 	return sn, bg, nil
 }
 
-var (
-	panelVar = regexp.MustCompile(`\$\{(\w+)\}|\$(\w+)`)
-	newlines = regexp.MustCompile(`\s*\n\s*`)
-)
+var panelVar = regexp.MustCompile(`\$\{(\w+)\}|\$(\w+)`)
 
 // recordPanel records a query panel's answer for the snapshot's range, asked as panel.js asks it. Its key is what
 // the page's panel asks with: the query with the variables put in, and for a data source the source too.
 func (s *Server) recordPanel(c *capture, sn *snapshot, options json.RawMessage) error {
 	var o struct {
-		Query, Source string
-		Step, Limit   float64
+		Query, Source, Viz string
+		Step, Limit        float64
 	}
 	json.Unmarshal(options, &o) // a field of another type is left out, as panel.js would mostly do
 	q := strings.TrimSpace(panelVar.ReplaceAllStringFunc(o.Query, func(m string) string {
@@ -304,32 +317,34 @@ func (s *Server) recordPanel(c *capture, sn *snapshot, options json.RawMessage) 
 	}
 	from, to := float64(sn.From)/1000, float64(sn.To)/1000
 	step := o.Step
-	if step <= 0 {
-		step = max(1, float64(int64((to-from)/250+0.999)))
+	if step <= 0 { // as panel.js picks it for a wide panel: up to 250 points, or status cells of 16 pixels
+		step = max(1, float64(int64((to-from)/map[bool]float64{false: 250, true: 62}[o.Viz == "status"]+0.999)))
 	}
+	limit := "100"
+	if o.Limit > 0 {
+		limit = strconv.Itoa(int(o.Limit))
+	}
+	// the key has the step and limit too, so panels asking the same query differently each get theirs; the page
+	// takes the nearest step (snapshot.js)
+	steps := strconv.FormatFloat(step, 'f', -1, 64)
 	var t *tape
 	var err error
-	key := "q:" + q
+	key := "q:" + q + "\n" + steps + "\n" + limit
 	if o.Source == "" {
 		if _, done := sn.Queries[key]; done {
 			return nil
 		}
-		limit := "100"
-		if o.Limit > 0 {
-			limit = strconv.Itoa(int(o.Limit))
-		}
 		pq := url.Values{"q": {q}, "from": {strconv.FormatFloat(from, 'f', 3, 64)}, "to": {strconv.FormatFloat(to, 'f', 3, 64)},
-			"step": {strconv.FormatFloat(step, 'f', -1, 64)}, "limit": {limit}}
+			"step": {steps}, "limit": {limit}}
 		t, err = c.run(s.getQuery, "GET", "/api/query?"+pq.Encode(), nil)
 	} else {
-		one := newlines.ReplaceAllString(q, " ")
-		key = "s:" + o.Source + " " + one
+		key = "s:" + o.Source + " " + q + "\n" + steps
 		src, name, _ := strings.Cut(o.Source, "/")
 		if _, done := sn.Queries[key]; done || !validFeed(o.Source) || src == "*" {
 			return nil
 		}
-		body, _ := json.Marshal(map[string]any{"args": map[string]string{"q": one, "from": strconv.FormatInt(sn.From/1000, 10),
-			"to": strconv.FormatInt((sn.To+999)/1000, 10), "step": strconv.FormatFloat(step, 'f', -1, 64)}})
+		body, _ := json.Marshal(map[string]any{"args": map[string]string{"q": q, "from": strconv.FormatInt(sn.From/1000, 10),
+			"to": strconv.FormatInt((sn.To+999)/1000, 10), "step": steps}})
 		t, err = c.run(s.feedAction, "POST", "/api/feeds/"+o.Source+"/actions/query", body, "src", src, "name", name, "action", "query")
 	}
 	if err != nil {

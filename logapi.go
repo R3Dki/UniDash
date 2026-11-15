@@ -391,7 +391,8 @@ func (s *Server) getQueryTail(w http.ResponseWriter, r *http.Request) {
 }
 
 // postQueryDelete deletes the lines of a log query (a selector and line filters only) between
-// from and to: {"query": "{feed=\"desk/app\"} |= \"password=\"", "from": …, "to": …}. Admins only.
+// from and to: {"query": "{feed=\"desk/app\"} |= \"password=\"", "from": …, "to": …}. The server's admins
+// delete in every organization, an organization's admins in theirs only.
 func (s *Server) postQueryDelete(w http.ResponseWriter, r *http.Request) {
 	ls := s.queryStore(w, r)
 	if ls == nil {
@@ -404,7 +405,7 @@ func (s *Server) postQueryDelete(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	le, drop, err := deleteQuery(in.Query)
+	_, _, err := deleteQuery(in.Query)
 	from, ok1 := parseLogTime(in.From.String())
 	to, ok2 := parseLogTime(in.To.String())
 	if err == nil && (!ok1 || !ok2 || from >= to) {
@@ -414,11 +415,12 @@ func (s *Server) postQueryDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	req := deleteRequest{in.Query, from, to, s.deletesIn(r)}
 	var n int
 	if ls.cluster != nil { // every ingester deletes its copies (cluster_logs.go)
-		n, err = ls.cluster.delete(r.Context(), in.Query, from, to)
+		n, err = ls.cluster.delete(r.Context(), req)
 	} else {
-		n, err = ls.deleteLines(r.Context(), ls.streamsWhere(selectorMatch(le.Matchers)), from, to, drop)
+		n, err = localSource{ls, ""}.delete(r.Context(), req)
 	}
 	ls.cacheDeleted(from, to)
 	if err != nil {
@@ -426,8 +428,29 @@ func (s *Server) postQueryDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	who, _ := s.who(r)
-	log.Printf("log store: %s deleted %d lines matching %s", who, n, in.Query)
+	log.Printf("log store: %s deleted %d lines matching %s%s", who, n, in.Query, s.deleteScope(r))
 	writeJSON(w, map[string]any{"deleted": n})
+}
+
+// deletesIn is the organization whose log lines r may delete: 0, every one, for the server's admins.
+func (s *Server) deletesIn(r *http.Request) int {
+	if _, u := s.who(r); u.isServerAdmin() {
+		return 0
+	}
+	return max(s.orgOf(r), 1)
+}
+
+// deleteScope says whose lines a delete by r reaches, for the audit and the server log: "" with organizations off.
+func (s *Server) deleteScope(r *http.Request) string {
+	org, out := s.deletesIn(r), ""
+	s.st.view(func(st *State) {
+		if o := orgByID(st, org); st.OrgsOn && o != nil {
+			out = " in organization " + o.Name
+		} else if st.OrgsOn {
+			out = " in every organization"
+		}
+	})
+	return out
 }
 
 // deleteQuery reads a delete's query, a selector and line filters only, and says which lines it drops.

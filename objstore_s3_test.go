@@ -180,6 +180,38 @@ func TestRealS3Client(t *testing.T) {
 // TestRealS3Errors checks the settings' Test connection says what's wrong in plain words, and what a clock that's
 // off does. The client doesn't correct for one: the bucket's own limit applies (AWS: 15 minutes; Garage refuses only
 // requests dated over a day back).
+// TestRealS3HTTPS reaches the bucket over HTTPS, through a TLS proxy with a certificate of its own in front of it.
+func TestRealS3HTTPS(t *testing.T) {
+	set := realS3(t)
+	u, _ := url.Parse(set.Endpoint)
+	srv := httptest.NewTLSServer(httputil.NewSingleHostReverseProxy(u))
+	t.Cleanup(srv.Close)
+	o := set
+	o.Endpoint = srv.URL
+	ctx := t.Context()
+	c := newS3Client(o)
+	if err := c.test(ctx, o.Prefix); err == nil || !strings.Contains(err.Error(), "isn't trusted") {
+		t.Errorf("a certificate from no known CA: %v", err)
+	}
+	c.http.Transport = srv.Client().Transport // trusts the proxy's certificate, as SSL_CERT_FILE would
+	if err := c.test(ctx, o.Prefix); err != nil {
+		t.Fatal(err)
+	}
+	key := o.Prefix + "over https/ünï+x"
+	if err := c.put(ctx, key, []byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := c.get(ctx, key); err != nil || string(got) != "data" {
+		t.Errorf("get %q %v", got, err)
+	}
+	if keys, err := c.list(ctx, o.Prefix+"over", 10); err != nil || len(keys) != 1 || keys[0] != key {
+		t.Errorf("listed %q %v", keys, err)
+	}
+	if err := c.del(ctx, key); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestRealS3Errors(t *testing.T) {
 	set := realS3(t)
 	s := newLogTestServer(t, t.TempDir())

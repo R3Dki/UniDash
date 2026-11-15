@@ -50,6 +50,7 @@ export async function auditSection() {
   const fwd = h('input', { value: set.forward, placeholder: 'udp://siem:514, tls://siem:6514 or https://siem/hook' });
   const auth = h('input', { type: 'password', autocomplete: 'off', placeholder: set.hasAuth ? 'unchanged' : 'none' });
   const settings = h('form', {
+    'data-setting': 'audit', // a provisioning file may set it (app.js)
     onsubmit: e => {
       e.preventDefault();
       const body = { keep: keep.value * 86400, forward: fwd.value.trim() };

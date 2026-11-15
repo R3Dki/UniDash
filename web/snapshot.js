@@ -7,8 +7,8 @@ import { h } from './ui.js';
 import { api, attempt, toast, bytes } from '/static/app.js';
 
 // freeze makes every request the page makes to the API answered by snapshot snap, so nothing asks the server for
-// data: history, query panels' answers and feeds' latest messages come from it, and anything else isn't in it. The
-// event stream isn't a fetch: app.js plays the snapshot's frames to the widgets instead.
+// data: history, query panels' answers, annotations and feeds' latest messages come from it, and anything else isn't in
+// it. The event stream isn't a fetch: app.js plays the snapshot's frames to the widgets instead.
 export function freeze(snap) {
   const real = window.fetch.bind(window);
   window.fetch = async (input, init = {}) => {
@@ -21,17 +21,35 @@ export function freeze(snap) {
   document.documentElement.classList.add('snapshot');
 }
 
+// recorded is a query panel's answer: the one recorded for that query with the nearest step (and the same limit,
+// for logs), as the panel's width picks the step; else one from a snapshot taken before steps were in the key.
+function recorded(snap, prefix, step, limit) {
+  let best, far = Infinity;
+  for (const [k, v] of Object.entries(snap.queries)) {
+    if (!k.startsWith(prefix + '\n')) continue;
+    const [s, l] = k.slice(prefix.length + 1).split('\n');
+    const d = Math.abs(Math.log(+s / (step || +s))) + (limit == null || l == null || l === limit ? 0 : 100);
+    if (d < far) [best, far] = [v, d];
+  }
+  return best ?? snap.queries[prefix];
+}
+
 // answer is what the snapshot has for one request: { data } or { error }, or nothing.
 function answer(snap, u, init) {
   const p = u.pathname, q = u.searchParams;
   if (p === '/api/history') return { data: snap.history[q.get('feed')] || { fields: [], points: [] } }; // its range, whatever was asked
-  if (p === '/api/query') return snap.queries['q:' + q.get('q')];
-  if (p === '/api/annotations') return { data: [] };
+  if (p === '/api/query') return recorded(snap, 'q:' + q.get('q'), +q.get('step'), q.get('limit'));
+  if (p === '/api/annotations') { // as the server picks them: in the range (ms, as ui.annotations asks), on the dashboard or everywhere, about the feed or none, with every tag
+    const from = +q.get('from') || -Infinity, to = +q.get('to') || Infinity, board = q.get('dashboard'), feed = q.get('feed');
+    const tags = (q.get('tags') || '').split(',').map(t => t.trim()).filter(Boolean);
+    return { data: (snap.annotations || []).filter(a => a.time <= to && (a.end || a.time) >= from && (!board || !a.dashboard || a.dashboard === board)
+      && (!feed || !a.feed || a.feed === feed) && tags.every(t => a.tags?.includes(t))) };
+  }
   const feed = /^\/api\/feeds\/([^/]+\/[^/]+)(\/actions\/query)?$/.exec(p);
   if (feed?.[2]) {
     let args = {};
     try { args = JSON.parse(init.body).args || {}; } catch { /* no arguments */ }
-    return snap.queries[`s:${feed[1]} ${args.q}`];
+    return recorded(snap, `s:${feed[1]} ${args.q}`, +args.step);
   }
   if (feed && (init.method || 'GET') === 'GET') return { data: { connected: true, error: '', age: null, data: snap.frames.filter(m => m.f === feed[1] && 'd' in m).map(m => m.d) } };
 }

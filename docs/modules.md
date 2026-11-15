@@ -124,7 +124,7 @@ for an agent's modules).
 - **Settings** arrive as environment variables: `SETTING_<KEY>`, like `SETTING_EVERY`. An empty setting means "use your
   default".
 - **Actions**: `run <action>`, like `run shutdown`, should do it and exit within a minute. Data sent with it arrives as
-  `ARG_<KEY>` variables. What it prints goes back to the person who pressed the button.
+  `ARG_<KEY>` variables, up to 16 of them and 4096 bytes each; a value may have line breaks (`\n`). What it prints goes back to the person who pressed the button.
 - **Where it runs**: `$UNIDASH_ROLE` is `server` or `agent`, so one script can behave differently in each place, as
   the power module does:
 
@@ -219,6 +219,7 @@ UniDash sets these before the element is added to the page, so they're ready in 
 | `this.kind` | which of the module's widgets it is (see [Several widgets](#several-widgets)) |
 | `this.manifest` | the module's `module.json`, with only the actions this viewer may press |
 | `this.canControl` | whether the viewer may press buttons at all |
+| `this.dashboard` | the dashboard's slug, for `ui.annotations(from, to, { dashboard: this.dashboard })` |
 | `this.size` | its size: `{ w, h }` in grid units and `{ width, height }` in pixels (0 until it's laid out) |
 | `this.act(name, args)` | presses one of the module's buttons (args, if any, arrive as `ARG_<KEY>`); asks first if the action has `confirm`. An action declared `"returns": "json"` gives its output back as data (a promise of it), with no notice: `const r = await this.act('query', { q, from, to })` |
 | `this.refresh()` | asks for a fresh reading (runs a script that exits again, now) |
@@ -299,7 +300,7 @@ The panel presses it with these arguments (as `ARG_Q`, `ARG_FROM`, `ARG_TO` and 
 
 | Argument | |
 |---|---|
-| `q` | the query, in the source's own language, on one line (line breaks become spaces), the dashboard's `$variables` filled in |
+| `q` | the query, in the source's own language, with its line breaks, the dashboard's `$variables` filled in |
 | `from`, `to` | Unix seconds, rounded to whole steps |
 | `step` | seconds between points |
 
@@ -502,7 +503,7 @@ It's the same as reading `$UNIDASH_URL/api/stream?feeds=desk/system,*/logs` with
 
 ### Keeping things
 
-A module gets `$UNIDASH_STATE`, a private folder of its own, for whatever it keeps between runs (the scheduler keeps its last runs there, the journal where it stopped reading). A server source's is in the server's data directory; it lasts through restarts of the source and the server, and goes when the source is removed. In a cluster it moves with the source: the instance running it copies the folder to the database when its files change (it looks every 5 seconds) and once the source has stopped, and the next instance writes it back before starting the source. So write it often enough that losing the last 5 seconds is fine, and keep it under 8 MB: a bigger folder isn't copied, and stays on the instance it was on. On an agent it's in the agent's state folder (`/var/lib/unidash-agent/modules/<module>`), when the agent runs as a service; check that it's set before using it.
+A module gets `$UNIDASH_STATE`, a private folder of its own, for whatever it keeps between runs (the scheduler keeps its last runs there, the journal where it stopped reading). A server source's is in the server's data directory; it lasts through restarts of the source and the server, and goes when the source is removed. In a cluster it moves with the source: the instance running it copies the folder to the database when its files change (it looks every second, and copies only the files that changed) and once the source has stopped, and the next instance writes it back before starting the source. So write it often enough that losing the last second is fine, and keep it under 64 MB (*Largest source folder copied* under Settings → Cluster): a bigger folder isn't copied, and an instance the source moves to starts with what it last got of it. On an agent it's in the agent's state folder (`/var/lib/unidash-agent/modules/<module>`), when the agent runs as a service; check that it's set before using it.
 
 ### Reading history
 
@@ -529,7 +530,8 @@ numbers), `real` (decimals), `text` or `bool`. The time and the feed are added o
   saved values (a migrator is planned), so update every machine together when a type changes.
 
 How long history is kept, and how it's compressed as it ages, is set in *Server settings → History* (see the
-[README](../README.md#history-and-backups)).
+[README](../README.md#history-and-backups)), or for an organization with settings of its own in *Organization
+settings → History* (see [Organizations](organizations.md#history-and-deleting-log-lines)).
 
 ## Log modules
 

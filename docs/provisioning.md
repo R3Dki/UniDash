@@ -1,15 +1,21 @@
 # Provisioning
 
-Provisioning sets up dashboards, server sources and recording rules from files, so they can be kept in git and rolled
-out with Ansible, NixOS, Docker or a Kubernetes ConfigMap. Notification channels and scheduler rules are sources too
-(of the `notify` and `scheduler` modules), so the same files cover them. UniDash reads the files at start and checks
-them every 15 seconds. When one changes, what it defines is added, changed or removed. Provisioned items are read-only
-in the UI, and everything made in the UI is left alone.
+Provisioning sets up a whole server from files: dashboards, server sources, recording rules, organizations, groups,
+users, agents and the server settings. The files can be kept in git and rolled out with Ansible, NixOS, Docker or a
+Kubernetes ConfigMap. Notification channels and scheduler rules are sources too (of the `notify` and `scheduler`
+modules), so the same files cover them. UniDash reads the files at start and checks them every 15 seconds. When one
+changes, what it defines is added, changed or removed. Provisioned items are read-only in the UI, and everything made
+in the UI is left alone.
 
 - [The folder](#the-folder)
 - [Dashboards](#dashboards)
 - [Sources](#sources)
 - [Recording rules](#recording-rules)
+- [Organizations](#organizations)
+- [Groups](#groups)
+- [Users](#users)
+- [Agents](#agents)
+- [Server settings](#server-settings)
 - [Secrets](#secrets)
 - [Read-only in the UI](#read-only-in-the-ui)
 - [Reloading](#reloading)
@@ -23,10 +29,19 @@ in the UI, and everything made in the UI is left alone.
 
 ```
 /etc/unidash/provisioning/
+  orgs/*.json
+  groups/*.json
+  users/*.json
+  agents/*.json
   dashboards/*.json
   sources/*.json
   recording/*.json
+  settings/*.json
 ```
+
+They're read in that order, so a file may name what a file higher up adds: a user its groups, a dashboard its
+organization. A file that names something that isn't there yet is bad (see [Reloading](#reloading)); it's read again
+as soon as another file changes, so it loads once what it needs is added.
 
 The files must be readable by the user UniDash runs as (`unidash` when installed with `install.sh`).
 
@@ -67,7 +82,19 @@ you a file to start from. Provisioning adds a few keys:
 ```
 
 A provisioned dashboard has no owner: it's shared, like one an admin made. Who may see it is still set in the UI with
-*Who can see it*, and that survives reloads.
+*Who can see it*, and that survives reloads. `org` puts it in an [organization](organizations.md) (its number; none
+is 1).
+
+A widget can show a [library widget](dashboards.md#library-widgets): give it `lib`, the library widget's title or its
+id, and its place and size, and leave out its feed, title and options, which come from the library widget. It stays
+linked: changing the library widget in the UI changes the provisioned dashboard too. The library widget must be in
+the dashboard's organization; a title that several library widgets have makes the file bad, so use the id then
+(`GET /api/library` lists them with their ids). Deleting a library widget unlinks it here as everywhere, keeping its
+copy, and the file can't be read again until it no longer names it.
+
+```json
+{ "id": "cpu", "lib": "CPU of every machine", "x": 0, "y": 0, "w": 4, "h": 3 }
+```
 
 ## Sources
 
@@ -126,24 +153,175 @@ most 100.
 ]
 ```
 
+## Organizations
+
+An organization has the fields of *Server settings → Organizations → Edit*, and its number:
+
+- `id`: its number, 1 or more. Dashboards, sources, groups, users and agents name it by this. Organization 1 is the
+  one every server has: a file can rename it and set its limits.
+- `name`: unique, not a number.
+- `limits`: as in [Limits](organizations.md#limits), like `{"linesPerSec": 5000, "agents": 20}`. Left out is no limit.
+- `history`: [history settings](organizations.md#history-and-deleting-log-lines) of its own (the keys of `history`
+  under [Server settings](#server-settings)); left out, it follows the server's.
+- `editable`: see [Read-only in the UI](#read-only-in-the-ui).
+
+```json
+[
+  { "id": 2, "name": "Customers", "limits": { "linesPerSec": 2000, "storedBytes": 10737418240, "agents": 50 } },
+  { "id": 3, "name": "Lab", "history": { "raw": 86400, "logs": 604800 } }
+]
+```
+
+Organizations only show once they're turned on: `"orgsOn": true` in a [settings file](#server-settings), or in the
+UI. The UI never gives a provisioned organization's number to another one. Limits on how many dashboards, users and
+agents an organization has count provisioned ones too, but never refuse them: the files decide.
+
+## Groups
+
+A group has the fields of *Server settings → Users → Groups*: `name`, `org` (none is 1), `edit` (creates
+dashboards), `modules`, `actions` and `dashboards` (by slug, or `"*"` for all shared ones: `"view"` or `"edit"`), and
+`editable`. Who is in it is up to the users: their files list their groups, and users made in the UI or by single
+sign-on can be put in it as before.
+
+```json
+{ "name": "ops", "edit": true, "modules": ["*"], "actions": ["wol/*"], "dashboards": { "*": "view", "ops": "edit" } }
+```
+
+## Users
+
+A user has the fields of *Server settings → Users*. Their permissions are those in organization 1, as in that dialog;
+`orgs` has those in the others:
+
+- `name`: lowercase letters, digits, `.`, `_`, `-` and `@`.
+- `password`, from a [secret](#secrets), like `"${ANN_PASSWORD}"`; or `passwordHash`, the hash itself, which
+  `echo 'the password' | unidash passwd -hash` prints. With neither, the user logs in only through single sign-on or
+  a logging-in proxy.
+- `admin`: administers the whole server. `orgAdmin`: administers organization 1 only.
+- `edit`, `modules`, `actions`, `dashboards`, `groups`: what they may do in organization 1, as for a group. Left out
+  is nothing; an admin may do everything anyway.
+- `noMain`: not a member of organization 1 at all.
+- `orgs`: their other organizations by number, each with `admin` (of that organization), `edit`, `modules`,
+  `actions`, `dashboards` and `groups` (of that organization).
+- `limits`: their own [limits](organizations.md#limits): `linesPerSec`, `bytesPerSec`, `queries`, `queriesPerMin`,
+  `queryRange` and `dashboards`.
+- `editable`: see [Read-only in the UI](#read-only-in-the-ui).
+
+```json
+[
+  { "name": "admin", "password": "$__file{/run/secrets/admin-password}", "admin": true },
+  { "name": "ann", "password": "${ANN_PASSWORD}", "edit": true, "modules": ["*"], "dashboards": { "*": "view" },
+    "groups": ["ops"], "orgs": { "2": { "admin": true, "modules": ["*"] } } },
+  { "name": "bob@example.com", "modules": ["system"], "dashboards": { "home": "view" } }
+]
+```
+
+What users set for themselves stays when their file changes: their stars, their home dashboard and the organization
+they last switched to. A new password logs them out everywhere, as in the UI; the same one doesn't, and isn't hashed
+again (hashing is slow on purpose, so for hundreds of users `passwordHash` reads faster at start). Single sign-on and
+the proxy don't change a provisioned user's groups: the file has them.
+
+A users file that would leave the server without an admin, say by taking `admin` away from the last one, is bad: its
+last good version stays, and the log says why. And the last admin is never removed: gone from the files, they stay,
+made editable.
+
+## Agents
+
+An agent has what *Settings → Agents* sets for it:
+
+- `name`: lowercase letters, digits and dashes, not `server`.
+- `org`: its organization (none is 1).
+- `token`, from a [secret](#secrets), at least 16 characters: what `install.sh agent … TOKEN` is given on the machine.
+  Or `tokenHash`, the token's sha256 in hex, as `state.json` keeps it. A new token disconnects the agent, which
+  then needs the new one.
+- `modules`: what *Configure* sets per module, by its id: `disabled`, `settings` and `fields` (the top-level keys its
+  messages keep; none is all).
+- `fields` and `every`: what its built-in agent module sends, and how often in seconds (0: only when a module's
+  status changes; default 30). Without `fields` it sends the default ones.
+- `editable`: see [Read-only in the UI](#read-only-in-the-ui).
+
+```json
+{
+  "name": "desk",
+  "token": "${DESK_AGENT_TOKEN}",
+  "modules": {
+    "system": { "settings": { "every": "5" } },
+    "logs": { "settings": { "unit": "nginx.service" } },
+    "power": { "disabled": true }
+  },
+  "fields": ["name", "version", "status", "uptime", "modules"],
+  "every": 60
+}
+```
+
+Module settings are checked against the agent's modules while it's connected, else against the server's module of
+the same id; a module neither knows takes any settings. The modules an agent reports stay as it reports them.
+
+## Server settings
+
+A settings file sets some of the server's settings, each by its name in `state.json`:
+
+- `rules`: *Server settings → Rules*. A `profile` (`small`, `server` or `cluster`) fills in its log store limits, as
+  picking it in the UI does; keys after it change single limits.
+- `history`: *History*: `raw`, `stages`, `delete`, `logs` (seconds) and `rules`, the exceptions by module or feed.
+- `backup`: *Backups*: `enabled`, `every` (`daily`, `weekly`, `monthly` or `custom`), `interval`, `maxAge` and
+  `limit`.
+- `login`: *Login*: `disabled`, `autoLogin`, `publicUrl`, `adminPasswordsOnly`, `createUsers`, `groupMap`, `oidc`
+  (`enabled`, `issuer`, `clientId`, `clientSecret`, `scopes`, `userClaim`, `groupsClaim`, `label`) and `proxy`
+  (`header`, `groupsHeader`, `trusted`).
+- `audit`: *Audit*: `keep` (seconds), `forward` (`udp://`, `tcp://` or `tls://host:port` for a SIEM's syslog, or an
+  `http(s)://` webhook) and `auth`, the webhook's `Authorization` header, like `"Bearer ${SIEM_TOKEN}"`.
+- `objectStore`: *Logs → Object storage*: `enabled`, `endpoint`, `region`, `bucket`, `prefix`, `pathStyle`,
+  `accessKey`, `secretKey`, `encryption`, `after` (seconds) and `cache` (bytes). Give the keys as secrets, like
+  `"$__file{/run/secrets/s3-secret}"`; as with keys typed into the UI, they're never sent to browsers.
+- `cluster`: *Cluster*: `replicas`, `storage` and `folderMax`, and `key`, the secret its instances sign requests
+  with, if you'd rather give them one than have the first instance make it.
+- `orgsOn`: whether [organizations](organizations.md) are on.
+- `editable`: see [Read-only in the UI](#read-only-in-the-ui).
+
+A setting is set as a whole: what it leaves out is as on a new server, not as it was. Settings it doesn't name stay
+editable in the UI.
+
+```json
+{
+  "rules": { "profile": "small", "maxRate": 10485760 },
+  "backup": { "enabled": true, "every": "weekly", "limit": 4 },
+  "login": {
+    "publicUrl": "https://dash.example.com",
+    "adminPasswordsOnly": true,
+    "oidc": { "enabled": true, "issuer": "https://auth.example.com/application/o/unidash/", "clientId": "unidash",
+      "clientSecret": "${OIDC_CLIENT_SECRET}" }
+  },
+  "orgsOn": true
+}
+```
+
+What the UI couldn't do isn't done from a file either: login isn't turned off while there are other users, shared
+cluster storage needs object storage, object storage keeps its endpoint and bucket while log chunks are in it, and
+organizations aren't turned off while there are others. Such a setting is logged and stays as it was.
+
 ## Secrets
 
-In a source's settings, `${NAME}` is replaced by the environment variable `NAME`, and `$__file{/path}` by the content
-of that file, without the spaces and newline around it. A relative path is in the provisioning folder. The names
-are letters, digits and `_`; anything else with a `$`, like `$5`, stays as it is. A variable that isn't set, or a
-file that can't be read, makes the file bad, so a typo never sets an empty password.
+In a source's settings, and in any value of a users, agents or settings file, `${NAME}` is replaced by the
+environment variable `NAME`, and `$__file{/path}` by the content of that file, without the spaces and newline around
+it. A relative path is in the provisioning folder. The names are letters, digits and `_`; anything else with a `$`,
+like `$5`, stays as it is. A variable that isn't set, or a file that can't be read, makes the file bad, so a typo
+never sets an empty password.
 
 This way the files can go in git, and the secrets come from systemd's `Environment=` or `LoadCredential=`, Docker
 secrets, or a Kubernetes Secret. UniDash keeps the values in its state file, which only its user can read, as it does
-for secrets typed into the UI. Settings a module marks secret are never sent to browsers, provisioned or not. Only
-sources' settings are expanded: dashboards are sent to browsers, so they should hold nothing secret.
+for secrets typed into the UI; passwords and agent tokens only as hashes. Settings a module marks secret, the single
+sign-on client secret, the audit webhook's header and the object storage keys are never sent to browsers, provisioned
+or not. Dashboards, organizations and groups aren't expanded: dashboards are sent to browsers, so they should hold
+nothing secret.
 
 ## Read-only in the UI
 
-Provisioned items carry a *Provisioned* badge: on the dashboard list and in the menu, in *Server sources* and in
-*Recording rules*. The UI doesn't offer to change or delete them, and the API refuses to, with `409 Conflict` and
-`provisioned from <file>: change the file instead`. That goes for a dashboard's settings, widgets, background and
-restoring a version.
+Provisioned items carry a *Provisioned* badge: on the dashboard list and in the menu, in *Server sources*,
+*Recording rules*, *Users*, *Groups*, *Agents* and *Organizations*, and on each server setting a file sets. The UI
+doesn't offer to change or delete them, and the API refuses to, with `409 Conflict` and `provisioned from <file>:
+change the file instead`. That goes for a dashboard's settings, widgets, background and restoring a version; for a
+user's permissions, limits, memberships of organizations and own password; for an agent's configuration; and for an
+organization's name, limits and history settings.
 
 `"editable": true` on an item lets the UI change it anyway, until its file is next read: when the file (or a secret
 file it reads) changes, or the server starts. It's for trying something out before putting it in the file. Who may
@@ -163,13 +341,24 @@ it can.
 Every change is written to the server's log and the audit log, by *provisioning*, like "Changed dashboard ops from
 dashboards/ops.json".
 
+Restoring a backup with its settings (*Backups → Restore*) puts back provisioned items as the backup has them, so
+right after, every file is read and applied again, as if each had changed: provisioned items are as the files say,
+and what the files no longer have goes.
+
 ## Removed items and name conflicts
 
 An item gone from the files (its file deleted, or the item taken out of it) is deleted, like deleting it in the UI:
-a dashboard with its versions and background, a source with its folder. With `-provision-delete-removed=false` it
-stays instead, no longer provisioned, so it can be changed and deleted in the UI.
+a dashboard with its versions and background, a source with its folder, a user with their logins, an agent (it's
+disconnected), a group (its members leave it). With `-provision-delete-removed=false` it stays instead, no longer
+provisioned, so it can be changed and deleted in the UI.
 
-A file's item with the same name (or slug) as one made in the UI takes it over: from then on it's provisioned.
+Some stay anyway, made editable, and the log says why: the server's last admin; organization 1; and an organization
+that still has something in it (dashboards, agents, sources, groups, tokens and so on), since deleting it would delete
+them. Delete that one in the UI, which says what goes. A setting gone from the files stays as it is, no longer
+provisioned.
+
+A file's item with the same name (or slug, or an organization's number, or a setting) as one made in the UI takes it
+over: from then on it's provisioned.
 The dashboard as it was is kept in its [versions](dashboards.md#versions). When two files have an item of the same
 name, the first file in path order (`dashboards/a.json` before `dashboards/b.json`) has it; the other is logged and
 skipped. If the first file loses it, the other one's takes over at the next check.
@@ -185,5 +374,4 @@ ConfigMap files are links into a hidden folder, which UniDash follows, and an up
 a minute or so (Kubernetes' own delay plus UniDash's 15 seconds). Secrets go in environment variables or a mounted
 Secret read with `$__file{…}`.
 
-Users, groups, agents and the server settings (rules, history, backups, login) aren't provisioned yet: set them in
-the UI, or restore them from a backup.
+Users' passwords and agents' tokens go well in a Secret mounted as files, read with `$__file{…}`.

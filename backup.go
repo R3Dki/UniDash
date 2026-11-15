@@ -271,22 +271,26 @@ func (s *Server) listBackups(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"settings": s.backupSettings(), "backups": s.backups(), "next": next})
 }
 
+// check says what's wrong with the backup settings, if anything.
+func (b *BackupSettings) check() error {
+	switch {
+	case !slices.Contains([]string{"daily", "weekly", "monthly", "custom"}, b.Every):
+		return errors.New("how often must be daily, weekly, monthly or custom")
+	case b.Every == "custom" && (b.Interval < 60 || b.Interval > 10*365*24*3600):
+		return errors.New("a custom interval must be between 60 seconds and 10 years")
+	case b.MaxAge < 0 || b.Limit < 0:
+		return errors.New("how long backups are kept and how many can't be negative")
+	}
+	return nil
+}
+
 func (s *Server) putBackupSettings(w http.ResponseWriter, r *http.Request) {
 	var in BackupSettings
 	if !readJSON(w, r, &in) {
 		return
 	}
-	msg := ""
-	switch {
-	case !slices.Contains([]string{"daily", "weekly", "monthly", "custom"}, in.Every):
-		msg = "how often must be daily, weekly, monthly or custom"
-	case in.Every == "custom" && (in.Interval < 60 || in.Interval > 10*365*24*3600):
-		msg = "a custom interval must be between 60 seconds and 10 years"
-	case in.MaxAge < 0 || in.Limit < 0:
-		msg = "how long backups are kept and how many can't be negative"
-	}
-	if msg != "" {
-		http.Error(w, msg, http.StatusBadRequest)
+	if err := in.check(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	if err := s.st.update(func(st *State) error { st.Backup = in; return nil }); err != nil {
@@ -422,6 +426,9 @@ func (s *Server) restore(src string, settings bool) error {
 	s.replay()
 	if ls := s.hub.logs.Load(); ls != nil {
 		s.replayLogs(ls)
+	}
+	if settings && s.reprovision != nil {
+		s.reprovision() // the backup's provisioned items become as the files say now (provision.go)
 	}
 	s.hub.reloadAll()
 	return nil

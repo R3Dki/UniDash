@@ -2,7 +2,7 @@ package main
 
 // Provisioning: dashboards, server sources (which includes notification channels and scheduler rules, being
 // sources of the notify and scheduler modules) and recording rules from files in a folder, for Ansible, NixOS,
-// Docker and Kubernetes. The folder is read at start and checked every provisionEvery; a file that changed
+// Docker and Kubernetes; users, groups, organizations, agents and the server settings in provision_server.go. The folder is read at start and checked every provisionEvery; a file that changed
 // is read again. What its files define is added, changed or removed; what was made in the UI is left alone.
 // Provisioned items are read-only in the UI unless their file says "editable". See docs/provisioning.md.
 
@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,8 +28,9 @@ const (
 	provisionEvery   = 15 * time.Second
 )
 
-// provKinds are the provisioning folder's subfolders.
-var provKinds = []string{"dashboards", "sources", "recording"}
+// provKinds are the provisioning folder's subfolders, in the order they're read: a file may name what a file of
+// an earlier kind adds in the same pass, like a dashboard its organization.
+var provKinds = []string{"orgs", "groups", "users", "agents", "dashboards", "sources", "recording", "settings"}
 
 // Prov marks an item that comes from a provisioning file.
 type Prov struct {
@@ -76,9 +78,15 @@ type provFile struct {
 	stamp      string   // mtimes and sizes of the file and the secret files it read
 	deps       []string // the secret files ($__file{...}) it read
 	failed     bool     // not read without errors since the server started: what the state has from it stays
+	bad        bool     // its last read failed: tried again when an earlier file changes, which may add what it names
 	dashboards []provDash
 	sources    map[string]*Instance
 	rules      []RecordingRule
+	orgs       map[string]*Org // by id, as in the state; provision_server.go
+	groups     map[string]*Group
+	users      map[string]*User
+	agents     map[string]*AgentInfo
+	settings   map[string]provSetting
 }
 
 type provDash struct {
@@ -92,6 +100,10 @@ type provisioner struct {
 	files   map[string]*provFile // by path in dir, like "sources/alerts.json"
 	pending []*Dashboard         // replaced before the log database opened, to keep as versions once it is
 	dirErr  string               // the folder's last error, logged once
+	prev    map[string]*provFile // this pass's files as they were before it read them, to go back to
+	hashes  map[string]string    // passwords' hashes by sha256 of user and password, so a reload needn't hash again
+	mu      sync.Mutex           // one pass at a time: the ticker's, or reapply's after a restore
+	force   bool                 // the next pass reads and applies every file, as if each had changed
 }
 
 // provisionDir is the folder to read: the flag's, else the default one if it exists, else none.
@@ -114,6 +126,7 @@ func (s *Server) startProvisioning(dir string, del bool) {
 	log.Printf("provisioning from %s", dir)
 	p := &provisioner{dir: dir, del: del, files: map[string]*provFile{}}
 	p.pass(s, false)
+	s.reprovision = func() { p.reapply(s) }
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
@@ -125,9 +138,20 @@ func (s *Server) startProvisioning(dir string, del bool) {
 				return
 			case <-tick.C:
 			}
+			p.mu.Lock()
 			p.pass(s, true)
+			p.mu.Unlock()
 		}
 	}()
+}
+
+// reapply reads and applies every file again, as if each had changed (a bad one: its last good version), so after
+// a backup's settings are restored provisioned items are as the files say again.
+func (p *provisioner) reapply(s *Server) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.force = true
+	p.pass(s, true)
 }
 
 // pass reads the files that changed since the last pass and applies them. run starts and restarts sources;
@@ -148,6 +172,7 @@ func (p *provisioner) pass(s *Server, run bool) {
 		return
 	}
 	p.dirErr = ""
+	p.prev = map[string]*provFile{}
 	changed, present := map[string]bool{}, map[string]bool{}
 	for _, kind := range provKinds {
 		entries, err := os.ReadDir(filepath.Join(p.dir, kind))
@@ -166,10 +191,11 @@ func (p *provisioner) pass(s *Server, run bool) {
 			}
 			present[rel] = true
 			old := p.files[rel]
-			if old != nil && old.stamp == stamp(append([]string{full}, old.deps...)...) {
+			if old != nil && !p.force && old.stamp == stamp(append([]string{full}, old.deps...)...) && !(old.bad && len(changed) > 0) {
 				continue
 			}
-			f, err := s.readProvFile(kind, rel, full, p.dir)
+			p.prev[rel] = old
+			f, err := s.readProvFile(p, kind, rel, full)
 			if err != nil {
 				log.Printf("provisioning %s: %v; its last good version stays", rel, err)
 				// What it gave stays; the new stamp keeps the error from being logged every pass.
@@ -177,8 +203,8 @@ func (p *provisioner) pass(s *Server, run bool) {
 				if old != nil {
 					keep = *old
 				}
-				f.dashboards, f.sources, f.rules, f.failed = keep.dashboards, keep.sources, keep.rules, keep.failed
-				p.files[rel] = f
+				keep.stamp, keep.deps, keep.bad = f.stamp, f.deps, true
+				p.files[rel] = &keep
 				continue
 			}
 			p.files[rel] = f
@@ -190,7 +216,11 @@ func (p *provisioner) pass(s *Server, run bool) {
 			delete(p.files, rel)
 			changed[rel] = true
 		}
+		if p.force {
+			changed[rel] = true
+		}
 	}
+	p.force = false
 	if len(changed) > 0 {
 		s.applyProvisioning(p, changed, run)
 	}
@@ -216,8 +246,9 @@ func stamp(paths ...string) string {
 }
 
 // readProvFile reads and checks one file: one item (a JSON object) or a list of them.
-func (s *Server) readProvFile(kind, rel, full, dir string) (f *provFile, err error) {
-	f = &provFile{stamp: stamp(full), sources: map[string]*Instance{}}
+func (s *Server) readProvFile(p *provisioner, kind, rel, full string) (f *provFile, err error) {
+	f = &provFile{stamp: stamp(full), sources: map[string]*Instance{}, orgs: map[string]*Org{}, groups: map[string]*Group{},
+		users: map[string]*User{}, agents: map[string]*AgentInfo{}, settings: map[string]provSetting{}}
 	defer func() { f.stamp += stamp(f.deps...) }()
 	b, err := os.ReadFile(full)
 	if err != nil {
@@ -231,7 +262,7 @@ func (s *Server) readProvFile(kind, rel, full, dir string) (f *provFile, err err
 		}
 	}
 	for i, raw := range raws {
-		if err := s.provItem(kind, rel, dir, raw, f); err != nil {
+		if err := s.provItem(p, kind, rel, raw, f); err != nil {
 			return f, fmt.Errorf("item %d: %w", i+1, err)
 		}
 	}
@@ -241,7 +272,7 @@ func (s *Server) readProvFile(kind, rel, full, dir string) (f *provFile, err err
 	return f, nil
 }
 
-func (s *Server) provItem(kind, rel, dir string, raw []byte, f *provFile) error {
+func (s *Server) provItem(p *provisioner, kind, rel string, raw []byte, f *provFile) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields() // a misspelt key would otherwise be dropped without a word
 	switch kind {
@@ -250,9 +281,16 @@ func (s *Server) provItem(kind, rel, dir string, raw []byte, f *provFile) error 
 		if err := dec.Decode(&x); err != nil {
 			return err
 		}
+		libs, err := s.libraryLinks(x.Widgets, orgID(x.Org)) // before dashboard(), which checks their feeds and drops links
+		if err != nil {
+			return fmt.Errorf("dashboard %q: %w", x.Name, err)
+		}
 		d, bg, err := x.dashboard()
 		if err != nil {
 			return err
+		}
+		for i, id := range libs {
+			d.Widgets[i].Lib = id
 		}
 		if d.Slug = x.Slug; d.Slug == "" {
 			d.Slug = slugify(d.Name)
@@ -260,7 +298,7 @@ func (s *Server) provItem(kind, rel, dir string, raw []byte, f *provFile) error 
 		if slugify(d.Slug) != d.Slug {
 			return fmt.Errorf("slug %q: use lowercase letters, digits and dashes", d.Slug)
 		}
-		if !s.orgExists(x.Org) {
+		if !p.orgKnown(s, x.Org) {
 			return fmt.Errorf("dashboard %s: there's no organization %d", d.Slug, x.Org)
 		}
 		d.Public, d.OpenControls, d.SavedBy, d.Prov, d.Org = x.Public, x.OpenControls, "provisioning", Prov{rel, x.Editable}, orgTag(x.Org)
@@ -278,14 +316,14 @@ func (s *Server) provItem(kind, rel, dir string, raw []byte, f *provFile) error 
 			return fmt.Errorf("source %s: module %q isn't installed", x.Name, x.Module)
 		case f.sources[x.Name] != nil:
 			return fmt.Errorf("source %s is in the file twice", x.Name)
-		case x.RunAs != "" && !s.isUser(x.RunAs):
+		case x.RunAs != "" && !p.userKnown(s, x.RunAs):
 			return fmt.Errorf("source %s: runs as %q, who isn't a user", x.Name, x.RunAs)
-		case !s.orgExists(x.Org):
+		case !p.orgKnown(s, x.Org):
 			return fmt.Errorf("source %s: there's no organization %d", x.Name, x.Org)
 		}
 		for k, v := range x.Settings {
 			var err error
-			if x.Settings[k], err = expandSecrets(v, dir, &f.deps); err != nil {
+			if x.Settings[k], err = expandSecrets(v, p.dir, &f.deps); err != nil {
 				return fmt.Errorf("source %s, setting %s: %w", x.Name, k, err)
 			}
 		}
@@ -299,11 +337,13 @@ func (s *Server) provItem(kind, rel, dir string, raw []byte, f *provFile) error 
 		if err := dec.Decode(&r); err != nil {
 			return err
 		}
-		if !s.orgExists(r.Org) {
+		if !p.orgKnown(s, r.Org) {
 			return fmt.Errorf("recording rule %s: there's no organization %d", r.Name, r.Org)
 		}
 		r.Provisioned, r.Org = rel, orgTag(r.Org)
 		f.rules = append(f.rules, r)
+	default:
+		return s.provServerItem(p, kind, rel, raw, f) // provision_server.go
 	}
 	return nil
 }
@@ -373,6 +413,7 @@ func (s *Server) applyProvisioning(p *provisioner, changed map[string]bool, run 
 		}
 	}
 
+	srv := p.wantServer(changed) // provision_server.go
 	var notes []provNote
 	var kept []*Dashboard
 	var dropped, reloaded, gone []string
@@ -382,6 +423,7 @@ func (s *Server) applyProvisioning(p *provisioner, changed map[string]bool, run 
 		note := func(target, format string, a ...any) {
 			notes = append(notes, provNote{fmt.Sprintf(format, a...), target})
 		}
+		s.putServer(st, p, srv, changed, note) // first: what follows may be in an organization it adds
 
 		for slug, d := range st.Dashboards {
 			if _, want := wantD[slug]; want || d.Provisioned == "" || p.held(d.Provisioned) {
@@ -510,6 +552,7 @@ func (s *Server) applyProvisioning(p *provisioner, changed map[string]bool, run 
 				notes = append(notes, ruleNotes...)
 			}
 		}
+		s.dropServer(st, p, srv, note) // last: an organization goes once nothing is left in it
 		if len(notes) == 0 {
 			return errUnchanged
 		}
@@ -546,4 +589,5 @@ func (s *Server) applyProvisioning(p *provisioner, changed map[string]bool, run 
 			s.startRunner(name, inst)
 		}
 	}
+	s.afterServer(srv)
 }

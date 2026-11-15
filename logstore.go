@@ -1029,10 +1029,8 @@ func (ls *logStore) flush(s *logStream) error {
 	return nil
 }
 
+// saveChunk keeps a chunk here; in shared storage it's held until its stream's owner uploads it (cluster_logs_shared.go).
 func (ls *logStore) saveChunk(stream, t0, t1 int64, lines, size int, data []byte, maxSeq int64) error {
-	if ls.cluster != nil && ls.cluster.shared() { // to the bucket and the index in PostgreSQL (cluster_logs_shared.go)
-		return ls.cluster.saveShared(ls, stream, t0, t1, lines, size, data, maxSeq)
-	}
 	tx, err := ls.sql.Begin()
 	if err != nil {
 		return err

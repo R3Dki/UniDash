@@ -45,6 +45,8 @@ type Server struct {
 	auditSQL *sql.DB // what users did, data/audit.sqlite; nil if it couldn't be opened
 	pg       *sql.DB // PostgreSQL when -db is set (pgstate.go); nil otherwise
 
+	reprovision func() // reads and applies every provisioning file again (provision.go); nil without a folder
+
 	auditFwd *auditForwarder // sends audit entries on to a SIEM (audit.go)
 	cluster  *cluster        // cluster mode (-peers, cluster.go); nil otherwise
 	quota    quotas          // what limits count against (quota.go)
@@ -108,7 +110,7 @@ func (s *Server) start() {
 			Widgets: []*Widget{{ID: "system", Feed: "server/system", W: 4, H: 3}}}
 		return nil
 	})
-	s.hub.noHistory.Store(noHistory(s.historySettings()))
+	s.hub.noHistory.Store(s.noHistory())
 	s.openLogDB()    // refills feeds with saved history before modules add more
 	s.openLogStore() // and log feeds with their lines
 	s.wg.Add(1)
@@ -295,7 +297,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/agent/upload", s.agentUpload)
 	mux.HandleFunc("POST /api/agent/bye", s.agentBye)
 
-	return s.clustered(securityHeaders(http.NewCrossOriginProtection().Handler(s.audited(s.orgGate(mux))))) // roles.go, orgs.go
+	return s.clustered(securityHeaders(http.NewCrossOriginProtection().Handler(s.audited(s.orgGate(s.provGuard(mux)))))) // roles.go, orgs.go, provision_server.go
 }
 
 func securityHeaders(next http.Handler) http.Handler {
@@ -1579,13 +1581,14 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 		Since    int64           `json:"since,omitempty"` // offline: since when, and why
 		Note     string          `json:"note,omitempty"`
 		Instance string          `json:"instance,omitempty"` // in a cluster, the instance it's connected to
+		Prov                     // provision_server.go
 	}
 	out := []view{}
 	org := s.orgOf(r)
 	s.st.view(func(st *State) {
 		for name, a := range st.Agents {
 			if sameOrg(org, orgID(a.Org)) {
-				out = append(out, view{Name: name, Modules: a.Modules})
+				out = append(out, view{Name: name, Modules: a.Modules, Prov: a.Prov})
 			}
 		}
 	})

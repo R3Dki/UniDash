@@ -338,7 +338,6 @@ func (s *dockerStream) frames(r io.Reader) error {
 }
 
 // plain reads a TTY's stream, which has no headers: everything is stdout.
-// shortcut: a TTY line over 16 KB, which Docker splits, keeps the times of its later pieces in the text.
 func (s *dockerStream) plain(r io.Reader) error {
 	br := bufio.NewReader(r)
 	var line []byte
@@ -346,12 +345,33 @@ func (s *dockerStream) plain(r io.Reader) error {
 		var err error
 		line, _, err = readLine(br, line[:0])
 		if len(line) > 0 {
-			s.message(1, line)
+			s.message(1, joinTTYPieces(line))
 		}
 		if err != nil {
 			return err
 		}
 	}
+}
+
+// dockerPiece is the size of the pieces Docker cuts a long line into. Without a TTY each comes in its own frame;
+// with one, nothing marks them, so each piece after the first starts with its time in the middle of the line.
+const dockerPiece = 16 << 10
+
+// joinTTYPieces takes the times of a TTY line's later pieces out of it: they're where a piece ends, and as long
+// as the line's own time, which Docker writes with a fixed width.
+func joinTTYPieces(line []byte) []byte {
+	ts, _, ok := bytes.Cut(line, []byte{' '})
+	if !ok {
+		return line
+	}
+	n := len(ts) + 1
+	for at := n + dockerPiece; at+n <= len(line) && line[at+n-1] == ' '; at += dockerPiece {
+		if _, err := time.Parse(time.RFC3339Nano, string(line[at:at+n-1])); err != nil {
+			break
+		}
+		line = append(line[:at], line[at+n:]...)
+	}
+	return line
 }
 
 // message handles a message from one stream: lines of "TIME text".

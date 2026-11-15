@@ -49,6 +49,8 @@ type State struct {
 	Orgs   map[string]*Org `json:"orgs,omitempty"`
 	OrgsOn bool            `json:"orgsOn,omitempty"` // off: everything is organization 1, as before there were any
 	OrgSeq int             `json:"orgSeq,omitempty"` // the last id given, so a deleted organization's is never given again
+
+	ProvSettings map[string]Prov `json:"provSettings,omitempty"` // the settings above a provisioning file sets, by name; see provision_server.go
 }
 
 // An APIToken lets a program use the API as a user: Grafana reading logs, a script, a log
@@ -82,6 +84,7 @@ type User struct {
 	Orgs     map[int]*Membership `json:"orgs,omitempty"`     // their other organizations
 	LastOrg  int                 `json:"lastOrg,omitempty"`  // the one they last switched to
 	Limits   *Limits             `json:"limits,omitempty"`   // quota.go; nil = none
+	Prov                         // from a provisioning file? See provision_server.go
 
 	org    int  // who() acts in this organization (0: 1, as stored)
 	server bool // who()'s copy for an organization: the stored Admin, a server admin
@@ -95,6 +98,7 @@ type Group struct {
 	Modules    []string          `json:"modules"`
 	Actions    []string          `json:"actions"`
 	Dashboards map[string]string `json:"dashboards"`
+	Prov                         // from a provisioning file? See provision_server.go
 }
 
 type Login struct {
@@ -151,6 +155,7 @@ type AgentInfo struct {
 	Config  map[string]*AgentModule `json:"config,omitempty"` // module id → settings from the server
 	Setup   *AgentSetup             `json:"setup,omitempty"`  // what its built-in agent module sends; nil = the defaults
 	Org     int                     `json:"org,omitempty"`    // 0 = 1
+	Prov                            // from a provisioning file? See provision_server.go
 }
 
 // AgentModule is how the server configures one of an agent's modules.
@@ -253,7 +258,7 @@ type Rules struct {
 	QuerySplit    int64  `json:"querySplit"`    // seconds: a longer query runs as one part per this much time (logcache.go); 0 = never split
 	QueryParallel int    `json:"queryParallel"` // parts of one query run at once
 	QueryCache    int64  `json:"queryCache"`    // bytes of memory for metric results of past intervals; 0 = no cache
-	QueryCacheURL string `json:"queryCacheUrl"` // "redis://[user:password@]host:6379[/db]" or "memcached://host:11211" keeps them there instead
+	QueryCacheURL string `json:"queryCacheUrl"` // "redis://[user:password@]host:6379[/db]" or "memcached://[user:password@]host:11211" keeps them there instead; rediss:// and memcacheds:// use TLS
 }
 
 // logProfiles are the presets for the log store's limits: a Raspberry Pi, a server, a cluster node.

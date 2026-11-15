@@ -216,10 +216,10 @@ func (h *hub) publishLogs(ls *logStore, sp *LogSpec, f *feed, msg []byte) (seq i
 	return seq
 }
 
-// unsaved says whether the history settings say not to save the feed or its module.
+// unsaved says whether the history settings of the feed's organization say not to save the feed or its module.
 func (h *hub) unsaved(f *feed) bool {
-	off := h.noHistory.Load()
-	return off != nil && ((*off)[f.id] || (*off)[f.module])
+	off, org := h.noHistory.Load(), strconv.Itoa(f.org())+" "
+	return off != nil && ((*off)[org+f.id] || (*off)[org+f.module])
 }
 
 // saved shows why a message wasn't saved (err), or clears that once one is.

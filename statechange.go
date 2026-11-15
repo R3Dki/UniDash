@@ -24,14 +24,16 @@ func (s *Server) stateChanged(changes []stateChange) {
 		case "agents":
 			s.agentMoved(c.Key) // orgs.go
 			s.agentChanged(c.Key)
+		case "orgs": // an organization's own history settings (history.go)
+			s.hub.noHistory.Store(s.noHistory())
 		case "settings":
 			switch c.Key {
 			case "rules":
 				var r Rules
 				s.st.view(func(st *State) { r = st.Rules })
 				s.applyRules(r)
-			case "history":
-				s.hub.noHistory.Store(noHistory(s.historySettings()))
+			case "history", "orgsOn":
+				s.hub.noHistory.Store(s.noHistory())
 			case "objectStore":
 				if ls := s.hub.logs.Load(); ls != nil {
 					s.applyObjectStore(ls)

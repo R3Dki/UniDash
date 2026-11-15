@@ -70,8 +70,8 @@ func relink(st *State, id, who string) (old []*Dashboard, err error) {
 	now := time.Now().Unix()
 	fresh := map[string]*Dashboard{}
 	for slug, d := range st.Dashboards {
-		if d.locked() != nil || !slices.ContainsFunc(d.Widgets, func(w *Widget) bool { return w.Lib == id }) {
-			continue // a provisioned dashboard is its file's (provision.go)
+		if !slices.ContainsFunc(d.Widgets, func(w *Widget) bool { return w.Lib == id }) {
+			continue // a provisioned one follows too: its file names the item (provision.go)
 		}
 		nd := *d
 		nd.Widgets = make([]*Widget, len(d.Widgets))

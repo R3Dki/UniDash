@@ -154,6 +154,9 @@ func (s *Server) putGroup(w http.ResponseWriter, r *http.Request) {
 				g.Dashboards[slug] = a
 			}
 		}
+		if old := st.Groups[name]; old != nil {
+			g.Prov = old.Prov // an editable provisioned one stays its file's (provision_server.go)
+		}
 		for _, m := range in.Members {
 			if st.Users[m] == nil || membershipOf(st.Users[m], org) == nil {
 				return errors.New("no user " + m)
@@ -162,7 +165,7 @@ func (s *Server) putGroup(w http.ResponseWriter, r *http.Request) {
 		st.Groups[name] = g
 		if in.Members != nil {
 			for un, u := range st.Users {
-				if m := membershipOf(u, org); m != nil {
+				if m := membershipOf(u, org); m != nil && u.locked() == nil { // a provisioned user's groups are its file's
 					if member := slices.Contains(in.Members, un); member != slices.Contains(m.Groups, name) {
 						setGroup(st, un, org, name, member)
 					}

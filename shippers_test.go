@@ -256,7 +256,12 @@ func (r *shipRig) expect(t0 time.Time, q string, want []string) {
 // container starts image as unidash-test-<name> with files copied to /data (bind mounts from temporary
 // folders fail on Docker Desktop, which shares only some paths), and removes it when the test ends.
 func (r *shipRig) container(name, image string, files map[string]string, args ...string) {
-	t := r.t
+	r.t.Helper()
+	testContainer(r.t, name, image, files, nil, args...)
+}
+
+// testContainer is container for any test, with docker's own options (like -p) in opts.
+func testContainer(t *testing.T, name, image string, files map[string]string, opts []string, args ...string) {
 	t.Helper()
 	if exec.Command("docker", "image", "inspect", image).Run() != nil {
 		t.Skipf("no local image %s", image)
@@ -278,8 +283,8 @@ func (r *shipRig) container(name, image string, files map[string]string, args ..
 		exec.Command("docker", "rm", "-f", name).Run()
 	})
 	for _, c := range [][]string{
-		append([]string{"create", "--rm", "--name", name, "--add-host=host.docker.internal:host-gateway", image}, args...),
-		{"cp", dir, name + ":/data"},
+		slices.Concat([]string{"create", "--rm", "--name", name, "--add-host=host.docker.internal:host-gateway"}, opts, []string{image}, args),
+		{"cp", dir + "/.", name + ":/data"}, // its contents, also where the image has a /data already
 		{"start", name},
 	} {
 		if out, err := exec.Command("docker", c...).CombinedOutput(); err != nil {

@@ -121,7 +121,13 @@ func TestSnapshotData(t *testing.T) {
 	if h := sn.History["desk/logs"]; len(h.Points) == 0 {
 		t.Errorf("no history for desk/logs: %+v", sn.History)
 	}
-	if a, ok := sn.Queries[`q:sum(count_over_time({feed="desk/logs"}[1m]))`]; !ok || a.Data == nil {
+	var a answer
+	for k, v := range sn.Queries { // its key ends with the step and limit it was asked with
+		if strings.HasPrefix(k, "q:sum(count_over_time({feed=\"desk/logs\"}[1m]))\n") && strings.HasSuffix(k, "\n100") {
+			a = v
+		}
+	}
+	if a.Data == nil {
 		t.Errorf("the query panel's answer (with $host put in) isn't there: %+v", sn.Queries)
 	}
 
@@ -227,5 +233,50 @@ func TestSnapshotCap(t *testing.T) {
 	c := &capture{r: req, ctx: context.Background(), budget: 50}
 	if _, err := c.run(s.getDashboard, "GET", "/api/dashboards/home", nil, "slug", "home"); err != errTooBig {
 		t.Errorf("a response over the budget: %v", err)
+	}
+}
+
+// A snapshot holds the annotations its charts may show for its range, as its maker may see them, and no more.
+func TestSnapshotAnnotations(t *testing.T) {
+	s, call := snapshotServer(t)
+	s.hub.ensure("desk/logs", "logs", false)
+	s.hub.ensure("desk/weather", "weather", false)
+	now := time.Now().UnixMilli()
+	for _, a := range []annotation{
+		{Time: now - 60_000, Text: "everywhere", User: "ed"},
+		{Time: now - 120_000, End: now - 90_000, Text: "on home", Dashboard: "home", Tone: "warn"},
+		{Time: now - 60_000, Text: "on another dashboard", Dashboard: "other"},
+		{Time: now - 60_000, Text: "about logs", Feed: "desk/logs", Tags: []string{"deploy"}},
+		{Time: now - 60_000, Text: "about weather", Feed: "desk/weather"},
+		{Time: now - 60_000, Text: "about a feed it doesn't show", Feed: "desk/system"},
+		{Time: now - 2*3600_000, Text: "before the range"},
+	} {
+		if _, err := s.addAnnotation(a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	notes := func(who string) string {
+		t.Helper()
+		key, _ := takeSnap(t, call, who, 0)
+		_, body, _ := call("GET", "/api/snapshots/"+key, "", "")
+		var sn struct{ Annotations []annotation }
+		if json.Unmarshal([]byte(body), &sn) != nil {
+			t.Fatalf("snapshot by %s: %s", who, body)
+		}
+		var got []string
+		for _, a := range sn.Annotations {
+			if a.User != "" {
+				t.Errorf("%q names who added it: %q", a.Text, a.User)
+			}
+			got = append(got, a.Text)
+		}
+		return strings.Join(got, ", ")
+	}
+	// ann may not see the weather module, so neither its widget nor its annotation is in hers.
+	if got := notes("ann"); got != "on home, everywhere, about logs" {
+		t.Errorf("ann's snapshot: %s", got)
+	}
+	if got := notes("ed"); got != "on home, everywhere, about logs, about weather" {
+		t.Errorf("ed's snapshot: %s", got)
 	}
 }

@@ -287,18 +287,44 @@ func (s *Server) deleteAnnotation(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// pruneAnnotations deletes annotations that ended longer ago than the history's Delete setting,
-// at now (unix seconds). The history loop calls it while compacting.
+// pruneAnnotations deletes annotations that ended longer ago than the history's Delete setting of their
+// organization (its own, else the server's), at now (unix seconds). The history loop calls it while compacting.
 func (s *Server) pruneAnnotations(now int64) {
-	del := s.historySettings().Delete
-	if del <= 0 || s.hub.db.Load() == nil {
+	if s.hub.db.Load() == nil {
 		return
 	}
+	server := s.historySettings().Delete
+	own := map[int]int64{}
+	s.st.view(func(st *State) {
+		for _, id := range orgIDs(st) {
+			if h := ownHistory(st, id); h != nil {
+				own[id] = h.Delete
+			}
+		}
+	})
 	db, err := s.annotationDB()
-	if err == nil {
-		_, err = db.Exec(`DELETE FROM _annotations WHERE coalesce("end", t) < ?`, (now-del)*1e9)
-	}
 	if err != nil {
+		log.Printf("annotations: %v", err)
+		return
+	}
+	rest, args := "", []any{}
+	for id, del := range own {
+		rest += "," + strconv.Itoa(id) // the others follow the server's
+		if del > 0 {
+			if _, err := db.Exec(`DELETE FROM _annotations WHERE coalesce(org, 1) = ? AND coalesce("end", t) < ?`, id, (now-del)*1e9); err != nil {
+				log.Printf("annotations: %v", err)
+			}
+		}
+	}
+	if server <= 0 {
+		return
+	}
+	q := `DELETE FROM _annotations WHERE coalesce("end", t) < ?`
+	args = append(args, (now-server)*1e9)
+	if rest != "" {
+		q += " AND coalesce(org, 1) NOT IN (" + rest[1:] + ")"
+	}
+	if _, err := db.Exec(q, args...); err != nil {
 		log.Printf("annotations: %v", err)
 	}
 }

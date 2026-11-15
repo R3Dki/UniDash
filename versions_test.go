@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -140,6 +141,35 @@ func TestDashboardVersions(t *testing.T) {
 	if db.QueryRow(`SELECT count(*) FROM _versions WHERE slug = 'home'`).Scan(&n); n != 0 {
 		t.Fatalf("%d versions left after deleting the dashboard", n)
 	}
+}
+
+// TestVersionsAtOnce: saves of one dashboard at the same moment each keep their version, numbered in turn; with
+// UNIDASH_TEST_PG (TestPGVersionsAtOnce), from two instances on one PostgreSQL database.
+func TestVersionsAtOnce(t *testing.T) {
+	a := newTestServer(t)
+	a.openLogDB()
+	t.Cleanup(a.closeLogDB)
+	servers := []*Server{a}
+	if testPG != "" {
+		servers = append(servers, newTestServer(t))
+	}
+	var wg sync.WaitGroup
+	for i := range 20 {
+		s := servers[i%len(servers)]
+		wg.Go(func() { s.keepVersion(&Dashboard{Slug: "home", Name: fmt.Sprint("v", i), Widgets: []*Widget{}}) })
+	}
+	wg.Wait()
+	db, _ := a.versionDB()
+	var n, top int
+	if err := db.QueryRow(`SELECT count(*), max(n) FROM _versions WHERE slug = 'home'`).Scan(&n, &top); err != nil || n != 20 || top != 20 {
+		t.Errorf("%d versions kept of 20, the newest %d: %v", n, top, err)
+	}
+}
+
+func TestPGVersionsAtOnce(t *testing.T) {
+	testPG = pgURL(t)
+	defer func() { testPG = "" }()
+	TestVersionsAtOnce(t)
 }
 
 func TestCheckDashboardFolderTags(t *testing.T) {

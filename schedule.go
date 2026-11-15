@@ -72,7 +72,7 @@ package main
 // info), link (for query rules, the server's /explore page with the query) and channels. The notice,
 // title and press args are Go templates (text/template) with .labels (a map; a missing label is
 // empty), .value, .rule (its name), .state (firing or resolved; empty for other rules) and .query,
-// and .noData for a no-data alert. What they give is put on one line.
+// and .noData for a no-data alert. The title they give is put on one line; the others keep their lines.
 //
 // With "send": "route", a notice goes through the routes instead: the first whose match fits, then
 // the next ones too while a matching route says "continue"; none matching fails the step. Routes,
@@ -87,7 +87,7 @@ package main
 //
 // groupBy or groupWait gather a route's notifications: those with the same groupBy labels (all of
 // them, without groupBy) go out together groupWait (default 30s) after the first, as one: "3
-// alerts: <titles>", their texts joined by " · " (actions take one line), the highest severity.
+// alerts: <titles>", their texts one per line, the highest severity.
 // Once a group has gone out, more join the next one, groupInterval (default 5m) after. repeat sends
 // a firing alert again that often while it fires; a rule's again then runs its other actions but
 // doesn't send through that route.
@@ -852,7 +852,8 @@ func (s *step) parse(name, text string) error {
 	return nil
 }
 
-// render fills in one of the step's texts with what fired the rule, on one line.
+// render fills in one of the step's texts with what fired the rule: the title on one line, the others
+// keeping their line breaks, without the spaces templates leave around them.
 func (s *step) render(name, text string, vars map[string]any) (string, error) {
 	if t := s.tmpl[name]; t != nil {
 		var b capped
@@ -861,7 +862,14 @@ func (s *step) render(name, text string, vars map[string]any) (string, error) {
 		}
 		text = b.String()
 	}
-	return clip(strings.Join(strings.Fields(text), " "), 1024), nil // what actions take as arguments
+	if name == "title" {
+		return clip(strings.Join(strings.Fields(text), " "), 1024), nil
+	}
+	lines := strings.Split(strings.ReplaceAll(text, "\r", ""), "\n")
+	for i, l := range lines {
+		lines[i] = strings.Join(strings.Fields(l), " ")
+	}
+	return clip(strings.TrimSpace(strings.Join(lines, "\n")), 4096), nil // what actions take as arguments
 }
 
 // capped stops a template that writes too much.
@@ -2986,7 +2994,7 @@ func combine(items []outItem, note string) map[string]string {
 	if note != "" {
 		title += " (" + note + ")"
 	}
-	args := map[string]string{"title": clip(title, 1024), "text": clip(strings.Join(texts, " · "), 1024), "severity": severity}
+	args := map[string]string{"title": clip(title, 1024), "text": clip(strings.Join(texts, "\n"), 4096), "severity": severity}
 	if link != "" {
 		args["link"] = link
 	}

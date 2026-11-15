@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -203,6 +204,23 @@ func TestDockerSocket(t *testing.T) {
 		os.WriteFile(p, nil, 0o600)
 		if got, err := dockerSocket(); got != p {
 			t.Errorf("found %q (%v), want %s", got, err, p)
+		}
+	}
+}
+
+func TestJoinTTYPieces(t *testing.T) {
+	long := strings.Repeat("y", 2*dockerPiece+5)
+	in := dockerTS(1) + " " + long[:dockerPiece] + dockerTS(2) + " " + long[dockerPiece:2*dockerPiece] + dockerTS(3) + " " + long[2*dockerPiece:] + "\r\n"
+	if got, want := string(joinTTYPieces([]byte(in))), dockerTS(1)+" "+long+"\r\n"; got != want {
+		t.Errorf("pieces: got %d bytes, want %d", len(got), len(want))
+	}
+	for _, same := range []string{
+		dockerTS(1) + " " + strings.Repeat("z", dockerPiece) + "\r\n",                  // exactly one piece
+		dockerTS(1) + " " + strings.Repeat("z", dockerPiece) + "not a time at all\r\n", // longer, but no time where a piece ends
+		"no time\r\n",
+	} {
+		if got := string(joinTTYPieces([]byte(same))); got != same {
+			t.Errorf("changed %.60q", same)
 		}
 	}
 }

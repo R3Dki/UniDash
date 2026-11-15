@@ -144,7 +144,7 @@ export function stateTimeline(rows, o = {}) {
     L.grid.style.setProperty('--n', R.length);
     L.grid.replaceChildren(...R.flatMap((r, ri) => [h('span', { class: 'name', title: r.label }, r.label), h('div', { class: 'track' }, r.segs.map((s, i) => {
       const [c, ink] = paint(s.state);
-      return h('i', { 'data-r': ri, 'data-i': i, style: `left: ${pct(s.a)}%; width: ${pct(s.b) - pct(s.a)}%; --c: ${c}; color: ${ink}` }, h('span', {}, String(s.state)));
+      return h('i', { 'data-r': ri, 'data-i': i, 'data-t': s.from, style: `left: ${pct(s.a)}%; width: ${pct(s.b) - pct(s.a)}%; --c: ${c}; color: ${ink}` }, h('span', {}, String(s.state)));
     }))]), h('span'), ticks);
     for (const seg of L.grid.querySelectorAll('.track i')) seg.firstChild.hidden = seg.offsetWidth < _.textW(seg.textContent) + 10; // names that fit
     const W = ticks.clientWidth;
@@ -268,7 +268,7 @@ export function histogram(values, o = {}) {
     if (i == null || !G || !B[i]) return void (cur = null, tip.hidden = true);
     const b = B[i], x0 = G.x(b.from), x1 = G.x(b.to);
     cur = i;
-    put('rect', { class: 'wash', x: x0, y: G.top, width: x1 - x0, height: G.bottom - G.top }, null, G.hov);
+    put('rect', { class: 'wash', x: x0, y: G.top, width: x1 - x0, height: G.bottom - G.top, 'data-from': b.from, 'data-to': b.to, 'data-n': b.n }, null, G.hov); // data: for data links
     readout(tip, box, (x0 + x1) / 2, (G.top + G.bottom) / 2, `${edge(b.from)} – ${edge(b.to, unit)}`,
       [[b.c, format(b.n, { digits: Number.isInteger(b.n) ? 0 : 1 }), format(total ? b.n / total * 100 : 0, { unit: '%', digits: 1 })]]);
   };

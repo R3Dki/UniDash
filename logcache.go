@@ -22,6 +22,8 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"encoding/gob"
 	"encoding/hex"
@@ -347,20 +349,36 @@ type queryCache struct {
 	lastPrune time.Time
 }
 
-// cacheAddr reads a cache URL: redis://[[user]:password@]host[:port][/db] or memcached://host[:port].
+// cacheSchemes are the cache URLs' schemes: the server they name and whether it's over TLS.
+var cacheSchemes = map[string]struct {
+	kind string
+	tls  bool
+}{"redis": {"redis", false}, "rediss": {"redis", true}, "memcached": {"memcached", false}, "memcacheds": {"memcached", true}}
+
+// cacheAddr reads a cache URL: redis://[[user]:password@]host[:port][/db] or memcached://[user:password@]host[:port],
+// with rediss:// and memcacheds:// for TLS and ?ca=/path/to/ca.pem for a server certificate from a private CA.
 func cacheAddr(raw string) (u *url.URL, addr string, err error) {
 	u, err = url.Parse(raw)
-	if err != nil || u.Host == "" || u.Scheme != "redis" && u.Scheme != "memcached" {
-		return nil, "", errors.New("the cache address is redis://host:6379 or memcached://host:11211")
+	if err != nil || u.Host == "" || cacheSchemes[u.Scheme].kind == "" {
+		return nil, "", errors.New("the cache address is redis://host:6379 or memcached://host:11211 (rediss:// and memcacheds:// with TLS)")
 	}
+	sc := cacheSchemes[u.Scheme]
 	if db := strings.TrimPrefix(u.Path, "/"); db != "" {
-		if _, err := strconv.ParseUint(db, 10, 16); err != nil || u.Scheme != "redis" {
+		if _, err := strconv.ParseUint(db, 10, 16); err != nil || sc.kind != "redis" {
 			return nil, "", errors.New("the cache's database is a number after the address, and only Redis has them")
+		}
+	}
+	if p, ok := u.User.Password(); sc.kind == "memcached" && u.User != nil && (!ok || p == "" || u.User.Username() == "" || strings.ContainsAny(u.User.Username()+p, " \r\n")) {
+		return nil, "", errors.New("memcached logs in with both a user and a password, without spaces")
+	}
+	for k := range u.Query() {
+		if k != "ca" || !sc.tls {
+			return nil, "", errors.New("the cache address takes ?ca=/path/to/ca.pem, with rediss:// or memcacheds://, and nothing else after ?")
 		}
 	}
 	port := u.Port()
 	if port == "" {
-		port = map[string]string{"redis": "6379", "memcached": "11211"}[u.Scheme]
+		port = map[string]string{"redis": "6379", "memcached": "11211"}[sc.kind]
 	}
 	return u, net.JoinHostPort(u.Hostname(), port), nil
 }
@@ -374,8 +392,21 @@ func (ls *logStore) cache() *queryCache {
 	}
 	nc := &queryCache{url: r.QueryCacheURL, size: r.QueryCache, epoch: time.Now().UnixNano(), marks: map[string]map[[2]int64]*cacheMark{}}
 	if u, addr, err := cacheAddr(r.QueryCacheURL); err == nil {
-		rc := &remoteCache{addr: addr, redis: u.Scheme == "redis"}
-		if p, ok := u.User.Password(); ok && rc.redis {
+		sc := cacheSchemes[u.Scheme]
+		rc := &remoteCache{addr: addr, redis: sc.kind == "redis"}
+		if sc.tls {
+			rc.tls = &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12}
+			if ca := u.Query().Get("ca"); ca != "" {
+				pem, err := os.ReadFile(ca)
+				rc.tls.RootCAs = x509.NewCertPool()
+				if err != nil || !rc.tls.RootCAs.AppendCertsFromPEM(pem) {
+					log.Printf("results cache: can't read the CA certificates in %s: %v", ca, err) // then nothing verifies, so it stays a miss
+				}
+			}
+		}
+		if p, ok := u.User.Password(); ok && !rc.redis {
+			rc.mcAuth = u.User.Username() + " " + p
+		} else if ok {
 			auth := []string{"AUTH", p}
 			if name := u.User.Username(); name != "" {
 				auth = []string{"AUTH", name, p}
@@ -574,6 +605,8 @@ type remoteCache struct {
 	addr   string
 	redis  bool
 	login  [][]string // Redis commands for a new connection: AUTH, SELECT
+	mcAuth string     // memcached's login, "user password", sent as its text protocol wants (memcached -Y)
+	tls    *tls.Config
 	mu     sync.Mutex
 	conn   net.Conn
 	rw     *bufio.ReadWriter
@@ -607,12 +640,28 @@ func (c *remoteCache) do(f func(rw *bufio.ReadWriter) error) error {
 // exchange runs f on the connection, opening it first if needed.
 func (c *remoteCache) exchange(f func(rw *bufio.ReadWriter) error) error {
 	if c.conn == nil {
-		conn, err := net.DialTimeout("tcp", c.addr, 2*time.Second)
+		d := &net.Dialer{Timeout: 2 * time.Second}
+		var conn net.Conn
+		var err error
+		if c.tls != nil {
+			conn, err = tls.DialWithDialer(d, "tcp", c.addr, c.tls)
+		} else {
+			conn, err = d.Dial("tcp", c.addr)
+		}
 		if err != nil {
 			return err
 		}
 		c.conn, c.rw = conn, bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
 		conn.SetDeadline(time.Now().Add(2 * time.Second))
+		if c.mcAuth != "" {
+			fmt.Fprintf(c.rw, "set auth 0 0 %d\r\n%s\r\n", len(c.mcAuth), c.mcAuth)
+			if err := c.rw.Flush(); err != nil {
+				return err
+			}
+			if line, err := cacheLine(c.rw.Reader); err != nil || line != "STORED" {
+				return cmp.Or(err, fmt.Errorf("memcached login: %s", line))
+			}
+		}
 		for _, cmd := range c.login {
 			respCommand(c.rw.Writer, cmd...)
 			if err := c.rw.Flush(); err != nil {

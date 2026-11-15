@@ -8,6 +8,9 @@ package main
 //
 // Points are rows of the _points table (feed, field, seconds per point, bucket start, avg, min,
 // max, count), so backups carry them along with the module tables.
+//
+// With organizations on (orgs.go), each can have settings of its own (Org.History); its feeds follow them, the
+// others the server's.
 
 import (
 	"database/sql"
@@ -119,14 +122,37 @@ func (h *HistorySettings) check() error {
 	return nil
 }
 
-// noHistory lists the feeds and modules whose rule says not to save them, for publish.
-func noHistory(h HistorySettings) *map[string]bool {
-	m := map[string]bool{}
-	for k, r := range h.Rules {
-		if r.Off {
-			m[k] = true
-		}
+// ownHistory is an organization's own history settings while organizations are on, nil when it follows the
+// server's. The caller holds the store's lock; what it returns is never changed, so it may keep it.
+func ownHistory(st *State, org int) *HistorySettings {
+	if o := st.Orgs[strconv.Itoa(orgID(org))]; st.OrgsOn && o != nil {
+		return o.History
 	}
+	return nil
+}
+
+// ruleFor says whether an organization may have a history exception: one for a module, or for one of its feeds.
+func ruleFor(st *State, key string, org int) bool {
+	return !strings.Contains(key, "/") || sameOrg(org, feedOrgIn(st, key))
+}
+
+// noHistory lists what the history settings say not to save, for publish: "<organization> <feed or module>", each
+// organization as the settings it follows say.
+func (s *Server) noHistory() *map[string]bool {
+	m := map[string]bool{}
+	s.st.view(func(st *State) {
+		for _, org := range orgIDs(st) {
+			set := ownHistory(st, org)
+			if set == nil {
+				set = &st.History
+			}
+			for k, r := range set.Rules {
+				if r.Off {
+					m[strconv.Itoa(org)+" "+k] = true
+				}
+			}
+		}
+	})
 	return &m
 }
 
@@ -177,10 +203,73 @@ type bucketKey struct {
 
 // ---- compaction
 
-// historySettings returns the current settings.
+// historySettings returns the server's settings, which organizations without their own follow.
 func (s *Server) historySettings() (h HistorySettings) {
 	s.st.view(func(st *State) { h = st.History })
 	return h
+}
+
+// historyByFeed returns the settings each feed follows: its organization's own, else the server's, each read once.
+// For one goroutine.
+func (s *Server) historyByFeed() func(feed string) *HistorySettings {
+	server := s.historySettings()
+	byFeed := map[string]*HistorySettings{}
+	return func(feed string) *HistorySettings {
+		h, ok := byFeed[feed]
+		if !ok {
+			s.st.view(func(st *State) { h = ownHistory(st, feedOrgIn(st, feed)) })
+			if h == nil {
+				h = &server
+			}
+			byFeed[feed] = h
+		}
+		return h
+	}
+}
+
+// logsKeepIn is logsKeep (audit.go) for each organization: how many seconds its feed keeps its log lines, as the
+// settings it follows say.
+func (s *Server) logsKeepIn() func(org int, feed, module string) int64 {
+	var server HistorySettings
+	own := map[int]*HistorySettings{}
+	s.st.view(func(st *State) {
+		server = st.History
+		for _, id := range orgIDs(st) {
+			if h := ownHistory(st, id); h != nil {
+				own[id] = h
+			}
+		}
+	})
+	keep := map[int]func(feed, module string) int64{0: s.logsKeep(server)}
+	for id, h := range own {
+		keep[id] = s.logsKeep(*h)
+	}
+	return func(org int, feed, module string) int64 {
+		if k := keep[orgID(org)]; k != nil {
+			return k(feed, module)
+		}
+		return keep[0](feed, module)
+	}
+}
+
+// retainLogs deletes the lines in ls past the time their organization's feed keeps them (keep, 0 = forever), and
+// returns, by feed, the shortest time any organization keeps it, for the results cache.
+func retainLogs(ls *logStore, now int64, keep func(org int, feed, module string) int64) (map[string]int64, error) {
+	shortest := map[string]int64{}
+	var errs []error
+	for of, module := range ls.orgFeeds() {
+		k := keep(of.org, of.feed, module)
+		if k <= 0 {
+			continue
+		}
+		if s, ok := shortest[of.feed]; !ok || k < s {
+			shortest[of.feed] = k
+		}
+		_, err := ls.sql.Exec("DELETE FROM chunks WHERE t1 < ? AND stream IN (SELECT id FROM streams WHERE org = ? AND feed = ?)",
+			(now-k)*1e9, orgID(of.org), of.feed)
+		errs = append(errs, err)
+	}
+	return shortest, errors.Join(errs...)
 }
 
 // historyLoop compacts the database every 10 minutes, and right away when it's over its size limit.
@@ -204,12 +293,14 @@ func (s *Server) historyLoop() {
 		}
 		s.pruneAnnotations(time.Now().Unix())
 		if ls := s.hub.logs.Load(); ls != nil {
-			keep := s.logsKeep(s.historySettings())
-			if err := ls.retain(time.Now().Unix(), keep); err != nil {
+			now := time.Now().Unix()
+			shortest, err := retainLogs(ls, now, s.logsKeepIn())
+			err = errors.Join(err, ls.retain(now, func(string, string) int64 { return 0 })) // the size limit, and streams left empty
+			if err != nil {
 				log.Printf("log store: %v", err)
 			}
-			s.retainOrgs(ls, time.Now().Unix()) // quota.go: organizations' retention and stored bytes
-			ls.cacheRetained(time.Now().Unix(), keep)
+			s.retainOrgs(ls, now) // quota.go: organizations' retention and stored bytes
+			ls.cacheRetained(now, func(feed, _ string) int64 { return shortest[feed] })
 		}
 		backupMu.Unlock()
 	}
@@ -231,7 +322,7 @@ func (s *Server) compactHistory(now int64) error {
 	if lost() {
 		return db.trimLocal()
 	}
-	set := s.historySettings()
+	setOf := s.historyByFeed()
 	rows, err := db.hist.Query("SELECT feed, module FROM _feeds")
 	if err != nil {
 		return err
@@ -248,6 +339,7 @@ func (s *Server) compactHistory(now int64) error {
 		if lost() {
 			return errors.Join(append(errs, db.trimLocal())...)
 		}
+		set := setOf(f[0])
 		raw, del, _ := set.of(f[0], f[1])
 		if del > 0 {
 			_, err := db.hist.Exec("DELETE FROM _points WHERE feed = ? AND t < ?", f[0], now-del)
@@ -258,7 +350,17 @@ func (s *Server) compactHistory(now int64) error {
 				_, err := db.hist.Exec("DELETE FROM "+td.table+" WHERE feed = ? AND t < ?", f[0], (now-del)*1e9)
 				errs = append(errs, err)
 			}
-			errs = append(errs, db.compress(td, &set, now, "feed = ? AND t < ?", f[0], (now-raw)*1e9))
+			errs = append(errs, db.compress(td, setOf, now, "feed = ? AND t < ?", f[0], (now-raw)*1e9))
+		}
+		for i := 1; i < len(set.Stages); i++ { // points old enough for a bigger stage move on to it
+			st := set.Stages[i]
+			_, err := db.hist.Exec(`INSERT INTO _points (feed, field, every, t, avg, min, max, n)
+				SELECT feed, field, ?1, t - t % ?1, sum(avg * n) / sum(n), min(min), max(max), sum(n) FROM _points
+				WHERE feed = ?3 AND every < ?1 AND t < ?2 GROUP BY feed, field, t - t % ?1`+addPoint, st.Every, now-st.After, f[0])
+			if err == nil {
+				_, err = db.hist.Exec("DELETE FROM _points WHERE feed = ? AND every < ? AND t < ?", f[0], st.Every, now-st.After)
+			}
+			errs = append(errs, err)
 		}
 	}
 	if limit := db.rules.Load().MaxLogDB; limit > 0 && !db.hist.pg { // the limit is logdb.sqlite's
@@ -284,19 +386,9 @@ func (s *Server) compactHistory(now int64) error {
 				break
 			}
 			for _, td := range tabs {
-				errs = append(errs, db.compress(td, &set, now, "t <= ?", cut))
+				errs = append(errs, db.compress(td, setOf, now, "t <= ?", cut))
 			}
 		}
-	}
-	for i := 1; i < len(set.Stages) && !lost(); i++ { // points old enough for a bigger stage move on to it
-		st := set.Stages[i]
-		_, err := db.hist.Exec(`INSERT INTO _points (feed, field, every, t, avg, min, max, n)
-			SELECT feed, field, ?1, t - t % ?1, sum(avg * n) / sum(n), min(min), max(max), sum(n) FROM _points
-			WHERE every < ?1 AND t < ?2 GROUP BY feed, field, t - t % ?1`+addPoint, st.Every, now-st.After)
-		if err == nil {
-			_, err = db.hist.Exec("DELETE FROM _points WHERE every < ? AND t < ?", st.Every, now-st.After)
-		}
-		errs = append(errs, err)
 	}
 	return errors.Join(append(errs, db.trimLocal())...)
 }
@@ -327,8 +419,9 @@ func (db *logDB) trimLocal() error {
 }
 
 // compress turns the rows of td matching where (with args) into points of their int and real
-// columns, then deletes them, 5000 at a time so new messages never wait long.
-func (db *logDB) compress(td *tableDef, set *HistorySettings, now int64, where string, args ...any) error {
+// columns, in the stages their feed's settings (setOf) say, then deletes them, 5000 at a time so new messages
+// never wait long.
+func (db *logDB) compress(td *tableDef, setOf func(feed string) *HistorySettings, now int64, where string, args ...any) error {
 	var nums []int // which columns get averaged
 	cols := "rowid, t, feed"
 	for i, c := range td.cols {
@@ -358,7 +451,7 @@ func (db *logDB) compress(td *tableDef, set *HistorySettings, now int64, where s
 			}
 			ids = append(ids, id)
 			t /= 1e9
-			every := set.stageFor(now - t)
+			every := setOf(feed).stageFor(now - t)
 			if every == 0 {
 				continue
 			}
@@ -617,6 +710,7 @@ func (db *logDB) history(feed string, from, to, width int64, fields []string) (m
 
 // ---- settings
 
+// getHistorySettings and putHistorySettings are the server's settings, for its admins.
 func (s *Server) getHistorySettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, s.historySettings())
 }
@@ -634,6 +728,77 @@ func (s *Server) putHistorySettings(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err)
 		return
 	}
-	s.hub.noHistory.Store(noHistory(in))
+	s.hub.noHistory.Store(s.noHistory())
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// getOrgHistory is the settings the organization r acts in follows: {"own": true, "settings": …} once it has its
+// own, else the server's, without exceptions for other organizations' feeds.
+func (s *Server) getOrgHistory(w http.ResponseWriter, r *http.Request) {
+	org := max(s.orgOf(r), 1)
+	var out struct {
+		Own      bool             `json:"own"`
+		Settings *HistorySettings `json:"settings"`
+		Prov                      // the organization's, from a provisioning file (provision_server.go)
+	}
+	s.st.view(func(st *State) {
+		out.Prov = orgByID(st, org).Prov
+		out.Settings = ownHistory(st, org)
+		if out.Own = out.Settings != nil; !out.Own {
+			h := st.History
+			h.Rules = maps.Clone(h.Rules)
+			maps.DeleteFunc(h.Rules, func(k string, _ HistoryRule) bool { return !ruleFor(st, k, org) })
+			out.Settings = &h
+		}
+	})
+	writeJSON(w, out)
+}
+
+// putOrgHistory gives the organization r acts in settings of its own. Its exceptions for feeds name its own.
+func (s *Server) putOrgHistory(w http.ResponseWriter, r *http.Request) {
+	var in HistorySettings
+	if !readJSON(w, r, &in) {
+		return
+	}
+	if err := in.check(); err != nil {
+		httpError(w, err)
+		return
+	}
+	s.setOrgHistory(w, r, &in)
+}
+
+// deleteOrgHistory makes the organization r acts in follow the server's settings again.
+func (s *Server) deleteOrgHistory(w http.ResponseWriter, r *http.Request) { s.setOrgHistory(w, r, nil) }
+
+func (s *Server) setOrgHistory(w http.ResponseWriter, r *http.Request, h *HistorySettings) {
+	org := max(s.orgOf(r), 1)
+	err := s.st.update(func(st *State) error {
+		if !st.OrgsOn {
+			return errors.New("organizations are off: the server's history settings apply")
+		}
+		if h != nil {
+			for k := range h.Rules {
+				if !ruleFor(st, k, org) {
+					return fmt.Errorf("exception %q: not a feed of this organization", k)
+				}
+			}
+		}
+		old := orgByID(st, org)
+		if old == nil {
+			return errNotFound
+		}
+		o := *old
+		o.History = h
+		if st.Orgs == nil {
+			st.Orgs = map[string]*Org{}
+		}
+		st.Orgs[strconv.Itoa(org)] = &o
+		return nil
+	})
+	if err != nil {
+		httpError(w, err)
+		return
+	}
+	s.hub.noHistory.Store(s.noHistory())
 	w.WriteHeader(http.StatusNoContent)
 }

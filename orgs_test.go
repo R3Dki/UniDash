@@ -279,7 +279,6 @@ func TestServerAdminOnly(t *testing.T) {
 		{"GET", "/api/logs/objectstore", ""},
 		{"PUT", "/api/logs/objectstore", `{}`},
 		{"POST", "/api/logs/objectstore/test", `{}`},
-		{"POST", "/api/query/delete", `{}`},
 		{"GET", "/api/orgs", ""},
 		{"POST", "/api/orgs", `{"name":"x"}`},
 		{"PUT", "/api/orgs/settings", `{"on":false}`},
@@ -443,6 +442,54 @@ func TestOrgLogsAndFeeds(t *testing.T) {
 	}
 }
 
+// TestOrgLogDeletes: an organization's admins delete its log lines only, its pushed ones too; the server's admins
+// delete everywhere; the audit says whose.
+func TestOrgLogDeletes(t *testing.T) {
+	s, do := orgsRig(t)
+	now := time.Now().Unix()
+	for _, a := range []string{"pc1", "pc2"} {
+		f := s.hub.ensure(a+"/logs", "logs", false)
+		f.setKeep(10)
+		s.hub.publish(f, journal(now, "6", "app.service", "one from "+a))
+		s.hub.publish(f, journal(now, "6", "app.service", "two from "+a))
+	}
+	for _, c := range []struct{ token, line string }{{"udt_alice", "one pushed in 1"}, {"udt_bob", "one pushed in 2"}} {
+		body := fmt.Sprintf(`{"streams":[{"stream":{"job":"x"},"values":[["%d","%s"]]}]}`, time.Now().UnixNano(), c.line)
+		if code, b := do("POST", "/loki/api/v1/push", c.token, body, "Content-Type", "application/json"); code != 204 {
+			t.Fatalf("push with %s: %d %s", c.token, code, b)
+		}
+	}
+	s.hub.logs.Load().sync()
+	del := func(who, word string) (int, string) {
+		return do("POST", "/api/query/delete", who, fmt.Sprintf(`{"query":"{feed=~\".+\"} |= \"%s\"","from":%d,"to":%d}`, word, now-60, now+60))
+	}
+	lines := func(who string) string {
+		_, b := do("GET", fmt.Sprintf("/api/query?q=%s&from=%d&to=%d", url.QueryEscape(`{feed=~".+"}`), now-60, now+60), who, "")
+		return b
+	}
+	if code, b := del("alice", "one"); code != 403 {
+		t.Errorf("a user deleting: %d %s", code, b)
+	}
+	if code, b := del("bob", "one"); code != 200 || b != `{"deleted":2}` {
+		t.Errorf("organization 2's admin deleting: %d %s", code, b)
+	}
+	if b := lines("alice"); !strings.Contains(b, "one from pc1") || !strings.Contains(b, "one pushed in 1") {
+		t.Errorf("organization 1's lines stay: %s", b)
+	}
+	if b := lines("bob"); strings.Contains(b, "one ") || !strings.Contains(b, "two from pc2") {
+		t.Errorf("organization 2's lines after its delete: %s", b)
+	}
+	if code, b := del("dave", "one"); code != 200 || b != `{"deleted":2}` {
+		t.Errorf("organization 1's admin deleting: %d %s", code, b)
+	}
+	if code, b := del("admin", "two"); code != 200 || b != `{"deleted":2}` {
+		t.Errorf("the server's admin deleting in both: %d %s", code, b)
+	}
+	for who, want := range map[string]string{"bob": "Deleted log lines in organization Customers", "admin": "Deleted log lines in every organization"} {
+		within(t, who+"'s audit entry", func() bool { _, b := do("GET", "/api/audit", who, ""); return strings.Contains(b, want) })
+	}
+}
+
 // TestOrgPeerOrg: another instance passing on a user's request says the organization it acts in, and is believed.
 func TestOrgPeerOrg(t *testing.T) {
 	s, _ := orgsRig(t)
@@ -492,16 +539,33 @@ func TestClusterForwardKeepsOrg(t *testing.T) {
 	}
 }
 
-// orgsOnNode gives a cluster instance organization 2 with its agent pc2, and carol, who's in both.
+// orgsOnNode gives a cluster instance organization 2 with its agent pc2, carol, who's in both, and bob, its admin.
 func orgsOnNode(n *node) {
 	n.s.st.update(func(st *State) error {
 		st.OrgsOn = true
 		st.Orgs = map[string]*Org{"2": {Name: "Customers"}}
 		st.Agents["pc2"] = &AgentInfo{Token: hashToken("pc2"), Org: 2}
 		st.Users["carol"] = &User{Modules: []string{"*"}, Orgs: map[int]*Membership{2: {Modules: []string{"*"}}}}
+		st.Users["bob"] = &User{NoMain: true, Orgs: map[int]*Membership{2: {Admin: true, Modules: []string{"*"}}}}
 		st.Logins[hashToken("carol")] = &Login{User: "carol"}
+		st.Logins[hashToken("bob")] = &Login{User: "bob"}
 		return nil
 	})
+}
+
+// deleteAs posts a delete of every logs line of the last hour to n, as session.
+func deleteAs(t *testing.T, n *node, session string) (int, string) {
+	t.Helper()
+	body := fmt.Sprintf(`{"query":"{module=\"logs\"}","from":%d,"to":%d}`, time.Now().Unix()-3600, time.Now().Unix()+60)
+	req, _ := http.NewRequest("POST", n.url+"/api/query/delete", strings.NewReader(body))
+	req.Header.Set("Cookie", "session="+session)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(b)
 }
 
 // TestClusterOrgLogs: log lines keep their organization on the ingesters they go to, in shared storage too, and
@@ -533,9 +597,21 @@ func TestClusterOrgLogs(t *testing.T) {
 		clusterUp(t, a, b)
 		send(t, a)
 		check(t, b)
+		// Organization 2's admin deletes its lines on every ingester, and no others.
+		if code, body := deleteAs(t, b, "bob"); code != 200 || body == `{"deleted":0}`+"\n" {
+			t.Errorf("bob's delete: %d %s", code, body)
+		}
+		for _, n := range []*node{a, b} {
+			if got := strings.Join(lineTexts(query(t, n, "carol; org=1", `{module="logs"}`).Lines), "|"); !strings.Contains(got, "in 1") {
+				t.Errorf("organization 1's lines on %s: %s", n.s.cluster.name, got)
+			}
+			if got := query(t, n, "carol; org=2", `{module="logs"}`).Lines; len(got) != 0 {
+				t.Errorf("organization 2's lines on %s: %v", n.s.cluster.name, lineTexts(got))
+			}
+		}
 	})
 	t.Run("shared", func(t *testing.T) {
-		u, _, f := sharedSetup(t)
+		u, pg, f := sharedSetup(t)
 		a := sharedLogNode(t, "a", u, f, "shared", nodeOpts{})
 		b := sharedLogNode(t, "b", u, f, "shared", nodeOpts{peers: []string{a.host()}, roles: "web,query,rules,compact"})
 		orgsOnNode(a)
@@ -543,15 +619,30 @@ func TestClusterOrgLogs(t *testing.T) {
 		clusterUp(t, a, b)
 		send(t, a)
 		a.s.hub.logs.Load().flushDue(true)
+		settle(t, a)
+		check(t, b)
+		// Organization 2's admin deletes its lines in the bucket, and no others.
+		if code, body := deleteAs(t, b, "bob"); code != 200 {
+			t.Errorf("bob's delete in shared storage: %d %s", code, body)
+		}
+		if n := indexCount(t, pg, "SELECT count(*) FROM _log_deletes WHERE org <> 2"); n != 0 {
+			t.Errorf("bob's delete reaches %d other organizations", n)
+		}
 		a.stop() // b answers from shared storage alone
 		waitForT(t, "a to be gone", func() bool { return b.state("a") != "alive" })
-		check(t, b)
+		if got := strings.Join(lineTexts(query(t, b, "carol; org=1", `{module="logs"}`).Lines), "|"); got != "in 1" {
+			t.Errorf("organization 1's lines: %s", got)
+		}
+		if got := query(t, b, "carol; org=2", `{module="logs"}`).Lines; len(got) != 0 {
+			t.Errorf("organization 2's lines: %v", lineTexts(got))
+		}
 	})
 }
 
 // TestPGOrgs runs the organization and limit tests with the state in PostgreSQL.
 func TestPGOrgs(t *testing.T) {
-	for name, test := range map[string]func(*testing.T){"isolation": TestOrgIsolation, "selection": TestOrgSelection, "counts": TestQuotaCounts} {
+	for name, test := range map[string]func(*testing.T){"isolation": TestOrgIsolation, "selection": TestOrgSelection, "counts": TestQuotaCounts,
+		"history": TestHistoryOrgs} {
 		t.Run(name, func(t *testing.T) {
 			testPG = pgURL(t)
 			defer func() { testPG = "" }()
