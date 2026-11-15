@@ -10,7 +10,7 @@ import (
 )
 
 // API tokens (Server settings → Tokens): admins create them for a user, with a scope and an
-// expiry; the secret is shown once.
+// expiry; the secret is shown once. A token acts in the organization it was made in (orgs.go).
 
 // apiTokenOf returns the API token a request carries: a bearer token starting "udt_", or the
 // password of basic auth (any user name), which is how Grafana and log shippers send one.
@@ -26,8 +26,12 @@ func apiTokenOf(r *http.Request) string {
 
 func (s *Server) listTokens(w http.ResponseWriter, r *http.Request) {
 	var out []*APIToken
+	org := s.orgOf(r)
 	s.st.view(func(st *State) {
 		for _, t := range st.Tokens {
+			if !sameOrg(org, orgID(t.Org)) {
+				continue
+			}
 			c := *t
 			out = append(out, &c)
 		}
@@ -54,12 +58,12 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secret := "udt_" + rand.Text()
-	t := &APIToken{ID: rand.Text()[:8], Name: in.Name, User: in.User, Scope: in.Scope, Created: time.Now().Unix()}
+	t := &APIToken{ID: rand.Text()[:8], Name: in.Name, User: in.User, Scope: in.Scope, Created: time.Now().Unix(), Org: orgTag(s.orgOf(r))}
 	if in.Days > 0 {
 		t.Expires = time.Now().AddDate(0, 0, in.Days).Unix()
 	}
 	err := s.st.update(func(st *State) error {
-		if st.Users[in.User] == nil {
+		if st.Users[in.User] == nil || st.OrgsOn && !isMember(st.Users[in.User], orgID(t.Org)) {
 			return errors.New("no such user")
 		}
 		if len(st.Tokens) >= 1000 {
@@ -77,9 +81,10 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) deleteToken(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	org := s.orgOf(r)
 	err := s.st.update(func(st *State) error {
 		for h, t := range st.Tokens {
-			if t.ID == id {
+			if t.ID == id && sameOrg(org, orgID(t.Org)) {
 				delete(st.Tokens, h)
 				return nil
 			}

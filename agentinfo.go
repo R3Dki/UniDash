@@ -153,6 +153,9 @@ func (s *Server) postAgentInfo(w http.ResponseWriter, r *http.Request) {
 
 // agentInfo answers with the agent's data, for the fields in the optional body {"fields":[...]}.
 func (s *Server) agentInfo(w http.ResponseWriter, r *http.Request) {
+	if s.elsewhere(w, r, r.PathValue("name")+"/agent") { // connected to another instance (cluster_live.go)
+		return
+	}
 	var in struct{ Fields []string }
 	err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&in)
 	if err == io.EOF {

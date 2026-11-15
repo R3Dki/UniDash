@@ -177,10 +177,14 @@ async function openDrawer() {
     dash?.edit && item('sliders', 'Dashboard settings', settingsPanel),
     dash && me.user && item('download', 'Export this dashboard', () => exportDashboard(dash.slug)),
     (me.user || me.admin) && item('search', 'Explore logs', () => go('/explore')),
-    me.admin && item('server', 'Server settings', settingsDialog)].filter(Boolean);
+    me.admin && item('server', settingsTitle(), settingsDialog)].filter(Boolean);
+  // The organization switcher (orgs.go), for those in more than one.
+  const orgPick = me.orgsOn && me.orgs?.length > 1 && field('Organization', h('select', { onchange: e => switchOrg(+e.target.value) },
+    me.orgs.map(o => h('option', { value: o.id, selected: o.id === me.org }, o.name))));
   d.append(h('div', {},
     h('div', { class: 'drawer-head' }, h('span', { class: 'logo' }, icon('grid')), h('b', {}, 'UniDash'),
       h('button', { type: 'button', class: 'icon', 'aria-label': 'Close the menu', title: 'Close', onclick: () => d.close() }, icon('x'))),
+    orgPick && h('div', { style: 'padding: 0 12px' }, orgPick),
     h('p', { class: 'nav-label' }, 'Dashboards'),
     h('a', { class: 'nav-item', href: '/dashboards', onclick: link }, icon('search'), h('span', {}, 'All dashboards and playlists')),
     list.sort((a, b) => !!b.favorite - !!a.favorite).map(b => h('a', { // starred first
@@ -195,7 +199,7 @@ async function openDrawer() {
     !me.noLogin && [h('hr'), me.user
       ? h('div', { class: 'account' },
         h('button', { type: 'button', class: 'who', title: 'Your account', onclick: then(accountDialog) },
-          h('span', { class: 'avatar' }, me.user[0].toUpperCase()), h('span', {}, h('b', {}, me.user), h('small', {}, me.admin ? 'Admin' : 'User'))),
+          h('span', { class: 'avatar' }, me.user[0].toUpperCase()), h('span', {}, h('b', {}, me.user), h('small', {}, roleName()))),
         h('button', { type: 'button', class: 'icon', 'aria-label': 'Log out', title: 'Log out', onclick: then(logout) }, icon('logout')))
       : item('login', 'Log in', loginDialog)]));
   document.body.append(d);
@@ -1439,16 +1443,28 @@ async function deleteDashboard() {
 
 // ---- settings
 
+// With organizations on (orgs.go), an organization's admin gets its settings; the server's admins get the server's too.
+const roleName = () => (me.orgsOn ? me.orgName + ' · ' : '') + (me.serverAdmin ? 'Admin' : me.admin ? 'Organization admin' : 'User');
+const settingsTitle = () => me.serverAdmin ? 'Server settings' : 'Organization settings';
+
+async function switchOrg(id) {
+  if (await attempt(() => api('/me/org', { method: 'POST', body: { org: id } })) !== undefined) location.assign('/');
+}
+
 async function settingsDialog() {
   const body = h('div', {}, 'Loading…');
-  const d = modal('Server settings', body, buttons(h('button', { class: 'primary', onclick: () => d.close() }, 'Close')));
+  const d = modal(settingsTitle(), body, buttons(h('button', { class: 'primary', onclick: () => d.close() }, 'Close')));
   const fill = async () => {
     // imported late: they import this file
-    const [{ backupsSection, availabilitySection }, users, { auditSection }, { historySection, recordingSection }, { tokensSection }] = await Promise.all([
-      import('/static/backups.js'), import('/static/users.js'), import('/static/logs.js'), import('/static/history.js'), import('/static/tokens.js')]);
+    const [{ backupsSection, availabilitySection }, users, { auditSection }, { historySection, recordingSection }, { tokensSection }, { clusterSection }, orgs] = await Promise.all([
+      import('/static/backups.js'), import('/static/users.js'), import('/static/logs.js'), import('/static/history.js'), import('/static/tokens.js'), import('/static/cluster.js'),
+      import('/static/orgs.js')]);
+    const server = me.serverAdmin; // the rest is the organization's, or everything while organizations are off
     body.replaceChildren(...await Promise.all([sourcesSection(fill), agentsSection(fill),
-      users.usersSection(changed), users.loginsSection(changed), users.loginSection(changed), tokensSection(), rulesSection(),
-      historySection(), recordingSection(), backupsSection(fill), availabilitySection(), auditSection()]));
+      server ? users.usersSection(changed, me.orgsOn) : users.groupsSection(fill), me.orgsOn && orgs.membersSection(fill),
+      server && users.loginsSection(changed), server && users.loginSection(changed), tokensSection(), server && rulesSection(),
+      server && historySection(), recordingSection(), server && backupsSection(fill), availabilitySection(), server && clusterSection(), auditSection(),
+      server ? orgs.orgsSection(fill) : me.orgsOn && orgs.usageSection()].filter(Boolean)));
   };
   // changed: users or login settings changed, so me may have too (logged out, login turned off or on).
   const changed = async () => {
@@ -1565,7 +1581,7 @@ function agentSummary(a) {
   const bad = ['crashed', 'blocked'].map(st => [st, mods?.filter(m => m.status === st).length]).filter(([, n]) => n > 0);
   const more = [i.version && (/^\d/.test(i.version) ? 'v' : '') + i.version, typeof i.agentUptime === 'number' && 'up ' + duration(i.agentUptime),
     mods && `${mods.length} module${mods.length === 1 ? '' : 's'}`].filter(Boolean);
-  return [h('small', {}, ['online', a.address, !mods && (a.modules.filter(m => m !== 'agent').join(', ') || 'no modules'),
+  return [h('small', {}, ['online', a.instance && 'on ' + a.instance, a.address, !mods && (a.modules.filter(m => m !== 'agent').join(', ') || 'no modules'),
     bytes(a.received) + ' received'].filter(Boolean).join(' · ')),
   more.length > 0 && [h('br'), h('small', {}, more.join(' · '), bad.map(([st, n]) => [' · ', h('span', { class: 'crashed' }, `${n} ${st}`)]))]];
 }
@@ -1638,7 +1654,7 @@ async function agentConfigDialog(a, fill) {
       fill();
     },
   }, h('p', {}, h('i', { class: 'dot' + (c.online ? ' on' : '') }),
-    c.online ? 'Online. Changes apply right away.' : 'Offline. Changes apply as soon as it is online.'),
+    c.online ? `Online${c.instance ? ', on ' + c.instance : ''}. Changes apply right away.` : 'Offline. Changes apply as soon as it is online.'),
   h('fieldset', {}, h('legend', {}, 'Agent data'),
     h('p', { class: 'hint' }, 'What the agent reports about itself on its agent feed.'),
     h('label', { class: 'check' }, useDefault, 'Use the default fields'), pickBox,
@@ -1678,7 +1694,7 @@ async function rulesSection() {
     ['agentSpool', num(r.agentSpool), MB], ['querySplit', num(r.querySplit, { step: 1 }, 60), 60],
     ['queryParallel', num(r.queryParallel, { min: 1, max: 256, step: 1 }, 1), 1], ['queryCache', num(r.queryCache), MB]];
   const logIn = Object.fromEntries(logs.map(([k, el]) => [k, el]));
-  const cacheUrl = h('input', { value: r.queryCacheUrl || '', placeholder: 'redis://host:6379 or memcached://host:11211' });
+  const cacheUrl = h('input', { value: r.queryCacheUrl || '', placeholder: 'redis://user:password@host:6379/0 or memcached://host:11211' });
   const durability = h('select', {}, h('option', { value: 'safe', selected: r.logDurability !== 'fast' }, 'Safe: on disk within a second'),
     h('option', { value: 'fast', selected: r.logDurability === 'fast' }, 'Fast: on disk once compressed'));
   const profile = h('select', {

@@ -189,7 +189,8 @@ func rcv5424(e *rcvEntry, s string) {
 	} else {
 		s = rcvSD(s, e.Fields)
 	}
-	e.Line = strings.TrimPrefix(strings.TrimPrefix(s, " "), "\ufeff")
+	// rsyslog keeps the space after a BSD message's tag in MSG, so ones it forwards have two
+	e.Line = strings.TrimPrefix(strings.TrimLeft(s, " "), "\ufeff")
 }
 
 // rcvSD reads RFC 5424 structured data, [id name="value" ...]..., into f as "sd.<id>.<name>", and

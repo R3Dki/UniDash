@@ -33,6 +33,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -176,7 +177,7 @@ func (q *runQuery) splitLines(ctx context.Context, le *lqLogExpr) ([]foundLine, 
 			if err != nil {
 				return err
 			}
-			lines, st, err := q.ls.queryLines(ctx, streams, batch[k][0], batch[k][1], limit, !q.forward, steps)
+			lines, st, err := q.linesPart(ctx, k, le, streams, batch[k][0], batch[k][1], limit, steps) // cluster_logs.go
 			got[k] = lines
 			sub.add(st)
 			return err
@@ -232,7 +233,7 @@ func (q *runQuery) evalSplit(ctx context.Context, e lqExpr, at []int64) (*queryR
 			}
 		}
 		began := time.Now().UnixNano()
-		r, err := sub.eval(ctx, e, p)
+		r, err := sub.evalPart(ctx, k, e, p) // cluster_logs.go: on another query member, in turn
 		if err != nil {
 			return err
 		}
@@ -298,10 +299,11 @@ func (s *Server) seeKey(r *http.Request) string {
 	}
 	internal, agent := s.bearer(r)
 	_, u := s.who(r)
+	org := "org " + strconv.Itoa(s.orgOf(r)) + " " // its organization's streams only (orgs.go)
 	if internal || u != nil && u.Admin {
-		return "all"
+		return org + "all"
 	}
-	key := "user:"
+	key := org + "user:"
 	if u != nil {
 		m := slices.Clone(u.Modules)
 		slices.Sort(m)
@@ -345,11 +347,16 @@ type queryCache struct {
 	lastPrune time.Time
 }
 
-// cacheAddr reads a cache URL: redis://[user:password@]host[:port] or memcached://host[:port].
+// cacheAddr reads a cache URL: redis://[[user]:password@]host[:port][/db] or memcached://host[:port].
 func cacheAddr(raw string) (u *url.URL, addr string, err error) {
 	u, err = url.Parse(raw)
 	if err != nil || u.Host == "" || u.Scheme != "redis" && u.Scheme != "memcached" {
 		return nil, "", errors.New("the cache address is redis://host:6379 or memcached://host:11211")
+	}
+	if db := strings.TrimPrefix(u.Path, "/"); db != "" {
+		if _, err := strconv.ParseUint(db, 10, 16); err != nil || u.Scheme != "redis" {
+			return nil, "", errors.New("the cache's database is a number after the address, and only Redis has them")
+		}
 	}
 	port := u.Port()
 	if port == "" {
@@ -368,11 +375,15 @@ func (ls *logStore) cache() *queryCache {
 	nc := &queryCache{url: r.QueryCacheURL, size: r.QueryCache, epoch: time.Now().UnixNano(), marks: map[string]map[[2]int64]*cacheMark{}}
 	if u, addr, err := cacheAddr(r.QueryCacheURL); err == nil {
 		rc := &remoteCache{addr: addr, redis: u.Scheme == "redis"}
-		if p, ok := u.User.Password(); ok {
-			rc.auth = []string{"AUTH", p}
+		if p, ok := u.User.Password(); ok && rc.redis {
+			auth := []string{"AUTH", p}
 			if name := u.User.Username(); name != "" {
-				rc.auth = []string{"AUTH", name, p}
+				auth = []string{"AUTH", name, p}
 			}
+			rc.login = append(rc.login, auth)
+		}
+		if db := strings.TrimPrefix(u.Path, "/"); db != "" {
+			rc.login = append(rc.login, []string{"SELECT", db})
 		}
 		nc.store = rc
 	} else if r.QueryCache > 0 {
@@ -562,7 +573,7 @@ func (c *lruCache) close() {}
 type remoteCache struct {
 	addr   string
 	redis  bool
-	auth   []string // Redis AUTH arguments, if any
+	login  [][]string // Redis commands for a new connection: AUTH, SELECT
 	mu     sync.Mutex
 	conn   net.Conn
 	rw     *bufio.ReadWriter
@@ -571,35 +582,49 @@ type remoteCache struct {
 
 var errCacheDown = errors.New("the cache is unreachable")
 
-// do runs one exchange on the connection, opening it first if needed.
+// do runs one exchange. One that fails on a connection kept from before gets a second try on a
+// new one, as the server may have restarted or closed it while idle; not after a timeout, though,
+// which says the server is slow and would make the query wait twice.
 func (c *remoteCache) do(f func(rw *bufio.ReadWriter) error) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.conn == nil && time.Since(c.failed) < 30*time.Second {
+		return errCacheDown
+	}
+	reused := c.conn != nil
+	err := c.exchange(f)
+	if err != nil && reused && !errors.Is(err, os.ErrDeadlineExceeded) {
+		c.conn.Close()
+		c.conn = nil
+		err = c.exchange(f)
+	}
+	if err != nil {
+		return c.fail(err)
+	}
+	return nil
+}
+
+// exchange runs f on the connection, opening it first if needed.
+func (c *remoteCache) exchange(f func(rw *bufio.ReadWriter) error) error {
 	if c.conn == nil {
-		if time.Since(c.failed) < 30*time.Second {
-			return errCacheDown
-		}
 		conn, err := net.DialTimeout("tcp", c.addr, 2*time.Second)
 		if err != nil {
-			return c.fail(err)
+			return err
 		}
 		c.conn, c.rw = conn, bufio.NewReadWriter(bufio.NewReader(conn), bufio.NewWriter(conn))
-		if c.redis && c.auth != nil {
-			conn.SetDeadline(time.Now().Add(2 * time.Second))
-			respCommand(c.rw.Writer, c.auth...)
+		conn.SetDeadline(time.Now().Add(2 * time.Second))
+		for _, cmd := range c.login {
+			respCommand(c.rw.Writer, cmd...)
 			if err := c.rw.Flush(); err != nil {
-				return c.fail(err)
+				return err
 			}
 			if _, err := respReply(c.rw.Reader); err != nil {
-				return c.fail(err)
+				return err
 			}
 		}
 	}
 	c.conn.SetDeadline(time.Now().Add(2 * time.Second))
-	if err := f(c.rw); err != nil {
-		return c.fail(err)
-	}
-	return nil
+	return f(c.rw)
 }
 
 func (c *remoteCache) fail(err error) error {
@@ -661,6 +686,9 @@ func (c *remoteCache) set(key string, val []byte) {
 				return err
 			}
 			_, err := respReply(rw.Reader)
+			if errors.As(err, new(respError)) { // out of memory or a read-only replica: not kept, as memcached's SERVER_ERROR
+				return nil
+			}
 			return err
 		}
 		fmt.Fprintf(rw, "set %s 0 %s %d\r\n", key, ttl, len(val))
@@ -699,6 +727,11 @@ func respCommand(w *bufio.Writer, args ...string) {
 	}
 }
 
+// respError is an error reply: the server answered, and the connection goes on.
+type respError string
+
+func (e respError) Error() string { return "redis: " + string(e) }
+
 // respReply reads one Redis reply: a simple or bulk string, nil for a nil reply, or an error.
 func respReply(r *bufio.Reader) ([]byte, error) {
 	line, err := cacheLine(r)
@@ -709,7 +742,7 @@ func respReply(r *bufio.Reader) ([]byte, error) {
 	case '+', ':':
 		return []byte(line[1:]), nil
 	case '-':
-		return nil, errors.New("redis: " + line[1:])
+		return nil, respError(line[1:])
 	case '$':
 		n, err := strconv.Atoi(line[1:])
 		if err != nil || n > 64<<20 {

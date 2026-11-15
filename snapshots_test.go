@@ -175,7 +175,7 @@ func TestSnapshotListExpiryAndLimits(t *testing.T) {
 
 	// Expired: not served, and gone from the list.
 	db, _ := s.snapshotDB()
-	db.sql.Exec(`UPDATE _snapshots SET expires = ? WHERE id = ?`, time.Now().Unix()-1, id)
+	db.Exec(`UPDATE _snapshots SET expires = ? WHERE id = ?`, time.Now().Unix()-1, id)
 	if code, _, _ := call("GET", "/api/snapshots/"+key, "", ""); code != http.StatusNotFound {
 		t.Errorf("an expired snapshot was served: %d", code)
 	}

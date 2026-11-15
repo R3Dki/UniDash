@@ -208,6 +208,7 @@ func (s *Server) historyLoop() {
 			if err := ls.retain(time.Now().Unix(), keep); err != nil {
 				log.Printf("log store: %v", err)
 			}
+			s.retainOrgs(ls, time.Now().Unix()) // quota.go: organizations' retention and stored bytes
 			ls.cacheRetained(time.Now().Unix(), keep)
 		}
 		backupMu.Unlock()
@@ -223,8 +224,15 @@ func (s *Server) compactHistory(now int64) error {
 	if db == nil {
 		return nil
 	}
+	// In shared storage, one instance compacts everyone's history; one that loses the lease stops, so two never
+	// count the same rows.
+	// shortcut: the lease is checked between feeds, so one feed's compaction can outlast it; fine while one takes seconds.
+	lost := func() bool { return db.hist.pg && !s.holds("rules") }
+	if lost() {
+		return db.trimLocal()
+	}
 	set := s.historySettings()
-	rows, err := db.sql.Query("SELECT feed, module FROM _feeds")
+	rows, err := db.hist.Query("SELECT feed, module FROM _feeds")
 	if err != nil {
 		return err
 	}
@@ -237,27 +245,30 @@ func (s *Server) compactHistory(now int64) error {
 	rows.Close()
 	var errs []error
 	for _, f := range feeds {
+		if lost() {
+			return errors.Join(append(errs, db.trimLocal())...)
+		}
 		raw, del, _ := set.of(f[0], f[1])
 		if del > 0 {
-			_, err := db.sql.Exec("DELETE FROM _points WHERE feed = ? AND t < ?", f[0], now-del)
+			_, err := db.hist.Exec("DELETE FROM _points WHERE feed = ? AND t < ?", f[0], now-del)
 			errs = append(errs, err)
 		}
 		for _, td := range db.tablesOf(f[1]) {
 			if del > 0 {
-				_, err := db.sql.Exec("DELETE FROM "+quote(td.name)+" WHERE feed = ? AND t < ?", f[0], (now-del)*1e9)
+				_, err := db.hist.Exec("DELETE FROM "+td.table+" WHERE feed = ? AND t < ?", f[0], (now-del)*1e9)
 				errs = append(errs, err)
 			}
 			errs = append(errs, db.compress(td, &set, now, "feed = ? AND t < ?", f[0], (now-raw)*1e9))
 		}
 	}
-	if limit := db.rules.Load().MaxLogDB; limit > 0 {
+	if limit := db.rules.Load().MaxLogDB; limit > 0 && !db.hist.pg { // the limit is logdb.sqlite's
 		// Over the limit: compress the oldest rows of all tables until 90% of it is used.
 		// shortcut: SQLite joins at most 500 tables in one query, so past 500 module tables this fails.
 		tabs := db.allTables()
 		var union, counts []string
 		for _, td := range tabs {
-			union = append(union, "SELECT t FROM "+quote(td.name))
-			counts = append(counts, "(SELECT count(*) FROM "+quote(td.name)+")")
+			union = append(union, "SELECT t FROM "+td.table)
+			counts = append(counts, "(SELECT count(*) FROM "+td.table+")")
 		}
 		for i := 0; i < 100 && len(tabs) > 0; i++ {
 			used, total := db.used(), int64(0)
@@ -277,19 +288,30 @@ func (s *Server) compactHistory(now int64) error {
 			}
 		}
 	}
-	for i := 1; i < len(set.Stages); i++ { // points old enough for a bigger stage move on to it
+	for i := 1; i < len(set.Stages) && !lost(); i++ { // points old enough for a bigger stage move on to it
 		st := set.Stages[i]
-		_, err := db.sql.Exec(`INSERT INTO _points (feed, field, every, t, avg, min, max, n)
+		_, err := db.hist.Exec(`INSERT INTO _points (feed, field, every, t, avg, min, max, n)
 			SELECT feed, field, ?1, t - t % ?1, sum(avg * n) / sum(n), min(min), max(max), sum(n) FROM _points
-			WHERE every < ?1 AND t < ?2 GROUP BY feed, field, t - t % ?1
-			ON CONFLICT DO UPDATE SET avg = (avg * n + excluded.avg * excluded.n) / (n + excluded.n),
-				min = min(min, excluded.min), max = max(max, excluded.max), n = n + excluded.n`, st.Every, now-st.After)
+			WHERE every < ?1 AND t < ?2 GROUP BY feed, field, t - t % ?1`+addPoint, st.Every, now-st.After)
 		if err == nil {
-			_, err = db.sql.Exec("DELETE FROM _points WHERE every < ? AND t < ?", st.Every, now-st.After)
+			_, err = db.hist.Exec("DELETE FROM _points WHERE every < ? AND t < ?", st.Every, now-st.After)
 		}
 		errs = append(errs, err)
 	}
-	// The module log and availability log keep their newest 100,000 entries.
+	return errors.Join(append(errs, db.trimLocal())...)
+}
+
+// addPoint ends an insert into _points: a point already there is merged with the new one.
+const addPoint = ` ON CONFLICT (feed, field, every, t) DO UPDATE SET
+	avg = (_points.avg * _points.n + excluded.avg * excluded.n) / (_points.n + excluded.n),
+	min = CASE WHEN excluded.min < _points.min THEN excluded.min ELSE _points.min END,
+	max = CASE WHEN excluded.max > _points.max THEN excluded.max ELSE _points.max END, n = _points.n + excluded.n`
+
+// trimLocal keeps the newest 100,000 entries of the module log and the availability log, which
+// each instance keeps in its logdb.sqlite, and gives the file's space back to the disk after big
+// deletions.
+func (db *logDB) trimLocal() error {
+	var errs []error
 	for _, table := range []string{"_events", "_availability"} {
 		_, err := db.sql.Exec("DELETE FROM " + table + " WHERE rowid <= (SELECT max(rowid) FROM " + table + ") - 100000")
 		errs = append(errs, err)
@@ -297,7 +319,7 @@ func (s *Server) compactHistory(now int64) error {
 	var pages, free int64
 	db.sql.QueryRow("PRAGMA page_count").Scan(&pages)
 	db.sql.QueryRow("PRAGMA freelist_count").Scan(&free)
-	if free > pages/4 { // a lot was deleted: give the space back to the disk
+	if free > pages/4 {
 		_, err := db.sql.Exec("PRAGMA incremental_vacuum")
 		errs = append(errs, err)
 	}
@@ -316,7 +338,7 @@ func (db *logDB) compress(td *tableDef, set *HistorySettings, now int64, where s
 		}
 	}
 	for {
-		rows, err := db.sql.Query("SELECT "+cols+" FROM "+quote(td.name)+" WHERE "+where+" LIMIT 5000", args...)
+		rows, err := db.hist.Query("SELECT "+cols+" FROM "+td.table+" WHERE "+where+" LIMIT 5000", args...)
 		if err != nil {
 			return err
 		}
@@ -373,14 +395,12 @@ func (db *logDB) compress(td *tableDef, set *HistorySettings, now int64, where s
 // savePoints adds points (merged into any already there) and deletes the rows of td they came
 // from, in one transaction.
 func (db *logDB) savePoints(td *tableDef, points map[bucketKey]*point, ids []any) error {
-	tx, err := db.sql.Begin()
+	tx, err := db.hist.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	up, err := tx.Prepare(`INSERT INTO _points (feed, field, every, t, avg, min, max, n) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT DO UPDATE SET avg = (avg * n + excluded.avg * excluded.n) / (n + excluded.n),
-			min = min(min, excluded.min), max = max(max, excluded.max), n = n + excluded.n`)
+	up, err := tx.Prepare(db.hist.q(`INSERT INTO _points (feed, field, every, t, avg, min, max, n) VALUES (?, ?, ?, ?, ?, ?, ?, ?)` + addPoint))
 	if err != nil {
 		return err
 	}
@@ -393,7 +413,7 @@ func (db *logDB) savePoints(td *tableDef, points map[bucketKey]*point, ids []any
 	}
 	for len(ids) > 0 {
 		n := min(len(ids), 500)
-		if _, err := tx.Exec("DELETE FROM "+quote(td.name)+" WHERE rowid IN (?"+strings.Repeat(",?", n-1)+")", ids[:n]...); err != nil {
+		if _, err := tx.Exec(db.hist.q("DELETE FROM "+td.table+" WHERE rowid IN (?"+strings.Repeat(",?", n-1)+")"), ids[:n]...); err != nil {
 			return err
 		}
 		ids = ids[n:]
@@ -431,41 +451,41 @@ func (s *Server) getHistory(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "from must be before to", http.StatusBadRequest)
 		return
 	}
-	out := struct {
-		Fields []string `json:"fields"`
-		Points []*point `json:"points"`
-	}{[]string{}, []*point{}}
-	db := s.hub.db.Load()
-	if db == nil {
-		writeJSON(w, out)
-		return
-	}
-	db.flush()
-	fields, err := db.fields(feed)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	out.Fields = fields
-	want := fields
+	var want []string
 	if f := q.Get("fields"); f != "" {
 		want = strings.Split(f, ",")
 	}
-	buckets, err := db.history(feed, from, to, max((to-from+n-1)/n, 1), want)
+	fields, buckets, err := s.feedHistory(r.Context(), feed, from, to, max((to-from+n-1)/n, 1), want) // cluster_history.go
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	out := historyAnswer{fields, []*point{}}
 	for _, t := range slices.Sorted(maps.Keys(buckets)) {
 		out.Points = append(out.Points, buckets[t])
 	}
 	writeJSON(w, out)
 }
 
+// feedHistory reads a feed's numbers (fields) and its history of the fields asked for (all of them
+// when none are) in buckets width seconds wide, from this instance's database.
+func (db *logDB) feedHistory(feed string, from, to, width int64, want []string) ([]string, map[int64]*point, error) {
+	db.flush()
+	fields, err := db.fields(feed)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(want) == 0 {
+		want = fields
+	}
+	buckets, err := db.history(feed, from, to, width, want)
+	return fields, buckets, err
+}
+
 // module returns the module whose tables a feed is saved in, or "" if it has nothing saved.
 func (db *logDB) module(feed string) string {
 	var m string
-	db.sql.QueryRow("SELECT module FROM _feeds WHERE feed = ?", feed).Scan(&m)
+	db.hist.QueryRow("SELECT module FROM _feeds WHERE feed = ?", feed).Scan(&m)
 	return m
 }
 
@@ -490,7 +510,7 @@ func (db *logDB) fields(feed string) ([]string, error) {
 		for i := range vals {
 			ptrs[i] = &vals[i]
 		}
-		err := db.sql.QueryRow("SELECT "+strings.Join(cols, ", ")+" FROM "+quote(td.name)+" WHERE feed = ? ORDER BY t DESC LIMIT 1", feed).Scan(ptrs...)
+		err := db.hist.QueryRow("SELECT "+strings.Join(cols, ", ")+" FROM "+td.table+" WHERE feed = ? ORDER BY t DESC LIMIT 1", feed).Scan(ptrs...)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -503,7 +523,7 @@ func (db *logDB) fields(feed string) ([]string, error) {
 			}
 		}
 	}
-	rows, err := db.sql.Query("SELECT DISTINCT field FROM _points WHERE feed = ?", feed)
+	rows, err := db.hist.Query("SELECT DISTINCT field FROM _points WHERE feed = ?", feed)
 	if err != nil {
 		return nil, err
 	}
@@ -545,8 +565,8 @@ func (db *logDB) history(feed string, from, to, width int64, fields []string) (m
 			for _, c := range cols[start:end] {
 				fmt.Fprintf(&sel, ", avg(%s), min(%s), max(%s), count(%s)", c, c, c, c)
 			}
-			rows, err := db.sql.Query("SELECT (t / 1000000000 - ?1) / ?2 AS b"+sel.String()+" FROM "+quote(td.name)+
-				" WHERE feed = ?3 AND t >= ?4 AND t < ?5 GROUP BY b", from, width, feed, from*1e9, to*1e9)
+			rows, err := db.hist.Query("SELECT (t / 1000000000 - ?1) / ?2 AS b"+sel.String()+" FROM "+td.table+
+				" WHERE feed = ?3 AND t >= ?4 AND t < ?5 GROUP BY 1", from, width, feed, from*1e9, to*1e9) // 1, not b: a column may be called b
 			if err != nil {
 				return nil, err
 			}
@@ -577,7 +597,7 @@ func (db *logDB) history(feed string, from, to, width int64, fields []string) (m
 			args = append(args, f)
 		}
 	}
-	rows, err := db.sql.Query(`SELECT field, (t - ?1) / ?2 AS b, sum(avg * n) / sum(n), min(min), max(max), sum(n)
+	rows, err := db.hist.Query(`SELECT field, (t - ?1) / ?2 AS b, sum(avg * n) / sum(n), min(min), max(max), sum(n)
 		FROM _points WHERE feed = ?3 AND t >= ?4 AND t < ?5`+in+` GROUP BY field, b`, args...)
 	if err != nil {
 		return nil, err

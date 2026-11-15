@@ -137,7 +137,7 @@ func TestDashboardVersions(t *testing.T) {
 	}
 	db, _ := s.versionDB()
 	var n int
-	if db.sql.QueryRow(`SELECT count(*) FROM _versions WHERE slug = 'home'`).Scan(&n); n != 0 {
+	if db.QueryRow(`SELECT count(*) FROM _versions WHERE slug = 'home'`).Scan(&n); n != 0 {
 		t.Fatalf("%d versions left after deleting the dashboard", n)
 	}
 }

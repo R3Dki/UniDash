@@ -44,6 +44,7 @@ type auditEntry struct {
 	Target string `json:"target,omitempty"` // "feed:<id>", "agent:<name>", "dashboard:<slug>", "user:<name>", "source:<name>"
 	OK     bool   `json:"ok"`
 	Error  string `json:"error,omitempty"`
+	Org    int    `json:"org,omitempty"` // the organization it acted in (orgs.go); 0: the server's own, like a login
 }
 
 const auditSchema = `
@@ -58,6 +59,15 @@ const auditKeep = 200000
 func (s *Server) openAudit() {
 	s.auditFwd = &auditForwarder{q: make(chan auditItem, 1000)}
 	db, err := openSQLite(filepath.Join(s.st.dir, "audit.sqlite"), auditSchema)
+	if err == nil {
+		var n int
+		db.QueryRow("SELECT count(*) FROM pragma_table_info('audit') WHERE name = 'org'").Scan(&n)
+		if n == 0 { // from before organizations
+			if _, err = db.Exec("ALTER TABLE audit ADD COLUMN org INTEGER NOT NULL DEFAULT 0"); err != nil {
+				db.Close()
+			}
+		}
+	}
 	if err != nil {
 		log.Printf("audit log: %v; it won't be saved", err)
 		return
@@ -111,7 +121,12 @@ func (s *Server) feedAudit(now time.Time, e auditEntry) {
 	}
 	msg, _ := json.Marshal(rcvEntry{TS: now.UTC().Format(time.RFC3339Nano), Line: line, Level: level, Fields: fields,
 		Labels: map[string]string{"user": e.User, "kind": auditKind(e.What), "ok": strconv.FormatBool(e.OK)}})
-	f := s.hub.ensure("server/"+auditModule, auditModule, false)
+	var on bool
+	s.st.view(func(st *State) { on = st.OrgsOn })
+	if e.Org == 0 && on {
+		return // the server's own, like logins, are for its admins: in Settings → Audit, not an organization's feed
+	}
+	f := s.hub.ensureIn(orgID(e.Org), "server/"+auditModule, auditModule, false)
 	f.setKeep(auditManifest.Keep)
 	s.hub.publish(f, msg)
 }
@@ -326,7 +341,7 @@ func (s *Server) auditEntries(limit int, where string, args ...any) []auditEntry
 	if s.auditSQL == nil {
 		return out
 	}
-	rows, err := s.auditSQL.Query("SELECT t, user, via, device, what, target, ok, error FROM audit WHERE "+where+
+	rows, err := s.auditSQL.Query("SELECT t, user, via, device, what, target, ok, error, org FROM audit WHERE "+where+
 		" ORDER BY rowid DESC LIMIT ?", append(args, limit)...)
 	if err != nil {
 		log.Printf("audit log: %v", err)
@@ -335,7 +350,7 @@ func (s *Server) auditEntries(limit int, where string, args ...any) []auditEntry
 	defer rows.Close()
 	for rows.Next() {
 		var e auditEntry
-		if rows.Scan(&e.T, &e.User, &e.Via, &e.Device, &e.What, &e.Target, &e.OK, &e.Error) == nil {
+		if rows.Scan(&e.T, &e.User, &e.Via, &e.Device, &e.What, &e.Target, &e.OK, &e.Error, &e.Org) == nil {
 			out = append(out, e)
 		}
 	}
@@ -352,8 +367,8 @@ func (s *Server) logAudit(e auditEntry) {
 	if s.auditSQL == nil {
 		return
 	}
-	res, err := s.auditSQL.Exec("INSERT INTO audit (t, user, via, device, what, target, ok, error) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-		e.T, e.User, e.Via, e.Device, e.What, e.Target, e.OK, e.Error)
+	res, err := s.auditSQL.Exec("INSERT INTO audit (t, user, via, device, what, target, ok, error, org) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+		e.T, e.User, e.Via, e.Device, e.What, e.Target, e.OK, e.Error, e.Org)
 	if err != nil {
 		log.Printf("audit log: %v", err)
 		return
@@ -416,7 +431,8 @@ func (s *Server) audited(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		if r.Method == http.MethodGet || r.Method == http.MethodHead || !strings.HasPrefix(p, "/api/") ||
-			strings.HasPrefix(p, "/api/agent/") || p == "/api/login" || strings.HasSuffix(p, "/refresh") {
+			strings.HasPrefix(p, "/api/agent/") || p == "/api/login" || strings.HasSuffix(p, "/refresh") ||
+			s.peerAuth(r) != "" && (r.Header.Get("X-Unidash-As") == "" || r.Header.Get("X-Unidash-Forwarded") != "") { // instances of a cluster talking among themselves, or passing on what they audited
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -437,7 +453,7 @@ func (s *Server) audited(next http.Handler) http.Handler {
 		if what == "" {
 			return
 		}
-		e := auditEntry{User: name, Device: device(r), What: what, Target: target, OK: rec.status < 400}
+		e := auditEntry{User: name, Device: device(r), What: what, Target: target, OK: rec.status < 400, Org: max(s.orgOf(r), 1)}
 		if src != "" {
 			e.Via, e.Device = "source "+src, ""
 		}
@@ -471,6 +487,8 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 		return "Deleted annotation " + v("id"), ""
 	case "PUT /api/recording":
 		return "Changed the recording rules", ""
+	case "PUT /api/cluster/settings":
+		return "Changed the cluster settings", ""
 	case "PUT /api/logs/objectstore":
 		return "Changed the object storage settings", ""
 	case "POST /api/logs/objectstore/test":
@@ -602,6 +620,15 @@ func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if _, u := s.who(r); !u.isServerAdmin() { // an organization's admin: its entries only (orgs.go)
+		org := u.inOrg()
+		if user == "" {
+			writeJSON(w, s.auditEntries(limit, "org = ?", org))
+		} else {
+			writeJSON(w, s.auditEntries(limit, "user = ? AND org = ?", user, org))
+		}
+		return
+	}
 	if user == "" {
 		writeJSON(w, s.auditEntries(limit, "1"))
 		return
@@ -644,31 +671,21 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "give either feed=<source>/<name> or agent=<name>", http.StatusBadRequest)
 		return
 	}
+	if !sameOrg(s.orgOf(r), s.feedOrg(cmp.Or(feed, agent+"/agent"))) { // another organization's (orgs.go)
+		http.NotFound(w, r)
+		return
+	}
 	// The feeds this log covers, as a range of names: one feed, or every feed of the agent.
 	lo, hi := feed, feed+"\x00"
 	if agent != "" {
 		lo, hi = agent+"/", agent+"0" // '0' comes right after '/'
 	}
-	out := []logLine{}
-	if db := s.hub.db.Load(); db != nil {
-		rows, err := db.sql.Query("SELECT t, feed, error FROM _events WHERE feed >= ? AND feed < ? ORDER BY t DESC, rowid DESC LIMIT ?", lo, hi, limit)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		for rows.Next() {
-			l := logLine{Kind: "error"}
-			rows.Scan(&l.T, &l.Feed, &l.Text)
-			switch l.Text {
-			case "":
-				l.Kind, l.Text = "ok", "Working again"
-			case errTurnedOff.Error():
-				l.Kind, l.Text = "off", "Turned off in settings"
-			}
-			out = append(out, l)
-		}
-		rows.Close()
+	out, err := s.moduleEvents(lo, hi, limit)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
 	}
+	out = append(out, s.peerEvents(r.Context(), lo, hi, limit)...) // cluster_history.go
 	for _, e := range s.auditEntries(limit, "target >= ? AND target < ? OR target = ?", "feed:"+lo, "feed:"+hi, "agent:"+cmp.Or(agent, "\x00")) {
 		l := logLine{T: e.T, Kind: "change", Text: e.What, User: e.User, Via: e.Via}
 		if strings.HasPrefix(e.What, "Pressed ") {
@@ -680,7 +697,8 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 		out = append(out, l)
 	}
 	if agent != "" {
-		for _, e := range s.availEvents(agent, limit) {
+		events, _ := s.allAvail(r.Context(), agent, limit)
+		for _, e := range events {
 			l := logLine{T: e.T, Kind: "offline", Text: cmp.Or(e.Note, "offline")}
 			if e.Up {
 				l.Kind, l.Text = "online", "connected"
@@ -690,4 +708,31 @@ func (s *Server) getLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].T > out[j].T })
 	writeJSON(w, out[:min(len(out), limit)])
+}
+
+// moduleEvents reads this instance's log of module errors and recoveries for the feeds from lo up
+// to hi, newest first.
+func (s *Server) moduleEvents(lo, hi string, limit int) ([]logLine, error) {
+	out := []logLine{}
+	db := s.hub.db.Load()
+	if db == nil {
+		return out, nil
+	}
+	rows, err := db.sql.Query("SELECT t, feed, error FROM _events WHERE feed >= ? AND feed < ? ORDER BY t DESC, rowid DESC LIMIT ?", lo, hi, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		l := logLine{Kind: "error"}
+		rows.Scan(&l.T, &l.Feed, &l.Text)
+		switch l.Text {
+		case "":
+			l.Kind, l.Text = "ok", "Working again"
+		case errTurnedOff.Error():
+			l.Kind, l.Text = "off", "Turned off in settings"
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
 }

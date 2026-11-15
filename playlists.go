@@ -25,6 +25,7 @@ type Playlist struct {
 	Dashboards []string `json:"dashboards"`      // slugs, in order; one may come more than once
 	Seconds    int      `json:"seconds"`         // each dashboard shows this long
 	Kiosk      bool     `json:"kiosk"`           // played without the menu button and bar
+	Org        int      `json:"org,omitempty"`   // 0 = 1
 }
 
 // playlistView is a playlist as one viewer gets it: only the dashboards they may see.
@@ -41,7 +42,7 @@ func viewOf(st *State, p *Playlist, name string, u *User) (playlistView, bool) {
 	}
 	v.Dashboards = []string{}
 	for _, slug := range p.Dashboards {
-		if d := st.Dashboards[slug]; d != nil && (d.Public || u.access(name, d) != "") {
+		if d := st.Dashboards[slug]; d != nil && orgID(d.Org) == orgID(p.Org) && (d.Public || u.access(name, d) != "") {
 			v.Dashboards = append(v.Dashboards, slug)
 		}
 	}
@@ -50,10 +51,14 @@ func viewOf(st *State, p *Playlist, name string, u *User) (playlistView, bool) {
 
 func (s *Server) listPlaylists(w http.ResponseWriter, r *http.Request) {
 	name, u := s.who(r)
+	org := 1 // without a login, organization 1's public playlists, as for dashboards
+	if u != nil {
+		org = u.inOrg()
+	}
 	out := []playlistView{}
 	s.st.view(func(st *State) {
 		for _, p := range st.Playlists {
-			if v, ok := viewOf(st, p, name, u); ok && (v.Edit || len(v.Dashboards) > 0) {
+			if v, ok := viewOf(st, p, name, u); ok && orgID(p.Org) == org && (v.Edit || len(v.Dashboards) > 0) {
 				out = append(out, v)
 			}
 		}
@@ -67,7 +72,7 @@ func (s *Server) getPlaylist(w http.ResponseWriter, r *http.Request) {
 	var v playlistView
 	found, ok := false, false
 	s.st.view(func(st *State) {
-		if p := st.Playlists[r.PathValue("slug")]; p != nil {
+		if p := st.Playlists[r.PathValue("slug")]; p != nil && (u == nil || p.Public || orgID(p.Org) == u.inOrg()) {
 			found = true
 			v, ok = viewOf(st, p, name, u)
 		}
@@ -94,7 +99,7 @@ func checkPlaylist(st *State, p *Playlist, name string, u *User) error {
 		return errors.New("each dashboard shows for 5 seconds to a day")
 	}
 	for _, slug := range p.Dashboards {
-		if d := st.Dashboards[slug]; d == nil || !d.Public && u.access(name, d) == "" {
+		if d := st.Dashboards[slug]; d == nil || orgID(d.Org) != orgID(p.Org) || !d.Public && u.access(name, d) == "" {
 			return fmt.Errorf("there's no dashboard %q", slug)
 		}
 	}
@@ -107,7 +112,7 @@ func (s *Server) createPlaylist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name, u := s.who(r)
-	p.Owner = ""
+	p.Owner, p.Org = "", orgTag(u.inOrg())
 	if !u.Admin {
 		p.Owner = name
 	}
@@ -144,7 +149,7 @@ func (s *Server) changePlaylist(w http.ResponseWriter, r *http.Request, fn func(
 	err := s.st.update(func(st *State) error {
 		old := st.Playlists[slug]
 		switch {
-		case old == nil:
+		case old == nil || orgID(old.Org) != u.inOrg():
 			return errNotFound
 		case !u.Admin && (old.Owner == "" || old.Owner != name):
 			return errForbidden
@@ -191,18 +196,24 @@ func (s *Server) deletePlaylist(w http.ResponseWriter, r *http.Request) {
 func forgetDashboard(st *State, slug string) {
 	dropDashboardFromGroups(st, slug)
 	for name, u := range st.Users {
-		_, shared := u.Dashboards[slug]
-		if !shared && u.Home != slug && !slices.Contains(u.Favorites, slug) {
-			continue
+		for _, org := range append([]int{1}, slices.Collect(maps.Keys(u.Orgs))...) { // each organization's (orgs.go)
+			m := membershipOf(u, org)
+			if m == nil {
+				continue
+			}
+			if _, shared := m.Dashboards[slug]; !shared && m.Home != slug && !slices.Contains(m.Favorites, slug) {
+				continue
+			}
+			nm := *m
+			nm.Dashboards = maps.Clone(m.Dashboards)
+			delete(nm.Dashboards, slug)
+			nm.Favorites = slices.DeleteFunc(slices.Clone(m.Favorites), func(s string) bool { return s == slug })
+			if nm.Home == slug {
+				nm.Home = ""
+			}
+			u = setMember(u, org, &nm)
+			st.Users[name] = u
 		}
-		nu := *u
-		nu.Dashboards = maps.Clone(u.Dashboards)
-		delete(nu.Dashboards, slug)
-		nu.Favorites = slices.DeleteFunc(slices.Clone(u.Favorites), func(s string) bool { return s == slug })
-		if nu.Home == slug {
-			nu.Home = ""
-		}
-		st.Users[name] = &nu
 	}
 	for k, p := range st.Playlists {
 		if slices.Contains(p.Dashboards, slug) {
@@ -251,23 +262,30 @@ func (s *Server) putHome(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// changeMe runs fn on a copy of the logged-in user, saved if it returns nil.
+// changeMe runs fn on a copy of the logged-in user as they are in the request's organization, and saves its
+// favorites and home there if it returns nil.
 func (s *Server) changeMe(w http.ResponseWriter, r *http.Request, fn func(st *State, u *User, name string) error) {
 	name, u := s.who(r)
 	if u == nil || name == "" {
 		http.Error(w, "login required", http.StatusUnauthorized)
 		return
 	}
+	org := u.inOrg()
 	err := s.st.update(func(st *State) error {
 		old := st.Users[name]
 		if old == nil {
 			return errNotFound
 		}
-		nu := *old
+		nu := *effective(old, org)
 		if err := fn(st, &nu, name); err != nil {
 			return err
 		}
-		st.Users[name] = &nu
+		m := Membership{Modules: []string{}, Actions: []string{}, Dashboards: map[string]string{}} // a server admin's first there
+		if was := membershipOf(old, org); was != nil {
+			m = *was
+		}
+		m.Favorites, m.Home = nu.Favorites, nu.Home
+		st.Users[name] = setMember(old, org, &m)
 		return nil
 	})
 	if err != nil {

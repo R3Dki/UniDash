@@ -13,7 +13,7 @@ import (
 func (s *Server) accessRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/groups", s.admin(s.listGroups))
 	mux.HandleFunc("PUT /api/groups/{name}", s.admin(s.putGroup))
-	mux.HandleFunc("DELETE /api/groups/{name}", s.admin(s.deleteGroup))
+	mux.HandleFunc("DELETE /api/groups/{name}", s.admin(s.own(groupOrg, s.deleteGroup)))
 	mux.HandleFunc("GET /login/oidc", s.oidcStart)
 	mux.HandleFunc("GET /login/oidc/callback", s.oidcCallback)
 }
@@ -109,11 +109,15 @@ func (s *Server) listGroups(w http.ResponseWriter, r *http.Request) {
 		Group
 	}
 	out := []view{}
+	org := s.orgOf(r)
 	s.st.view(func(st *State) {
 		for name, g := range st.Groups {
+			if !sameOrg(org, orgID(g.Org)) { // an organization's own (orgs.go)
+				continue
+			}
 			v := view{Name: name, Members: []string{}, Group: *g}
 			for un, u := range st.Users {
-				if slices.Contains(u.Groups, name) {
+				if m := membershipOf(u, orgID(g.Org)); m != nil && slices.Contains(m.Groups, name) {
 					v.Members = append(v.Members, un)
 				}
 			}
@@ -139,23 +143,29 @@ func (s *Server) putGroup(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err)
 		return
 	}
+	org := max(s.orgOf(r), 1)
 	err := s.st.update(func(st *State) error {
-		g := &Group{Edit: in.Edit, Modules: append([]string{}, in.Modules...), Actions: append([]string{}, in.Actions...), Dashboards: map[string]string{}}
+		if old := st.Groups[name]; old != nil && orgID(old.Org) != org {
+			return errNameTaken
+		}
+		g := &Group{Org: orgTag(org), Edit: in.Edit, Modules: append([]string{}, in.Modules...), Actions: append([]string{}, in.Actions...), Dashboards: map[string]string{}}
 		for slug, a := range in.Dashboards {
-			if slug == "*" || st.Dashboards[slug] != nil {
+			if d := st.Dashboards[slug]; slug == "*" || d != nil && orgID(d.Org) == org {
 				g.Dashboards[slug] = a
 			}
 		}
 		for _, m := range in.Members {
-			if st.Users[m] == nil {
+			if st.Users[m] == nil || membershipOf(st.Users[m], org) == nil {
 				return errors.New("no user " + m)
 			}
 		}
 		st.Groups[name] = g
 		if in.Members != nil {
 			for un, u := range st.Users {
-				if member := slices.Contains(in.Members, un); member != slices.Contains(u.Groups, name) {
-					setGroup(st, un, name, member)
+				if m := membershipOf(u, org); m != nil {
+					if member := slices.Contains(in.Members, un); member != slices.Contains(m.Groups, name) {
+						setGroup(st, un, org, name, member)
+					}
 				}
 			}
 		}
@@ -175,9 +185,10 @@ func (s *Server) deleteGroup(w http.ResponseWriter, r *http.Request) {
 		if st.Groups[name] == nil {
 			return errNotFound
 		}
+		org := orgID(st.Groups[name].Org)
 		delete(st.Groups, name)
 		for un := range st.Users {
-			setGroup(st, un, name, false)
+			setGroup(st, un, org, name, false)
 		}
 		return nil
 	})
@@ -188,17 +199,18 @@ func (s *Server) deleteGroup(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// setGroup adds the user to the group or takes them out, replacing the user.
-func setGroup(st *State, user, group string, in bool) {
+// setGroup adds the user to an organization's group or takes them out, replacing the user.
+func setGroup(st *State, user string, org int, group string, in bool) {
 	u := st.Users[user]
-	if slices.Contains(u.Groups, group) == in {
+	m := membershipOf(u, org)
+	if m == nil || slices.Contains(m.Groups, group) == in {
 		return
 	}
-	nu := *u
-	nu.Groups = slices.DeleteFunc(slices.Clone(u.Groups), func(g string) bool { return g == group })
+	nm := *m
+	nm.Groups = slices.DeleteFunc(slices.Clone(m.Groups), func(g string) bool { return g == group })
 	if in {
-		nu.Groups = append(nu.Groups, group)
-		slices.Sort(nu.Groups)
+		nm.Groups = append(nm.Groups, group)
+		slices.Sort(nm.Groups)
 	}
-	st.Users[user] = &nu
+	st.Users[user] = setMember(u, org, &nm)
 }

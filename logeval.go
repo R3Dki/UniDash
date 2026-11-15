@@ -466,6 +466,7 @@ type runQuery struct {
 	see      func(*logStream) bool
 	history  func(ms []lqMatcher) moreLines // numeric history matching a selector, for range functions; nil for none
 	who      string                         // whose permissions see stands for (Server.seeKey), for the results cache; "" = don't cache
+	peerAs   string                         // cluster mode: who other query members run its parts for (Server.peerAs); "" = all here
 	from, to int64
 	step     int64
 	limit    int

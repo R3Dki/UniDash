@@ -51,7 +51,8 @@ Stars and home are per user, so visitors who aren't logged in don't get them.
 
 On a dashboard, move the mouse (or tap) and the menu button shows at the bottom left: it lists your dashboards and
 has *All dashboards and playlists*, *Edit this dashboard*, *Dashboard settings*, *Export this dashboard*,
-*Explore logs*, *Server settings* (for admins) and your account.
+*Explore logs*, *Server settings* (for admins; *Organization settings* for an organization's admins) and your
+account. With [organizations](organizations.md) on, someone in several gets an *Organization* picker at the top.
 
 Widgets work like any page: buttons, menus and charts respond to the mouse, touch and keyboard. Charts, graphs and
 logs can have a ⤢ button that opens a larger view. A refresh button on a widget's title asks its module for a new reading, for
@@ -193,6 +194,13 @@ Who sees a dashboard depends on the user and the dashboard (the README's
 - Within a dashboard, each user only sees the widgets of modules they're allowed, and only the buttons they may press.
 
 Only its owner or an admin can delete a dashboard; changing it doesn't allow that.
+
+With [organizations](organizations.md) on, a dashboard belongs to the organization it was made in, and so do its
+folder, versions, snapshots, library widgets and playlists: only that organization's members see it, can share it,
+and see it listed, and its widgets only show that organization's agents and sources (`*/<module>` merges its
+machines only). "Admins" above means the organization's administrators. A public dashboard can still be opened by
+anyone with its link, but is listed only in its own organization (organization 1's, for visitors who aren't logged
+in). Importing a dashboard puts it in the organization you're in; an export says nothing about organizations.
 
 ## Versions
 
@@ -341,5 +349,6 @@ size. Dragging and resizing widgets needs a bigger screen; the settings work eve
 Dashboards, library widgets, playlists and each user's stars and home are saved in the server's state file, in its data folder
 (`/var/lib/unidash`), with uploaded backgrounds next to it. Dashboards' versions and snapshots and the data widgets show are in
 `logdb.sqlite` (history) and `logs.sqlite` (log lines; with object storage, older lines are in a bucket and only
-listed there). Backups include them all (*Server settings → Backups*), except the bucket's own contents.
+listed there). Backups include them all (*Server settings → Backups*), except the bucket's own contents. In a cluster
+with shared storage, the history is in PostgreSQL instead: see [chart history](cluster.md#chart-history).
 The module code for widgets comes from the modules installed on the server.

@@ -113,6 +113,9 @@ func TestReceiveSyslogParse(t *testing.T) {
 		{"5424 escapes, no message", `<14>1 2026-11-14T10:00:00Z nas backupd 4242 - [job@1 name="say \"hi\" \\ [x\]"]`, now,
 			rcvEntry{TS: "2026-11-14T10:00:00Z", Level: "info", Labels: L{"host": "nas", "app": "backupd", "facility": "user"},
 				Fields: F{"pid": "4242", "sd.job@1.name": `say "hi" \ [x]`}}},
+		{"5424 from a BSD message, forwarded by rsyslog", "<38>1 2026-11-14T10:00:00+01:00 nas sshd 77 - -  Failed password", now,
+			rcvEntry{TS: "2026-11-14T10:00:00+01:00", Line: "Failed password", Level: "info", Labels: L{"host": "nas", "app": "sshd", "facility": "auth"},
+				Fields: F{"pid": "77"}}},
 		{"5424 nil host and time", "<11>1 - - - - - - disk failing", now,
 			rcvEntry{Line: "disk failing", Level: "err", Labels: L{"host": "10.0.0.9", "facility": "user"}}},
 		{"3164 from the RFC", "<34>Oct 11 22:14:15 mymachine su: 'su root' failed for lonvick on /dev/pts/8", now,
@@ -273,7 +276,7 @@ var otlpCfgT = rcvConfig{kind: "otlp", labels: rcvSetT("service_name", "job", "h
 
 const otlpJSONT = `{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"shop"}},
 	{"key":"host.name","value":{"stringValue":"web1"}},{"key":"k8s.pod.name","value":{"stringValue":"shop-1"}}]},
- "scopeLogs":[{"scope":{"name":"lib","attributes":[{"key":"lib.ver","value":{"intValue":"3"}}]},
+ "scopeLogs":[{"scope":{"name":"lib","version":"1.0","attributes":[{"key":"lib.ver","value":{"intValue":"3"}}]},
   "logRecords":[{"timeUnixNano":"1700000000000000005","severityNumber":17,"severityText":"ERROR","body":{"stringValue":"payment failed"},
    "attributes":[{"key":"http","value":{"kvlistValue":{"values":[{"key":"status","value":{"intValue":502}}]}}},
     {"key":"retry","value":{"boolValue":true}},{"key":"ratio","value":{"doubleValue":0.5}},
@@ -285,11 +288,11 @@ const otlpJSONT = `{"resourceLogs":[{"resource":{"attributes":[{"key":"service.n
 var otlpWantT = []rcvEntry{
 	{TS: "2023-11-14T22:13:20.000000005Z", Line: "payment failed", Level: "error",
 		Labels: map[string]string{"service_name": "shop", "host": "web1"},
-		Fields: map[string]any{"k8s.pod.name": "shop-1", "lib.ver": 3, "http.status": 502, "retry": true, "ratio": 0.5,
+		Fields: map[string]any{"k8s.pod.name": "shop-1", "lib.ver": 3, "scope_name": "lib", "scope_version": "1.0", "http.status": 502, "retry": true, "ratio": 0.5,
 			"tags": []any{"a", 1}, "trace_id": "5b8efff798038103d269b633813fc60c", "span_id": "eee19b7ec3c1b174"}},
 	{TS: "2023-11-14T22:13:21Z", Line: `{"ms":1200,"msg":"slow"}`, Level: "Warning",
 		Labels: map[string]string{"service_name": "shop", "host": "web1"},
-		Fields: map[string]any{"k8s.pod.name": "shop-1", "lib.ver": 3}},
+		Fields: map[string]any{"k8s.pod.name": "shop-1", "lib.ver": 3, "scope_name": "lib", "scope_version": "1.0"}},
 }
 
 func otlpProtoT() []byte {
@@ -377,6 +380,9 @@ func TestReceiveHTTP(t *testing.T) {
 	if w := post(loki, "/loki/api/v1/push", "application/x-protobuf", "", lokiProtoT(), bearer("s3cret")); w.Code != 204 {
 		t.Errorf("protobuf: got %d %s", w.Code, w.Body)
 	}
+	if w := post(loki, "/loki/api/v1/push", "application/x-protobuf", "snappy", lokiProtoT(), bearer("s3cret")); w.Code != 204 { // as Vector sends it
+		t.Errorf("protobuf saying snappy: got %d %s", w.Code, w.Body)
+	}
 	if w := post(loki, "/loki/api/v1/push", "application/json", "", []byte("{"), bearer("s3cret")); w.Code != 400 {
 		t.Errorf("bad json: got %d", w.Code)
 	}
@@ -392,10 +398,10 @@ func TestReceiveHTTP(t *testing.T) {
 	if w.Code != 200 || !strings.HasPrefix(w.Body.String(), "ready") {
 		t.Errorf("ready: %d %q", w.Code, w.Body)
 	}
-	// 3 good pushes of 2 lines each, as {"lines":[...]} messages
+	// the good pushes of 2 lines each, as {"lines":[...]} messages
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
-	if len(lines) != 4 { // bearer, basic, gzip, protobuf
-		t.Fatalf("printed %d messages, want 4:\n%s", len(lines), buf.String())
+	if len(lines) != 5 { // bearer, basic, gzip, protobuf, protobuf saying snappy
+		t.Fatalf("printed %d messages, want 5:\n%s", len(lines), buf.String())
 	}
 	var m struct{ Lines []rcvEntry }
 	if err := json.Unmarshal([]byte(lines[3]), &m); err != nil || jsonT(t, m.Lines) != jsonT(t, lokiWantT) {
@@ -412,8 +418,11 @@ func TestReceiveHTTP(t *testing.T) {
 	if w.Code != 200 || w.Body.String() != "{}" {
 		t.Errorf("otlp json: %d %q", w.Code, w.Body)
 	}
-	if n := strings.Count(buf.String(), `"payment failed"`); n != 2 {
-		t.Errorf("otlp printed %d lines, want 2:\n%s", n, buf.String())
+	if w = post(otlp, "/v1/logs", "application/x-protobuf", "snappy", snappyLiteralT(otlpProtoT()), nil); w.Code != 200 {
+		t.Errorf("otlp snappy: %d %q", w.Code, w.Body)
+	}
+	if n := strings.Count(buf.String(), `"payment failed"`); n != 3 {
+		t.Errorf("otlp printed %d lines, want 3:\n%s", n, buf.String())
 	}
 }
 

@@ -63,11 +63,13 @@ func main() {
 func usage() {
 	fmt.Fprint(os.Stderr, `usage:
   unidash serve  [-addr :8080] [-data DIR] [-modules DIR] [-policy FILE] [-tls=false]
-                 [-provision DIR] [-provision-delete-removed=false]
+                 [-provision DIR] [-provision-delete-removed=false] [-db URL (or UNIDASH_DB)]
+                 [-peers LIST -roles all|web,ingest,query,rules,compact -advertise URL -name NAME]
+                 (cluster mode; each also from UNIDASH_PEERS, UNIDASH_ROLES, UNIDASH_ADVERTISE, UNIDASH_NAME)
   unidash agent  [-server URL] [-token TOKEN] [-pin PIN] [-modules DIR] [-policy FILE]
                  (or set UNIDASH_SERVER, UNIDASH_TOKEN and UNIDASH_PIN; URL and PIN may be
                  comma-separated lists, to fail over between servers)
-  unidash passwd [-data DIR] [-user admin]
+  unidash passwd [-data DIR] [-db URL] [-user admin]
                  reads the user's new password from stdin; a new user is an admin
   unidash wol MAC [ADDRESS]      sends a Wake-on-LAN packet (default address 255.255.255.255)
   unidash wol -check MAC [IP]    exits 0 if the PC seems to be on one of this machine's networks
@@ -100,14 +102,23 @@ func serveCmd(args []string) {
 	useTLS := fs.Bool("tls", true, "serve HTTPS with a self-signed certificate; turn off behind an HTTPS reverse proxy")
 	provision := fs.String("provision", "", "folder of dashboards, sources and recording rules to keep in sync (default "+defaultProvision+" if it exists)")
 	provDelete := fs.Bool("provision-delete-removed", true, "delete items gone from the provisioning files; false keeps them, made editable")
+	db := fs.String("db", os.Getenv("UNIDASH_DB"), "PostgreSQL URL (postgres://user:pass@host/db): the state lives there instead of state.json; see docs/cluster.md")
+	peers := fs.String("peers", os.Getenv("UNIDASH_PEERS"), "other instances, host:port separated by commas, or a DNS name with all their addresses: turns on cluster mode, which needs -db")
+	roles := fs.String("roles", os.Getenv("UNIDASH_ROLES"), "in a cluster: all (the default), or some of web,ingest,query,rules,compact")
+	advertise := fs.String("advertise", os.Getenv("UNIDASH_ADVERTISE"), "in a cluster: how other instances reach this one (default https://<hostname>:<port>)")
+	name := fs.String("name", os.Getenv("UNIDASH_NAME"), "in a cluster: this instance's name (default the hostname)")
 	fs.Parse(args)
 
-	st, err := openStore(*data)
+	st, err := openStoreDB(*data, *db)
 	if err != nil {
 		log.Fatal(err)
 	}
 	if len(st.s.Users) == 0 {
-		log.Fatalf("no admin password yet, set one with: unidash passwd -data %s", *data)
+		hint := ""
+		if *db != "" {
+			hint = " -db URL"
+		}
+		log.Fatalf("no admin password yet, set one with: unidash passwd -data %s%s", *data, hint)
 	}
 	ln, err := net.Listen("tcp", *addr)
 	if err != nil {
@@ -131,6 +142,14 @@ func serveCmd(args []string) {
 	applyPolicy(modules, *policy)
 	s := newServer(ctx, st, modules, localURL(own.Addr()))
 	s.pin = pin
+	if *peers != "" {
+		if s.pg == nil {
+			log.Fatal("-peers needs -db: a cluster keeps its shared state in PostgreSQL")
+		}
+		if err := s.startCluster(*peers, *roles, *advertise, *name, ln.Addr()); err != nil {
+			log.Fatal(err)
+		}
+	}
 	var restarting atomic.Bool
 	s.restart = func() {
 		restarting.Store(true)
@@ -171,6 +190,9 @@ func serveCmd(args []string) {
 	if s.auditSQL != nil {
 		s.auditSQL.Close()
 	}
+	if s.pg != nil {
+		s.pg.Close()
+	}
 	if restarting.Load() {
 		reexec()
 	}
@@ -203,11 +225,12 @@ func passwdCmd(args []string) {
 	fs := flag.NewFlagSet("passwd", flag.ExitOnError)
 	data := fs.String("data", "data", "data directory")
 	user := fs.String("user", "admin", "user name")
+	db := fs.String("db", os.Getenv("UNIDASH_DB"), "PostgreSQL URL, to set the password there")
 	fs.Parse(args)
 	if !nameRe.MatchString(*user) {
 		log.Fatal("use lowercase letters, digits and dashes for the user name")
 	}
-	st, err := openStore(*data)
+	st, err := openStoreDB(*data, *db)
 	if err != nil {
 		log.Fatal(err)
 	}

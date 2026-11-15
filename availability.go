@@ -165,18 +165,28 @@ func (s *Server) getAvailability(w http.ResponseWriter, r *http.Request) {
 		Since int64  `json:"since"`
 		Note  string `json:"note"`
 	}
-	last := s.lastAvail()
+	events, last := s.allAvail(r.Context(), who, limit) // with the other instances' in a cluster (cluster_history.go)
 	machines := []machine{{Who: "server", Up: true, Since: last["server"].T}}
 	var names []string
-	s.st.view(func(st *State) { names = slices.Sorted(maps.Keys(st.Agents)) })
+	org := s.orgOf(r)
+	s.st.view(func(st *State) {
+		for n, a := range st.Agents {
+			if sameOrg(org, orgID(a.Org)) { // its organization's agents (orgs.go)
+				names = append(names, n)
+			}
+		}
+	})
+	slices.Sort(names)
+	events = slices.DeleteFunc(events, func(e availEvent) bool { return e.Who != "server" && !sameOrg(org, s.feedOrg(e.Who+"/agent")) })
 	s.mu.Lock()
 	for _, name := range names {
 		_, up := s.agents[name]
+		up = up || s.cluster != nil && last[name].Up // connected to another instance
 		machines = append(machines, machine{name, up, last[name].T, last[name].Note})
 	}
 	s.mu.Unlock()
 
-	writeJSON(w, map[string]any{"machines": machines, "events": s.availEvents(who, limit)})
+	writeJSON(w, map[string]any{"machines": machines, "events": events})
 }
 
 // byeNotes are the availability notes for an agent's reasons to leave. "" is an older agent's goodbye.

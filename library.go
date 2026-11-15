@@ -35,6 +35,7 @@ type LibraryWidget struct {
 	Owner   string          `json:"owner,omitempty"` // who made it
 	Saved   int64           `json:"saved,omitempty"`
 	SavedBy string          `json:"savedBy,omitempty"`
+	Org     int             `json:"org,omitempty"` // 0 = 1
 }
 
 func (s *Server) libraryRoutes(mux *http.ServeMux) {
@@ -53,7 +54,7 @@ func linkLibrary(st *State, d *Dashboard) (changed bool) {
 			continue
 		}
 		it := st.Library[wd.Lib]
-		if it == nil {
+		if it == nil || orgID(it.Org) != orgID(d.Org) { // gone, or another organization's (orgs.go)
 			wd.Lib, changed = "", true
 		} else if wd.Feed != it.Feed || wd.Title != it.Title || wd.Kind != it.Kind || !bytes.Equal(wd.Options, it.Options) {
 			wd.Feed, wd.Title, wd.Kind, wd.Options, changed = it.Feed, it.Title, it.Kind, it.Options, true
@@ -152,7 +153,7 @@ func (s *Server) listLibrary(w http.ResponseWriter, r *http.Request) {
 	out := []view{}
 	s.st.view(func(st *State) {
 		for _, it := range st.Library {
-			if !sees(st, u, false, it.Feed) {
+			if !sees(st, u, false, it.Feed) || orgID(it.Org) != u.inOrg() {
 				continue
 			}
 			v := view{LibraryWidget: it, Module: moduleIn(st, it.Feed), Edit: mayChangeItem(st, name, u, it)}
@@ -190,7 +191,7 @@ func (s *Server) createLibrary(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err)
 		return
 	}
-	it.ID, it.Owner, it.Saved, it.SavedBy = rand.Text()[:12], name, time.Now().Unix(), name
+	it.ID, it.Owner, it.Saved, it.SavedBy, it.Org = rand.Text()[:12], name, time.Now().Unix(), name, orgTag(u.inOrg())
 	err := s.st.update(func(st *State) error {
 		may := u.Admin || u.Edit
 		for _, d := range st.Dashboards {
@@ -234,7 +235,7 @@ func (s *Server) putLibrary(w http.ResponseWriter, r *http.Request) {
 	var old []*Dashboard
 	err := s.st.update(func(st *State) error {
 		cur := st.Library[id]
-		if cur == nil || !sees(st, u, false, cur.Feed) {
+		if cur == nil || orgID(cur.Org) != u.inOrg() || !sees(st, u, false, cur.Feed) {
 			return errNotFound
 		}
 		if !mayChangeItem(st, name, u, cur) {
@@ -269,7 +270,7 @@ func (s *Server) deleteLibrary(w http.ResponseWriter, r *http.Request) {
 	var old []*Dashboard
 	err := s.st.update(func(st *State) error {
 		it := st.Library[id]
-		if it == nil || !sees(st, u, false, it.Feed) {
+		if it == nil || orgID(it.Org) != u.inOrg() || !sees(st, u, false, it.Feed) {
 			return errNotFound
 		}
 		if !mayChangeItem(st, name, u, it) {

@@ -12,8 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -35,8 +37,11 @@ import (
 // Whatever removes a row with a key (retention, a delete, a rewrite) leaves the key in chunk_gone,
 // by the triggers below, and the bucket loop deletes those objects. So a failed delete or a stop
 // halfway never leaves objects behind, and every path that deletes chunks gets this for free.
+// A restore lists in chunk_orphans the objects only the replaced store knew of, which go once the
+// backup made before the restore is pruned (orphansInto).
 const objSchema = `
 CREATE TABLE IF NOT EXISTS chunk_gone (key TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS chunk_orphans (key TEXT PRIMARY KEY, backup TEXT NOT NULL) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS chunk_deleted AFTER DELETE ON chunks WHEN old.key IS NOT NULL
 	BEGIN INSERT OR IGNORE INTO chunk_gone VALUES (old.key); END;
 CREATE TRIGGER IF NOT EXISTS chunk_rekeyed AFTER UPDATE OF key ON chunks WHEN old.key IS NOT NULL AND new.key IS NOT old.key
@@ -65,7 +70,7 @@ type ObjectStoreSettings struct {
 	Region     string `json:"region"`   // "" = us-east-1; R2 uses auto
 	Bucket     string `json:"bucket"`
 	Prefix     string `json:"prefix"`              // keys start with it: "" or folders, like unidash/
-	PathStyle  bool   `json:"pathStyle"`           // endpoint/bucket/key instead of bucket.endpoint/key; MinIO and Ceph usually want it
+	PathStyle  bool   `json:"pathStyle"`           // endpoint/bucket/key instead of bucket.endpoint/key; MinIO, Ceph and Garage want it, IP addresses always get it
 	AccessKey  string `json:"accessKey,omitempty"` // never sent to browsers
 	SecretKey  string `json:"secretKey,omitempty"` // never sent to browsers
 	Encryption string `json:"encryption"`          // server-side encryption: "", "AES256" or "aws:kms"
@@ -121,7 +126,9 @@ func (s *Server) objectStoreSettings() (o ObjectStoreSettings) {
 
 // applyObjectStore gives the log store its bucket as the settings say.
 func (s *Server) applyObjectStore(ls *logStore) {
-	ls.setBucket(newBucket(s.objectStoreSettings(), filepath.Join(s.st.dir, "logs-cache")))
+	set := s.objectStoreSettings()
+	set.Prefix += s.memberPrefix() // cluster_logs.go; chunks already moved keep the key in their row
+	ls.setBucket(newBucket(set, filepath.Join(s.st.dir, "logs-cache")))
 }
 
 func (s *Server) getObjectStore(w http.ResponseWriter, r *http.Request) {
@@ -154,6 +161,9 @@ func (s *Server) putObjectStore(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	err := s.st.update(func(st *State) error {
+		if s.cluster != nil && st.Cluster.Storage == "shared" && (in.Endpoint == "" || in.Bucket == "") {
+			return errors.New("the cluster's shared storage keeps its log chunks in the bucket: without its endpoint and name they couldn't be read")
+		}
 		in.keepKeys(st.ObjStore)
 		if err := in.check(); err != nil {
 			return err
@@ -411,6 +421,60 @@ func (ls *logStore) deleteGone(ctx context.Context, b *bucket) error {
 	}
 }
 
+// orphansInto lists in dst, a store file about to replace this one in a restore, the objects only this store knows
+// of: the keys of its rows, chunk_gone and chunk_orphans that no row of dst has. No row would delete them. They stay
+// while backup, this store's copy made before the restore, does, so restoring it still reads them; releaseOrphans
+// hands them to the bucket loop once it's gone.
+// shortcut: a chunk the bucket loop moves after this, before the store closes, isn't listed and stays in the bucket;
+// stop the loop first if restores while many chunks move leave too many.
+func (ls *logStore) orphansInto(dst, backup string) error {
+	db, err := sql.Open("sqlite", "file:"+dst)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1) // ATTACH holds for one connection
+	if err := bucketSchema(db); err != nil {
+		return err
+	}
+	if _, err := db.Exec("ATTACH ? AS cur", ls.path); err != nil {
+		return err
+	}
+	// REPLACE: a key dst lists already now waits for this newer backup, which has it too.
+	_, err = db.Exec(`INSERT OR REPLACE INTO chunk_orphans (key, backup) SELECT key, ? FROM (SELECT key FROM cur.chunks
+		WHERE key IS NOT NULL UNION SELECT key FROM cur.chunk_gone UNION SELECT key FROM cur.chunk_orphans)
+		WHERE key NOT IN (SELECT key FROM main.chunks WHERE key IS NOT NULL)`, backup)
+	return err
+}
+
+// releaseOrphans moves the objects orphansInto listed into chunk_gone once their backup is gone from dir, unless a
+// row has their key again.
+func (ls *logStore) releaseOrphans(dir string) error {
+	rows, err := ls.sql.Query("SELECT DISTINCT backup FROM chunk_orphans")
+	if err != nil {
+		return err
+	}
+	var gone []string
+	for rows.Next() {
+		var name string
+		rows.Scan(&name)
+		if _, err := os.Stat(filepath.Join(dir, name)); errors.Is(err, fs.ErrNotExist) {
+			gone = append(gone, name)
+		}
+	}
+	rows.Close()
+	for _, name := range gone {
+		if _, err := ls.sql.Exec(`INSERT OR IGNORE INTO chunk_gone (key) SELECT key FROM chunk_orphans
+			WHERE backup = ? AND key NOT IN (SELECT key FROM chunks WHERE key IS NOT NULL)`, name); err != nil {
+			return err
+		}
+		if _, err := ls.sql.Exec("DELETE FROM chunk_orphans WHERE backup = ?", name); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
 // chunkData returns a chunk's compressed lines: from its row, or from the bucket through the
 // cache. sql.ErrNoRows or errNoObject: it's gone, deleted meanwhile.
 func (ls *logStore) chunkData(ctx context.Context, id int64) ([]byte, error) {
@@ -422,24 +486,30 @@ func (ls *logStore) chunkData(ctx context.Context, id int64) ([]byte, error) {
 	if len(data) > 0 || !key.Valid {
 		return data, nil
 	}
+	data, err := ls.objectData(ctx, key.String)
+	if errors.Is(err, errNoObject) {
+		log.Printf("log store: chunk %d isn't in the bucket (%s)", id, key.String)
+	}
+	return data, err
+}
+
+// objectData returns the object with key from the bucket, through the cache.
+func (ls *logStore) objectData(ctx context.Context, key string) ([]byte, error) {
 	b := ls.obj.cur.Load()
 	if b == nil {
 		return nil, errors.New("a chunk is in object storage, which isn't set up")
 	}
-	if data, ok := b.cache.get(key.String); ok {
+	if data, ok := b.cache.get(key); ok {
 		ls.obj.hits.Add(1)
 		return data, nil
 	}
 	ls.obj.misses.Add(1)
-	data, err := b.store.get(ctx, key.String)
-	if errors.Is(err, errNoObject) {
-		log.Printf("log store: chunk %d isn't in the bucket (%s)", id, key.String)
-	}
+	data, err := b.store.get(ctx, key)
 	if err != nil {
 		return nil, err
 	}
 	ls.obj.fetchBytes.Add(int64(len(data)))
-	b.cache.put(key.String, data)
+	b.cache.put(key, data)
 	return data, nil
 }
 
@@ -601,9 +671,20 @@ type s3Client struct {
 }
 
 func newS3Client(o ObjectStoreSettings) *s3Client {
-	u, _ := url.Parse(strings.TrimRight(o.Endpoint, "/")) // check made sure it parses
-	return &s3Client{base: u, bucket: o.Bucket, region: cmp.Or(o.Region, "us-east-1"), pathStyle: o.PathStyle,
+	u, _ := url.Parse(strings.TrimRight(o.Endpoint, "/"))        // check made sure it parses
+	pathStyle := o.PathStyle || net.ParseIP(u.Hostname()) != nil // a bucket can't be a host under an IP address
+	return &s3Client{base: u, bucket: o.Bucket, region: cmp.Or(o.Region, "us-east-1"), pathStyle: pathStyle,
 		access: o.AccessKey, secret: o.SecretKey, sse: o.Encryption, http: &http.Client{Timeout: 5 * time.Minute}}
+}
+
+// s3Hints say in plain words what the bucket's error codes most likely mean.
+var s3Hints = map[string]string{
+	"AccessDenied":                 "the keys are wrong, or may not use this bucket",
+	"InvalidAccessKeyId":           "the access key is wrong",
+	"SignatureDoesNotMatch":        "the secret key is wrong",
+	"AuthorizationHeaderMalformed": "the region is wrong",
+	"NoSuchBucket":                 "there's no bucket of that name",
+	"RequestTimeTooSkewed":         "this server's clock is off",
 }
 
 // do sends a signed request about key ("" for the bucket itself) and reads the answer. A missing
@@ -643,7 +724,9 @@ func (c *s3Client) do(ctx context.Context, method, key string, q url.Values, bod
 	if resp.StatusCode == http.StatusNotFound && (e.Code == "NoSuchKey" || method == "HEAD") { // not NoSuchBucket
 		return nil, resp, errNoObject
 	}
-	if e.Code != "" {
+	if hint := s3Hints[e.Code]; hint != "" {
+		return nil, resp, fmt.Errorf("%s (%s: %s)", hint, e.Code, cmp.Or(e.Message, resp.Status))
+	} else if e.Code != "" {
 		return nil, resp, fmt.Errorf("%s: %s", e.Code, cmp.Or(e.Message, resp.Status))
 	}
 	return nil, resp, fmt.Errorf("the bucket answered %s", resp.Status)

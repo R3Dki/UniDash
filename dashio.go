@@ -78,15 +78,18 @@ func (s *Server) importDashboard(w http.ResponseWriter, r *http.Request) {
 	if !u.Admin {
 		d.Owner = name
 	}
-	d.Saved, d.SavedBy = time.Now().Unix(), name
+	d.Saved, d.SavedBy, d.Org = time.Now().Unix(), name, orgTag(u.inOrg())
 	err = s.st.update(func(st *State) error {
+		if err := dashboardsQuota(st, u.inOrg(), name, u); err != nil { // quota.go
+			return err
+		}
 		base := slugify(d.Name)
 		d.Slug = base
 		for i := 2; st.Dashboards[d.Slug] != nil; i++ {
 			d.Slug = fmt.Sprintf("%s-%d", base, i)
 		}
 		if bg != nil {
-			if err := writeAtomic(s.backgroundPath(d.Slug), bg); err != nil {
+			if err := s.st.putFile("backgrounds/"+d.Slug, bg); err != nil {
 				return err
 			}
 		}

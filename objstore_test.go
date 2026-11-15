@@ -79,6 +79,8 @@ type fakeS3 struct {
 	objects map[string][]byte
 	sse     string // the encryption header of the last PUT
 	fail    atomic.Bool
+	real    *ObjectStoreSettings // newTestS3 against a real server: requests go on to it, unchanged
+	proxy   http.Handler
 }
 
 func newFakeS3(t *testing.T) *fakeS3 {
@@ -96,6 +98,10 @@ func s3Fail(w http.ResponseWriter, status int, code string) {
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if f.fail.Load() {
 		s3Fail(w, http.StatusServiceUnavailable, "SlowDown")
+		return
+	}
+	if f.proxy != nil {
+		f.proxy.ServeHTTP(w, r)
 		return
 	}
 	// Signed again from what arrived, so what was signed must be exactly what was sent.
@@ -168,6 +174,16 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (f *fakeS3) keys() []string {
+	if f.real != nil { // the test's own, without its prefix
+		keys, err := newS3Client(*f.real).list(context.Background(), f.real.Prefix, 1<<20)
+		if err != nil {
+			panic(err)
+		}
+		for i := range keys {
+			keys[i] = strings.TrimPrefix(keys[i], f.real.Prefix)
+		}
+		return keys
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Sorted(func(yield func(string) bool) {
@@ -180,6 +196,11 @@ func (f *fakeS3) keys() []string {
 }
 
 func (f *fakeS3) settings() ObjectStoreSettings {
+	if f.real != nil {
+		o := *f.real
+		o.Endpoint, o.Prefix = f.srv.URL, o.Prefix+"unidash/"
+		return o
+	}
 	o := defaultObjectStore
 	o.Enabled, o.Endpoint, o.Bucket, o.PathStyle, o.AccessKey, o.SecretKey, o.Prefix = true, f.srv.URL, "b", true, "AK", "SK", "unidash/"
 	return o
@@ -237,7 +258,7 @@ func TestS3Client(t *testing.T) {
 }
 
 func TestObjectStore(t *testing.T) {
-	f := newFakeS3(t)
+	f := newTestS3(t)
 	dir := t.TempDir()
 	s := newLogTestServer(t, dir)
 	defer s.closeLogDB()
@@ -352,6 +373,100 @@ func TestObjectStore(t *testing.T) {
 	}
 }
 
+// TestObjectStoreRestore checks a restore leaves no objects in the bucket that nothing deletes: those only the
+// replaced store knew of stay while the backup made before the restore does, so restoring it still reads them, and
+// go once it's pruned.
+func TestObjectStoreRestore(t *testing.T) {
+	f := newTestS3(t)
+	dir := t.TempDir()
+	s := newLogTestServer(t, dir)
+	defer s.closeLogDB()
+	defer s.closeLogStore()
+	ctx := t.Context()
+	set := f.settings()
+	s.st.update(func(st *State) error { st.ObjStore = set; return nil })
+	b := newBucket(set, dir+"/logs-cache")
+	s.hub.logs.Load().obj.cur.Store(b) // the loop starts with the first restore
+	feed := s.hub.ensure("desk/logs", "logs", false)
+	old := time.Now().Add(-3 * 24 * time.Hour).Unix()
+	move := func(sec int64, line string) string { // a chunk of one line, moved; returns its key
+		ls := s.hub.logs.Load()
+		before := f.keys()
+		s.hub.publish(feed, journal(sec, "6", "a", line))
+		ls.sync()
+		ls.flushDue(true)
+		if err := ls.moveOld(ctx, b, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range f.keys() {
+			if !slices.Contains(before, k) {
+				return k
+			}
+		}
+		t.Fatalf("%s didn't move", line)
+		return ""
+	}
+	lines := func() (got []string) {
+		t.Helper()
+		res, err := s.hub.logs.Load().recent("desk/logs", 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, l := range res {
+			got = append(got, l.line)
+		}
+		return got
+	}
+	restore := func(name string) string { // returns the backup made before it
+		t.Helper()
+		if err := s.restore(s.backupDir()+"/"+name, false); err != nil {
+			t.Fatal(err)
+		}
+		return s.backups()[0].Name
+	}
+
+	kept := move(old, "kept")
+	first, err := s.backup("manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := move(old+1, "after the backup")
+	move(old+2, "deleted")
+	all := s.hub.logs.Load().streamsWhere(func(map[string]string) bool { return true })
+	if n, err := s.hub.logs.Load().deleteLines(ctx, all, (old+2)*1e9, (old+3)*1e9, nil); n != 1 || err != nil {
+		t.Fatalf("deleted %d: %v", n, err) // its object waits in chunk_gone
+	}
+
+	// Restored, the store has only the first chunk; the second's object stays for the backup made before.
+	undo := restore(first.Name)
+	if got := lines(); !slices.Equal(got, []string{"kept"}) || !slices.Contains(f.keys(), after) {
+		t.Fatalf("restored: %v, objects %v", got, f.keys())
+	}
+	redo := restore(undo)
+	if got := lines(); !slices.Equal(got, []string{"kept", "after the backup"}) {
+		t.Fatalf("restoring the backup made before the restore: %v", got)
+	}
+	restore(redo)
+	if got := lines(); !slices.Equal(got, []string{"kept"}) {
+		t.Fatalf("restored again: %v", got)
+	}
+
+	// Once those backups are pruned, the objects only they had go.
+	s.st.update(func(st *State) error { st.Backup.Limit = 1; return nil })
+	if _, err := s.backup("manual"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.hub.logs.Load().deleteGone(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	if keys := f.keys(); !slices.Equal(keys, []string{kept}) {
+		t.Errorf("after pruning, objects %v, want only %s", keys, kept)
+	}
+	if got := lines(); !slices.Equal(got, []string{"kept"}) {
+		t.Errorf("after pruning: %v", got)
+	}
+}
+
 func TestChunkCache(t *testing.T) {
 	dir := t.TempDir()
 	c := newChunkCache(dir, 100)
@@ -378,7 +493,7 @@ func TestChunkCache(t *testing.T) {
 }
 
 func TestObjectStoreSettings(t *testing.T) {
-	f := newFakeS3(t)
+	f := newTestS3(t)
 	s := newLogTestServer(t, t.TempDir())
 	defer s.closeLogDB()
 	defer s.closeLogStore()

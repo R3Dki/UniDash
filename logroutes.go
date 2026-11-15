@@ -13,7 +13,7 @@ func (s *Server) logRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/query/patterns", s.getQueryPatterns)
 	mux.HandleFunc("GET /api/query/fields", s.getQueryFields)
 	mux.HandleFunc("GET /api/query/tail", s.getQueryTail)
-	mux.HandleFunc("POST /api/query/delete", s.admin(s.postQueryDelete))
+	mux.HandleFunc("POST /api/query/delete", s.serverAdmin(s.postQueryDelete)) // any organization's lines
 	s.lokiRoutes(mux)
 	mux.HandleFunc("POST /loki/api/v1/push", s.pushHandler("loki"))
 	mux.HandleFunc("POST /v1/logs", s.pushHandler("otlp"))
@@ -25,8 +25,8 @@ func (s *Server) logRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/annotations", s.getAnnotations)
 	mux.HandleFunc("POST /api/annotations", s.postAnnotation)
 	mux.HandleFunc("DELETE /api/annotations/{id}", s.deleteAnnotation)
-	mux.HandleFunc("GET /api/rules/profiles", s.admin(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, logProfiles) }))
-	mux.HandleFunc("GET /api/logs/objectstore", s.admin(s.getObjectStore))
-	mux.HandleFunc("PUT /api/logs/objectstore", s.admin(s.putObjectStore))
-	mux.HandleFunc("POST /api/logs/objectstore/test", s.admin(s.testObjectStore))
+	mux.HandleFunc("GET /api/rules/profiles", s.serverAdmin(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, logProfiles) }))
+	mux.HandleFunc("GET /api/logs/objectstore", s.serverAdmin(s.getObjectStore))
+	mux.HandleFunc("PUT /api/logs/objectstore", s.serverAdmin(s.putObjectStore))
+	mux.HandleFunc("POST /api/logs/objectstore/test", s.serverAdmin(s.testObjectStore))
 }

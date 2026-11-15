@@ -257,11 +257,12 @@ func (c *rcvConfig) authorized(r *http.Request) bool {
 	return ok && subtle.ConstantTimeCompare([]byte(got), []byte(c.key)) == 1
 }
 
-// rcvBody reads a request body, gunzipping it, up to rcvMaxBody bytes. Snappy bodies (Loki
-// protobuf) are left to the decoder.
+// rcvBody reads a request body, gunzipping or unsnappying it, up to rcvMaxBody bytes. Loki's
+// protobuf is snappy whether or not the header says so (Vector says so), so its decoder unsnappies it.
 func rcvBody(w http.ResponseWriter, r *http.Request) ([]byte, int, error) {
 	var rd io.Reader = http.MaxBytesReader(w, r.Body, rcvMaxBody)
-	switch r.Header.Get("Content-Encoding") {
+	enc := r.Header.Get("Content-Encoding")
+	switch enc {
 	case "", "identity", "snappy":
 	case "gzip":
 		zr, err := gzip.NewReader(rd)
@@ -280,6 +281,11 @@ func rcvBody(w http.ResponseWriter, r *http.Request) ([]byte, int, error) {
 	}
 	if err != nil {
 		return nil, http.StatusBadRequest, err
+	}
+	if enc == "snappy" && !strings.HasPrefix(r.URL.Path, "/loki/") {
+		if b, err = rcvSnappy(b, rcvMaxBody); err != nil {
+			return nil, http.StatusBadRequest, err
+		}
 	}
 	return b, 0, nil
 }

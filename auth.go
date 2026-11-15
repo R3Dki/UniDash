@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,25 +21,36 @@ import (
 // sign-on often uses as names.
 var userRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._@-]{0,63}$`)
 
-// who returns the logged-in user with their groups' permissions added (see account and withGroups).
+// who returns the logged-in user as they act in the request's organization (orgs.go), with their groups'
+// permissions added (see account and withGroups); nil if they aren't a member of the one it names.
 func (s *Server) who(r *http.Request) (string, *User) {
-	name, u := s.account(r)
-	if u != nil && len(u.Groups) > 0 {
-		s.st.view(func(st *State) { u = withGroups(st, u) })
+	name, u, org := s.account(r)
+	if u != nil {
+		s.st.view(func(st *State) { u = withGroups(st, actingIn(st, r, u, org)) })
 	}
 	return name, u
 }
 
 // account returns the logged-in user, or, while login is turned off, the admin for everyone without a
-// valid login. Users are replaced on change, never edited, so u can be read after unlocking.
-func (s *Server) account(r *http.Request) (name string, u *User) {
+// valid login. Users are replaced on change, never edited, so u can be read after unlocking. org is the
+// organization its credentials act in (a token's, a source's, another instance's for it), 0 if they don't say.
+func (s *Server) account(r *http.Request) (name string, u *User, org int) {
+	if as := s.actingAs(r); as != "" { // another instance of the cluster, passing on this user's request
+		org, _ = strconv.Atoi(r.Header.Get("X-Unidash-Org"))
+		s.st.view(func(st *State) {
+			if st.Users[as] != nil {
+				name, u = as, st.Users[as]
+			}
+		})
+		return name, u, org
+	}
 	if src := s.sourceOf(r); src != "" { // a server source's key: its Runs as user, never anyone else
 		s.st.view(func(st *State) {
 			if in := st.Instances[src]; in != nil && in.RunAs != "" && st.Users[in.RunAs] != nil {
-				name, u = in.RunAs, st.Users[in.RunAs]
+				name, u, org = in.RunAs, st.Users[in.RunAs], orgID(in.Org)
 			}
 		})
-		return name, u
+		return name, u, org
 	}
 	if t := apiTokenOf(r); t != "" { // a program with an API token: that token's user, within its scope
 		now, h := time.Now().Unix(), hashToken(t)
@@ -50,14 +62,14 @@ func (s *Server) account(r *http.Request) (name string, u *User) {
 			if tok.Scope == "read" && r.Method != http.MethodGet && r.Method != http.MethodHead {
 				return
 			}
-			name, u = tok.User, st.Users[tok.User]
+			name, u, org = tok.User, st.Users[tok.User], orgID(tok.Org)
 		})
 		if u != nil {
-			return name, u
+			return name, u, org
 		}
 	}
 	if name, u, ok := s.proxyUser(r); ok { // a trusted reverse proxy that logged them in
-		return name, u
+		return name, u, 0
 	}
 	c, err := r.Cookie("session")
 	now := time.Now().Unix()
@@ -74,7 +86,7 @@ func (s *Server) account(r *http.Request) (name string, u *User) {
 			}
 		}
 	})
-	return name, u
+	return name, u, 0
 }
 
 // onlyAdmin says whether the admin is the only user, which is when login may be turned off.
@@ -100,10 +112,11 @@ func dropLogins(st *State, user string) {
 	maps.DeleteFunc(st.Logins, func(_ string, l *Login) bool { return l.User == user })
 }
 
-// access says what the user called name may do with a dashboard: "edit", "view" or "" for nothing.
+// access says what the user called name may do with a dashboard: "edit", "view" or "" for nothing. Another
+// organization's dashboard is nothing.
 func (u *User) access(name string, d *Dashboard) string {
 	switch {
-	case u == nil:
+	case u == nil || orgID(d.Org) != u.inOrg():
 		return ""
 	case u.Admin || d.Owner != "" && d.Owner == name:
 		return "edit"
@@ -159,8 +172,10 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 			sso = cmp.Or(st.Login.OIDC.Label, "Log in with single sign-on")
 		}
 	})
-	writeJSON(w, map[string]any{"user": name, "admin": u != nil && u.Admin, "create": u != nil && (u.Admin || u.Edit),
-		"noLogin": off, "autoLogin": auto, "sso": sso, "adminPasswordsOnly": adminPw})
+	out := map[string]any{"user": name, "admin": u != nil && u.Admin, "create": u != nil && (u.Admin || u.Edit),
+		"noLogin": off, "autoLogin": auto, "sso": sso, "adminPasswordsOnly": adminPw}
+	maps.Copy(out, s.orgInfo(name, u)) // orgs.go
+	writeJSON(w, out)
 }
 
 // dummyHash is checked for unknown user names, so the time taken doesn't tell which names exist.
@@ -353,8 +368,15 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
 		Password   bool              `json:"password"` // has one; single sign-on users may not
 	}
 	out := []view{}
+	_, me := s.who(r)
 	s.st.view(func(st *State) {
 		for name, u := range st.Users {
+			if !me.isServerAdmin() { // an organization's admin gets its members, as they are there (orgs.go)
+				if !isMember(u, me.inOrg()) {
+					continue
+				}
+				u = effective(u, me.inOrg())
+			}
 			out = append(out, view{name, u.Admin, u.Edit, append([]string{}, u.Modules...), append([]string{}, u.Actions...), maps.Clone(u.Dashboards),
 				append([]string{}, u.Groups...), u.Password != ""})
 		}
@@ -390,6 +412,10 @@ func (s *Server) putUser(w http.ResponseWriter, r *http.Request) {
 			return errors.New("a new user needs a password")
 		case old != nil && old.Admin && !in.Admin && admins(st) == 1:
 			return errors.New("there must be at least one admin")
+		case old == nil:
+			if err := usersQuota(st, 1); err != nil { // quota.go: a new user is in organization 1
+				return err
+			}
 		}
 		u := &User{}
 		if old != nil {
@@ -397,15 +423,15 @@ func (s *Server) putUser(w http.ResponseWriter, r *http.Request) {
 		}
 		u.Password, u.Admin, u.Edit = hash, in.Admin, in.Edit
 		u.Modules, u.Actions, u.Dashboards = append([]string{}, in.Modules...), append([]string{}, in.Actions...), map[string]string{}
-		for slug, a := range in.Dashboards {
-			if slug == "*" || st.Dashboards[slug] != nil { // a dashboard deleted meanwhile drops out
+		for slug, a := range in.Dashboards { // these are organization 1's (orgs.go)
+			if d := st.Dashboards[slug]; slug == "*" || d != nil && orgID(d.Org) == 1 { // a dashboard deleted meanwhile drops out
 				u.Dashboards[slug] = a
 			}
 		}
 		if in.Groups != nil {
 			u.Groups = []string{}
 			for _, g := range in.Groups {
-				if st.Groups[g] == nil {
+				if st.Groups[g] == nil || orgID(st.Groups[g].Org) != 1 {
 					return errors.New("no group " + g)
 				}
 				u.Groups = append(u.Groups, g)
@@ -483,14 +509,20 @@ func (s *Server) listPermissions(w http.ResponseWriter, r *http.Request) {
 		Actions []Action `json:"actions"`
 	}
 	ids := slices.Collect(maps.Keys(s.mods))
+	org, mine := s.orgOf(r), map[string]bool{}
 	s.st.view(func(st *State) {
-		for _, a := range st.Agents {
-			ids = append(ids, a.Modules...)
+		for name, a := range st.Agents {
+			if sameOrg(org, orgID(a.Org)) { // its organization's agents (orgs.go)
+				ids = append(ids, a.Modules...)
+				mine[name] = true
+			}
 		}
 	})
 	s.mu.Lock()
-	for _, a := range s.agents {
-		ids = slices.AppendSeq(ids, maps.Keys(a.mods))
+	for name, a := range s.agents {
+		if mine[name] {
+			ids = slices.AppendSeq(ids, maps.Keys(a.mods))
+		}
 	}
 	s.mu.Unlock()
 	out := map[string]mod{}

@@ -6,7 +6,7 @@ package main
 // each query panel's answer. So a snapshot never holds more than its maker may see. Its page draws the dashboard from
 // that alone; nothing on it asks the server for data.
 //
-// They live in the log database's _snapshots table (compressed), so backups carry them, and go when they expire or
+// They live in the log database's _snapshots table (compressed; with -db, in PostgreSQL), so backups carry them, and go when they expire or
 // their dashboard is deleted. Those who may change a dashboard take, list and delete its snapshots; only the maker and
 // admins are shown a snapshot's link, since it holds what its maker could see.
 
@@ -43,26 +43,30 @@ const (
 var snapshotExpiry = []int64{0, 3600, 86400, 7 * 86400, 30 * 86400}
 
 const snapshotSchema = `CREATE TABLE IF NOT EXISTS _snapshots (id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, slug TEXT NOT NULL,
-	t INTEGER NOT NULL, expires INTEGER NOT NULL, user TEXT NOT NULL, name TEXT NOT NULL, range_from INTEGER NOT NULL,
+	t INTEGER NOT NULL, expires INTEGER NOT NULL, "user" TEXT NOT NULL, name TEXT NOT NULL, range_from INTEGER NOT NULL,
 	range_to INTEGER NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL, background BLOB);
 CREATE INDEX IF NOT EXISTS _snapshots_slug ON _snapshots (slug);`
 
 // snappedDB is the log database whose _snapshots table is known to exist; a restore opens a new one.
 var snappedDB atomic.Pointer[logDB]
 
-func (s *Server) snapshotDB() (*logDB, error) {
-	db := s.hub.db.Load()
-	if db == nil {
-		return nil, errors.New("the log database isn't open, so there are no snapshots")
-	}
-	if snappedDB.Load() != db {
-		if _, err := db.sql.Exec(snapshotSchema); err != nil {
-			return nil, err
+func (s *Server) snapshotDB() (*sqlDB, error) {
+	db := &sqlDB{DB: s.pg, pg: true}
+	if s.pg == nil {
+		ldb := s.hub.db.Load()
+		if ldb == nil {
+			return nil, errors.New("the log database isn't open, so there are no snapshots")
 		}
-		snappedDB.Store(db)
+		if snappedDB.Load() != ldb {
+			if _, err := ldb.sql.Exec(snapshotSchema); err != nil {
+				return nil, err
+			}
+			snappedDB.Store(ldb)
+		}
+		db = &sqlDB{DB: ldb.sql}
 	}
 	// Expired ones go whenever snapshots are used; they're never served meanwhile.
-	_, err := db.sql.Exec(`DELETE FROM _snapshots WHERE expires > 0 AND expires <= ?`, time.Now().Unix())
+	_, err := db.Exec(`DELETE FROM _snapshots WHERE expires > 0 AND expires <= ?`, time.Now().Unix())
 	return db, err
 }
 
@@ -179,14 +183,14 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request) {
 	zw := gzip.NewWriter(&z)
 	zw.Write(data)
 	zw.Close()
-	res, err := db.sql.Exec(`INSERT INTO _snapshots (key, slug, t, expires, user, name, range_from, range_to, size, data, background)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, key, d.Slug, sn.Created, sn.Expires, name, sn.Name, in.From, in.To,
-		len(data)+len(bg), z.Bytes(), bg)
+	var id int64
+	err = db.QueryRow(`INSERT INTO _snapshots (key, slug, t, expires, "user", name, range_from, range_to, size, data, background)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, key, d.Slug, sn.Created, sn.Expires, name, sn.Name, in.From, in.To,
+		len(data)+len(bg), z.Bytes(), bg).Scan(&id)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	id, _ := res.LastInsertId()
 	writeJSON(w, map[string]any{"id": id, "key": key, "url": "/s/" + key, "expires": sn.Expires})
 }
 
@@ -441,7 +445,7 @@ func (s *Server) snapshotData(w http.ResponseWriter, r *http.Request, col string
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return nil, 0, false
 	}
-	err = db.sql.QueryRow(`SELECT `+col+`, t FROM _snapshots WHERE key = ? AND (expires = 0 OR expires > ?)`,
+	err = db.QueryRow(`SELECT `+col+`, t FROM _snapshots WHERE key = ? AND (expires = 0 OR expires > ?)`,
 		r.PathValue("key"), time.Now().Unix()).Scan(&b, &t)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.Error(w, "no such snapshot: it may have expired or been deleted", http.StatusNotFound)
@@ -465,7 +469,7 @@ func (s *Server) listSnapshots(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	rows, err := db.sql.Query(`SELECT id, key, t, expires, user, name, range_from, range_to, size FROM _snapshots WHERE slug = ? ORDER BY id DESC`, d.Slug)
+	rows, err := db.Query(`SELECT id, key, t, expires, "user", name, range_from, range_to, size FROM _snapshots WHERE slug = ? ORDER BY id DESC`, d.Slug)
 	if err != nil {
 		httpError(w, err)
 		return
@@ -509,7 +513,8 @@ func (s *Server) deleteSnapshot(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	res, err := db.sql.Exec(`DELETE FROM _snapshots WHERE id = ? AND slug = ?`, r.PathValue("id"), d.Slug)
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	res, err := db.Exec(`DELETE FROM _snapshots WHERE id = ? AND slug = ?`, id, d.Slug)
 	if err == nil {
 		if n, _ := res.RowsAffected(); n == 0 {
 			err = errNotFound
@@ -525,6 +530,6 @@ func (s *Server) deleteSnapshot(w http.ResponseWriter, r *http.Request) {
 // dropSnapshots deletes a deleted dashboard's snapshots.
 func (s *Server) dropSnapshots(slug string) {
 	if db, err := s.snapshotDB(); err == nil {
-		db.sql.Exec(`DELETE FROM _snapshots WHERE slug = ?`, slug)
+		db.Exec(`DELETE FROM _snapshots WHERE slug = ?`, slug)
 	}
 }

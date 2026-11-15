@@ -230,6 +230,26 @@ Set up under *Server settings → Users* (groups) and *Server settings → Login
 - **Not logged:** codes, tokens and the secret never reach the audit or the server log; errors name the step
   that failed and the provider's error code.
 
+### 9. Organizations and limits (built)
+
+Off by default; see [Organizations and limits](organizations.md).
+
+- **One organization per request**: a token's or a server source's own, else the one the request names
+  (`X-Unidash-Org`, Loki's `X-Scope-OrgID`), else the `org` cookie, else the user's last or first. Naming one the
+  user isn't a member of, or another than the token's, is refused (403) before any handler runs.
+- **The user as they are there**: every handler gets the user with that organization's permissions, so the checks
+  written before organizations still decide; an organization's administrator is an admin there and nowhere else.
+- **Server admins only**: users and logins, login and single sign-on settings, the server's rules and log profiles,
+  backups, history and object storage settings, audit settings, deleting log lines, the cluster, organizations and
+  limits. Everything else an organization's administrator may do, on its own things only.
+- **Isolation**: every item carries its organization, and another organization's is *not found*; names are unique
+  across the server and a taken one says so without saying where. Feeds, live streams, `*/<module>` widgets, log
+  streams (their organization is saved with them, also on other ingesters and in shared storage), query results
+  and their cache, history, annotations and audit entries are each organization's own. Another instance passing a
+  request on says its organization, signed with the user it acts for.
+- **Limits** hold each organization, and each user, to its share of what comes in, what's kept and how hard it
+  queries, and answer with the limit that was hit.
+
 ## What's next
 
 1. **With the first remote module**:

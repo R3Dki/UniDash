@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,16 +19,21 @@ import (
 // The query API's endpoints (/api/query…). Every one only sees the streams of feeds the
 // caller may read, the same rule as GET /api/feeds/….
 
-// visibleStreams returns the rule for which streams r may read. Parts of a query call it at once.
+// visibleStreams returns the rule for which streams r may read: its organization's (orgs.go), of feeds it may
+// read. Parts of a query call it at once.
 func (s *Server) visibleStreams(r *http.Request) func(st *logStream) bool {
 	seen := map[string]bool{}
+	org := s.orgOf(r)
 	var mu sync.Mutex
 	return func(st *logStream) bool {
+		if !sameOrg(org, orgID(st.org)) {
+			return false
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		ok, known := seen[st.feed]
 		if !known {
-			ok = r == nil || s.allowed(r, st.feed, "") // no request: the server itself
+			ok = r == nil || s.mayRead(r, st.feed, "") // no request: the server itself
 			seen[st.feed] = ok
 		}
 		return ok
@@ -141,11 +147,9 @@ func (s *Server) getQueryContext(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var streams []*logStream
-	ls.mu.Lock()
-	if st := ls.byID[id]; st != nil {
+	if st := ls.streamByID(id); st != nil {
 		streams = append(streams, st)
 	}
-	ls.mu.Unlock()
 	if len(streams) == 0 || !s.visibleStreams(r)(streams[0]) {
 		http.Error(w, "no such stream", http.StatusNotFound)
 		return
@@ -187,10 +191,10 @@ func (s *Server) queryParams(w http.ResponseWriter, r *http.Request) (*runQuery,
 		return nil, nil, false
 	}
 	from, to, ok := queryWindow(w, r)
-	if !ok {
+	if !ok || !s.queryRange(w, r, from, to) { // quota.go
 		return nil, nil, false
 	}
-	rq := &runQuery{ls: ls, see: s.visibleStreams(r), history: s.historyLines(r), who: s.seeKey(r), from: from, to: to, limit: 100, forward: q.Get("direction") == "forward"}
+	rq := &runQuery{ls: ls, see: s.visibleStreams(r), history: s.historyLines(r), who: s.seeKey(r), peerAs: s.peerAs(r), from: from, to: to, limit: 100, forward: q.Get("direction") == "forward"}
 	if n, err := strconv.Atoi(q.Get("limit")); err == nil {
 		rq.limit = n
 	}
@@ -400,25 +404,7 @@ func (s *Server) postQueryDelete(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	expr, err := parseLogQL(in.Query)
-	le, isLog := expr.(*lqLogExpr)
-	if err == nil && !isLog {
-		err = errors.New("give a log query: a selector and line filters")
-	}
-	var filters []lineStep
-	for _, st := range func() []lqStage {
-		if le == nil {
-			return nil
-		}
-		return le.Pipeline
-	}() {
-		lf, ok := st.(*lqLineFilter)
-		if !ok {
-			err = errors.New("only line filters (|=, !=, |~, !~) can choose lines to delete")
-			break
-		}
-		filters = append(filters, compileLineFilter(lf))
-	}
+	le, drop, err := deleteQuery(in.Query)
 	from, ok1 := parseLogTime(in.From.String())
 	to, ok2 := parseLogTime(in.To.String())
 	if err == nil && (!ok1 || !ok2 || from >= to) {
@@ -428,11 +414,12 @@ func (s *Server) postQueryDelete(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	drop := func(line string) bool {
-		c := &lineCtx{line: line}
-		return runSteps(filters, c)
+	var n int
+	if ls.cluster != nil { // every ingester deletes its copies (cluster_logs.go)
+		n, err = ls.cluster.delete(r.Context(), in.Query, from, to)
+	} else {
+		n, err = ls.deleteLines(r.Context(), ls.streamsWhere(selectorMatch(le.Matchers)), from, to, drop)
 	}
-	n, err := ls.deleteLines(r.Context(), ls.streamsWhere(selectorMatch(le.Matchers)), from, to, drop)
 	ls.cacheDeleted(from, to)
 	if err != nil {
 		httpError(w, err)
@@ -441,6 +428,27 @@ func (s *Server) postQueryDelete(w http.ResponseWriter, r *http.Request) {
 	who, _ := s.who(r)
 	log.Printf("log store: %s deleted %d lines matching %s", who, n, in.Query)
 	writeJSON(w, map[string]any{"deleted": n})
+}
+
+// deleteQuery reads a delete's query, a selector and line filters only, and says which lines it drops.
+func deleteQuery(query string) (*lqLogExpr, func(line string) bool, error) {
+	expr, err := parseLogQL(query)
+	if err != nil {
+		return nil, nil, err
+	}
+	le, isLog := expr.(*lqLogExpr)
+	if !isLog {
+		return nil, nil, errors.New("give a log query: a selector and line filters")
+	}
+	var filters []lineStep
+	for _, st := range le.Pipeline {
+		lf, ok := st.(*lqLineFilter)
+		if !ok {
+			return nil, nil, errors.New("only line filters (|=, !=, |~, !~) can choose lines to delete")
+		}
+		filters = append(filters, compileLineFilter(lf))
+	}
+	return le, func(line string) bool { return runSteps(filters, &lineCtx{line: line}) }, nil
 }
 
 // historyLines lets range functions read numeric history too, as streams labeled feed, module
@@ -460,45 +468,65 @@ func (s *Server) historyLines(r *http.Request) func(ms []lqMatcher) moreLines {
 		}
 		return ok
 	}
+	ctx := s.ctx
+	if r != nil {
+		ctx = r.Context()
+	}
+	return s.historyFor(ctx, see)
+}
+
+// historyFor is historyLines for the feeds see allows.
+func (s *Server) historyFor(ctx context.Context, see func(feed string) bool) func(ms []lqMatcher) moreLines {
 	return func(ms []lqMatcher) moreLines {
 		return func(from, to int64, emit func(c *lineCtx) bool) error {
-			db := s.hub.db.Load()
-			if db == nil {
-				return nil
-			}
-			match := selectorMatch(ms)
-			rows, err := db.sql.Query("SELECT feed, module FROM _feeds")
-			if err != nil {
+			more := true
+			err := s.localHistoryLines(ms, from, to, see, func(c *lineCtx) bool { more = emit(c); return more })
+			if err != nil || !more {
 				return err
 			}
-			var feeds [][3]string
-			for rows.Next() {
-				var f [3]string
-				rows.Scan(&f[0], &f[1])
-				feeds = append(feeds, f)
-			}
-			rows.Close()
-			for _, f := range feeds {
-				labels := map[string]string{"feed": f[0], "module": f[1]}
-				if src, _, _ := strings.Cut(f[0], "/"); src != "server" {
-					labels["agent"] = src
-				}
-				if !match(labels) || !see(f[0]) {
-					continue
-				}
-				if !historyRows(db, f[0], f[1], labels, from, to, emit) {
-					return nil
-				}
-			}
+			return s.peerHistoryLines(ctx, ms, from, to, see, emit) // cluster_history.go
+		}
+	}
+}
+
+// localHistoryLines emits the history in this instance's database of the feeds matching ms that see
+// allows (every one, for nil), until emit says stop.
+func (s *Server) localHistoryLines(ms []lqMatcher, from, to int64, see func(feed string) bool, emit func(c *lineCtx) bool) error {
+	db := s.hub.db.Load()
+	if db == nil {
+		return nil
+	}
+	match := selectorMatch(ms)
+	rows, err := db.hist.Query("SELECT feed, module FROM _feeds")
+	if err != nil {
+		return err
+	}
+	var feeds [][3]string
+	for rows.Next() {
+		var f [3]string
+		rows.Scan(&f[0], &f[1])
+		feeds = append(feeds, f)
+	}
+	rows.Close()
+	for _, f := range feeds {
+		labels := map[string]string{"feed": f[0], "module": f[1]}
+		if src, _, _ := strings.Cut(f[0], "/"); src != "server" {
+			labels["agent"] = src
+		}
+		if !match(labels) || see != nil && !see(f[0]) {
+			continue
+		}
+		if !historyRows(db, f[0], f[1], labels, from, to, emit) {
 			return nil
 		}
 	}
+	return nil
 }
 
 // historyRows emits a feed's rows and points between from and to; false if emit said stop.
 func historyRows(db *logDB, feed, module string, labels map[string]string, from, to int64, emit func(c *lineCtx) bool) bool {
 	for _, td := range db.tablesOf(module) {
-		rows, err := db.sql.Query("SELECT t, "+td.list+" FROM "+quote(td.name)+" WHERE feed = ? AND t >= ? AND t < ? ORDER BY t", feed, from, to)
+		rows, err := db.hist.Query("SELECT t, "+td.list+" FROM "+td.table+" WHERE feed = ? AND t >= ? AND t < ? ORDER BY t", feed, from, to)
 		if err != nil {
 			continue
 		}
@@ -526,7 +554,7 @@ func historyRows(db *logDB, feed, module string, labels map[string]string, from,
 		}
 		rows.Close()
 	}
-	rows, err := db.sql.Query("SELECT t, field, avg FROM _points WHERE feed = ? AND t >= ? AND t < ? ORDER BY t, every", feed, from/1e9, to/1e9+1)
+	rows, err := db.hist.Query("SELECT t, field, avg FROM _points WHERE feed = ? AND t >= ? AND t < ? ORDER BY t, every", feed, from/1e9, to/1e9+1)
 	if err != nil {
 		return true
 	}

@@ -21,7 +21,8 @@ import (
 
 // Backups are folders in data/backups named "<local time>-<reason>": logdb.sqlite, a copy of the
 // log database, logs.sqlite, a copy of the log store, and in settings/ the server's state.json, its TLS key and certificate, the
-// dashboard backgrounds, and a copy of the audit log for safekeeping.
+// dashboard backgrounds, and a copy of the audit log for safekeeping. With -db, the state, backgrounds, versions,
+// snapshots and annotations come from PostgreSQL into the same files, and a restore writes them back there.
 var (
 	backupRe = regexp.MustCompile(`^\d{8}-\d{6}-(auto|manual|before-restore)(-\d+)?$`)
 	backupMu sync.Mutex // one backup or restore at a time
@@ -152,6 +153,9 @@ func (s *Server) backup(reason string) (backupInfo, error) {
 	}
 	dir := filepath.Join(s.backupDir(), name)
 	err := db.snapshot(filepath.Join(dir, "logdb.sqlite"))
+	if err == nil && s.pg != nil { // dashboard data from PostgreSQL goes where it would be without it
+		err = copyDashData(s.pg, filepath.Join(dir, "logdb.sqlite"), true)
+	}
 	if ls := s.hub.logs.Load(); err == nil && ls != nil {
 		err = ls.snapshot(filepath.Join(dir, "logs.sqlite"))
 	}
@@ -214,6 +218,11 @@ func (s *Server) pruneBackups() {
 			if err := os.RemoveAll(filepath.Join(s.backupDir(), b.Name)); err != nil {
 				log.Printf("backup: %v", err)
 			}
+		}
+	}
+	if ls := s.hub.logs.Load(); ls != nil { // objects only pruned backups had, since a restore (objstore.go)
+		if err := ls.releaseOrphans(s.backupDir()); err != nil {
+			log.Printf("backup: %v", err)
 		}
 	}
 }
@@ -382,11 +391,22 @@ func (s *Server) restore(src string, settings bool) error {
 			return err
 		}
 	}
-	if _, err := s.backup("before-restore"); err != nil {
+	before, err := s.backup("before-restore")
+	if err != nil {
 		return err
+	}
+	if ls := s.hub.logs.Load(); hasLogs && ls != nil { // before anything changes, so a failure leaves all as it was
+		if err := ls.orphansInto(tmpLogs, before.Name); err != nil {
+			return err
+		}
 	}
 	if settings {
 		if err := s.restoreSettings(tmpSettings); err != nil {
+			return err
+		}
+	}
+	if s.pg != nil {
+		if err := copyDashData(s.pg, tmpDB, false); err != nil {
 			return err
 		}
 	}
@@ -423,8 +443,9 @@ func (s *Server) restoreSettings(dir string) error {
 				logins[k] = l
 			}
 		}
+		key := st.Cluster.Key // the other instances still sign with it
 		*st = *saved
-		st.Logins = logins
+		st.Logins, st.Cluster.Key = logins, key
 		return nil
 	})
 	if err != nil {
@@ -439,7 +460,10 @@ func (s *Server) restoreSettings(dir string) error {
 	if err := os.RemoveAll(bg); err != nil {
 		return err
 	}
-	return copyTree(filepath.Join(dir, "backgrounds"), bg)
+	if err := copyTree(filepath.Join(dir, "backgrounds"), bg); err != nil || s.st.pg == nil {
+		return err
+	}
+	return s.st.pushFiles("backgrounds")
 }
 
 // forgetHistory drops the kept messages of every feed that keeps history.

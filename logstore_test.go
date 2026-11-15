@@ -101,8 +101,10 @@ func newLogTestServer(t *testing.T, dir string) *Server {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.lock.Close() })
+	usePGForTest(t, st)
 	logs := &Module{ID: "logs", Manifest: Manifest{Keep: 3, Logs: journalSpec}}
 	s := newServer(t.Context(), st, map[string]*Module{"logs": logs}, "")
+	sharedForTest(t, s)
 	s.openLogDB()
 	s.openLogStore()
 	return s

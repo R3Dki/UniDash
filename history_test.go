@@ -68,7 +68,7 @@ func TestHistoryCompaction(t *testing.T) {
 	}
 	points := func(where string, args ...any) map[string]stat {
 		out := map[string]stat{}
-		rows, err := s.hub.db.Load().sql.Query("SELECT feed, field, every, t, avg, min, max, n FROM _points WHERE "+where, args...)
+		rows, err := s.hub.db.Load().hist.Query("SELECT feed, field, every, t, avg, min, max, n FROM _points WHERE "+where, args...)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -87,13 +87,13 @@ func TestHistoryCompaction(t *testing.T) {
 		fmt.Sprintf("desk/weather temp 300 %d", ten):      {20, 20, 20, 1}, // the number of a mixed message; its text goes
 		fmt.Sprintf("desk/weather daily/max 300 %d", ten): {24.5, 24.5, 24.5, 1},
 	}
-	if got := points("1"); fmt.Sprint(got) != fmt.Sprint(want) {
+	if got := points("true"); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("points:\n got %v\nwant %v", got, want)
 	}
 
 	// 100 days on, the points move to the hourly stage; past pc/system's 5 days, its points go.
 	hundred := now - 100*day
-	_, err := s.hub.db.Load().sql.Exec(`INSERT INTO _points VALUES ('desk/system', 'cpu', 300, ?1, 10, 5, 20, 4),
+	_, err := s.hub.db.Load().hist.Exec(`INSERT INTO _points VALUES ('desk/system', 'cpu', 300, ?1, 10, 5, 20, 4),
 		('desk/system', 'cpu', 300, ?1 + 300, 30, 25, 40, 4), ('pc/system', 'cpu', 300, ?1, 1, 1, 1, 1)`, hundred)
 	if err != nil {
 		t.Fatal(err)
@@ -105,7 +105,7 @@ func TestHistoryCompaction(t *testing.T) {
 		t.Errorf("%d points should have moved on or gone", n)
 	}
 	var n, avg float64
-	s.hub.db.Load().sql.QueryRow("SELECT sum(n), sum(avg * n) / sum(n) FROM _points WHERE every = 3600 AND feed = 'desk/system'").Scan(&n, &avg)
+	s.hub.db.Load().hist.QueryRow("SELECT sum(n), sum(avg * n) / sum(n) FROM _points WHERE every = 3600 AND feed = 'desk/system'").Scan(&n, &avg)
 	if n != 8 || avg != 20 {
 		t.Errorf("hourly points should keep the readings' count and average: n %v avg %v", n, avg)
 	}

@@ -7,28 +7,46 @@ const badge = text => h('span', { class: 'badge' }, text);
 const count = (list, what) => list.includes('*') ? `all ${what}s` : `${list.length} ${what}${list.length === 1 ? '' : 's'}`;
 const summary = p => `${count(p.modules || [], 'module')} · ${count(p.actions || [], 'action')}`;
 
-export async function usersSection(fill) {
+const remover = fill => async (what, name) => {
+  if (confirm(`Remove the ${what} ${name}?`) && await attempt(() => api(`/${what}s/` + encodeURIComponent(name), { method: 'DELETE' })) !== undefined) fill();
+};
+
+// usersSection is the server's users, and the groups of the organization Settings is in. With organizations on
+// (orgsOn), the permissions a user's dialog edits are organization 1's; Members (orgs.js) has every organization's.
+export async function usersSection(fill, orgsOn) {
   const [list, groups, perms, boards] = await Promise.all([api('/users'), api('/groups'), api('/permissions'), api('/dashboards')]);
   const mods = perms.modules || {};
-  const remove = async (what, name) => {
-    if (confirm(`Remove the ${what} ${name}?`) && await attempt(() => api(`/${what}s/` + encodeURIComponent(name), { method: 'DELETE' })) !== undefined) fill();
-  };
+  const remove = remover(fill);
+  const limits = async name => (await import('/static/orgs.js')).userLimitsDialog(name);
   return h('section', {}, h('h3', {}, 'Users'),
     h('p', { class: 'hint' }, 'Who can log in, and what each one may see and do. Their groups add to that.'),
     h('ul', { class: 'list' }, list.map(u => h('li', {},
       h('span', {}, u.name, u.admin ? badge('Admin')
         : [u.edit && badge('Creates dashboards'), ' ', h('small', {}, summary(u) + (u.groups?.length ? ' · ' + u.groups.join(', ') : ''))],
       !u.password && badge('single sign-on only')),
-      h('button', { onclick: () => userDialog(u, mods, boards, groups, fill) }, 'Edit'),
+      h('button', { onclick: () => userDialog(u, mods, boards, groups, fill, orgsOn) }, 'Edit'),
+      h('button', { onclick: () => limits(u.name) }, 'Limits'),
       h('button', { onclick: () => remove('user', u.name) }, 'Remove')))),
-    h('div', {}, h('button', { onclick: () => userDialog(null, mods, boards, groups, fill) }, 'Add user')),
+    h('div', {}, h('button', { onclick: () => userDialog(null, mods, boards, groups, fill, orgsOn) }, 'Add user')),
+    groupsPart(groups, mods, boards, list, fill));
+}
+
+// groupsSection is the groups alone, for an organization's admins, who don't manage the server's users.
+export async function groupsSection(fill) {
+  const [list, groups, perms, boards] = await Promise.all([api('/users'), api('/groups'), api('/permissions'), api('/dashboards')]);
+  return h('section', {}, groupsPart(groups, perms.modules || {}, boards, list, fill));
+}
+
+function groupsPart(groups, mods, boards, list, fill) {
+  const remove = remover(fill);
+  return [
     h('h3', {}, 'Groups'),
     h('p', { class: 'hint' }, 'Permissions given to several users at once. Single sign-on and a logging-in proxy can put users in groups.'),
     h('ul', { class: 'list' }, groups.map(g => h('li', {},
       h('span', {}, g.name, g.edit && badge('Creates dashboards'), ' ', h('small', {}, `${summary(g)} · ${g.members.length} member${g.members.length === 1 ? '' : 's'}`)),
       h('button', { onclick: () => groupDialog(g, mods, boards, list, fill) }, 'Edit'),
       h('button', { onclick: () => remove('group', g.name) }, 'Remove')))),
-    h('div', {}, h('button', { onclick: () => groupDialog(null, mods, boards, list, fill) }, 'Add group')));
+    h('div', {}, h('button', { onclick: () => groupDialog(null, mods, boards, list, fill) }, 'Add group'))];
 }
 
 const on = l => l.firstChild.checked;
@@ -38,7 +56,7 @@ const check = (text, checked, value, onchange) => h('label', { class: 'check' },
 // permissionFields are the inputs for what a user or group p may do: create dashboards, dashboards, modules and actions.
 // mods is GET /api/permissions' modules, boards GET /api/dashboards; owner is the user's name, whose own dashboards
 // aren't listed. read() returns them for the API; hide(true) hides them all (for an admin).
-function permissionFields(p, mods, boards, owner) {
+export function permissionFields(p, mods, boards, owner) {
   const um = p.modules || [], ua = p.actions || [], ud = p.dashboards || {};
   const c = (text, checked, value) => check(text, checked, value, () => show());
   const edit = c('Can create their own dashboards', p.edit);
@@ -89,13 +107,13 @@ function permissionFields(p, mods, boards, owner) {
 }
 
 // picker is a fieldset of checkboxes, one per name; read() returns those ticked.
-function picker(legend, hint, names, picked) {
+export function picker(legend, hint, names, picked) {
   const rows = names.map(n => check(n, picked.includes(n), n));
   return { el: h('fieldset', { hidden: !names.length }, h('legend', {}, legend), h('p', { class: 'hint' }, hint), rows), read: () => rows.filter(on).map(val) };
 }
 
 // userDialog adds (u null) or edits a user.
-function userDialog(u, mods, boards, groups, fill) {
+function userDialog(u, mods, boards, groups, fill, orgsOn) {
   // A new user sees everything and presses nothing, and sees the shared dashboards.
   const perms = permissionFields(u || { modules: ['*'], actions: [], dashboards: { '*': 'view' } }, mods, boards, u?.name);
   const name = h('input', { value: u?.name || '', required: true, maxlength: 64, autocomplete: 'off', autocapitalize: 'none', disabled: !!u });
@@ -114,7 +132,8 @@ function userDialog(u, mods, boards, groups, fill) {
       fill();
     },
   }, field('Username', name), field('Password', pw, u ? 'Leave empty to keep it.' : 'At least 8 characters. Leave empty for a user who only logs in with single sign-on.'),
-  admin, groupBox.el, ...perms.els,
+  admin, orgsOn && h('p', { class: 'hint' }, 'Administrators manage the whole server and every organization. The groups and permissions below are in organization 1; Members sets them in the others.'),
+  groupBox.el, ...perms.els,
   buttons(cancel(() => d), h('button', { class: 'primary' }, 'Save'))));
 }
 

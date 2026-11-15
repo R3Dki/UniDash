@@ -1,6 +1,6 @@
 # Plan: everything Loki and Grafana have that UniDash doesn't
 
-Status (2026-11-14): phases 1 to 8 are built, and phase 9 in part.
+Status (2026-11-14): phases 1 to 9 are built.
 - Phase 1: the log format and `logs` in module.json, the log store, retention, limits, profiles, backups, moving old
   tables, the agent's state folder and its confirmed log queue, the journal module on the store.
 - Phase 2: LogQL over logs and numeric history, the query API (volume, patterns, fields, labels, context, live tail,
@@ -21,16 +21,19 @@ Status (2026-11-14): phases 1 to 8 are built, and phase 9 in part.
 - Phase 8: versions, folders, tags, search, stars and home dashboards, playlists and kiosk mode, groups (also in
   *Who can see it*), OIDC single sign-on and trusted proxy headers, provisioning (59: dashboards, sources and
   recording rules; not users and groups), library widgets (60) and snapshots (61).
-- Phase 9 in part: object storage (69: chunks older than a setting move to an S3-compatible bucket, read back through
+- Phase 9: object storage (69: chunks older than a setting move to an S3-compatible bucket, read back through
   an LRU cache on disk; the index stays in `logs.sqlite`, and keys are laid out by organization and day so per-day
   index files can join them later).
   Also query splitting and the results cache (70: parts per hour, several at once, sized by the profile; metric
   results of wholly past parts cached in memory, Redis or memcached, keyed by the caller's permissions and dropped
   when late lines, deletes or retention change their times), agents with several server addresses (71: next address
   on failure, back to the first when it answers again, pins per address) and audit events in the log store (78: the
-  admin-only feed `server/audit`, kept a year, and forwarding to a SIEM as syslog or a webhook). Not yet: PostgreSQL
-  state (72), server roles (73), cluster membership (74), live data across instances (75), organizations and quotas
-  (76, 77); then phases 10 (traces and profiles) and 11 (operations). Phase 12 (Windows and macOS agents) waits.
+  admin-only feed `server/audit`, kept a year, and forwarding to a SIEM as syslog or a webhook). Then cluster mode
+  ([cluster.md](cluster.md)): shared state in PostgreSQL (72), server roles with forwarding (73), gossip membership,
+  the ring, leases, and logs and chart history spread over instances in `local` or `shared` storage (74), live data
+  and server sources placed once across instances (75), organizations with a switcher (76) and limits per
+  organization and user (77). Next: phases 10 (traces and profiles) and 11 (operations). Phase 12 (Windows and macOS
+  agents) waits.
 
 Changes from the spec below: lines over a feed's lines-a-second limit are slowed down rather than dropped, lines over
 its label combinations keep their labels as fields, fields don't split a metric's series (like Loki's structured
@@ -538,3 +541,7 @@ Made on 2026-11-14:
 - **Clusters**: instances find each other with UniDash's own discovery (gossip between instances, from a list of
   peers or a DNS name); no external coordinator.
 - **Shared state in cluster mode**: PostgreSQL. A single instance keeps the local state file.
+- **Cluster storage** (2026-11-14): both modes, by setting. `local`: instances keep what they store, with replicas,
+  and queries ask them all. `shared`: chunks in a bucket, their index and chart history in PostgreSQL. See
+  [cluster.md](cluster.md).
+- **Organizations**: a user can belong to several, with a role in each, and switches between them.

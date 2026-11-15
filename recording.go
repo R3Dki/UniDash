@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"regexp"
+	"strconv"
 	"time"
 )
 
@@ -35,6 +36,7 @@ type RecordingRule struct {
 	Name  string `json:"name"`
 	Query string `json:"query"`
 	Every int64  `json:"every"`
+	Org   int    `json:"org,omitempty"` // 0 = 1; it reads and records that organization's lines
 	Prov         // from a provisioning file? See provision.go
 }
 
@@ -75,16 +77,20 @@ func (s *Server) recordingLoop() {
 			return
 		case <-tick.C:
 		}
+		if !s.holds("rules") { // in a cluster, another instance runs them (lease.go)
+			continue
+		}
 		var rules []RecordingRule
 		s.st.view(func(st *State) { rules = append(rules, st.Recording...) })
 		now := time.Now()
 		for _, r := range rules {
-			if now.Sub(last[r.Name]) < time.Duration(r.Every)*time.Second {
+			key := strconv.Itoa(orgID(r.Org)) + " " + r.Name // names are each organization's own
+			if now.Sub(last[key]) < time.Duration(r.Every)*time.Second {
 				continue
 			}
-			last[r.Name] = now
+			last[key] = now
 			if err := s.recordRule(s.ctx, r, now); err != nil {
-				s.hub.setStatus(s.hub.ensure("server/"+recordedModule, recordedModule, false), false, "rule "+r.Name+": "+clip(err.Error(), 200))
+				s.hub.setStatus(s.hub.ensureIn(orgID(r.Org), "server/"+recordedModule, recordedModule, false), false, "rule "+r.Name+": "+clip(err.Error(), 200))
 			}
 		}
 	}
@@ -102,7 +108,9 @@ func (s *Server) recordRule(ctx context.Context, r RecordingRule, now time.Time)
 	}
 	to := now.UnixNano()
 	step := r.Every * 1e9
-	q := &runQuery{ls: ls, see: s.visibleStreams(nil), history: s.historyLines(nil), from: to - step, to: to, step: step}
+	org := orgID(r.Org) // it reads its organization's lines and history only (orgs.go)
+	see := func(st *logStream) bool { return orgID(st.org) == org }
+	q := &runQuery{ls: ls, see: see, history: s.historyFor(ctx, func(feed string) bool { return sameOrg(org, s.feedOrg(feed)) }), from: to - step, to: to, step: step}
 	res, err := q.run(ctx, expr)
 	if err != nil {
 		return err
@@ -130,15 +138,23 @@ func (s *Server) recordRule(ctx context.Context, r RecordingRule, now time.Time)
 		return nil
 	}
 	msg, _ := json.Marshal(map[string]any{"lines": lines})
-	f := s.hub.ensure("server/"+recordedModule, recordedModule, false)
+	f := s.hub.ensureIn(org, "server/"+recordedModule, recordedModule, false)
 	f.setKeep(recordedManifest.Keep)
 	s.hub.publish(f, msg)
 	return nil
 }
 
+// getRecording lists the recording rules of the request's organization.
 func (s *Server) getRecording(w http.ResponseWriter, r *http.Request) {
-	var rules []RecordingRule
-	s.st.view(func(st *State) { rules = append([]RecordingRule{}, st.Recording...) })
+	rules := []RecordingRule{}
+	org := s.orgOf(r)
+	s.st.view(func(st *State) {
+		for _, x := range st.Recording {
+			if sameOrg(org, orgID(x.Org)) {
+				rules = append(rules, x)
+			}
+		}
+	})
 	writeJSON(w, map[string]any{"rules": rules})
 }
 
@@ -151,16 +167,23 @@ func (s *Server) putRecording(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	org := max(s.orgOf(r), 1)
 	err := s.st.update(func(st *State) error {
 		// Provisioned rules keep their mark (the client's doesn't count) and, unless editable, stay as they are.
+		// Other organizations' rules stay as they are.
 		old := map[string]RecordingRule{}
+		var others []RecordingRule
 		for _, r := range st.Recording {
-			old[r.Name] = r
+			if orgID(r.Org) == org {
+				old[r.Name] = r
+			} else {
+				others = append(others, r)
+			}
 		}
 		for i, r := range in.Rules {
 			o, had := old[r.Name]
 			delete(old, r.Name)
-			in.Rules[i].Prov = o.Prov
+			in.Rules[i].Prov, in.Rules[i].Org = o.Prov, orgTag(org)
 			if had && (o.Query != r.Query || o.Every != r.Every) && o.locked() != nil {
 				return o.locked()
 			}
@@ -170,7 +193,7 @@ func (s *Server) putRecording(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
-		st.Recording = in.Rules
+		st.Recording = append(others, in.Rules...)
 		return nil
 	})
 	if err != nil {

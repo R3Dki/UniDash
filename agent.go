@@ -103,6 +103,13 @@ func (q *ackQueue) ready(committed int64) (int64, bool) {
 	return q.done, news
 }
 
+// lost says whether a message not confirmed yet was lost (cluster mode: its write missed its quorum).
+func (q *ackQueue) lost(failed func(seq int64) bool) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return slices.ContainsFunc(q.q, func(m [2]int64) bool { return failed(m[1]) })
+}
+
 func (c *agentConn) kick() { c.once.Do(func() { close(c.kicked) }) }
 
 func (c *agentConn) send(cmd any) error {
@@ -150,12 +157,18 @@ func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	c := &agentConn{name: name, addr: remoteHost(r), mods: map[string]*Manifest{}, feeds: map[string]*feed{},
 		cmds: make(chan []byte, 64), kicked: make(chan struct{}), rules: &s.rules}
+	org := 1
+	s.st.view(func(st *State) {
+		if a := st.Agents[name]; a != nil {
+			org = orgID(a.Org) // its feeds are its organization's (orgs.go), also those made before it was
+		}
+	})
 	for id, m := range hello.Modules {
 		if len(c.mods) >= 200 || !nameRe.MatchString(id) || m == nil || m.check(id) != nil {
 			continue
 		}
 		c.mods[id] = m
-		f := s.hub.ensure(name+"/"+id, id, true)
+		f := s.hub.ensureIn(org, name+"/"+id, id, true)
 		f.setKeep(m.Keep)
 		c.feeds[id] = f
 		if db := s.hub.db.Load(); db != nil {
@@ -251,7 +264,11 @@ func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
 		case <-acks.C:
 			committed := int64(math.MaxInt64) // without a log store there's nothing to wait for
 			if ls := s.hub.logs.Load(); ls != nil {
-				committed = ls.committed.Load()
+				var failed func(int64) bool
+				if committed, failed = ls.saved(); failed != nil && c.acks.lost(failed) {
+					log.Printf("agent %s: log lines didn't reach enough ingesters; ending its session so it sends them again", name)
+					return
+				}
 			}
 			n, news := c.acks.ready(committed)
 			if !news {
@@ -395,6 +412,7 @@ func (m *meter) Read(p []byte) (int, error) {
 
 type agent struct {
 	targets []agentTarget // the server's addresses, in order of preference
+	tmu     sync.RWMutex  // guards targets while addTargets appends to it (roles.go)
 	cur     atomic.Int32  // the one in use
 	back    atomic.Int32  // an earlier one that answers again, to move back to; -1 for none
 	token   string
@@ -435,9 +453,17 @@ type agentTarget struct {
 	from   string       // as configured
 	url    string       // where it is: https:// once the server moved it there (lifecycle.go)
 	client *http.Client // checks this address's pin, if it has one
+
+	noAgents bool // a cluster instance that sent the agent to its ingesters instead
 }
 
-func (a *agent) target() *agentTarget { return &a.targets[a.cur.Load()] }
+func (a *agent) target() *agentTarget { return a.targetAt(a.cur.Load()) }
+
+func (a *agent) targetAt(i int32) *agentTarget {
+	a.tmu.RLock()
+	defer a.tmu.RUnlock()
+	return &a.targets[i]
+}
 
 // agentRun is a module running with these settings.
 type agentRun struct {
@@ -773,9 +799,9 @@ func (a *agent) watchEarlier(ctx context.Context, cur int32, cancel context.Canc
 		case <-tick.C:
 		}
 		for i := range cur {
-			if a.answers(ctx, &a.targets[i]) {
+			if t := a.targetAt(i); a.takesAgents(i) && a.answers(ctx, t) {
 				a.back.Store(i)
-				cancel(fmt.Errorf("%s answers again", a.targets[i].url))
+				cancel(fmt.Errorf("%s answers again", t.url))
 				return
 			}
 		}
@@ -820,8 +846,11 @@ func (a *agent) session() error {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("server said %s: %s", resp.Status, strings.TrimSpace(string(b)))
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10)) // room for a cluster's list of ingesters
+		if resp.StatusCode == http.StatusServiceUnavailable && a.addTargets(b) {
+			return errors.New("this cluster instance doesn't take agents; trying its ingesters")
+		}
+		return fmt.Errorf("server said %s: %s", resp.Status, clip(strings.TrimSpace(string(b)), 512))
 	}
 	log.Printf("connected to %s", t.url)
 	if i := a.cur.Load(); i > 0 {

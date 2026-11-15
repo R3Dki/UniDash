@@ -40,9 +40,15 @@ type State struct {
 	Playlists  map[string]*Playlist  `json:"playlists,omitempty"` // by slug; see playlists.go
 	Groups     map[string]*Group     `json:"groups"`              // users get their groups' permissions on top of their own; see groups.go
 	ObjStore   ObjectStoreSettings   `json:"objectStore"`         // older log chunks in a bucket; see objstore.go
+	Cluster    ClusterSettings       `json:"cluster"`             // shared by a cluster's instances; see cluster.go
 
 	// Widgets shared by dashboards, by id; see library.go.
 	Library map[string]*LibraryWidget `json:"library,omitempty"`
+
+	// Organizations (orgs.go): by id, as a decimal string; organization 1 ("Main") is everything from before.
+	Orgs   map[string]*Org `json:"orgs,omitempty"`
+	OrgsOn bool            `json:"orgsOn,omitempty"` // off: everything is organization 1, as before there were any
+	OrgSeq int             `json:"orgSeq,omitempty"` // the last id given, so a deleted organization's is never given again
 }
 
 // An APIToken lets a program use the API as a user: Grafana reading logs, a script, a log
@@ -54,6 +60,7 @@ type APIToken struct {
 	Scope   string `json:"scope"`   // "read" (GET only) or "full"
 	Expires int64  `json:"expires"` // unix seconds; 0 = never
 	Created int64  `json:"created"`
+	Org     int    `json:"org,omitempty"` // the organization it acts in; 0 = 1
 }
 
 type User struct {
@@ -68,11 +75,22 @@ type User struct {
 	Favorites  []string          `json:"favorites,omitempty"` // starred dashboards, by slug: first on the dashboard list
 	Home       string            `json:"home,omitempty"`      // the dashboard / opens for them; "" = the list
 	Groups     []string          `json:"groups,omitempty"`    // their groups' permissions add to theirs; single sign-on can set them
+
+	// Organizations (orgs.go): the fields above are the user's membership of organization 1.
+	OrgAdmin bool                `json:"orgAdmin,omitempty"` // administers organization 1 without being an admin of the server
+	NoMain   bool                `json:"noMain,omitempty"`   // not a member of organization 1
+	Orgs     map[int]*Membership `json:"orgs,omitempty"`     // their other organizations
+	LastOrg  int                 `json:"lastOrg,omitempty"`  // the one they last switched to
+	Limits   *Limits             `json:"limits,omitempty"`   // quota.go; nil = none
+
+	org    int  // who() acts in this organization (0: 1, as stored)
+	server bool // who()'s copy for an organization: the stored Admin, a server admin
 }
 
 // A Group gives its members (users whose Groups name it) its permissions on top of their own. Being an
 // admin isn't one of them: that stays per user.
 type Group struct {
+	Org        int               `json:"org,omitempty"` // 0 = 1
 	Edit       bool              `json:"edit"`
 	Modules    []string          `json:"modules"`
 	Actions    []string          `json:"actions"`
@@ -132,6 +150,7 @@ type AgentInfo struct {
 	Modules []string                `json:"modules"`          // as last reported, so widgets can be set up while it's offline
 	Config  map[string]*AgentModule `json:"config,omitempty"` // module id → settings from the server
 	Setup   *AgentSetup             `json:"setup,omitempty"`  // what its built-in agent module sends; nil = the defaults
+	Org     int                     `json:"org,omitempty"`    // 0 = 1
 }
 
 // AgentModule is how the server configures one of an agent's modules.
@@ -156,6 +175,7 @@ type Instance struct {
 	Module   string            `json:"module"`
 	Settings map[string]string `json:"settings"`
 	RunAs    string            `json:"runAs,omitempty"` // its key has this user's permissions; "" = full access
+	Org      int               `json:"org,omitempty"`   // 0 = 1
 	Prov                       // from a provisioning file? See provision.go
 }
 
@@ -175,6 +195,7 @@ type Dashboard struct {
 	Tags         []string          `json:"tags,omitempty"`      // up to 10, to search and filter the list by
 	Saved        int64             `json:"saved,omitempty"`     // unix seconds of its last save; its versions (versions.go) keep it
 	SavedBy      string            `json:"savedBy,omitempty"`   // who saved it last
+	Org          int               `json:"org,omitempty"`       // 0 = 1
 	Prov                           // from a provisioning file? See provision.go
 }
 
@@ -232,7 +253,7 @@ type Rules struct {
 	QuerySplit    int64  `json:"querySplit"`    // seconds: a longer query runs as one part per this much time (logcache.go); 0 = never split
 	QueryParallel int    `json:"queryParallel"` // parts of one query run at once
 	QueryCache    int64  `json:"queryCache"`    // bytes of memory for metric results of past intervals; 0 = no cache
-	QueryCacheURL string `json:"queryCacheUrl"` // "redis://[:password@]host:6379" or "memcached://host:11211" keeps them there instead
+	QueryCacheURL string `json:"queryCacheUrl"` // "redis://[user:password@]host:6379[/db]" or "memcached://host:11211" keeps them there instead
 }
 
 // logProfiles are the presets for the log store's limits: a Raspberry Pi, a server, a cluster node.
@@ -292,6 +313,7 @@ type store struct {
 	mu   sync.Mutex
 	s    *State
 	lock *os.File
+	pg   *pgState // the state is in PostgreSQL (-db, pgstate.go); nil: in state.json
 }
 
 // openStore loads the data directory and locks it, so a second server or a password change
@@ -324,7 +346,7 @@ func parseState(b []byte) (*State, error) {
 	// Defaults first: fields missing from an older state.json keep them.
 	s := &State{Rules: defaultRules, Login: LoginSettings{AutoLogin: true, CreateUsers: true},
 		Backup: BackupSettings{Every: "daily", MaxAge: 30 * 24 * 3600, Limit: 7}, History: defaultHistory, ObjStore: defaultObjectStore,
-		Audit: AuditSettings{Keep: 365 * 24 * 3600}}
+		Audit: AuditSettings{Keep: 365 * 24 * 3600}, Cluster: ClusterSettings{Replicas: 3, Storage: "local"}}
 	s.History.Stages = slices.Clone(defaultHistory.Stages)
 	s.History.Rules = map[string]HistoryRule{}
 	if b != nil {
@@ -373,6 +395,9 @@ func parseState(b []byte) (*State, error) {
 
 // update runs fn under the lock and saves. fn must check its input before changing anything.
 func (st *store) update(fn func(*State) error) error {
+	if st.pg != nil {
+		return st.pgUpdate(fn)
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	if err := fn(st.s); err != nil {

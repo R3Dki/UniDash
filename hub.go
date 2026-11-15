@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,7 +14,8 @@ import (
 // latest messages for new viewers and the API, and passes each new one to every subscriber.
 type feed struct {
 	id, module string
-	prefix     []byte // start of this feed's server-sent event frames
+	prefix     []byte       // start of this feed's server-sent event frames
+	orgN       atomic.Int32 // its organization (orgs.go)
 
 	mu    sync.Mutex
 	keep  int
@@ -42,6 +44,8 @@ func (f *feed) latest() json.RawMessage {
 	return f.payload(f.msgs[len(f.msgs)-1])
 }
 
+func (f *feed) org() int { return int(f.orgN.Load()) }
+
 // payload returns the message inside one of the feed's frames.
 func (f *feed) payload(frame []byte) []byte { return frame[len(f.prefix) : len(frame)-3] }
 
@@ -69,6 +73,7 @@ type client struct {
 	feeds   []*feed
 	modules []string
 	board   string
+	org     int // the organization whose feeds of modules it gets; 0: every one's (another instance)
 }
 
 func newClient(max int) *client { return &client{max: max, wake: make(chan struct{}, 1)} }
@@ -103,6 +108,11 @@ type hub struct {
 	onStatus  func(f *feed, off bool, err string) // optional: called after a feed's status changes
 	noHistory atomic.Pointer[map[string]bool]     // feeds and modules not to save
 
+	combine atomic.Pointer[func(f *feed, off bool, err string)] // cluster mode: setStatus goes here, as other instances count too (cluster_live.go)
+
+	orgOf  func(id string) int                      // a feed's organization (orgs.go); nil: 1
+	intake func(f *feed, org int, lines, bytes int) // holds log lines to their organization's rates (quota.go); nil: none
+
 	mu       sync.RWMutex
 	feeds    map[string]*feed
 	watchers map[string][]*client // module → clients watching "*/<module>"
@@ -119,21 +129,48 @@ func (h *hub) lookup(id string) *feed {
 	return h.feeds[id]
 }
 
+// feedKey is where an organization's feed is kept: the server's own log feeds (server/push…) are one per
+// organization, the rest one each.
+func feedKey(org int, id string) string {
+	if org > 1 && perOrgFeed(id) {
+		return id + "\x00" + strconv.Itoa(org)
+	}
+	return id
+}
+
+// lookupIn is lookup for an organization: its own copy of the server's own log feeds.
+func (h *hub) lookupIn(org int, id string) *feed { return h.lookup(feedKey(org, id)) }
+
 // ensure returns the feed, creating it (offline if off is set) when it doesn't exist yet.
-func (h *hub) ensure(id, module string, off bool) *feed {
-	if f := h.lookup(id); f != nil {
+func (h *hub) ensure(id, module string, off bool) *feed { return h.ensureIn(0, id, module, off) }
+
+// ensureIn is ensure for a feed of an organization: org's copy of the server's own log feeds, else the feed,
+// moved to org if it's another (an agent or source made again in another organization). org 0 is the feed's own.
+func (h *hub) ensureIn(org int, id, module string, off bool) *feed {
+	key := feedKey(org, id)
+	if f := h.lookup(key); f != nil {
+		if org > 0 && f.org() != org {
+			f.orgN.Store(int32(org))
+		}
 		return f
+	}
+	if org == 0 {
+		org = 1
+		if h.orgOf != nil && !perOrgFeed(id) {
+			org = orgID(h.orgOf(id)) // before taking h.mu: it takes the store's lock
+		}
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if f := h.feeds[id]; f != nil {
+	if f := h.feeds[key]; f != nil {
 		return f
 	}
 	idj, _ := json.Marshal(id)
 	modj, _ := json.Marshal(module)
 	prefix := append(append(append(append([]byte(`data: {"f":`), idj...), `,"m":`...), modj...), `,"d":`...)
 	f := &feed{id: id, module: module, prefix: prefix, keep: 1, off: off}
-	h.feeds[id] = f
+	f.orgN.Store(int32(org))
+	h.feeds[key] = f
 	return f
 }
 
@@ -167,7 +204,14 @@ func (h *hub) publishLogs(ls *logStore, sp *LogSpec, f *feed, msg []byte) (seq i
 	if h.unsaved(f) {
 		return 0
 	}
-	seq, err := ls.appendLines(f.id, f.module, lines, true)
+	if h.intake != nil {
+		n := 0
+		for i := range lines {
+			n += len(lines[i].line) + len(lines[i].fields)
+		}
+		h.intake(f, f.org(), len(lines), n)
+	}
+	seq, err := ls.appendLines(f.org(), f.id, f.module, lines, true)
 	h.saved(f, err)
 	return seq
 }
@@ -221,6 +265,17 @@ func (h *hub) add(f *feed, msg []byte) (keep int) {
 
 // setStatus marks a feed offline or failing ("" clears the error) and tells viewers if that changed.
 func (h *hub) setStatus(f *feed, off bool, err string) {
+	if c := h.combine.Load(); c != nil {
+		(*c)(f, off, err)
+		return
+	}
+	if h.showStatus(f, off, err) && h.onStatus != nil {
+		h.onStatus(f, off, err)
+	}
+}
+
+// showStatus shows viewers the feed's status, and says whether it changed.
+func (h *hub) showStatus(f *feed, off bool, err string) bool {
 	f.mu.Lock()
 	changed := f.off != off || f.err != err
 	f.off, f.err = off, err
@@ -228,10 +283,8 @@ func (h *hub) setStatus(f *feed, off bool, err string) {
 	f.mu.Unlock()
 	if changed {
 		h.send(f, subs, frame)
-		if h.onStatus != nil {
-			h.onStatus(f, off, err)
-		}
 	}
+	return changed
 }
 
 func (h *hub) send(f *feed, subs []*client, frame []byte) {
@@ -242,7 +295,9 @@ func (h *hub) send(f *feed, subs []*client, frame []byte) {
 	watchers := h.watchers[f.module]
 	h.mu.RUnlock()
 	for _, c := range watchers {
-		c.push(frame)
+		if c.org == 0 || c.org == f.org() {
+			c.push(frame)
+		}
 	}
 }
 
@@ -266,7 +321,7 @@ func (h *hub) subscribe(c *client, board string, feeds []*feed, modules []string
 	h.boards[board][c] = true
 	var matching []*feed
 	for _, f := range h.feeds {
-		if slices.Contains(modules, f.module) {
+		if slices.Contains(modules, f.module) && (c.org == 0 || c.org == f.org()) {
 			matching = append(matching, f)
 		}
 	}

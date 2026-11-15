@@ -1,10 +1,11 @@
 package main
 
 // Annotations are events marked on time charts: a deploy, a reboot, a rule firing, a note. They
-// live in the log database's _annotations table (so backups carry them), created on first use:
+// live in the log database's _annotations table (so backups carry them; with -db, in PostgreSQL), created on first use:
 // t and end are unix nanoseconds there, milliseconds in the API, as in JavaScript.
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"log"
@@ -27,11 +28,12 @@ type annotation struct {
 	Feed      string   `json:"feed,omitempty"`      // about that feed: only who may read it sees it
 	User      string   `json:"user,omitempty"`      // who added it; "" for the server itself
 	Tone      string   `json:"tone,omitempty"`      // accent, good, warn, bad, neutral or off
+	Org       int      `json:"-"`                   // its organization (orgs.go); NULL in the table is 1
 }
 
 const annotationSchema = `
 CREATE TABLE IF NOT EXISTS _annotations (id INTEGER PRIMARY KEY, t INTEGER NOT NULL, "end" INTEGER, text TEXT NOT NULL,
-	tags TEXT NOT NULL, dashboard TEXT, feed TEXT, user TEXT, tone TEXT);
+	tags TEXT NOT NULL, dashboard TEXT, feed TEXT, "user" TEXT, tone TEXT, org INTEGER);
 CREATE INDEX IF NOT EXISTS _annotations_t ON _annotations (t);
 `
 
@@ -40,8 +42,21 @@ var annotationTones = []string{"", "accent", "good", "warn", "bad", "neutral", "
 // annotatedDB is the log database whose _annotations table is known to exist; a restore opens a new one.
 var annotatedDB atomic.Pointer[logDB]
 
+// annotatedPG is the PostgreSQL database whose _annotations table is known to have its org column.
+var annotatedPG atomic.Pointer[sql.DB]
+
 // annotationDB returns the log database with its _annotations table, or nil if it isn't open.
-func (s *Server) annotationDB() (*logDB, error) {
+func (s *Server) annotationDB() (*sqlDB, error) {
+	if s.pg != nil {
+		db := &sqlDB{DB: s.pg, pg: true}
+		if annotatedPG.Load() != s.pg { // tables from before organizations lack it
+			if _, err := db.Exec(`ALTER TABLE _annotations ADD COLUMN IF NOT EXISTS org INTEGER`); err != nil {
+				return nil, err
+			}
+			annotatedPG.Store(s.pg)
+		}
+		return db, nil
+	}
 	db := s.hub.db.Load()
 	if db == nil {
 		return nil, errors.New("the log database isn't open")
@@ -50,9 +65,16 @@ func (s *Server) annotationDB() (*logDB, error) {
 		if _, err := db.sql.Exec(annotationSchema); err != nil {
 			return nil, err
 		}
+		var n int
+		db.sql.QueryRow("SELECT count(*) FROM pragma_table_info('_annotations') WHERE name = 'org'").Scan(&n)
+		if n == 0 { // a table from before organizations
+			if _, err := db.sql.Exec("ALTER TABLE _annotations ADD COLUMN org INTEGER"); err != nil {
+				return nil, err
+			}
+		}
 		annotatedDB.Store(db)
 	}
-	return db, nil
+	return &sqlDB{DB: db.sql}, nil
 }
 
 // addAnnotation checks and saves one, returning its id. Rule steps can call it too.
@@ -80,13 +102,11 @@ func (s *Server) addAnnotation(a annotation) (int64, error) {
 		return 0, err
 	}
 	tags, _ := json.Marshal(append([]string{}, a.Tags...)) // [] rather than null
-	res, err := db.sql.Exec(`INSERT INTO _annotations (t, "end", text, tags, dashboard, feed, user, tone)
-		VALUES (?, nullif(?, 0), ?, ?, nullif(?, ''), nullif(?, ''), nullif(?, ''), nullif(?, ''))`,
-		a.Time*1e6, a.End*1e6, a.Text, string(tags), a.Dashboard, a.Feed, a.User, a.Tone)
-	if err != nil {
-		return 0, err
-	}
-	return res.LastInsertId()
+	var id int64
+	err = db.QueryRow(`INSERT INTO _annotations (t, "end", text, tags, dashboard, feed, "user", tone, org)
+		VALUES (?, ?, ?, ?, nullif(?, ''), nullif(?, ''), nullif(?, ''), nullif(?, ''), ?) RETURNING id`,
+		a.Time*1e6, sql.NullInt64{Int64: a.End * 1e6, Valid: a.End != 0}, a.Text, string(tags), a.Dashboard, a.Feed, a.User, a.Tone, orgID(a.Org)).Scan(&id)
+	return id, err
 }
 
 // annotationTime reads a time from JSON: unix seconds, milliseconds or nanoseconds, or RFC 3339; as milliseconds.
@@ -123,17 +143,22 @@ func (s *Server) getAnnotations(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	where := `t <= ?1 AND coalesce("end", t) >= ?2 AND (?3 = '' OR dashboard = ?3 OR dashboard IS NULL) AND (?4 = '' OR feed = ?4 OR feed IS NULL)`
-	args := []any{to, from, board, feed}
+	each := "json_each(tags)"
+	if db.pg {
+		each = "jsonb_array_elements_text(tags::jsonb)"
+	}
+	where := `t <= ?1 AND coalesce("end", t) >= ?2 AND (?3 = '' OR dashboard = ?3 OR dashboard IS NULL) AND (?4 = '' OR feed = ?4 OR feed IS NULL)
+		AND (?5 = 0 OR coalesce(org, 1) = ?5)` // its organization's (orgs.go)
+	args := []any{to, from, board, feed, s.orgOf(r)}
 	for _, tag := range strings.Split(q.Get("tags"), ",") {
 		if tag = strings.TrimSpace(tag); tag != "" {
 			args = append(args, tag)
-			where += " AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?" + strconv.Itoa(len(args)) + ")"
+			where += " AND EXISTS (SELECT 1 FROM " + each + " WHERE value = ?" + strconv.Itoa(len(args)) + ")"
 		}
 	}
 	// shortcut: the newest 5000 in the range, filtered by access afterwards; page if charts ever need more.
-	rows, err := db.sql.Query(`SELECT id, t / 1000000, coalesce("end", 0) / 1000000, text, tags, coalesce(dashboard, ''),
-		coalesce(feed, ''), coalesce(user, ''), coalesce(tone, '') FROM _annotations WHERE `+where+` ORDER BY t DESC, id DESC LIMIT 5000`, args...)
+	rows, err := db.Query(`SELECT id, t / 1000000, coalesce("end", 0) / 1000000, text, tags, coalesce(dashboard, ''),
+		coalesce(feed, ''), coalesce("user", ''), coalesce(tone, '') FROM _annotations WHERE `+where+` ORDER BY t DESC, id DESC LIMIT 5000`, args...)
 	if err != nil {
 		httpError(w, err)
 		return
@@ -205,11 +230,12 @@ func (s *Server) postAnnotation(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not allowed to annotate that feed", http.StatusForbidden)
 		return
 	}
+	org := max(s.orgOf(r), 1)
 	if in.Dashboard != "" {
 		var d *Dashboard
 		s.st.view(func(st *State) { d = st.Dashboards[in.Dashboard] })
 		switch {
-		case d == nil:
+		case d == nil || orgID(d.Org) != org:
 			http.Error(w, "no such dashboard", http.StatusNotFound)
 			return
 		case !internal && u.access(name, d) != "edit":
@@ -218,7 +244,7 @@ func (s *Server) postAnnotation(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	id, err := s.addAnnotation(annotation{Time: t, End: end, Text: in.Text, Tags: in.Tags, Dashboard: in.Dashboard,
-		Feed: in.Feed, User: name, Tone: in.Tone})
+		Feed: in.Feed, User: name, Tone: in.Tone, Org: org})
 	if err != nil {
 		httpError(w, err)
 		return
@@ -245,7 +271,8 @@ func (s *Server) deleteAnnotation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var by string
-	if db.sql.QueryRow("SELECT coalesce(user, '') FROM _annotations WHERE id = ?", id).Scan(&by) != nil {
+	var org int
+	if db.QueryRow(`SELECT coalesce("user", ''), coalesce(org, 1) FROM _annotations WHERE id = ?`, id).Scan(&by, &org) != nil || !sameOrg(s.orgOf(r), org) {
 		http.Error(w, "no such annotation", http.StatusNotFound)
 		return
 	}
@@ -253,7 +280,7 @@ func (s *Server) deleteAnnotation(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "only its author or an admin may delete it", http.StatusForbidden)
 		return
 	}
-	if _, err := db.sql.Exec("DELETE FROM _annotations WHERE id = ?", id); err != nil {
+	if _, err := db.Exec("DELETE FROM _annotations WHERE id = ?", id); err != nil {
 		httpError(w, err)
 		return
 	}
@@ -269,7 +296,7 @@ func (s *Server) pruneAnnotations(now int64) {
 	}
 	db, err := s.annotationDB()
 	if err == nil {
-		_, err = db.sql.Exec(`DELETE FROM _annotations WHERE coalesce("end", t) < ?`, (now-del)*1e9)
+		_, err = db.Exec(`DELETE FROM _annotations WHERE coalesce("end", t) < ?`, (now-del)*1e9)
 	}
 	if err != nil {
 		log.Printf("annotations: %v", err)

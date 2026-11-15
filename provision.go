@@ -58,6 +58,7 @@ type provDashboard struct {
 	Public       bool   `json:"public"`
 	OpenControls bool   `json:"openControls"`
 	Editable     bool   `json:"editable"`
+	Org          int    `json:"org"` // its organization (orgs.go); 0 = 1
 }
 
 // provSource is an item of a sources file.
@@ -67,6 +68,7 @@ type provSource struct {
 	Settings map[string]string `json:"settings"` // may use ${ENV_NAME} and $__file{/path}
 	RunAs    string            `json:"runAs"`
 	Editable bool              `json:"editable"`
+	Org      int               `json:"org"` // its organization (orgs.go); 0 = 1
 }
 
 // provFile is what one file gave, last time it was read without errors.
@@ -258,7 +260,10 @@ func (s *Server) provItem(kind, rel, dir string, raw []byte, f *provFile) error 
 		if slugify(d.Slug) != d.Slug {
 			return fmt.Errorf("slug %q: use lowercase letters, digits and dashes", d.Slug)
 		}
-		d.Public, d.OpenControls, d.SavedBy, d.Prov = x.Public, x.OpenControls, "provisioning", Prov{rel, x.Editable}
+		if !s.orgExists(x.Org) {
+			return fmt.Errorf("dashboard %s: there's no organization %d", d.Slug, x.Org)
+		}
+		d.Public, d.OpenControls, d.SavedBy, d.Prov, d.Org = x.Public, x.OpenControls, "provisioning", Prov{rel, x.Editable}, orgTag(x.Org)
 		f.dashboards = append(f.dashboards, provDash{d, bg})
 	case "sources":
 		var x provSource
@@ -275,6 +280,8 @@ func (s *Server) provItem(kind, rel, dir string, raw []byte, f *provFile) error 
 			return fmt.Errorf("source %s is in the file twice", x.Name)
 		case x.RunAs != "" && !s.isUser(x.RunAs):
 			return fmt.Errorf("source %s: runs as %q, who isn't a user", x.Name, x.RunAs)
+		case !s.orgExists(x.Org):
+			return fmt.Errorf("source %s: there's no organization %d", x.Name, x.Org)
 		}
 		for k, v := range x.Settings {
 			var err error
@@ -286,13 +293,16 @@ func (s *Server) provItem(kind, rel, dir string, raw []byte, f *provFile) error 
 		if err != nil {
 			return fmt.Errorf("source %s: %w", x.Name, err)
 		}
-		f.sources[x.Name] = &Instance{Module: x.Module, Settings: set, RunAs: x.RunAs, Prov: Prov{rel, x.Editable}}
+		f.sources[x.Name] = &Instance{Module: x.Module, Settings: set, RunAs: x.RunAs, Prov: Prov{rel, x.Editable}, Org: orgTag(x.Org)}
 	case "recording":
 		var r RecordingRule
 		if err := dec.Decode(&r); err != nil {
 			return err
 		}
-		r.Provisioned = rel
+		if !s.orgExists(r.Org) {
+			return fmt.Errorf("recording rule %s: there's no organization %d", r.Name, r.Org)
+		}
+		r.Provisioned, r.Org = rel, orgTag(r.Org)
 		f.rules = append(f.rules, r)
 	}
 	return nil
@@ -405,12 +415,12 @@ func (s *Server) applyProvisioning(p *provisioner, changed map[string]bool, run 
 				continue
 			}
 			if x.bg != nil {
-				if err := writeAtomic(path, x.bg); err != nil {
+				if err := s.st.putFile("backgrounds/"+slug, x.bg); err != nil {
 					log.Printf("provisioning %s: dashboard %s: %v", x.d.Provisioned, slug, err)
 					continue
 				}
 			} else if oldBG != nil {
-				os.Remove(path)
+				s.st.putFile("backgrounds/"+slug, nil)
 			}
 			st.Dashboards[slug] = &nd
 			reloaded = append(reloaded, slug)
@@ -521,7 +531,7 @@ func (s *Server) applyProvisioning(p *provisioner, changed map[string]bool, run 
 		}
 	}
 	for _, slug := range dropped {
-		os.Remove(s.backgroundPath(slug))
+		s.st.putFile("backgrounds/"+slug, nil)
 		s.dropVersions(slug)
 		s.hub.reload(slug)
 	}

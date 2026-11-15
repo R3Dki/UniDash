@@ -1,0 +1,311 @@
+# Running several instances
+
+One UniDash instance runs everything and needs nothing else. This page is for when you want more than one: to keep
+the state in a database, to survive a machine going down, or to spread a big load.
+
+## PostgreSQL
+
+Without it, an instance keeps its settings in `state.json` in its data folder. With PostgreSQL, the settings live in
+the database instead: users and their sign-ins, dashboards, folders, playlists, library widgets, server sources,
+agents, rules, tokens and every other setting, along with uploaded dashboard backgrounds and the dashboards'
+versions, snapshots and annotations. Any instance may use it, and a cluster must. Several instances on one database
+share all of it, and each sees the others' changes within a moment: a dashboard saved on one reloads for its viewers
+on all of them.
+
+Start the server with `-db`, or set `UNIDASH_DB`:
+
+```bash
+unidash serve -data /var/lib/unidash -db 'postgres://unidash:secret@db.example.com:5432/unidash?sslmode=require'
+```
+
+For the systemd service, run `sudo systemctl edit unidash` and add:
+
+```ini
+[Service]
+Environment=UNIDASH_DB=postgres://unidash:secret@db.example.com:5432/unidash?sslmode=require
+```
+
+UniDash makes its tables on first start, all named `unidash_…` or `unidash/…`, so the user needs permission to create tables. Add
+`search_path=NAME` to the URL to keep them in a schema of their own. Each instance still needs a data folder of its
+own, which it locks: chart history (unless the cluster's [storage](#storage-modes) is shared), the log store, its HTTPS key, its backups and a copy of the backgrounds stay
+there. It needs PostgreSQL 10 or newer.
+
+Two instances on one database without `-peers` each run every server source and take their own agents. A cluster
+(below) shares that work out.
+
+**Moving an existing instance in.** Stop it, make an empty database, and start it with `-db`. On its first start
+with an empty database, it copies in its `state.json`, its backgrounds, and the versions, snapshots and annotations
+from `logdb.sqlite`, and logs `moved … into PostgreSQL`. `state.json` stays where it was, but isn't read or written
+any more: starting without `-db` goes back to it, without the changes made since. More instances then start with
+`-db` and an empty data folder. A database that already has settings is never overwritten by a `state.json`.
+
+**Passwords.** `unidash passwd -db URL -data DIR -user admin` sets a password in the database. The data folder must
+not be in use by a running instance, but with `-db` any folder will do, such as a new empty one, so instances can
+keep running: they all get the new password at once, and the user is logged out everywhere.
+
+**Backups.** Each instance still makes its backups in its data folder, and with `-db` they hold what's in
+PostgreSQL: the settings and backgrounds in `settings/`, the versions, snapshots and annotations inside the backup's
+`logdb.sqlite`, where they'd be without it. Restoring writes them back to PostgreSQL, so every instance gets them. A
+backup made before `-db` can be restored into PostgreSQL, and one made with it can be restored without. These
+backups don't replace backing up the database itself, with `pg_dump`.
+
+## A cluster
+
+Instances started with `-peers` form a cluster: they find each other, share out the work, and take over from one
+that goes down. A cluster needs PostgreSQL (`-db`); an instance started with `-peers` and without `-db` refuses to
+start.
+
+| Flag | Environment | Meaning |
+|---|---|---|
+| `-peers LIST` | `UNIDASH_PEERS` | Other instances, `host:port` separated by commas, or a DNS name whose addresses are all instances. Listing the instance itself is fine. A port left out is the instance's own. |
+| `-roles LIST` | `UNIDASH_ROLES` | `all` (the default) or some of `web,ingest,query,rules,compact`; see [Roles](#roles). |
+| `-advertise URL` | `UNIDASH_ADVERTISE` | How the other instances reach this one. The default is `https://<hostname>:<port>`, or `http://` with `-tls=false`. |
+| `-name NAME` | `UNIDASH_NAME` | This instance's name in the cluster. The default is the hostname. Each instance needs its own. |
+
+**Finding each other.** Every second, each instance tells up to three others what it knows about the cluster, and
+they answer with what they know, so news spreads in a few seconds. One that isn't heard from for 5 seconds is
+*suspect*, and after 15 seconds it's *dead*; one that stops cleanly says it's leaving first. Dead and departed
+instances are forgotten after an hour. `-peers` is only where to start: an instance that knows fewer others than
+there are peers asks one of them, and DNS names are looked up again every 30 seconds, so instances can come and go
+behind one name.
+
+**Talking to each other.** Instances talk over the main port, under `/api/cluster/`. Every request is signed with the
+cluster key, which the first instance makes and keeps in the database; it's never shown or sent to browsers. A
+request signed more than 30 seconds off the receiver's clock is refused, so keep the clocks right (NTP). Each
+instance passes round the pin of its HTTPS key, and a connection to another instance must show that key. The first
+contact with a peer checks the certificate it got against the pin in the peer's signed answer, which shows up anyone
+in between. With `-tls=false`, instances use the `-advertise` address as it is: keep them on a private network, or
+give `https://` addresses with certificates that check.
+
+**Work done once.** Recording rules run on one instance at a time, the holder of the *rules* lease in the database.
+When it dies, another instance with the `rules` role takes the lease over within 15 seconds, the moment it runs out;
+after a clean stop, within a few seconds. Server sources, the scheduler's alerts among them, also run once in the
+cluster: see [Where server sources run](#where-server-sources-run).
+
+### Three Raspberry Pis
+
+Three Pis, `pi-1`, `pi-2` and `pi-3`, and a PostgreSQL server on `db.lan` with an empty database. Install UniDash on
+each as usual. On `pi-1` first, run `sudo systemctl edit unidash`, add:
+
+```ini
+[Service]
+Environment=UNIDASH_DB=postgres://unidash:secret@db.lan/unidash
+Environment=UNIDASH_PEERS=pi-1.lan:8080,pi-2.lan:8080,pi-3.lan:8080
+```
+
+and `sudo systemctl restart unidash`: it moves its settings, with the admin password the installer printed, into the
+database. Then do the same on `pi-2` and `pi-3`. Each takes its hostname as its name and advertises
+`https://pi-1:8080` and so on, so the Pis must reach each other by those names; otherwise add
+`Environment=UNIDASH_ADVERTISE=https://192.168.1.11:8080`. Within a few seconds *Server settings → Cluster* lists all
+three as *alive*.
+
+Browsers can open any of the three. Agents get all three addresses, with each Pi's pin (each Pi logs its own
+`key pin for agents` on start):
+
+```bash
+sudo ./install.sh agent https://pi-1:8080,https://pi-2:8080,https://pi-3:8080 TOKEN sha256/PIN1,sha256/PIN2,sha256/PIN3
+```
+
+When `pi-2` is unplugged, the others mark it suspect, then dead; its agents move to the next address, and if it held
+the rules lease another Pi takes it.
+
+## Roles
+
+Each instance does the work of its roles; by default, all of them.
+
+| Role | Does |
+|---|---|
+| `web` | The UI, and the API for browsers and programs |
+| `ingest` | Agents connect here, and log pushes (`/loki/api/v1/push`, `/v1/logs`) come here |
+| `query` | Log queries: `/api/query…` and the Loki API (`/loki/api/…`, `/api/v1/…`) |
+| `rules` | Recording rules, on the holder of the rules lease, and server sources, each on the holder of its lease |
+| `compact` | Retention and compaction in shared storage, on the holder of the compact lease |
+
+Any instance takes any request. One asked for something it has no role for passes it on to a live instance that has
+the role, signed and as the same user in the same [organization](organizations.md), and sends the answer back, so a load balancer or one DNS name in front of all
+of them works. An agent that connects to an instance without `ingest` gets the list of ingesters instead, adds them
+to its server addresses and moves on to them (it asks again after it restarts). If no live instance has a role, its
+requests get *503 no UniDash instance with the … role is up*: keep each role on at least two instances to ride out
+one going down.
+
+The three Pis above, split so the agents' traffic stays off the one people use:
+
+```ini
+# pi-1
+Environment=UNIDASH_ROLES=web,rules
+# pi-2 and pi-3
+Environment=UNIDASH_ROLES=ingest,query,rules
+```
+
+Browsers opening `pi-2` still get the UI, from `pi-1`, and agents given `pi-1` move to `pi-2` and `pi-3`.
+
+## Live data
+
+A dashboard on any instance shows every feed live, wherever its agent is connected or its server source runs.
+
+- **Streams between instances.** Each instance keeps a stream open from every other live instance
+  (`/api/cluster/stream`), and tells it, within a second of a change, which feeds and modules its viewers watch:
+  dashboards, and `/api/stream` readers like `unidash watch`. The other instance sends what it has of them: first
+  its status of each feed and the messages it keeps, then new messages as they come.
+- **Copies.** They go into copies of the feeds, which keep as many messages and record nothing: history, logs and
+  module errors are recorded only where the feed comes from. A copy goes 30 seconds after its last viewer.
+- **Online.** A feed shows online while any instance says it is, with that instance's error. An agent that connects
+  to another instance before the first notices its old connection is gone doesn't show offline meanwhile.
+- **Buttons and requests.** Actions, refreshes, reading a feed (`/api/feeds/…`) and asking an agent for its data go
+  to the instance the agent is connected to, or where the server source runs, signed and as the same user, and its
+  answer and errors come back as they are. The instance looks for it in the streams first; failing that, for an
+  agent it asks every instance (`/api/cluster/who`), and for a server source it reads the lease. The instance the
+  request came to puts it in the audit log; the one that ran it doesn't. An agent's settings page and saving its
+  settings go there too, as its modules' manifests come from the agent.
+- **Agents.** The agents list and the feed list ask every live instance which agents are connected to it, so an agent
+  connected to any of them shows online, with that instance's address and byte count, and *on* the instance's name.
+  An instance that doesn't answer within 2 seconds leaves its agents out.
+
+## Where server sources run
+
+Each server source (a module in *Server settings → Sources*, like the scheduler) runs on one instance with the
+`rules` role at a time: the holder of its lease, `module:<name>`. Instances tell each other which server modules they
+can run: those installed and not blocked by their policy. Rendezvous hashing over the live `rules` instances that can
+run a source's module picks its first choice, so the sources spread over them, and only those of an instance that
+comes or goes move. An instance that can't run a module is never a source's first choice. The first choice takes the
+lease as soon as it's free; the others only once it has been free a few seconds. The holder stops a source while 3
+seconds of its lease are left, so it's gone before another instance can take it. When the holder stops cleanly, its
+sources start elsewhere within a few seconds; when it dies, within about 15. So the scheduler's alerts and rules fire
+once per cluster, not once per instance.
+
+**Coming back.** When an instance comes back, or joins, the sources it's the first choice for move to it once it has
+been up for 30 seconds, so one that keeps restarting doesn't pull them back and forth: the instance running each one
+stops it, copies its folder (below), and frees its lease 3 seconds later, for the first choice to take. If that one
+doesn't take it, another does within about 15 seconds, and the source isn't handed to it again until it restarts.
+
+**Its folder goes with it.** A source's `$UNIDASH_STATE` folder, where the scheduler keeps its alerts' states, is
+copied into PostgreSQL (`unidash_source_files`) by the instance running it: within 5 seconds of a file changing, and
+once more when the source stops there. The next instance to run it writes the folder back before starting it, so
+alerts carry on instead of starting over or firing again. When an instance dies, what changed in its last 5 seconds
+is lost. A folder over 8 MB isn't copied, and the log says so: an instance the source moves to starts with whatever
+it had of it. Removing the source removes its copy.
+
+## Storage modes
+
+### Logs
+
+In **local** storage (the default), each instance with the `ingest` role keeps the log streams it's given in its
+own `logs.sqlite`, as a single instance does. A line can come in on any instance: from an agent, a push to
+`/loki/api/v1/push` or `/v1/logs`, a receiver, a recording rule or the audit log. That instance applies the feed's
+limits (lines a second, label combinations) once, and sends each stream's lines to the ingesters that keep it, the
+stream's owners on the ring.
+
+- **Copies.** *Copies of each log stream* (`replicas`, 3 by default) is how many ingesters keep each stream, at most
+  as many as there are. A line counts as saved once more than half of them wrote it: 2 of 3, both of 2. Only then is
+  an agent told its line is saved; when a line doesn't reach that many, the instance ends the agent's session, and
+  the agent sends the line again from its spool. Pushes and receivers get their answer at once, as with one instance.
+- **Queries.** A query, a label list, a live tail or a log widget's recent lines ask every live ingester for its
+  streams and their lines, and merge them, each line once. The instance you're using checks what you may see; the
+  ingesters answer only the cluster's instances. A long query runs in parts (*Rules → Query split*), which go in
+  turn to the live instances with the `query` role. A stream that's new shows up in queries within a second.
+- **An ingester down.** Queries answer in full while each stream has a copy on a live ingester: with 3 copies, any 2
+  can be down. Writing goes on while more than half of a stream's owners answer. With 2 copies, the streams of an
+  ingester that stopped answering can't be written for the 15 seconds until it's *dead* and off the ring; agents
+  keep those lines meanwhile and send them again.
+- **Deletes** (*Explore*, or `POST /api/query/delete`) run on every live ingester, and the number deleted counts each
+  copy. An ingester that's down keeps its copies: the delete says which, and should be run again once it's back.
+- **Retention** and the size limit under *Rules* apply on each ingester, to what it keeps.
+- **Object storage.** Chunks moved to the bucket go under `<prefix>members/<name>/`, so instances can share a bucket
+  and their stream numbers never clash. Chunks moved before an instance joined a cluster keep their names, and are
+  still read.
+
+**Losing an ingester for good** (a dead disk, say): 15 seconds after it stops answering it's off the ring, and its
+streams get a new owner for new lines. Their older lines are on the other copies, but those lines have one copy fewer
+from then on: UniDash doesn't copy them again. With 3 copies, losing one leaves at least 2 of everything; with 1,
+what it kept is gone. A new instance in its place, under the same name or another, starts empty and takes its share
+of new lines; queries still find the older ones where they are.
+
+**Sizing.** Each ingester keeps about *copies ÷ ingesters* of all lines: 3 ingesters with 3 copies each keep
+everything, 6 with 3 keep half. So disk per ingester is about *lines a day × days kept × copies ÷ ingesters*, at
+the 5 to 10 times compression of chunks, and the store's limits under *Rules* (memory for recent lines, disk) apply
+to each ingester. Each line also crosses the network once for each copy kept on another instance. On three Pis, 2
+copies halve the disk each needs and survive one Pi down for queries; 3 copies survive it for writing too.
+
+In **shared** storage, chunks are kept in the bucket and their index in PostgreSQL, so any instance reads every
+line without the ingesters. It needs object storage set up (under *Logs*; any S3-compatible server, such as Garage
+beside the cluster, set up as in the README), which every instance uses and whose endpoint and bucket stay set while
+storage is shared, and the cluster's PostgreSQL, where UniDash makes the tables `unidash_log_streams`, `unidash_log_chunks`,
+`unidash_log_deletes`, `unidash_log_gone` and `unidash_log_moved`. Lines come in and are copied to a stream's owners
+as in local storage, with the same quorum. When a stream's recent lines become a chunk (big enough, 15 minutes old,
+5 minutes quiet, or memory short), each ingester keeping it uploads its own chunk under
+`<prefix>shared/chunks/<organization>/<day>/<stream>/` and adds its row to the index. An ingester then keeps only the
+recent lines that aren't in a chunk yet, and a disk cache of chunks (*cache* under object storage).
+
+- **Queries** read the chunks through the index and the bucket, via the instance's own cache, and ask the live
+  ingesters for their recent lines only. Each line comes once: the copies' chunks hold the same lines, and the
+  repeats are dropped as they're read. Label lists, series, volume, stats, patterns, context and live tails work as
+  in local storage, and the instance you're using checks what you may see.
+- **An ingester down** leaves its chunks readable by every instance; only its recent lines are missing, and with 2
+  copies or more they're on another. **Lost for good**, it loses only recent lines that no other copy has: with 1
+  copy, up to 15 minutes of its streams. A new instance in its place starts with no recent lines.
+- **Deletes** are recorded in PostgreSQL, and queries leave their lines out at once. The live ingesters delete from
+  their recent lines at once, and the holder of the *compact* lease rewrites or deletes the chunks within seconds,
+  logging `applied the delete of …`. The number deleted counts only recent lines. An ingester that's down keeps its
+  recent lines: delete again once it's back.
+- **Retention** runs every 10 minutes on the holder of the compact lease, which deletes the chunks past each feed's
+  time from the index, then their objects from the bucket. The size limit under *Rules* applies to each instance's
+  own disk, not to the bucket. While no instance with the `compact` role is up, deletes and retention wait (queries
+  still leave deleted lines out).
+- **Costs.** Each copy writes its own chunk, so the bucket and the index hold every line once per copy: 2 copies, twice.
+  PostgreSQL has a row for each chunk and stream, a few hundred bytes. A chunk read that isn't in the instance's cache
+  is downloaded. An ingester uploads chunks one at a time as they're made, so a slow bucket holds up its writing.
+- **Backups** don't hold the chunks or their index: back up the bucket, and the database with `pg_dump`.
+
+**Switching to shared** (*Settings → Cluster*): each instance copies the chunks in its `logs.sqlite`, those it moved
+to the bucket included, into shared storage once, as soon as it learns of the change or on its next start. It then
+deletes them from `logs.sqlite` and logs `log store: copied this instance's chunks into shared storage: … chunks`. If
+the copy fails, it logs why, keeps answering for those chunks itself, and tries again on its next start. A delete made
+while an instance copies may miss the chunks it copies afterwards: delete again once the copy is logged.
+
+**Switching back to local** is refused while shared storage holds chunks, since local storage doesn't read them and
+they'd drop out of queries. Retention empties it in time (a shorter time kept hurries it); then the switch goes
+through, and switching to shared again later copies again.
+
+### Chart history
+
+In **local** storage, each instance keeps the history of the feeds whose messages it takes in, in its own
+`logdb.sqlite`, and compacts it as a single instance does. A chart, its list of fields, and a log query over history
+(like `| unwrap cpu`) ask every live instance and add up their answers, so a feed whose agent moved to another
+instance shows one unbroken history: the averages, minimums, maximums and counts of its points come out as if one
+instance had kept it all. An instance that's down meanwhile leaves its part out. The instance you're using checks
+what you may see; the others answer only the cluster's instances.
+
+In **shared** storage, the history (each module's table, the compressed points, and which module saved each feed)
+is in PostgreSQL, in `unidash_points`, `unidash_feeds` and a `unidash/<module>` table per module, so any instance
+reads all of it without asking the others. The holder of the rules lease compacts it. A table or column one
+instance adds is seen by the others within 10 seconds.
+
+**Switching to shared** copies each instance's history into PostgreSQL once, as soon as it learns of the change
+(or on its next start, if that failed), and it logs `history: copied this instance's history into PostgreSQL`.
+Instances copying at once take turns. The copy stays in `logdb.sqlite`, unused: switching back to local goes back to
+it, without what was saved in PostgreSQL meanwhile, which stays there. Messages arriving during the switch aren't
+saved.
+
+**What each instance keeps.** The module log (when modules failed and worked again) and the availability log stay
+in each instance's `logdb.sqlite` in both modes, as they say what that instance saw. Their lists ask every instance;
+the others' own starts and stops show as *server* and the instance's name.
+
+**Backups.** In shared storage, an instance's backups don't hold the history that's in PostgreSQL, and restoring one
+leaves that as it is: back it up with `pg_dump`, as the rest of the database. The backups still hold the instance's
+module and availability logs, and restore them.
+
+## Settings → Cluster
+
+In cluster mode, admins find *Server settings → Cluster*. It shows:
+
+- **Instances**: each one's name, address, roles, state (*alive*, *suspect*, *dead* or *left*), when it was last heard
+  from, and its UniDash version. *(this one)* marks the instance the browser is talking to.
+- **Ring**: the part of the log streams each live ingester is the first to keep. Each ingester has 128 points on a
+  ring, and a stream belongs to the ingesters at the first points after its hash, so the parts are about even and
+  only the streams of an ingester that comes or goes move.
+- **Leases**: each lease, the instance that holds it, and until when; `module:<name>` is a server source's.
+- **Storage** and **Copies of each log stream**, which apply to the whole cluster: see
+  [Storage modes](#storage-modes). Shared storage needs object storage set up first. The copies are capped at the
+  number of ingesters.
+
+The cluster key isn't shown here or anywhere else, and a backup restore keeps the running cluster's key.

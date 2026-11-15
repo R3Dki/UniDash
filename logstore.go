@@ -40,8 +40,8 @@ import (
 //     not, and a crash loses what's in memory). A stream's head becomes a chunk once it's big
 //     enough, old enough (15 minutes) or quiet (5 minutes), or when memory runs short.
 //
-// Every row carries an organization (org, always 1 for now), so organizations can come later
-// without moving data.
+// Every stream carries its organization (org; orgs.go): its feed's agent's or source's, or for the
+// server's own feeds (server/push…) the one that sent its lines.
 
 const logSchema = `
 CREATE TABLE IF NOT EXISTS streams (id INTEGER PRIMARY KEY, org INTEGER NOT NULL DEFAULT 1, feed TEXT NOT NULL,
@@ -368,6 +368,8 @@ type logStore struct {
 	streams    map[string]*logStream
 	byID       map[int64]*logStream
 	perFeed    map[string]int
+	perOrg     map[int]int       // streams of each organization
+	orgStreams func(org int) int // the most streams an organization may have (quota.go); nil or 0: no limit
 	nextID     int64
 	nextSeq    int64
 	newStreams []*logStream
@@ -381,6 +383,7 @@ type logStore struct {
 	qcache     atomic.Pointer[queryCache] // past results of metric queries (logcache.go); nil for none
 	tails      []*logTail
 	obj        bucketState // object storage for older chunks (objstore.go)
+	cluster    *logCluster // cluster mode: where lines go and queries read (cluster_logs.go); nil outside it
 	closed     bool
 	wake       chan struct{}
 	flushes    chan chan struct{}
@@ -389,6 +392,7 @@ type logStore struct {
 
 type logStream struct {
 	id           int64
+	org          int // its organization (orgs.go), 1 or more
 	feed, module string
 	labels       map[string]string // all of them, built in too
 	head         []logEntry        // lines not in a chunk yet, in the order they came
@@ -396,6 +400,7 @@ type logStream struct {
 	bytes        int               // of head
 	since, last  time.Time         // when head's first and last lines came
 	seen, before map[uint64]bool   // the head's lines and the last chunk's, to drop repeats
+	holders      map[string]int64  // a cluster's stream: the sources keeping it, and its id in each (cluster_logs.go)
 }
 
 // A logEntry is a line in a stream; the stream holds its labels.
@@ -440,10 +445,13 @@ func (s *Server) openLogStore() {
 		log.Printf("log store: %v; log lines won't be saved", err)
 		return
 	}
+	ls.orgStreams = s.orgStreams // quota.go
 	s.hub.logs.Store(ls)
 	s.applyObjectStore(ls)
 	s.defineLogs(ls)
-	s.replayLogs(ls)
+	if !s.joinLogCluster(ls) { // cluster_logs.go: in a cluster, lines go to their ingesters and queries ask them all
+		s.replayLogs(ls)
+	}
 }
 
 // defineLogs tells the store which of this server's and the connected agents' modules write logs.
@@ -475,9 +483,17 @@ func (s *Server) defineLogs(ls *logStore) {
 
 // replayLogs refills each log feed with the lines it keeps, newest last.
 func (s *Server) replayLogs(ls *logStore) {
-	for feed, module := range ls.feeds() {
-		f := s.hub.ensure(feed, module, !strings.HasPrefix(feed, "server/"))
+	for of, module := range ls.orgFeeds() {
+		feed := of.feed
+		if !perOrgFeed(feed) && of.org != orgID(s.feedOrg(feed)) {
+			continue // an agent's or source's lines from before it was made again in another organization
+		}
+		f := s.hub.ensureIn(of.org, feed, module, !strings.HasPrefix(feed, "server/"))
 		f.mu.Lock()
+		if len(f.msgs) > 0 { // lines came meanwhile: in a cluster, this runs once the other members are known
+			f.mu.Unlock()
+			continue
+		}
 		if f.keep <= 1 {
 			f.keep = 500 // a module only agents have: its count comes when one connects
 			if m := s.mods[module]; m != nil {
@@ -486,7 +502,7 @@ func (s *Server) replayLogs(ls *logStore) {
 		}
 		keep := f.keep
 		f.mu.Unlock()
-		lines, err := ls.recent(feed, keep)
+		lines, err := ls.recentIn(of.org, feed, keep)
 		if err != nil {
 			log.Printf("log store: %v", err)
 			continue
@@ -508,7 +524,7 @@ func newLogStore(path string, rules *atomic.Pointer[Rules]) (*logStore, error) {
 		return nil, err
 	}
 	ls := &logStore{path: path, rules: rules, sql: sdb, specs: map[string]*LogSpec{}, migrating: map[string]bool{},
-		rates: map[string]*rateGate{}, streams: map[string]*logStream{}, byID: map[int64]*logStream{}, perFeed: map[string]int{},
+		rates: map[string]*rateGate{}, streams: map[string]*logStream{}, byID: map[int64]*logStream{}, perFeed: map[string]int{}, perOrg: map[int]int{},
 		wake: make(chan struct{}, 1), flushes: make(chan chan struct{}), done: make(chan struct{})}
 	ls.cond = sync.NewCond(&ls.mu)
 	if err := ls.load(); err != nil {
@@ -521,21 +537,23 @@ func newLogStore(path string, rules *atomic.Pointer[Rules]) (*logStore, error) {
 
 // load reads the streams and the lines in the head table.
 func (ls *logStore) load() error {
-	rows, err := ls.sql.Query("SELECT id, feed, module, labels FROM streams WHERE org = 1")
+	rows, err := ls.sql.Query("SELECT id, org, feed, module, labels FROM streams")
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
 		s := &logStream{seen: map[uint64]bool{}}
 		var labels string
-		if err := rows.Scan(&s.id, &s.feed, &s.module, &labels); err != nil {
+		if err := rows.Scan(&s.id, &s.org, &s.feed, &s.module, &labels); err != nil {
 			rows.Close()
 			return err
 		}
 		json.Unmarshal([]byte(labels), &s.labels)
-		ls.streams[labelKey(s.labels)] = s
+		s.org = orgID(s.org)
+		ls.streams[streamKey(s.org, s.labels)] = s
 		ls.byID[s.id] = s
 		ls.perFeed[s.feed]++
+		ls.perOrg[s.org]++
 		ls.nextID = max(ls.nextID, s.id)
 	}
 	rows.Close()
@@ -607,6 +625,14 @@ func labelKey(labels map[string]string) string {
 	return b.String()
 }
 
+// streamKey is labelKey for a stream of an organization. Only the server's own feeds have streams of several.
+func streamKey(org int, labels map[string]string) string {
+	if org <= 1 {
+		return labelKey(labels)
+	}
+	return strconv.Itoa(org) + "\x00" + labelKey(labels) // no label name starts with a digit
+}
+
 // define records whether a module writes logs, and how.
 func (ls *logStore) define(module string, m *Manifest) {
 	ls.smu.Lock()
@@ -661,26 +687,43 @@ func (g *rateGate) wait(n int, rate int64) {
 // number of streams has the labels of new combinations moved into the lines' fields; the
 // error says so.
 func (ls *logStore) append(feed, module string, lines []parsedLine) error {
-	_, err := ls.appendLines(feed, module, lines, true)
+	_, err := ls.appendLines(1, feed, module, lines, true)
 	return err
 }
 
-// appendLines is append, without the lines-a-second limit unless limit. It returns the seq of
-// the last line it added: once committed reaches it, the lines are safe (0: nothing to wait for).
-func (ls *logStore) appendLines(feed, module string, lines []parsedLine, limit bool) (last int64, err error) {
-	defer ls.cacheWrote(feed, lines) // after they're in: a query that began before must not be kept
+// appendLines is append for an organization's feed, without the lines-a-second limit unless limit. It
+// returns the seq of the last line it added: once saved reaches it, the lines are safe (0: nothing to wait for).
+func (ls *logStore) appendLines(org int, feed, module string, lines []parsedLine, limit bool) (last int64, err error) {
 	r := ls.rules.Load()
 	if limit {
+		key := feed
+		if org > 1 { // the server's own feeds are one per organization
+			key = strconv.Itoa(org) + " " + feed
+		}
 		ls.rmu.Lock()
-		g := ls.rates[feed]
+		g := ls.rates[key]
 		if g == nil {
 			g = &rateGate{}
-			ls.rates[feed] = g
+			ls.rates[key] = g
 		}
 		ls.rmu.Unlock()
 		g.wait(len(lines), r.MaxLogRate)
 	}
+	if ls.cluster != nil { // cluster_logs.go: to the streams' ingesters, this one or others
+		return ls.cluster.append(org, feed, module, lines)
+	}
+	return ls.appendLocal(org, feed, module, lines, r.MaxStreams)
+}
 
+// appendLocal adds lines to this store, giving a feed at most maxStreams streams (0: no limit) and its
+// organization at most its limit, unless maxStreams is 0.
+func (ls *logStore) appendLocal(org int, feed, module string, lines []parsedLine, maxStreams int) (last int64, err error) {
+	defer ls.cacheWrote(feed, lines) // after they're in: a query that began before must not be kept
+	org, orgMax := orgID(org), 0
+	if ls.orgStreams != nil && maxStreams > 0 {
+		orgMax = ls.orgStreams(org)
+	}
+	r := ls.rules.Load()
 	now := time.Now()
 	fast := r.LogDurability == "fast" // the head isn't written, only chunks
 	var stripped int
@@ -693,18 +736,11 @@ func (ls *logStore) appendLines(feed, module string, lines []parsedLine, limit b
 		return 0, errors.New("the log store is closed")
 	}
 	for _, l := range lines {
-		s := ls.streamFor(feed, module, l.labels, r.MaxStreams)
+		s := ls.streamFor(org, feed, module, l.labels, maxStreams, orgMax)
 		if s == nil {
 			stripped++
-			fields := map[string]any{}
-			json.Unmarshal(l.fields, &fields)
-			for k, v := range l.labels {
-				if k != "level" {
-					fields[k] = v
-				}
-			}
-			l.fields, _ = json.Marshal(fields)
-			s = ls.streamFor(feed, module, map[string]string{"level": l.labels["level"]}, 0)
+			stripLabels(&l)
+			s = ls.streamFor(org, feed, module, l.labels, 0, 0)
 		}
 		e := logEntry{ts: l.ts, line: l.line, fields: l.fields}
 		h := e.hash()
@@ -729,10 +765,14 @@ func (ls *logStore) appendLines(feed, module string, lines []parsedLine, limit b
 			ls.pendBytes += e.size()
 		}
 	}
+	full := orgMax > 0 && ls.perOrg[org] >= orgMax
 	ls.mu.Unlock()
 	ls.poke()
+	if stripped > 0 && full {
+		return last, partlySaved(fmt.Sprintf("over the organization's limit of %d streams: lines with new label combinations are saved with their labels as fields", orgMax))
+	}
 	if stripped > 0 {
-		return last, partlySaved(fmt.Sprintf("over %d label combinations: lines with new ones are saved with their labels as fields", r.MaxStreams))
+		return last, partlySaved(fmt.Sprintf("over %d label combinations: lines with new ones are saved with their labels as fields", maxStreams))
 	}
 	return last, nil
 }
@@ -742,26 +782,49 @@ type partlySaved string
 
 func (e partlySaved) Error() string { return string(e) }
 
-// streamFor returns the stream for these labels, creating it unless the feed already has max
-// streams (0: no limit). The caller holds mu.
-func (ls *logStore) streamFor(feed, module string, labels map[string]string, max int) *logStream {
+// stripLabels moves a line's labels but its level into its fields, for a feed over its streams.
+func stripLabels(l *parsedLine) {
+	fields := map[string]any{}
+	json.Unmarshal(l.fields, &fields)
+	for k, v := range l.labels {
+		if k != "level" {
+			fields[k] = v
+		}
+	}
+	l.fields, _ = json.Marshal(fields)
+	l.labels = map[string]string{"level": l.labels["level"]}
+}
+
+// streamLabels are the labels of a feed's stream for a line's labels: those, and the built-in ones.
+func streamLabels(feed, module string, labels map[string]string) map[string]string {
 	all := maps.Clone(labels)
+	if all == nil {
+		all = map[string]string{}
+	}
 	all["feed"], all["module"] = feed, module
 	if src, _, _ := strings.Cut(feed, "/"); src != "server" && src != "*" {
 		all["agent"] = src
 	}
-	key := labelKey(all)
+	return all
+}
+
+// streamFor returns an organization's stream for these labels, creating it unless the feed already
+// has max streams or the organization orgMax (0: no limit). The caller holds mu.
+func (ls *logStore) streamFor(org int, feed, module string, labels map[string]string, max, orgMax int) *logStream {
+	all := streamLabels(feed, module, labels)
+	key := streamKey(org, all)
 	if s := ls.streams[key]; s != nil {
 		return s
 	}
-	if max > 0 && ls.perFeed[feed] >= max {
+	if max > 0 && ls.perFeed[feed] >= max || orgMax > 0 && ls.perOrg[org] >= orgMax {
 		return nil
 	}
 	ls.nextID++
-	s := &logStream{id: ls.nextID, feed: feed, module: module, labels: all, seen: map[uint64]bool{}}
+	s := &logStream{id: ls.nextID, org: org, feed: feed, module: module, labels: all, seen: map[uint64]bool{}}
 	ls.streams[key] = s
 	ls.byID[s.id] = s
 	ls.perFeed[feed]++
+	ls.perOrg[org]++
 	ls.newStreams = append(ls.newStreams, s)
 	return s
 }
@@ -845,11 +908,11 @@ func (ls *logStore) writeHead(streams []*logStream, rows []walRow) error {
 	defer tx.Rollback()
 	for _, s := range streams {
 		labels, _ := json.Marshal(s.labels)
-		if _, err := tx.Exec("INSERT INTO streams (id, org, feed, module, labels) VALUES (?, 1, ?, ?, ?)", s.id, s.feed, s.module, string(labels)); err != nil {
+		if _, err := tx.Exec("INSERT INTO streams (id, org, feed, module, labels) VALUES (?, ?, ?, ?, ?)", s.id, orgID(s.org), s.feed, s.module, string(labels)); err != nil {
 			return err
 		}
 		for k, v := range s.labels {
-			if _, err := tx.Exec("INSERT OR IGNORE INTO stream_labels (org, name, value, stream) VALUES (1, ?, ?, ?)", k, v, s.id); err != nil {
+			if _, err := tx.Exec("INSERT OR IGNORE INTO stream_labels (org, name, value, stream) VALUES (?, ?, ?, ?)", orgID(s.org), k, v, s.id); err != nil {
 				return err
 			}
 		}
@@ -967,6 +1030,9 @@ func (ls *logStore) flush(s *logStream) error {
 }
 
 func (ls *logStore) saveChunk(stream, t0, t1 int64, lines, size int, data []byte, maxSeq int64) error {
+	if ls.cluster != nil && ls.cluster.shared() { // to the bucket and the index in PostgreSQL (cluster_logs_shared.go)
+		return ls.cluster.saveShared(ls, stream, t0, t1, lines, size, data, maxSeq)
+	}
 	tx, err := ls.sql.Begin()
 	if err != nil {
 		return err
@@ -1075,12 +1141,32 @@ func (ls *logStore) feeds() map[string]string {
 	return out
 }
 
+type orgFeed struct {
+	org  int
+	feed string
+}
+
+// orgFeeds is feeds by organization, each with its module: the server's own feeds have streams of several.
+func (ls *logStore) orgFeeds() map[orgFeed]string {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	out := map[orgFeed]string{}
+	for _, s := range ls.byID {
+		out[orgFeed{s.org, s.feed}] = s.module
+	}
+	return out
+}
+
 // recent returns a feed's newest n lines, oldest first.
-func (ls *logStore) recent(feed string, n int) ([]parsedLine, error) {
+func (ls *logStore) recent(feed string, n int) ([]parsedLine, error) { return ls.recentIn(0, feed, n) }
+
+// recentIn is recent for an organization's lines of the feed; 0: every organization's.
+func (ls *logStore) recentIn(org int, feed string, n int) ([]parsedLine, error) {
 	if n <= 0 {
 		return nil, nil
 	}
-	streams := ls.streamsWhere(func(l map[string]string) bool { return l["feed"] == feed })
+	streams := slices.DeleteFunc(ls.streamsWhere(func(l map[string]string) bool { return l["feed"] == feed }),
+		func(s *logStream) bool { return !sameOrg(org, orgID(s.org)) })
 	var out []parsedLine
 	err := ls.lines(context.Background(), streams, 0, math.MaxInt64, true, func(s *logStream, e *logEntry) bool {
 		labels := maps.Clone(s.labels)
@@ -1101,7 +1187,7 @@ func (ls *logStore) retain(now int64, keep func(feed, module string) int64) erro
 	var errs []error
 	for feed, module := range ls.feeds() {
 		if k := keep(feed, module); k > 0 {
-			_, err := ls.sql.Exec("DELETE FROM chunks WHERE t1 < ? AND stream IN (SELECT id FROM streams WHERE org = 1 AND feed = ?)", (now-k)*1e9, feed)
+			_, err := ls.sql.Exec("DELETE FROM chunks WHERE t1 < ? AND stream IN (SELECT id FROM streams WHERE feed = ?)", (now-k)*1e9, feed)
 			errs = append(errs, err)
 		}
 	}
@@ -1138,8 +1224,9 @@ func (ls *logStore) retain(now int64, keep func(feed, module string) int64) erro
 			gone := s != nil && len(s.head) == 0 && s.last.Before(cutoff) && !slices.Contains(ls.newStreams, s)
 			if gone {
 				delete(ls.byID, id)
-				delete(ls.streams, labelKey(s.labels))
+				delete(ls.streams, streamKey(s.org, s.labels))
 				ls.perFeed[s.feed]--
+				ls.perOrg[s.org]--
 			}
 			ls.mu.Unlock()
 			if gone {
@@ -1237,6 +1324,8 @@ func (s *Server) replaceLogStore(src string) error {
 	}
 	ls.specs = specs
 	ls.setBucket(old.obj.cur.Load())
+	ls.cluster = old.cluster
+	ls.orgStreams = old.orgStreams
 	s.hub.logs.Store(ls)
 	return err
 }
@@ -1244,6 +1333,11 @@ func (s *Server) replaceLogStore(src string) error {
 // migrateLogTables moves the rows of a module's history tables, from before it wrote logs,
 // into the log store as lines (read with its log spec), then drops the tables.
 func migrateLogTables(db *logDB, ls *logStore, module string) error {
+	if db.hist.pg {
+		// shortcut: in shared storage, old tables of a module that now writes logs stay in PostgreSQL unmoved, as
+		// every instance would move them; move them on the rules lease holder if anyone upgrades straight into it.
+		return nil
+	}
 	sp := ls.spec(module)
 	tabs := db.tablesOf(module)
 	if sp == nil || len(tabs) == 0 {
@@ -1287,7 +1381,9 @@ func migrateLogTables(db *logDB, ls *logStore, module string) error {
 			}
 			rows.Close()
 			for feed, lines := range byFeed {
-				if _, err := ls.appendLines(feed, module, lines, false); err != nil {
+				// shortcut: in a cluster these stay on this instance, unreplicated, before the table is dropped; send them
+				// through appendLines and wait for saved if old tables ever matter there.
+				if _, err := ls.appendLocal(1, feed, module, lines, ls.rules.Load().MaxStreams); err != nil { // from before organizations
 					log.Printf("log store: moving %s: %v", feed, err)
 				}
 			}

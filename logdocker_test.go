@@ -94,7 +94,7 @@ func (f *fakeDocker) handler() http.Handler {
 		<-r.Context().Done()
 	})
 	mux.HandleFunc("GET /events", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("filters") != `{"type":["container"],"event":["start"]}` {
+		if r.URL.Query().Get("filters") != `{"type":["container"],"event":["start","destroy","remove"]}` {
 			http.Error(w, "bad filters", 400)
 			return
 		}
@@ -177,5 +177,32 @@ func TestDockerLogs(t *testing.T) {
 	json.Unmarshal(b, &last)
 	if len(last) != 3 || last["aaa"] != dockerTS(6) || last["bbb"] != dockerTS(2) || last["ccc"] != dockerTS(7) {
 		t.Errorf("containers.json is %s", b)
+	}
+}
+
+func TestDockerSocket(t *testing.T) {
+	t.Setenv("DOCKER_HOST", "unix:///x/docker.sock")
+	if p, err := dockerSocket(); p != "/x/docker.sock" || err != nil {
+		t.Errorf("DOCKER_HOST gave %q, %v", p, err)
+	}
+	t.Setenv("DOCKER_HOST", "tcp://h:2375")
+	if _, err := dockerSocket(); err == nil {
+		t.Error("a tcp:// DOCKER_HOST should fail")
+	}
+	t.Setenv("DOCKER_HOST", "")
+	if _, err := os.Stat("/var/run/docker.sock"); err == nil {
+		t.Skip("the system socket comes first here")
+	}
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_RUNTIME_DIR", filepath.Join(dir, "run"))
+	// Each one comes before the ones made before it.
+	for _, p := range []string{"run/podman/podman.sock", ".docker/desktop/docker.sock", ".docker/run/docker.sock", "run/docker.sock"} {
+		p = filepath.Join(dir, p)
+		os.MkdirAll(filepath.Dir(p), 0o700)
+		os.WriteFile(p, nil, 0o600)
+		if got, err := dockerSocket(); got != p {
+			t.Errorf("found %q (%v), want %s", got, err, p)
+		}
 	}
 }

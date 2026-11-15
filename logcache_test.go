@@ -2,18 +2,22 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"container/list"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -89,9 +93,15 @@ func TestQuerySplitSameResult(t *testing.T) {
 	}
 }
 
-func TestQueryCache(t *testing.T) {
+func TestQueryCache(t *testing.T) { testQueryCache(t, "") }
+
+// testQueryCache runs queries through the results cache, in memory or at cacheURL.
+func testQueryCache(t *testing.T, cacheURL string) {
 	s, get, now := cacheRig(t)
 	setQueryRules(s, 3600, 1<<20)
+	r := *s.rule()
+	r.QueryCacheURL = cacheURL
+	s.rules.Store(&r)
 	q := "/api/query?" + url.Values{"q": {`sum(count_over_time({feed="desk/logs"}[1h]))`},
 		"from": {fmt.Sprint(now - 3*86400)}, "to": {fmt.Sprint(now)}, "step": {"3600"}}.Encode()
 	type answer struct {
@@ -253,7 +263,7 @@ func TestRemoteCaches(t *testing.T) {
 		addr, seen := fakeCache(t, redis)
 		c := &remoteCache{addr: addr, redis: redis}
 		if redis {
-			c.auth = []string{"AUTH", "secret"}
+			c.login = [][]string{{"AUTH", "secret"}}
 		}
 		if _, ok := c.get("k"); ok {
 			t.Errorf("redis %v: found a key never set", redis)
@@ -266,8 +276,338 @@ func TestRemoteCaches(t *testing.T) {
 			t.Errorf("redis should log in first: %v", *seen)
 		}
 	}
+	for raw, ok := range map[string]bool{"redis://h/3": true, "redis://h/": true, "redis://h/x": false, "redis://h/3/4": false, "memcached://h/1": false, "memcached://h": true} {
+		if _, _, err := cacheAddr(raw); (err == nil) != ok {
+			t.Errorf("%s: %v", raw, err)
+		}
+	}
 	down := &remoteCache{addr: "127.0.0.1:1", redis: true}
 	if _, ok := down.get("k"); ok {
 		t.Error("an unreachable cache is a miss")
 	}
+}
+
+// ---- against real servers
+
+// eachRealCache runs f against the Redis at UNIDASH_TEST_REDIS and the memcached at
+// UNIDASH_TEST_MEMCACHED (host:port), skipping those not set.
+func eachRealCache(t *testing.T, f func(t *testing.T, scheme, addr string)) {
+	for _, s := range [][2]string{{"redis", "UNIDASH_TEST_REDIS"}, {"memcached", "UNIDASH_TEST_MEMCACHED"}} {
+		t.Run(s[0], func(t *testing.T) {
+			addr := os.Getenv(s[1])
+			if addr == "" {
+				t.Skip(s[1] + " is not set")
+			}
+			f(t, s[0], addr)
+		})
+	}
+}
+
+// testKey is a key no other run of the tests uses, as the servers keep them.
+func testKey(name string) string {
+	return "unidash-test:" + strconv.FormatInt(time.Now().UnixNano(), 36) + ":" + name
+}
+
+// urlCache is the results cache the rules make for a QueryCacheURL.
+func urlCache(t *testing.T, raw string) *queryCache {
+	ls := &logStore{rules: &atomic.Pointer[Rules]{}}
+	ls.rules.Store(&Rules{QueryCacheURL: raw})
+	c := ls.cache()
+	t.Cleanup(c.store.close)
+	return c
+}
+
+// rawCommands sends command lines to a cache server on one connection, and returns the first line
+// of each reply.
+func rawCommands(t *testing.T, addr string, cmds ...string) []string {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(2 * time.Second))
+	r := bufio.NewReader(conn)
+	var out []string
+	for _, cmd := range cmds {
+		io.WriteString(conn, cmd+"\r\n")
+		line, err := cacheLine(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// cacheProxy forwards connections to addr. cut drops them all and refuses new ones, as a server
+// that went away; mend lets them in again.
+func cacheProxy(t *testing.T, addr string) (at string, cut, mend func()) {
+	var mu sync.Mutex
+	var ln net.Listener
+	var conns []net.Conn
+	listen := func(at string) {
+		l, err := net.Listen("tcp", at)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		mu.Lock()
+		ln = l
+		mu.Unlock()
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				s, err := net.Dial("tcp", addr)
+				if err != nil {
+					c.Close()
+					continue
+				}
+				mu.Lock()
+				conns = append(conns, c, s)
+				mu.Unlock()
+				go func() { io.Copy(s, c); s.Close() }()
+				go func() { io.Copy(c, s); c.Close() }()
+			}
+		}()
+	}
+	listen("127.0.0.1:0")
+	at = ln.Addr().String()
+	cut = func() {
+		mu.Lock()
+		defer mu.Unlock()
+		ln.Close()
+		for _, c := range conns {
+			c.Close()
+		}
+		conns = nil
+	}
+	t.Cleanup(cut)
+	return at, cut, func() { listen(at) }
+}
+
+func TestCacheRealRoundTrip(t *testing.T) {
+	eachRealCache(t, func(t *testing.T, scheme, addr string) {
+		c := &remoteCache{addr: addr, redis: scheme == "redis"}
+		defer c.close()
+		if _, ok := c.get(testKey("never")); ok {
+			t.Error("found a key never set")
+		}
+		var all []byte
+		for i := range 256 {
+			all = append(all, byte(i))
+		}
+		vals := map[string][]byte{
+			"empty":  {},
+			"binary": append([]byte("VALUE x 0 1\r\nEND\r\n$-1\r\n+OK\r\n"), all...),
+			"big":    bytes.Repeat([]byte("x"), 1<<20-512), // as big as memcached takes, with the key and its header
+		}
+		keys := map[string]string{}
+		for name, v := range vals {
+			keys[name] = testKey(name)
+			c.set(keys[name], v)
+		}
+		for name, v := range vals {
+			if got, ok := c.get(keys[name]); !ok || !bytes.Equal(got, v) {
+				t.Errorf("%s: got %d bytes %v, want %d", name, len(got), ok, len(v))
+			}
+		}
+		c.set(keys["binary"], []byte("new"))
+		if got, _ := c.get(keys["binary"]); string(got) != "new" {
+			t.Errorf("overwritten: got %q", got)
+		}
+		if scheme == "redis" {
+			k := testKey("bin\x00ary key\r\n$3\r\n")
+			c.set(k, []byte("v"))
+			if got, _ := c.get(k); string(got) != "v" {
+				t.Errorf("binary key: got %q", got)
+			}
+			if _, ok := c.get(k[:len(k)-1]); ok {
+				t.Error("binary key: found one a byte shorter")
+			}
+		}
+
+		// over memcached's 1 MB items: it keeps nothing, and the connection goes on
+		huge := testKey("huge")
+		c.set(huge, bytes.Repeat([]byte("y"), 2<<20))
+		got, ok := c.get(huge)
+		if scheme == "redis" && len(got) != 2<<20 || scheme == "memcached" && ok {
+			t.Errorf("2 MB: got %d bytes %v", len(got), ok)
+		}
+		if _, ok := c.get(keys["empty"]); !ok || !c.failed.IsZero() {
+			t.Errorf("the connection should go on after a value too big: %v, failed at %v", ok, c.failed)
+		}
+	})
+}
+
+func TestCacheRealEntries(t *testing.T) {
+	eachRealCache(t, func(t *testing.T, scheme, addr string) {
+		c := urlCache(t, scheme+"://"+addr)
+		now := time.Now().UnixNano()
+		entry := func(at int64, v float64) *cacheEntry {
+			return &cacheEntry{At: at, Hi: 10, Series: []metricSeries{{Labels: map[string]string{"k": "a\x00b"}, Points: []metricPoint{{1, v}, {2, math.NaN()}}}}}
+		}
+		keys := []string{"a\x00b", "a\x00c", "a b\r\nset x 0 0 1\r\n", strings.Repeat("\xff", 1000), ""}
+		for i, k := range keys {
+			c.set(k, entry(now, float64(i)))
+		}
+		for i, k := range keys {
+			if s, ok := c.get(k); !ok || s[0].Points[0].V != float64(i) || !math.IsNaN(s[0].Points[1].V) {
+				t.Errorf("key %q: got %v %v", k, s, ok)
+			}
+		}
+		if _, ok := c.get("a"); ok {
+			t.Error("found a key never set")
+		}
+
+		// expiry: the server forgets entries after cacheTTL, and one older than that is a miss anyway
+		cmd := "TTL " + c.name(keys[0])
+		if scheme == "memcached" {
+			cmd = "mg " + c.name(keys[0]) + " t"
+		}
+		line := rawCommands(t, addr, cmd)[0] // ":86400" or "HD t86400"
+		if n, err := strconv.Atoi(line[strings.LastIndexAny(line, ":t")+1:]); err != nil || n < int(cacheTTL.Seconds())-60 || n > int(cacheTTL.Seconds()) {
+			t.Errorf("the server should forget it in %v: %q", cacheTTL, line)
+		}
+		c.set("old", entry(now-int64(cacheTTL)-1e9, 1))
+		if _, ok := c.get("old"); ok {
+			t.Error("an entry older than cacheTTL is a miss")
+		}
+	})
+}
+
+func TestCacheRealRedisURL(t *testing.T) {
+	addr := os.Getenv("UNIDASH_TEST_REDIS")
+	if addr == "" {
+		t.Skip("UNIDASH_TEST_REDIS is not set")
+	}
+	user := "unidash-test-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	if r := rawCommands(t, addr, "ACL SETUSER "+user+" on >pw ~* +@all"); r[0] != "+OK" {
+		t.Fatal(r)
+	}
+	t.Cleanup(func() { rawCommands(t, addr, "ACL DELUSER "+user) })
+	e := &cacheEntry{At: time.Now().UnixNano(), Series: []metricSeries{{Points: []metricPoint{{1, 1}}}}}
+
+	c := urlCache(t, "redis://"+user+":pw@"+addr+"/3")
+	c.set("k", e)
+	if _, ok := c.get("k"); !ok {
+		t.Error("logged in, in db 3: should keep it")
+	}
+	if r := rawCommands(t, addr, "SELECT 3", "EXISTS "+c.name("k")); r[1] != ":1" {
+		t.Errorf("should be in db 3: %v", r)
+	}
+	if r := rawCommands(t, addr, "EXISTS "+c.name("k")); r[0] != ":0" {
+		t.Errorf("shouldn't be in db 0: %v", r)
+	}
+
+	// an error reply to SET (out of memory, a read-only replica, here no permission): nothing kept,
+	// and the connection goes on
+	rawCommands(t, addr, "ACL SETUSER "+user+" -set")
+	c.set("k2", e)
+	if _, ok := c.get("k"); !ok || !c.store.(*remoteCache).failed.IsZero() {
+		t.Error("a SET refused should leave the connection working")
+	}
+	if _, ok := c.get("k2"); ok {
+		t.Error("a SET refused shouldn't keep it")
+	}
+
+	wrong := urlCache(t, "redis://"+user+":wrong@"+addr)
+	start := time.Now()
+	wrong.set("k", e)
+	if _, ok := wrong.get("k"); ok || time.Since(start) > time.Second {
+		t.Errorf("a wrong password is a miss, at once: %v after %v", ok, time.Since(start))
+	}
+}
+
+func TestCacheRealGoingAway(t *testing.T) {
+	eachRealCache(t, func(t *testing.T, scheme, addr string) {
+		at, cut, mend := cacheProxy(t, addr)
+		c := &remoteCache{addr: at, redis: scheme == "redis"}
+		defer c.close()
+		k := testKey("k")
+		c.set(k, []byte("v"))
+		if _, ok := c.get(k); !ok {
+			t.Fatal("not kept")
+		}
+
+		// a restart, or the server's idle timeout: the connection is gone, not the server
+		cut()
+		mend()
+		if _, ok := c.get(k); !ok {
+			t.Error("after a restart: should find it on a new connection")
+		}
+
+		// down: a miss, at once
+		cut()
+		start := time.Now()
+		c.set(k, []byte("w"))
+		if _, ok := c.get(k); ok || time.Since(start) > time.Second {
+			t.Errorf("down: found %v after %v", ok, time.Since(start))
+		}
+
+		// back, once the wait after a failure is over
+		mend()
+		c.mu.Lock()
+		c.failed = c.failed.Add(-time.Minute)
+		c.mu.Unlock()
+		if v, ok := c.get(k); !ok || string(v) != "v" {
+			t.Errorf("back: got %q %v", v, ok)
+		}
+
+		// hung: takes the connection, never answers
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		hung := &remoteCache{addr: ln.Addr().String(), redis: c.redis}
+		start = time.Now()
+		hung.set(k, []byte("v"))
+		if _, ok := hung.get(k); ok || time.Since(start) > 5*time.Second {
+			t.Errorf("hung: found %v after %v", ok, time.Since(start))
+		}
+	})
+}
+
+func TestCacheRealConcurrent(t *testing.T) {
+	eachRealCache(t, func(t *testing.T, scheme, addr string) {
+		at, cut, mend := cacheProxy(t, addr)
+		c := urlCache(t, scheme+"://"+at)
+		rc := c.store.(*remoteCache)
+		var wg sync.WaitGroup
+		var hits atomic.Int64
+		for g := range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range 100 {
+					k, v := fmt.Sprint(g, " ", i), float64(g*1000+i)
+					c.set(k, &cacheEntry{At: time.Now().UnixNano(), Series: []metricSeries{{Points: []metricPoint{{0, v}}}}})
+					if s, ok := c.get(k); ok {
+						hits.Add(1)
+						if s[0].Points[0].V != v {
+							t.Errorf("%s: got %v, another key's", k, s[0].Points[0].V)
+						}
+					}
+					if g == 0 && i == 50 { // the server restarts between two exchanges
+						rc.mu.Lock()
+						cut()
+						mend()
+						rc.mu.Unlock()
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if hits.Load() != 800 {
+			t.Errorf("%d of 800 found", hits.Load())
+		}
+	})
+}
+
+func TestCacheRealQuery(t *testing.T) {
+	eachRealCache(t, func(t *testing.T, scheme, addr string) { testQueryCache(t, scheme+"://"+addr) })
 }

@@ -18,8 +18,11 @@ func newTestServer(t *testing.T) *Server {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.lock.Close() })
+	usePGForTest(t, st)
 	logs := &Module{ID: "logs", Manifest: Manifest{Keep: 3, Table: Columns{"n": "text", "i": "int", "pad": "text"}}}
-	return newServer(t.Context(), st, map[string]*Module{"logs": logs}, "")
+	s := newServer(t.Context(), st, map[string]*Module{"logs": logs}, "")
+	sharedForTest(t, s)
+	return s
 }
 
 // kept returns the messages a feed keeps, separated by spaces.
@@ -37,11 +40,12 @@ func kept(s *Server, id string) string {
 	return strings.Join(out, " ")
 }
 
-// count runs a query returning one number on the log database.
+// count runs a query returning one number on the history, its tables named as in SQLite.
 func count(t *testing.T, s *Server, query string, args ...any) int64 {
 	t.Helper()
 	var n int64
-	if err := s.hub.db.Load().sql.QueryRow(query, args...).Scan(&n); err != nil {
+	db := s.hub.db.Load()
+	if err := db.hist.QueryRow(histSQL(db, query), args...).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	return n
@@ -87,6 +91,7 @@ func TestLogDBReplay(t *testing.T) {
 	s.hub.publish(logs, []byte(`{"n":"after close"}`))
 
 	s2 := newServer(t.Context(), s.st, s.mods, "")
+	sharedForTest(t, s2)
 	s2.openLogDB()
 	defer s2.closeLogDB()
 	if got, want := kept(s2, "pc/logs"), `{"n":"2"} {"n":"3"} {"n":"4"}`; got != want {
@@ -154,6 +159,7 @@ func TestLogDBTables(t *testing.T) {
 	// Replay rebuilds messages from all tables, nested as they came, oldest first.
 	s.closeLogDB()
 	s2 := newServer(t.Context(), s.st, s.mods, "")
+	sharedForTest(t, s2)
 	s2.openLogDB()
 	defer s2.closeLogDB()
 	s2.hub.lookup("desk/pc").setKeep(10)

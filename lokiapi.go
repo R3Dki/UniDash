@@ -60,7 +60,10 @@ func (s *Server) lokiParams(w http.ResponseWriter, r *http.Request, instant bool
 		lokiError(w, http.StatusBadRequest, "bad start, end or time")
 		return nil, nil, false
 	}
-	rq := &runQuery{ls: ls, see: s.visibleStreams(r), history: s.historyLines(r), who: s.seeKey(r), from: from, to: to, limit: 100, forward: q.Get("direction") == "forward"}
+	if !s.queryRange(w, r, from, to) { // quota.go
+		return nil, nil, false
+	}
+	rq := &runQuery{ls: ls, see: s.visibleStreams(r), history: s.historyLines(r), who: s.seeKey(r), peerAs: s.peerAs(r), from: from, to: to, limit: 100, forward: q.Get("direction") == "forward"}
 	if n, err := strconv.Atoi(q.Get("limit")); err == nil && n > 0 {
 		rq.limit = n
 	}
@@ -261,12 +264,7 @@ func (s *Server) lokiIndexStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ls := s.hub.logs.Load()
-	var chunks, entries, bytes int64
-	for _, st := range streams {
-		var c, e, b int64
-		ls.sql.QueryRow("SELECT count(*), coalesce(sum(lines), 0), coalesce(sum(bytes), 0) FROM chunks WHERE stream = ?", st.id).Scan(&c, &e, &b)
-		chunks, entries, bytes = chunks+c, entries+e, bytes+b
-	}
+	chunks, entries, bytes := ls.chunkStats(r.Context(), streams) // cluster_logs.go
 	writeJSON(w, map[string]any{"streams": len(streams), "chunks": chunks, "entries": entries, "bytes": bytes})
 }
 

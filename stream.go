@@ -27,6 +27,7 @@ import (
 func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	var feeds []*feed
 	var modules []string
+	org := s.orgOf(r) // its organization's feeds (orgs.go); 0, the server itself: every one's
 	for _, id := range strings.Split(r.URL.Query().Get("feeds"), ",") {
 		id = strings.TrimSpace(id)
 		src, name, _ := strings.Cut(id, "/")
@@ -45,7 +46,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 				modules = append(modules, name)
 			}
 		default:
-			if f := s.hub.ensure(id, mod, src != "server"); !slices.Contains(feeds, f) {
+			if f := s.hub.ensureIn(org, id, mod, src != "server"); !slices.Contains(feeds, f) {
 				feeds = append(feeds, f)
 			}
 		}
@@ -58,6 +59,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	c := newClient(max(16<<20, 2*s.rule().MaxMessage))
+	c.org = org
 	s.hub.subscribe(c, "\x00stream", feeds, modules) // not a dashboard slug, so no dashboard reload reaches it
 	defer s.hub.unsubscribe(c)
 

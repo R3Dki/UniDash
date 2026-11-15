@@ -28,14 +28,17 @@ import (
 // field. Next to them, starting with _: the compressed history (_points, see history.go), which
 // module saved which feed (_feeds), when modules failed and worked again (_events), and when
 // machines came and went (_availability). Rows are written in batches, at most a second apart,
-// so the database keeps up with thousands of messages a second.
+// so the database keeps up with thousands of messages a second. In a cluster's shared mode, the
+// history (the module tables, _points and _feeds) is in PostgreSQL instead (cluster_history.go).
 type logDB struct {
 	path  string
 	rules *atomic.Pointer[Rules]
 	sql   *sql.DB
+	hist  *sqlDB // where the history is: sql, or PostgreSQL in shared mode
 
 	tmu    sync.RWMutex
 	tables map[string]map[string]*tableDef // module → table name ("" for its main table) → table
+	loaded time.Time                       // when tables was last read from PostgreSQL
 
 	mu      sync.Mutex
 	cond    *sync.Cond // signalled when pending shrinks or the database closes
@@ -54,10 +57,13 @@ type record struct {
 	args []any // t, feed, then the table's columns
 }
 
-const schema = `
+const historySchema = `
 CREATE TABLE IF NOT EXISTS _feeds (feed TEXT PRIMARY KEY, module TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS _points (feed TEXT NOT NULL, field TEXT NOT NULL, every INTEGER NOT NULL, t INTEGER NOT NULL,
 	avg REAL NOT NULL, min REAL NOT NULL, max REAL NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (feed, field, every, t)) WITHOUT ROWID;
+`
+
+const schema = historySchema + `
 CREATE TABLE IF NOT EXISTS _events (t INTEGER NOT NULL, feed TEXT NOT NULL, error TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS _events_feed ON _events (feed, t);
 CREATE TABLE IF NOT EXISTS _availability (t INTEGER NOT NULL, who TEXT NOT NULL, up INTEGER NOT NULL, note TEXT NOT NULL);
@@ -71,7 +77,8 @@ var sqlTypes = map[string]string{"int": "INTEGER", "real": "REAL", "text": "TEXT
 // A tableDef is one module table as it is in the database. It's replaced, never changed, when
 // columns are added, so rows already waiting keep the one they were checked against.
 type tableDef struct {
-	name   string     // SQL name: the module ("system") or module/table ("weather/daily")
+	name   string     // the module ("system") or module/table ("weather/daily")
+	table  string     // its SQL name, quoted: "system", or "unidash/system" in PostgreSQL
 	module string     //
 	extra  string     // the table's name in the module's "tables"; "" for its main table
 	cols   []string   // sorted
@@ -84,9 +91,13 @@ type tableDef struct {
 // quote makes a name safe in SQL. Table and column names are checked first, so they have no quotes.
 func quote(name string) string { return `"` + name + `"` }
 
-func newTableDef(name string, cols map[string]string) *tableDef {
+func newTableDef(name string, cols map[string]string, pg bool) *tableDef {
 	module, extra, _ := strings.Cut(name, "/")
-	td := &tableDef{name: name, module: module, extra: extra, cols: slices.Sorted(maps.Keys(cols))}
+	td := &tableDef{name: name, table: quote(name), module: module, extra: extra, cols: slices.Sorted(maps.Keys(cols))}
+	if pg {
+		// shortcut: PostgreSQL cuts names at 63 bytes, so modules and tables with very long names collide there; hash long names if any do.
+		td.table = quote("unidash/" + name)
+	}
 	var q []string
 	for _, c := range td.cols {
 		td.types = append(td.types, cols[c])
@@ -94,7 +105,7 @@ func newTableDef(name string, cols map[string]string) *tableDef {
 		q = append(q, quote(c))
 	}
 	td.list = strings.Join(q, ", ")
-	td.insert = "INSERT INTO " + quote(name) + " (t, feed, " + td.list + ") VALUES (?, ?" + strings.Repeat(", ?", len(q)) + ")"
+	td.insert = "INSERT INTO " + td.table + " (t, feed, " + td.list + ") VALUES (?, ?" + strings.Repeat(", ?", len(q)) + ")"
 	return td
 }
 
@@ -145,7 +156,7 @@ func (s *Server) logDBPath() string { return filepath.Join(s.st.dir, "logdb.sqli
 // openLogDB opens the log database, makes the modules' tables match their manifests and refills
 // the feeds from it. Without it, the server runs on but doesn't save history.
 func (s *Server) openLogDB() {
-	db, err := newLogDB(s.logDBPath(), &s.rules)
+	db, err := newLogDB(s.logDBPath(), &s.rules, s.historyPG())
 	if err != nil {
 		log.Printf("log database: %v; history won't be saved", err)
 		return
@@ -153,6 +164,9 @@ func (s *Server) openLogDB() {
 	s.hub.db.Store(db)
 	s.defineTables(db)
 	s.replay()
+	if db.hist.pg {
+		s.moveHistory(db) // in case switching to shared storage didn't finish
+	}
 }
 
 // defineTables brings the tables of this server's modules and the connected agents' up to date.
@@ -179,7 +193,8 @@ func (s *Server) defineTables(db *logDB) {
 	}
 }
 
-func newLogDB(path string, rules *atomic.Pointer[Rules]) (*logDB, error) {
+// newLogDB opens the log database at path, with the history in PostgreSQL when pg isn't nil.
+func newLogDB(path string, rules *atomic.Pointer[Rules], pg *sql.DB) (*logDB, error) {
 	sdb, err := openSQLite(path, schema)
 	if err != nil {
 		return nil, err
@@ -188,10 +203,17 @@ func newLogDB(path string, rules *atomic.Pointer[Rules]) (*logDB, error) {
 		sdb.Close()
 		return nil, err
 	}
-	db := &logDB{path: path, rules: rules, sql: sdb, tables: map[string]map[string]*tableDef{}, wake: make(chan struct{}, 1),
+	db := &logDB{path: path, rules: rules, sql: sdb, hist: &sqlDB{DB: sdb}, tables: map[string]map[string]*tableDef{}, wake: make(chan struct{}, 1),
 		flushes: make(chan chan struct{}), done: make(chan struct{}), compact: make(chan struct{}, 1), feeds: map[string]bool{}}
+	if pg != nil {
+		if _, err := pg.Exec(pgHistorySchema); err != nil {
+			sdb.Close()
+			return nil, fmt.Errorf("PostgreSQL: %w", err)
+		}
+		db.hist = &sqlDB{DB: pg, pg: true}
+	}
 	db.cond = sync.NewCond(&db.mu)
-	rows, err := sdb.Query("SELECT feed FROM _feeds")
+	rows, err := db.hist.Query("SELECT feed FROM _feeds")
 	if err == nil {
 		for rows.Next() {
 			var f string
@@ -218,11 +240,36 @@ func oldFormat(sdb *sql.DB) error {
 	return nil
 }
 
-// loadTables reads which module tables the database has, and their columns.
+// loadTables reads which module tables the history has, and their columns. The caller holds tmu,
+// or is opening db.
 func (db *logDB) loadTables() error {
-	rows, err := db.sql.Query("SELECT name FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 1) != '_' AND name NOT LIKE 'sqlite%'")
+	var found map[string]map[string]string
+	var err error
+	if db.hist.pg {
+		found, err = pgHistoryTables(db.hist.DB, "")
+	} else {
+		found, err = sqliteTables(db.sql)
+	}
 	if err != nil {
 		return err
+	}
+	tables := map[string]map[string]*tableDef{}
+	for name, cols := range found {
+		td := newTableDef(name, cols, db.hist.pg)
+		if tables[td.module] == nil {
+			tables[td.module] = map[string]*tableDef{}
+		}
+		tables[td.module][td.extra] = td
+	}
+	db.tables, db.loaded = tables, time.Now()
+	return nil
+}
+
+// sqliteTables reads the module tables of an SQLite log database: each one's columns and their types.
+func sqliteTables(sdb *sql.DB) (map[string]map[string]string, error) {
+	rows, err := sdb.Query("SELECT name FROM sqlite_master WHERE type = 'table' AND substr(name, 1, 1) != '_' AND name NOT LIKE 'sqlite%'")
+	if err != nil {
+		return nil, err
 	}
 	var names []string
 	for rows.Next() {
@@ -235,10 +282,11 @@ func (db *logDB) loadTables() error {
 	for typ, sqlType := range sqlTypes {
 		back[sqlType] = typ
 	}
+	found := map[string]map[string]string{}
 	for _, name := range names {
-		rows, err := db.sql.Query("SELECT name, type FROM pragma_table_info(?)", name)
+		rows, err := sdb.Query("SELECT name, type FROM pragma_table_info(?)", name)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		cols := map[string]string{}
 		for rows.Next() {
@@ -249,13 +297,9 @@ func (db *logDB) loadTables() error {
 			}
 		}
 		rows.Close()
-		td := newTableDef(name, cols)
-		if db.tables[td.module] == nil {
-			db.tables[td.module] = map[string]*tableDef{}
-		}
-		db.tables[td.module][td.extra] = td
+		found[name] = cols
 	}
-	return nil
+	return found, nil
 }
 
 // define creates or updates a module's tables to match its manifest. Missing columns are added,
@@ -298,17 +342,47 @@ func (db *logDB) define(module string, m *Manifest) error {
 // defineTable changes the table old (nil if it doesn't exist yet) to have the columns cols, and
 // returns it as it is then. The caller holds tmu.
 func (db *logDB) defineTable(old *tableDef, name string, cols Columns) (*tableDef, error) {
+	if old != nil { // most defines, as agents connect, change nothing
+		same := true
+		for c, typ := range cols {
+			i := slices.Index(old.cols, c)
+			same = same && i >= 0 && old.types[i] == typ
+		}
+		if same {
+			return old, nil
+		}
+	}
+	tx, err := db.hist.Begin()
+	if err != nil {
+		return old, err
+	}
+	defer tx.Rollback()
+	if db.hist.pg { // other instances define the same tables: one at a time, from the columns as they are now
+		now, err := pgLockTable(tx, name)
+		if err != nil {
+			return old, err
+		}
+		old = now
+	}
 	have := map[string]string{}
 	if old != nil {
 		for i, c := range old.cols {
 			have[c] = old.types[i]
 		}
 	}
+	table, types := quote(name), sqlTypes
 	var ddl []string
-	if old == nil {
-		ddl = append(ddl, "CREATE TABLE "+quote(name)+" (t INTEGER NOT NULL, feed TEXT NOT NULL)",
-			"CREATE INDEX "+quote(name+" by feed")+" ON "+quote(name)+" (feed, t)",
-			"CREATE INDEX "+quote(name+" by time")+" ON "+quote(name)+" (t)")
+	switch {
+	case db.hist.pg:
+		table, types = newTableDef(name, nil, true).table, pgColTypes
+		if old == nil {
+			ddl = append(ddl, "CREATE TABLE "+table+" (rowid BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, t BIGINT NOT NULL, feed TEXT NOT NULL)",
+				"CREATE INDEX ON "+table+" (feed, t)", "CREATE INDEX ON "+table+" (t)")
+		}
+	case old == nil:
+		ddl = append(ddl, "CREATE TABLE "+table+" (t INTEGER NOT NULL, feed TEXT NOT NULL)",
+			"CREATE INDEX "+quote(name+" by feed")+" ON "+table+" (feed, t)",
+			"CREATE INDEX "+quote(name+" by time")+" ON "+table+" (t)")
 	}
 	for _, c := range slices.Sorted(maps.Keys(cols)) {
 		switch have[c] {
@@ -317,9 +391,9 @@ func (db *logDB) defineTable(old *tableDef, name string, cols Columns) (*tableDe
 		case "":
 		default:
 			log.Printf("log database: %s: column %s changes from %s to %s, so its saved values are dropped", name, c, have[c], cols[c])
-			ddl = append(ddl, "ALTER TABLE "+quote(name)+" DROP COLUMN "+quote(c))
+			ddl = append(ddl, "ALTER TABLE "+table+" DROP COLUMN "+quote(c))
 		}
-		ddl = append(ddl, "ALTER TABLE "+quote(name)+" ADD COLUMN "+quote(c)+" "+sqlTypes[cols[c]])
+		ddl = append(ddl, "ALTER TABLE "+table+" ADD COLUMN "+quote(c)+" "+types[cols[c]])
 		have[c] = cols[c]
 	}
 	if len(ddl) == 0 {
@@ -328,11 +402,6 @@ func (db *logDB) defineTable(old *tableDef, name string, cols Columns) (*tableDe
 	if len(have) > 1000 {
 		return old, errors.New("over 1000 columns, counting ones no longer declared")
 	}
-	tx, err := db.sql.Begin()
-	if err != nil {
-		return old, err
-	}
-	defer tx.Rollback()
 	for _, q := range ddl {
 		if _, err := tx.Exec(q); err != nil {
 			return old, err
@@ -341,14 +410,37 @@ func (db *logDB) defineTable(old *tableDef, name string, cols Columns) (*tableDe
 	if err := tx.Commit(); err != nil {
 		return old, err
 	}
-	return newTableDef(name, have), nil
+	return newTableDef(name, have, db.hist.pg), nil
 }
 
 // tablesOf returns a module's tables.
 func (db *logDB) tablesOf(module string) []*tableDef {
+	if db.hist.pg {
+		db.reloadTables()
+	}
 	db.tmu.RLock()
 	defer db.tmu.RUnlock()
 	return slices.Collect(maps.Values(db.tables[module]))
+}
+
+// reloadTables reads the tables from PostgreSQL again when they're 10 s old: other instances add
+// tables and columns too.
+func (db *logDB) reloadTables() {
+	db.tmu.RLock()
+	fresh := time.Since(db.loaded) < 10*time.Second
+	db.tmu.RUnlock()
+	if fresh {
+		return
+	}
+	db.tmu.Lock()
+	defer db.tmu.Unlock()
+	if time.Since(db.loaded) < 10*time.Second {
+		return
+	}
+	if err := db.loadTables(); err != nil {
+		db.loaded = time.Now() // not again at once
+		log.Printf("history: %v", err)
+	}
 }
 
 func (db *logDB) allTables() (out []*tableDef) {
@@ -418,8 +510,11 @@ func convert(v any, typ string) (any, error) {
 			return x, nil
 		}
 	case bool:
-		if typ == "bool" {
-			return x, nil
+		if typ == "bool" { // as 1 or 0, which PostgreSQL's SMALLINT takes too
+			if x {
+				return int64(1), nil
+			}
+			return int64(0), nil
 		}
 	}
 	b, _ := json.Marshal(v)
@@ -590,7 +685,7 @@ func (db *logDB) writer() {
 }
 
 func (db *logDB) write(batch []record) error {
-	tx, err := db.sql.Begin()
+	tx, err := db.hist.Begin()
 	if err != nil {
 		return err
 	}
@@ -600,7 +695,7 @@ func (db *logDB) write(batch []record) error {
 	for _, r := range batch {
 		ins := inserts[r.td]
 		if ins == nil {
-			if ins, err = tx.Prepare(r.td.insert); err != nil {
+			if ins, err = tx.Prepare(db.hist.q(r.td.insert)); err != nil {
 				return err
 			}
 			inserts[r.td] = ins
@@ -614,7 +709,7 @@ func (db *logDB) write(batch []record) error {
 		}
 	}
 	for _, f := range newFeeds {
-		if _, err := tx.Exec("INSERT OR IGNORE INTO _feeds (feed, module) VALUES (?, ?)", f[0], f[1]); err != nil {
+		if _, err := tx.Exec(db.hist.q("INSERT INTO _feeds (feed, module) VALUES (?, ?) ON CONFLICT DO NOTHING"), f[0], f[1]); err != nil {
 			return err
 		}
 	}
@@ -659,7 +754,7 @@ func (s *Server) replaceLogDB(src string) error {
 		os.Remove(old.path + ext)
 	}
 	err := os.Rename(src, old.path)
-	db, oerr := newLogDB(old.path, old.rules) // the old file again, if the rename failed
+	db, oerr := newLogDB(old.path, old.rules, s.historyPG()) // the old file again, if the rename failed
 	if oerr != nil {
 		s.hub.db.Store(nil)
 		return errors.Join(err, oerr)
@@ -674,7 +769,7 @@ func (s *Server) replaceLogDB(src string) error {
 // agent's feed learns how many its module keeps when the agent connects.
 func (s *Server) replay() {
 	db := s.hub.db.Load()
-	rows, err := db.sql.Query("SELECT feed, module FROM _feeds")
+	rows, err := db.hist.Query("SELECT feed, module FROM _feeds")
 	if err != nil {
 		log.Printf("log database: %v", err)
 		return
@@ -703,7 +798,7 @@ func (s *Server) replay() {
 		}
 		var msgs []stamped
 		for _, td := range db.tablesOf(mod) {
-			rows, err := db.sql.Query("SELECT t, "+td.list+" FROM "+quote(td.name)+" WHERE feed = ? ORDER BY t DESC LIMIT ?", id, keep)
+			rows, err := db.hist.Query("SELECT t, "+td.list+" FROM "+td.table+" WHERE feed = ? ORDER BY t DESC LIMIT ?", id, keep)
 			if err != nil {
 				log.Printf("log database: %v", err)
 				continue

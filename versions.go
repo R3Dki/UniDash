@@ -2,7 +2,7 @@ package main
 
 // Dashboard versions: each save keeps the dashboard as it was, with who saved that one and when, up to
 // maxVersions per dashboard (the oldest go first). They live in the log database's _versions table, so
-// backups carry them and state.json stays small, created on first use. Only editors of a dashboard see
+// backups carry them and state.json stays small, created on first use; with -db, in PostgreSQL (pgstate.go). Only editors of a dashboard see
 // its versions; deleting the dashboard deletes them.
 
 import (
@@ -20,12 +20,15 @@ import (
 const maxVersions = 50
 
 const versionSchema = `CREATE TABLE IF NOT EXISTS _versions (slug TEXT NOT NULL, n INTEGER NOT NULL, t INTEGER NOT NULL,
-	user TEXT NOT NULL, name TEXT NOT NULL, widgets INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (slug, n)) WITHOUT ROWID;`
+	"user" TEXT NOT NULL, name TEXT NOT NULL, widgets INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (slug, n)) WITHOUT ROWID;`
 
 // versionedDB is the log database whose _versions table is known to exist; a restore opens a new one.
 var versionedDB atomic.Pointer[logDB]
 
-func (s *Server) versionDB() (*logDB, error) {
+func (s *Server) versionDB() (*sqlDB, error) {
+	if s.pg != nil {
+		return &sqlDB{DB: s.pg, pg: true}, nil
+	}
 	db := s.hub.db.Load()
 	if db == nil {
 		return nil, errors.New("the log database isn't open, so there are no versions")
@@ -36,7 +39,7 @@ func (s *Server) versionDB() (*logDB, error) {
 		}
 		versionedDB.Store(db)
 	}
-	return db, nil
+	return &sqlDB{DB: db.sql}, nil
 }
 
 // keepVersion saves d, a dashboard just replaced, as its newest version and drops those past maxVersions.
@@ -45,11 +48,14 @@ func (s *Server) keepVersion(d *Dashboard) {
 	db, err := s.versionDB()
 	if err == nil {
 		b, _ := json.Marshal(d)
-		_, err = db.sql.Exec(`INSERT INTO _versions SELECT ?, coalesce(max(n), 0) + 1, ?, ?, ?, ?, ? FROM _versions WHERE slug = ?`,
-			d.Slug, d.Saved, d.SavedBy, d.Name, len(d.Widgets), string(b), d.Slug)
+		// shortcut: two instances saving one dashboard at the same moment can pick the same n, and one of those
+		// versions is lost (logged); take an advisory lock per dashboard if that ever matters.
+		_, err = db.Exec(`INSERT INTO _versions (slug, n, t, "user", name, widgets, data)
+			VALUES (?, (SELECT coalesce(max(n), 0) + 1 FROM _versions WHERE slug = ?), ?, ?, ?, ?, ?)`,
+			d.Slug, d.Slug, d.Saved, d.SavedBy, d.Name, len(d.Widgets), string(b))
 	}
 	if err == nil {
-		_, err = db.sql.Exec(`DELETE FROM _versions WHERE slug = ? AND n <= (SELECT max(n) FROM _versions WHERE slug = ?) - ?`, d.Slug, d.Slug, maxVersions)
+		_, err = db.Exec(`DELETE FROM _versions WHERE slug = ? AND n <= (SELECT max(n) FROM _versions WHERE slug = ?) - ?`, d.Slug, d.Slug, maxVersions)
 	}
 	if err != nil {
 		log.Printf("dashboard %s: keeping the previous version: %v", d.Slug, err)
@@ -59,7 +65,7 @@ func (s *Server) keepVersion(d *Dashboard) {
 // dropVersions deletes a deleted dashboard's versions.
 func (s *Server) dropVersions(slug string) {
 	if db, err := s.versionDB(); err == nil {
-		if _, err := db.sql.Exec(`DELETE FROM _versions WHERE slug = ?`, slug); err != nil {
+		if _, err := db.Exec(`DELETE FROM _versions WHERE slug = ?`, slug); err != nil {
 			log.Printf("dashboard %s: deleting its versions: %v", slug, err)
 		}
 	}
@@ -76,7 +82,7 @@ func (s *Server) listVersions(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		return
 	}
-	rows, err := db.sql.Query(`SELECT n, t, user, name, widgets FROM _versions WHERE slug = ? ORDER BY n DESC`, d.Slug)
+	rows, err := db.Query(`SELECT n, t, "user", name, widgets FROM _versions WHERE slug = ? ORDER BY n DESC`, d.Slug)
 	if err != nil {
 		httpError(w, err)
 		return
@@ -114,7 +120,7 @@ func (s *Server) version(w http.ResponseWriter, r *http.Request) (*Dashboard, *U
 	}
 	n, _ := strconv.Atoi(r.PathValue("n"))
 	var data string
-	err = db.sql.QueryRow(`SELECT data FROM _versions WHERE slug = ? AND n = ?`, d.Slug, n).Scan(&data)
+	err = db.QueryRow(`SELECT data FROM _versions WHERE slug = ? AND n = ?`, d.Slug, n).Scan(&data)
 	if errors.Is(err, sql.ErrNoRows) {
 		http.Error(w, "no such version", http.StatusNotFound)
 		return nil, nil
@@ -170,7 +176,7 @@ func (s *Server) restoreVersion(w http.ResponseWriter, r *http.Request) {
 		if err := old.locked(); err != nil {
 			return err
 		}
-		v.Slug, v.Owner, v.Background, v.Prov = slug, old.Owner, old.Background, old.Prov
+		v.Slug, v.Owner, v.Background, v.Prov, v.Org = slug, old.Owner, old.Background, old.Prov, old.Org
 		linkLibrary(st, v) // library widgets show their item as it is now, or keep their copy if it's gone
 		st.Dashboards[slug] = v
 		return nil

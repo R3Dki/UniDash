@@ -43,8 +43,11 @@ type Server struct {
 	pin      string  // the TLS key pin agents check, or "" without built-in HTTPS
 	restart  func()  // stops the server and starts it again, to load restored settings; nil in tests
 	auditSQL *sql.DB // what users did, data/audit.sqlite; nil if it couldn't be opened
+	pg       *sql.DB // PostgreSQL when -db is set (pgstate.go); nil otherwise
 
 	auditFwd *auditForwarder // sends audit entries on to a SIEM (audit.go)
+	cluster  *cluster        // cluster mode (-peers, cluster.go); nil otherwise
+	quota    quotas          // what limits count against (quota.go)
 
 	lastErrMu sync.Mutex
 	lastErr   map[string]string // feed → its error as last logged in events
@@ -65,6 +68,7 @@ type Server struct {
 type serverRunner struct {
 	*runner
 	stop context.CancelFunc
+	done chan struct{} // closed once its module has stopped
 }
 
 func newServer(ctx context.Context, st *store, mods map[string]*Module, url string) *Server {
@@ -79,6 +83,15 @@ func newServer(ctx context.Context, st *store, mods map[string]*Module, url stri
 	s.openAudit()
 	s.lastErr = map[string]string{}
 	s.keys, s.keyOf = map[string]string{}, map[string]string{}
+	s.hub.orgOf, s.hub.intake = s.feedOrg, s.intake // orgs.go, quota.go
+	if st.pg != nil {                               // follow other instances' changes (pgstate.go)
+		s.pg = st.pg.db
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			st.listen(ctx, s.stateChanged)
+		}()
+	}
 	return s
 }
 
@@ -138,6 +151,7 @@ func (s *Server) start() {
 		defer s.wg.Done()
 		s.backupLoop()
 	}()
+	s.startLive() // cluster_live.go: feeds from the other instances, and where server sources run
 }
 
 func (s *Server) startRunner(name string, inst *Instance) {
@@ -147,8 +161,11 @@ func (s *Server) startRunner(name string, inst *Instance) {
 		log.Printf("source %s: module %s is not installed", name, inst.Module)
 		return
 	}
-	f := s.hub.ensure("server/"+name, m.ID, false)
+	f := s.hub.ensureIn(orgID(inst.Org), "server/"+name, m.ID, false)
 	f.setKeep(m.Keep)
+	if !s.runsHere(name) { // in a cluster, it runs on the holder of its lease (cluster_live.go)
+		return
+	}
 	s.hub.setStatus(f, false, m.Blocked)
 	if m.Blocked != "" {
 		log.Printf("source %s: module %s can't run: %s", name, m.ID, m.Blocked)
@@ -158,12 +175,14 @@ func (s *Server) startRunner(name string, inst *Instance) {
 		func(line []byte) { s.hub.publish(f, line) },
 		func(msg string) { s.hub.setStatus(f, false, msg) })
 	ctx, stop := context.WithCancel(s.ctx)
+	sr := &serverRunner{r, stop, make(chan struct{})}
 	s.mu.Lock()
-	s.runners[name] = &serverRunner{r, stop}
+	s.runners[name] = sr
 	s.mu.Unlock()
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		defer close(sr.done)
 		r.run(ctx)
 	}()
 }
@@ -197,14 +216,17 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/login", s.login)
 	mux.HandleFunc("POST /api/logout", s.logout)
 	mux.HandleFunc("POST /api/password", s.password)
-	mux.HandleFunc("GET /api/users", s.admin(s.listUsers))
-	mux.HandleFunc("PUT /api/users/{name}", s.admin(s.putUser))
-	mux.HandleFunc("DELETE /api/users/{name}", s.admin(s.deleteUser))
+	// admin: of the request's organization (orgs.go), which is every admin while organizations are off;
+	// serverAdmin: of the whole server.
+	mux.HandleFunc("GET /api/users", s.admin(s.listUsers)) // an organization's admin gets its members
+	mux.HandleFunc("PUT /api/users/{name}", s.serverAdmin(s.putUser))
+	mux.HandleFunc("DELETE /api/users/{name}", s.serverAdmin(s.deleteUser))
 	mux.HandleFunc("GET /api/permissions", s.admin(s.listPermissions))
-	mux.HandleFunc("GET /api/logins", s.admin(s.listLogins))
-	mux.HandleFunc("DELETE /api/logins/{id}", s.admin(s.deleteLogin))
-	mux.HandleFunc("GET /api/login-settings", s.admin(s.getLoginSettings))
-	mux.HandleFunc("PUT /api/login-settings", s.admin(s.putLoginSettings))
+	mux.HandleFunc("GET /api/logins", s.serverAdmin(s.listLogins))
+	mux.HandleFunc("DELETE /api/logins/{id}", s.serverAdmin(s.deleteLogin))
+	mux.HandleFunc("GET /api/login-settings", s.serverAdmin(s.getLoginSettings))
+	mux.HandleFunc("PUT /api/login-settings", s.serverAdmin(s.putLoginSettings))
+	s.orgRoutes(mux) // orgs.go: organizations, their members and limits
 
 	mux.HandleFunc("GET /api/dashboards", s.listDashboards)
 	mux.HandleFunc("POST /api/dashboards", s.need(func(u *User) bool { return u.Admin || u.Edit }, s.createDashboard))
@@ -240,39 +262,40 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/modules", s.admin(s.listModules))
 	mux.HandleFunc("GET /api/instances", s.admin(s.listInstances))
 	mux.HandleFunc("PUT /api/instances/{name}", s.admin(s.putInstance))
-	mux.HandleFunc("DELETE /api/instances/{name}", s.admin(s.deleteInstance))
+	mux.HandleFunc("DELETE /api/instances/{name}", s.admin(s.own(sourceOrg, s.deleteInstance)))
 	mux.HandleFunc("GET /api/agents", s.admin(s.listAgents))
 	mux.HandleFunc("POST /api/agents", s.admin(s.createAgent))
-	mux.HandleFunc("DELETE /api/agents/{name}", s.admin(s.deleteAgent))
-	mux.HandleFunc("GET /api/agents/{name}/config", s.admin(s.getAgentConfig))
-	mux.HandleFunc("PUT /api/agents/{name}/config", s.admin(s.putAgentConfig))
-	mux.HandleFunc("GET /api/agents/{name}/fields", s.admin(s.getAgentFields))
-	mux.HandleFunc("PUT /api/agents/{name}/fields", s.admin(s.putAgentFields))
-	mux.HandleFunc("POST /api/agents/{name}/info", s.postAgentInfo)
-	mux.HandleFunc("GET /api/rules", s.admin(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.rule()) }))
-	mux.HandleFunc("PUT /api/rules", s.admin(s.putRules))
-	mux.HandleFunc("GET /api/backups", s.admin(s.listBackups))
-	mux.HandleFunc("PUT /api/backups/settings", s.admin(s.putBackupSettings))
-	mux.HandleFunc("POST /api/backups", s.admin(s.createBackup))
-	mux.HandleFunc("POST /api/backups/{name}/restore", s.admin(s.restoreBackup))
+	mux.HandleFunc("DELETE /api/agents/{name}", s.admin(s.own(agentOrg, s.deleteAgent)))
+	mux.HandleFunc("GET /api/agents/{name}/config", s.admin(s.own(agentOrg, s.getAgentConfig)))
+	mux.HandleFunc("PUT /api/agents/{name}/config", s.admin(s.own(agentOrg, s.putAgentConfig)))
+	mux.HandleFunc("GET /api/agents/{name}/fields", s.admin(s.own(agentOrg, s.getAgentFields)))
+	mux.HandleFunc("PUT /api/agents/{name}/fields", s.admin(s.own(agentOrg, s.putAgentFields)))
+	mux.HandleFunc("POST /api/agents/{name}/info", s.own(agentOrg, s.postAgentInfo))
+	mux.HandleFunc("GET /api/rules", s.serverAdmin(func(w http.ResponseWriter, r *http.Request) { writeJSON(w, s.rule()) }))
+	mux.HandleFunc("PUT /api/rules", s.serverAdmin(s.putRules))
+	mux.HandleFunc("GET /api/backups", s.serverAdmin(s.listBackups))
+	mux.HandleFunc("PUT /api/backups/settings", s.serverAdmin(s.putBackupSettings))
+	mux.HandleFunc("POST /api/backups", s.serverAdmin(s.createBackup))
+	mux.HandleFunc("POST /api/backups/{name}/restore", s.serverAdmin(s.restoreBackup))
 	mux.HandleFunc("GET /api/availability", s.admin(s.getAvailability))
 	mux.HandleFunc("GET /api/history", s.getHistory)
 	s.logRoutes(mux)      // logroutes.go: queries, Loki, pushes, tokens, recording
 	s.accessRoutes(mux)   // groups.go: groups and single sign-on (/api/groups, /login/oidc, /login/oidc/callback)
 	s.libraryRoutes(mux)  // library.go: widgets shared by dashboards (/api/library)
 	s.snapshotRoutes(mux) // snapshots.go: frozen dashboards at /s/<key> (/api/snapshots, /api/dashboards/{slug}/snapshots)
-	mux.HandleFunc("GET /api/history/settings", s.admin(s.getHistorySettings))
-	mux.HandleFunc("PUT /api/history/settings", s.admin(s.putHistorySettings))
-	mux.HandleFunc("GET /api/audit", s.admin(s.getAudit))
-	mux.HandleFunc("GET /api/audit/settings", s.admin(s.getAuditSettings))
-	mux.HandleFunc("PUT /api/audit/settings", s.admin(s.putAuditSettings))
+	s.clusterRoutes(mux)  // cluster.go: gossip between instances, Settings → Cluster (/api/cluster)
+	mux.HandleFunc("GET /api/history/settings", s.serverAdmin(s.getHistorySettings))
+	mux.HandleFunc("PUT /api/history/settings", s.serverAdmin(s.putHistorySettings))
+	mux.HandleFunc("GET /api/audit", s.admin(s.getAudit)) // an organization's admin gets its entries
+	mux.HandleFunc("GET /api/audit/settings", s.serverAdmin(s.getAuditSettings))
+	mux.HandleFunc("PUT /api/audit/settings", s.serverAdmin(s.putAuditSettings))
 	mux.HandleFunc("GET /api/logs", s.admin(s.getLogs))
 
 	mux.HandleFunc("POST /api/agent/connect", s.agentConnect)
 	mux.HandleFunc("POST /api/agent/upload", s.agentUpload)
 	mux.HandleFunc("POST /api/agent/bye", s.agentBye)
 
-	return securityHeaders(http.NewCrossOriginProtection().Handler(s.audited(mux)))
+	return s.clustered(securityHeaders(http.NewCrossOriginProtection().Handler(s.audited(s.orgGate(mux))))) // roles.go, orgs.go
 }
 
 func securityHeaders(next http.Handler) http.Handler {
@@ -305,6 +328,8 @@ func httpError(w http.ResponseWriter, err error) {
 		http.Error(w, err.Error(), http.StatusNotFound)
 	case errors.Is(err, errOffline), errors.As(err, new(provisionedError)):
 		http.Error(w, err.Error(), http.StatusConflict)
+	case errors.As(err, new(quotaError)):
+		http.Error(w, err.Error(), http.StatusTooManyRequests)
 	default:
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	}
@@ -315,6 +340,9 @@ func httpError(w http.ResponseWriter, err error) {
 // bearer identifies an API token: full access (the internal token, or a server source's key
 // without Runs as), or an agent (and its modules). A source key with Runs as is that user: see who.
 func (s *Server) bearer(r *http.Request) (internal bool, agent string) {
+	if s.peerAuth(r) != "" && r.Header.Get("X-Unidash-As") == "*" { // another instance, for its own modules (cluster.go)
+		return true, ""
+	}
 	t, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if !ok || t == "" {
 		return false, ""
@@ -367,8 +395,9 @@ func (s *Server) board(w http.ResponseWriter, r *http.Request) (d *Dashboard, u 
 		access = u.access(name, d)
 	}
 	switch {
-	case d == nil:
+	case d == nil || !d.Public && u != nil && orgID(d.Org) != u.inOrg(): // another organization's: orgs.go
 		http.Error(w, "no such dashboard", http.StatusNotFound)
+		d = nil
 	case access != "":
 	case !d.Public && u != nil:
 		http.Error(w, "not allowed", http.StatusForbidden)
@@ -377,7 +406,7 @@ func (s *Server) board(w http.ResponseWriter, r *http.Request) (d *Dashboard, u 
 		http.Error(w, "login required", http.StatusUnauthorized)
 		d = nil
 	default:
-		u, guest, access = &User{Modules: []string{"*"}}, true, "view"
+		u, guest, access = &User{Modules: []string{"*"}, org: orgID(d.Org)}, true, "view"
 		if d.OpenControls {
 			u.Actions = []string{"*"}
 		}
@@ -415,10 +444,14 @@ func (s *Server) listDashboards(w http.ResponseWriter, r *http.Request) {
 		Prov   string   `json:"provisioned,omitempty"`
 	}
 	name, u := s.who(r)
+	org := 1 // without a login: organization 1's public dashboards; others' open by link only
+	if u != nil {
+		org = u.inOrg()
+	}
 	out := []item{}
 	s.st.view(func(st *State) {
 		for _, d := range st.Dashboards {
-			if a := u.access(name, d); d.Public || a != "" {
+			if a := u.access(name, d); orgID(d.Org) == org && (d.Public || a != "") {
 				out = append(out, item{d.Slug, d.Name, d.Public, d.Owner, a == "edit" && d.locked() == nil, d.Folder, d.Tags,
 					u != nil && slices.Contains(u.Favorites, d.Slug), u != nil && u.Home == d.Slug, d.Provisioned})
 			}
@@ -434,7 +467,7 @@ func (s *Server) createDashboard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name, u := s.who(r)
-	d := &Dashboard{Name: strings.TrimSpace(in.Name), Theme: map[string]string{}, Widgets: []*Widget{}, Saved: time.Now().Unix(), SavedBy: name}
+	d := &Dashboard{Name: strings.TrimSpace(in.Name), Theme: map[string]string{}, Widgets: []*Widget{}, Saved: time.Now().Unix(), SavedBy: name, Org: orgTag(u.inOrg())}
 	if !u.Admin {
 		d.Owner = name // an admin's dashboards are shared; anyone else's are theirs
 	}
@@ -442,7 +475,10 @@ func (s *Server) createDashboard(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err)
 		return
 	}
-	s.st.update(func(st *State) error {
+	err := s.st.update(func(st *State) error {
+		if err := dashboardsQuota(st, orgID(d.Org), name, u); err != nil { // quota.go
+			return err
+		}
 		base := slugify(d.Name)
 		d.Slug = base
 		for i := 2; st.Dashboards[d.Slug] != nil; i++ {
@@ -451,6 +487,10 @@ func (s *Server) createDashboard(w http.ResponseWriter, r *http.Request) {
 		st.Dashboards[d.Slug] = d
 		return nil
 	})
+	if err != nil {
+		httpError(w, err)
+		return
+	}
 	writeJSON(w, d)
 }
 
@@ -640,7 +680,8 @@ func sees(st *State, u *User, guest bool, feed string) bool {
 	if feed == "query" {
 		return u != nil && !guest
 	}
-	return u.canSee(moduleIn(st, feed))
+	// Another organization's feed is nothing; one with $variables is checked once they have values (events).
+	return u.canSee(moduleIn(st, feed)) && (strings.Contains(feed, "$") || sameOrg(u.inOrg(), feedOrgIn(st, feed)))
 }
 
 // queriesNothing is a query widget that shows no data of its own, so guests on a public dashboard get it too: text,
@@ -675,7 +716,7 @@ func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for name, a := range st.Agents {
-			if slices.ContainsFunc(a.Modules, u.canSee) || u.Admin {
+			if orgID(a.Org) == orgID(d.Org) && (slices.ContainsFunc(a.Modules, u.canSee) || u.Admin) {
 				v.Agents = append(v.Agents, name)
 			}
 		}
@@ -689,7 +730,8 @@ func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		// The module of the feed its $variables make, if this viewer may see it; else it shows nothing.
-		if c.Module = s.moduleOf(resolveFeed(c.Feed, vals)); !u.canSee(c.Module) {
+		id := resolveFeed(c.Feed, vals)
+		if c.Module = s.moduleOf(id); !u.canSee(c.Module) || !sameOrg(orgID(d.Org), s.feedOrg(id)) {
 			c.Module = ""
 		}
 		if m := s.manifest(c.Module); c.Module != "" && m != nil {
@@ -743,7 +785,7 @@ func (s *Server) putDashboard(w http.ResponseWriter, r *http.Request) {
 		if err := old.locked(); err != nil {
 			return err
 		}
-		in.Slug, in.Background, in.Prov = slug, old.Background, old.Prov
+		in.Slug, in.Background, in.Prov, in.Org = slug, old.Background, old.Prov, old.Org
 		linkLibrary(st, &in) // library.go: library widgets show their item
 		if sameDashboard(old, &in) {
 			old = nil // no new version for a save that changes nothing
@@ -788,7 +830,7 @@ func (s *Server) deleteDashboard(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err)
 		return
 	}
-	os.Remove(s.backgroundPath(slug))
+	s.st.putFile("backgrounds/"+slug, nil)
 	s.dropVersions(slug)
 	s.dropSnapshots(slug) // snapshots.go
 	s.hub.reload(slug)
@@ -836,7 +878,7 @@ func (s *Server) putBackground(w http.ResponseWriter, r *http.Request) {
 		if err := d.locked(); err != nil {
 			return err
 		}
-		if err := writeAtomic(s.backgroundPath(slug), b); err != nil {
+		if err := s.st.putFile("backgrounds/"+slug, b); err != nil {
 			return err
 		}
 		nd := *d
@@ -884,14 +926,17 @@ func (s *Server) getShare(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []view{}
 	all := func(m map[string]string) bool { return d.Owner == "" && m[d.Slug] == "" && m["*"] != "" }
+	org := orgID(d.Org) // its organization's members and groups (orgs.go), as they are there
 	s.st.view(func(st *State) {
 		for name, u := range st.Users {
-			if !u.Admin && name != d.Owner {
-				out = append(out, view{name, u.Dashboards[d.Slug], all(u.Dashboards), false})
+			if m := membershipOf(u, org); m != nil && !u.Admin && !m.Admin && name != d.Owner {
+				out = append(out, view{name, m.Dashboards[d.Slug], all(m.Dashboards), false})
 			}
 		}
 		for name, g := range st.Groups {
-			out = append(out, view{name, g.Dashboards[d.Slug], all(g.Dashboards), true})
+			if orgID(g.Org) == org {
+				out = append(out, view{name, g.Dashboards[d.Slug], all(g.Dashboards), true})
+			}
 		}
 	})
 	sort.Slice(out, func(i, j int) bool {
@@ -913,11 +958,12 @@ func (s *Server) putShare(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
+	org := orgID(d.Org)
 	err := s.st.update(func(st *State) error {
 		for name, a := range in.Users {
 			u := st.Users[name]
 			switch {
-			case u == nil || u.Admin || name == d.Owner:
+			case u == nil || u.Admin || membershipOf(u, org) == nil || membershipOf(u, org).Admin || name == d.Owner:
 				return fmt.Errorf("%s is not a user it can be shared with", name)
 			case a != "" && a != "view" && a != "edit":
 				return errors.New("access must be view, edit or empty")
@@ -925,7 +971,7 @@ func (s *Server) putShare(w http.ResponseWriter, r *http.Request) {
 		}
 		for name, a := range in.Groups {
 			switch {
-			case st.Groups[name] == nil:
+			case st.Groups[name] == nil || orgID(st.Groups[name].Org) != org:
 				return fmt.Errorf("there is no group %s", name)
 			case a != "" && a != "view" && a != "edit":
 				return errors.New("access must be view, edit or empty")
@@ -945,17 +991,17 @@ func (s *Server) putShare(w http.ResponseWriter, r *http.Request) {
 			st.Groups[name] = &ng
 		}
 		for name, a := range in.Users {
-			nu := *st.Users[name]
-			nu.Dashboards = maps.Clone(nu.Dashboards)
-			if nu.Dashboards == nil {
-				nu.Dashboards = map[string]string{}
+			m := *membershipOf(st.Users[name], org)
+			m.Dashboards = maps.Clone(m.Dashboards)
+			if m.Dashboards == nil {
+				m.Dashboards = map[string]string{}
 			}
 			if a == "" {
-				delete(nu.Dashboards, d.Slug)
+				delete(m.Dashboards, d.Slug)
 			} else {
-				nu.Dashboards[d.Slug] = a
+				m.Dashboards[d.Slug] = a
 			}
-			st.Users[name] = &nu
+			st.Users[name] = setMember(st.Users[name], org, &m)
 		}
 		return nil
 	})
@@ -972,11 +1018,13 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	if d == nil {
 		return
 	}
-	// The feeds the widgets show, their $variables replaced, that this viewer may see. Query panels have none.
+	// The feeds the widgets show, their $variables replaced, that this viewer may see: the dashboard's
+	// organization's (orgs.go). Query panels have none.
 	vals := s.varValues(d, r.URL.Query(), guest)
+	org := orgID(d.Org)
 	var ids []string
 	for _, wd := range d.Widgets {
-		if id := resolveFeed(wd.Feed, vals); validFeed(id) && u.canSee(s.moduleOf(id)) && !slices.Contains(ids, id) {
+		if id := resolveFeed(wd.Feed, vals); validFeed(id) && u.canSee(s.moduleOf(id)) && sameOrg(org, s.feedOrg(id)) && !slices.Contains(ids, id) {
 			ids = append(ids, id)
 		}
 	}
@@ -993,7 +1041,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		if src == "*" || mod == "" || slices.Contains(modules, mod) {
 			continue // a "*/<module>" widget already gets this feed
 		}
-		f := s.hub.ensure(id, mod, src != "server")
+		f := s.hub.ensureIn(org, id, mod, src != "server")
 		if !slices.Contains(feeds, f) {
 			feeds = append(feeds, f)
 		}
@@ -1004,6 +1052,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	h.Set("Cache-Control", "no-store")
 	h.Set("X-Accel-Buffering", "no") // tells nginx not to buffer the stream
 	c := newClient(max(16<<20, 2*s.rule().MaxMessage))
+	c.org = org
 	s.hub.subscribe(c, d.Slug, feeds, modules)
 	defer s.hub.unsubscribe(c)
 
@@ -1046,7 +1095,7 @@ func (s *Server) widgetOp(w http.ResponseWriter, r *http.Request) {
 	if i >= 0 {
 		id = resolveFeed(d.Widgets[i].Feed, s.varValues(d, r.URL.Query(), guest)) // ?var-<name>=, like the events
 	}
-	if !validFeed(id) || strings.HasPrefix(id, "*/") {
+	if !validFeed(id) || strings.HasPrefix(id, "*/") || !sameOrg(orgID(d.Org), s.feedOrg(id)) {
 		http.NotFound(w, r)
 		return
 	}
@@ -1061,6 +1110,9 @@ func (s *Server) widgetOp(w http.ResponseWriter, r *http.Request) {
 		} else {
 			http.Error(w, "not allowed", http.StatusForbidden)
 		}
+		return
+	}
+	if s.elsewhere(w, r, id) { // its agent or runner is on another instance (cluster_live.go)
 		return
 	}
 	if action != "" {
@@ -1127,15 +1179,26 @@ func (s *Server) manifest(mod string) *Manifest {
 // feedAccess lets in users who may see the feed's module (and run the action, if any), the
 // server's own modules, and agents' modules when the rules allow it, except for actions.
 func (s *Server) feedAccess(w http.ResponseWriter, r *http.Request, action string) bool {
-	if s.allowed(r, r.PathValue("src")+"/"+r.PathValue("name"), action) {
+	id := r.PathValue("src") + "/" + r.PathValue("name")
+	if s.allowed(r, id, action) {
 		return true
 	}
-	http.Error(w, "not allowed", http.StatusForbidden)
+	if !sameOrg(s.orgOf(r), s.feedOrg(id)) {
+		http.Error(w, "not found", http.StatusNotFound)
+	} else {
+		http.Error(w, "not allowed", http.StatusForbidden)
+	}
 	return false
 }
 
-// allowed says whether r may read a feed (action "") or run one of its actions; see feedAccess.
+// allowed says whether r may read a feed (action "") or run one of its actions; see feedAccess. Another
+// organization's feed it may not (orgs.go).
 func (s *Server) allowed(r *http.Request, id, action string) bool {
+	return sameOrg(s.orgOf(r), s.feedOrg(id)) && s.mayRead(r, id, action)
+}
+
+// mayRead is allowed, leaving out organizations: for a stream, whose organization is its own (logapi.go).
+func (s *Server) mayRead(r *http.Request, id, action string) bool {
 	if _, u := s.who(r); u != nil {
 		mod := s.moduleOf(id)
 		if action == "" && u.canSee(mod) || action != "" && u.canRun(mod, action) {
@@ -1147,10 +1210,10 @@ func (s *Server) allowed(r *http.Request, id, action string) bool {
 }
 
 func (s *Server) getFeed(w http.ResponseWriter, r *http.Request) {
-	if !s.feedAccess(w, r, "") {
+	if !s.feedAccess(w, r, "") || s.elsewhere(w, r, r.PathValue("src")+"/"+r.PathValue("name")) {
 		return
 	}
-	f := s.hub.lookup(r.PathValue("src") + "/" + r.PathValue("name"))
+	f := s.hub.lookupIn(s.orgOf(r), r.PathValue("src")+"/"+r.PathValue("name"))
 	if f == nil {
 		http.NotFound(w, r)
 		return
@@ -1169,7 +1232,7 @@ func (s *Server) getFeed(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) refreshFeed(w http.ResponseWriter, r *http.Request) {
-	if !s.feedAccess(w, r, "") {
+	if !s.feedAccess(w, r, "") || s.elsewhere(w, r, r.PathValue("src")+"/"+r.PathValue("name")) {
 		return
 	}
 	if err := s.refresh(r.PathValue("src") + "/" + r.PathValue("name")); err != nil {
@@ -1181,7 +1244,7 @@ func (s *Server) refreshFeed(w http.ResponseWriter, r *http.Request) {
 
 // feedAction runs an action with the optional arguments in the body: {"args":{"mac":"..."}}.
 func (s *Server) feedAction(w http.ResponseWriter, r *http.Request) {
-	if !s.feedAccess(w, r, r.PathValue("action")) {
+	if !s.feedAccess(w, r, r.PathValue("action")) || s.elsewhere(w, r, r.PathValue("src")+"/"+r.PathValue("name")) {
 		return
 	}
 	var in struct{ Args map[string]string }
@@ -1285,17 +1348,21 @@ func (s *Server) act(ctx context.Context, id, action string, args map[string]str
 // allow it, for agents' modules; users get the feeds of the modules they may see.
 func (s *Server) listFeeds(w http.ResponseWriter, r *http.Request) {
 	internal, agent := s.bearer(r)
+	org := s.orgOf(r)
+	mine := func(list []feedView) []feedView { // its organization's (orgs.go)
+		return slices.DeleteFunc(list, func(f feedView) bool { return !sameOrg(org, s.feedOrg(f.ID)) })
+	}
 	switch {
 	case internal:
-		writeJSON(w, s.feeds(func(string) bool { return true }))
+		writeJSON(w, mine(s.feeds(r.Context(), func(string) bool { return true })))
 	case agent != "" && s.rule().AgentRead:
-		writeJSON(w, s.feeds(func(m string) bool { return m != auditModule })) // agents never read the audit feed
+		writeJSON(w, mine(s.feeds(r.Context(), func(m string) bool { return m != auditModule }))) // agents never read the audit feed
 	case agent != "":
 		http.Error(w, "not allowed", http.StatusForbidden)
 	default:
 		s.need(func(*User) bool { return true }, func(w http.ResponseWriter, r *http.Request) { // for adding widgets
 			_, u := s.who(r)
-			writeJSON(w, s.feeds(u.canSee))
+			writeJSON(w, mine(s.feeds(r.Context(), u.canSee)))
 		})(w, r)
 	}
 }
@@ -1309,7 +1376,7 @@ type feedView struct {
 }
 
 // feeds lists the feeds of the modules that pass see.
-func (s *Server) feeds(see func(module string) bool) []feedView {
+func (s *Server) feeds(ctx context.Context, see func(module string) bool) []feedView {
 	out := []feedView{}
 	agents := map[string]*AgentInfo{}
 	s.st.view(func(st *State) {
@@ -1321,17 +1388,18 @@ func (s *Server) feeds(see func(module string) bool) []feedView {
 		}
 		maps.Copy(agents, st.Agents)
 	})
-	s.mu.Lock()
+	conn := s.connectedAgents(ctx) // cluster_agents.go: on any instance, in a cluster
 	for name, a := range agents {
-		_, online := s.agents[name]
+		c, online := conn[name]
 		for _, mod := range a.Modules {
-			out = append(out, feedView{ID: name + "/" + mod, Label: name + " · " + mod, Module: mod, Online: online && !disabled(a.Config, mod)})
+			out = append(out, feedView{ID: name + "/" + mod, Label: name + " · " + mod, Module: mod, Online: online && !disabled(a.Config, mod), Manifest: c.Modules[mod]})
 		}
 	}
-	s.mu.Unlock()
 	seen := map[string]bool{}
 	for i := range out {
-		out[i].Manifest = s.manifest(out[i].Module)
+		if m := s.manifest(out[i].Module); m != nil || out[i].Manifest == nil { // else from the instance the agent is on
+			out[i].Manifest = m
+		}
 		if m := out[i].Manifest; m != nil {
 			out[i].Label = strings.Replace(out[i].Label, " · "+out[i].Module, " · "+m.Name, 1)
 			if m.Keep > 1 && !seen[out[i].Module] && builtinModules[out[i].Module] == nil { // the server's own feeds are only on the server
@@ -1364,8 +1432,12 @@ func (s *Server) listInstances(w http.ResponseWriter, r *http.Request) {
 		Prov
 	}
 	out := []view{}
+	org := s.orgOf(r)
 	s.st.view(func(st *State) {
 		for name, in := range st.Instances {
+			if !sameOrg(org, orgID(in.Org)) {
+				continue
+			}
 			v := view{name, in.Module, map[string]string{}, in.RunAs, in.Prov}
 			for k, val := range in.Settings {
 				if m := s.mods[in.Module]; m == nil || !m.secret(k) {
@@ -1391,10 +1463,14 @@ func (s *Server) putInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var inst *Instance
+	org := max(s.orgOf(r), 1)
 	err := s.st.update(func(st *State) error {
 		old := st.Instances[name]
 		var saved map[string]string
 		var prov Prov
+		if old != nil && orgID(old.Org) != org { // another organization's (orgs.go)
+			return errNameTaken
+		}
 		if old != nil {
 			if err := old.locked(); err != nil {
 				return err
@@ -1408,10 +1484,13 @@ func (s *Server) putInstance(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		if in.RunAs != "" && st.Users[in.RunAs] == nil {
+		if in.RunAs != "" && (st.Users[in.RunAs] == nil || !isMember(st.Users[in.RunAs], org)) {
 			return errors.New("runs as: no such user")
 		}
-		inst = &Instance{Module: in.Module, Settings: set, RunAs: in.RunAs, Prov: prov}
+		inst = &Instance{Module: in.Module, Settings: set, RunAs: in.RunAs, Prov: prov, Org: orgTag(org)}
+		if err := alertRulesQuota(st, org, name, inst); err != nil { // quota.go
+			return err
+		}
 		st.Instances[name] = inst
 		return nil
 	})
@@ -1499,24 +1578,30 @@ func (s *Server) listAgents(w http.ResponseWriter, r *http.Request) {
 		Info     json.RawMessage `json:"info"`            // the latest message of its built-in agent module
 		Since    int64           `json:"since,omitempty"` // offline: since when, and why
 		Note     string          `json:"note,omitempty"`
+		Instance string          `json:"instance,omitempty"` // in a cluster, the instance it's connected to
 	}
 	out := []view{}
+	org := s.orgOf(r)
 	s.st.view(func(st *State) {
 		for name, a := range st.Agents {
-			out = append(out, view{Name: name, Modules: a.Modules})
+			if sameOrg(org, orgID(a.Org)) {
+				out = append(out, view{Name: name, Modules: a.Modules})
+			}
 		}
 	})
-	s.mu.Lock()
+	conn := s.connectedAgents(r.Context()) // cluster_agents.go: on any instance, in a cluster
 	for i := range out {
-		if c := s.agents[out[i].Name]; c != nil {
-			out[i].Online, out[i].Received, out[i].Address = true, c.rx.Load(), c.addr
+		if c, ok := conn[out[i].Name]; ok {
+			out[i].Online, out[i].Received, out[i].Address, out[i].Instance = true, c.Received, c.Address, c.Instance
 		}
 	}
-	s.mu.Unlock()
-	last := s.lastAvail()
+	_, last := s.allAvail(r.Context(), "", 0) // with the other instances' in a cluster
 	for i := range out {
 		if f := s.hub.lookup(out[i].Name + "/agent"); f != nil {
 			out[i].Info = f.latest()
+		}
+		if info := conn[out[i].Name].Info; info != nil {
+			out[i].Info = info
 		}
 		if e, ok := last[out[i].Name]; ok && !out[i].Online {
 			out[i].Since, out[i].Note = e.T, e.Note
@@ -1536,17 +1621,22 @@ func (s *Server) createAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok := rand.Text()
+	org := max(s.orgOf(r), 1)
 	err := s.st.update(func(st *State) error {
 		if st.Agents[in.Name] != nil {
-			return errors.New("an agent with that name already exists")
+			return errNameTaken // orgs.go: in this organization or another
 		}
-		st.Agents[in.Name] = &AgentInfo{Token: hashToken(tok), Modules: []string{}}
+		if err := agentsQuota(st, org); err != nil { // quota.go
+			return err
+		}
+		st.Agents[in.Name] = &AgentInfo{Token: hashToken(tok), Modules: []string{}, Org: orgTag(org)}
 		return nil
 	})
 	if err != nil {
 		httpError(w, err)
 		return
 	}
+	s.agentMoved(in.Name) // orgs.go
 	writeJSON(w, map[string]string{"name": in.Name, "token": tok, "pin": s.pin})
 }
 
@@ -1569,6 +1659,9 @@ func (s *Server) deleteAgent(w http.ResponseWriter, r *http.Request) {
 // each with its manifest when known (from the agent, else this server's module of that id).
 func (s *Server) getAgentConfig(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
+	if s.elsewhere(w, r, name+"/agent") { // its manifests are where it's connected (cluster_live.go)
+		return
+	}
 	var a *AgentInfo
 	s.st.view(func(st *State) { a = st.Agents[name] })
 	if a == nil {
@@ -1600,7 +1693,11 @@ func (s *Server) getAgentConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		out[id] = v
 	}
-	writeJSON(w, map[string]any{"online": c != nil, "modules": out})
+	res := map[string]any{"online": c != nil, "modules": out}
+	if s.cluster != nil && c != nil {
+		res["instance"] = s.cluster.name
+	}
+	writeJSON(w, res)
 }
 
 // agentManifest returns a module's manifest from the connected agent c (nil when offline), else
@@ -1642,6 +1739,9 @@ func (s *Server) showTurnedOff(f *feed, off bool) {
 // putAgentConfig saves an agent's module settings and passes them on to the agent if it's online.
 func (s *Server) putAgentConfig(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
+	if s.elsewhere(w, r, name+"/agent") { // checked against its manifests where it's connected (cluster_live.go)
+		return
+	}
 	var in struct{ Modules map[string]*AgentModule }
 	if !readJSON(w, r, &in) {
 		return
@@ -1713,6 +1813,12 @@ func (s *Server) putRules(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err)
 		return
 	}
+	s.applyRules(in)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// applyRules puts saved rules into effect.
+func (s *Server) applyRules(in Rules) {
 	s.rules.Store(&in)
 	s.mu.Lock() // agents learn their new spool limit
 	conns := slices.Collect(maps.Values(s.agents))
@@ -1722,7 +1828,6 @@ func (s *Server) putRules(w http.ResponseWriter, r *http.Request) {
 			c.sendSetup(st.Agents[c.name])
 		}
 	})
-	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) widgetJS(w http.ResponseWriter, r *http.Request) {

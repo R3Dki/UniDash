@@ -32,7 +32,8 @@ func (s *Server) pushHandler(kind string) http.HandlerFunc {
 	}
 	sem := make(chan struct{}, rcvDecoding)
 	return func(w http.ResponseWriter, r *http.Request) {
-		if _, u := s.who(r); u == nil || !u.canSee(pushModule) {
+		name, u := s.who(r)
+		if u == nil || !u.canSee(pushModule) {
 			w.Header().Set("WWW-Authenticate", `Basic realm="unidash"`)
 			http.Error(w, "send an API token (full access) of a user who may see pushed logs", http.StatusUnauthorized)
 			return
@@ -55,7 +56,15 @@ func (s *Server) pushHandler(kind string) http.HandlerFunc {
 			http.Error(w, err.Error(), status)
 			return
 		}
-		f := s.hub.ensure("server/"+pushModule, pushModule, false)
+		size := 0
+		for _, e := range es {
+			size += len(e.Line)
+		}
+		if err := s.pushQuota(u.inOrg(), name, u, len(es), size); err != nil { // quota.go
+			http.Error(w, err.Error(), http.StatusTooManyRequests)
+			return
+		}
+		f := s.hub.ensureIn(u.inOrg(), "server/"+pushModule, pushModule, false) // its organization's own (orgs.go)
 		f.setKeep(pushManifest.Keep)
 		for start := 0; start < len(es); { // messages under the size limit, as the receivers print them
 			n, size := 0, 0

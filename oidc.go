@@ -143,7 +143,7 @@ func (s *Server) ssoAccount(r *http.Request, raw string, groups []string, sync b
 	same := false
 	s.st.view(func(st *State) {
 		u = st.Users[name]
-		same = u != nil && (!sync || slices.Equal(u.Groups, mapGroups(st, groups)))
+		same = u != nil && (!sync || sameGroups(st, u, mapGroups(st, groups)))
 	})
 	if same {
 		return name, u, nil
@@ -160,7 +160,7 @@ func (s *Server) ssoAccount(r *http.Request, raw string, groups []string, sync b
 			created = true
 		}
 		if sync {
-			nu.Groups = mapGroups(st, groups)
+			nu = ssoGroups(st, nu, mapGroups(st, groups)) // orgs.go: each organization's in its membership
 		}
 		st.Users[name], u = nu, nu
 		return nil

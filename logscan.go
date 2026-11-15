@@ -12,8 +12,16 @@ import (
 // Reading the log store: the streams a query picks, and their lines in time order. Queries
 // (logquery.go) run on top of these.
 
-// streamsWhere returns the streams whose labels match.
+// streamsWhere returns the streams whose labels match; in a cluster, every ingester's (cluster_logs.go).
 func (ls *logStore) streamsWhere(match func(labels map[string]string) bool) []*logStream {
+	if ls.cluster != nil {
+		return ls.cluster.streamsWhere(match)
+	}
+	return ls.localStreams(match)
+}
+
+// localStreams is streamsWhere in this store alone.
+func (ls *logStore) localStreams(match func(labels map[string]string) bool) []*logStream {
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
 	var out []*logStream
@@ -61,6 +69,14 @@ func (h *sourceHeap) Pop() any {
 // or with backward newest first, until fn returns false or ctx ends. Chunks are read one at a
 // time as the merge reaches them, so stopping early reads little.
 func (ls *logStore) lines(ctx context.Context, streams []*logStream, from, to int64, backward bool, fn func(s *logStream, e *logEntry) bool) error {
+	if ls.cluster != nil { // the streams are the cluster's, from streamsWhere
+		return ls.cluster.lines(ctx, streams, from, to, backward, fn)
+	}
+	return ls.localLines(ctx, streams, from, to, backward, fn)
+}
+
+// localLines is lines for this store's own streams.
+func (ls *logStore) localLines(ctx context.Context, streams []*logStream, from, to int64, backward bool, fn func(s *logStream, e *logEntry) bool) error {
 	h := &sourceHeap{backward: backward}
 	in := func(ts int64) bool { return ts >= from && ts < to }
 	add := func(src *lineSource) {
@@ -149,8 +165,17 @@ type tailLine struct {
 	e logEntry
 }
 
-// tail starts sending matching new lines; stop ends it and closes the channel.
+// tail starts sending matching new lines; stop ends it and closes the channel. In a cluster they
+// come from every ingester.
 func (ls *logStore) tail(match func(s *logStream) bool) (t *logTail, stop func()) {
+	if ls.cluster != nil {
+		return ls.cluster.tail(ls, match)
+	}
+	return ls.localTail(match)
+}
+
+// localTail is tail for this store's own lines.
+func (ls *logStore) localTail(match func(s *logStream) bool) (t *logTail, stop func()) {
 	t = &logTail{match: match, ch: make(chan tailLine, 4096)}
 	ls.mu.Lock()
 	ls.tails = append(ls.tails, t)

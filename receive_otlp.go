@@ -23,7 +23,11 @@ type (
 		Attributes []rcvKV `json:"attributes"`
 	}
 	rcvOTLPScope struct {
-		Scope      rcvOTLPAttrs    `json:"scope"`
+		Scope struct {
+			Name       string  `json:"name"`
+			Version    string  `json:"version"`
+			Attributes []rcvKV `json:"attributes"`
+		} `json:"scope"`
 		LogRecords []rcvOTLPRecord `json:"logRecords"`
 	}
 	rcvOTLPRecord struct {
@@ -127,6 +131,12 @@ func (c *rcvConfig) otlp(body []byte, proto bool) ([]rcvEntry, error) {
 						c.otlpAttr(&e, kv.Key, kv.Value.v)
 					}
 				}
+				if sl.Scope.Name != "" { // named as Loki names them
+					c.otlpAttr(&e, "scope_name", sl.Scope.Name)
+				}
+				if sl.Scope.Version != "" {
+					c.otlpAttr(&e, "scope_version", sl.Scope.Version)
+				}
 				ts := r.TimeUnixNano
 				if ts == 0 {
 					ts = r.ObservedTimeUnixNano
@@ -188,8 +198,8 @@ func (c *rcvConfig) otlpAttr(e *rcvEntry, key string, v any) {
 }
 
 // rcvOTLPProto decodes ExportLogsServiceRequest{resource_logs=1: ResourceLogs{resource=1:
-// Resource{attributes=1}, scope_logs=2: ScopeLogs{scope=1: InstrumentationScope{attributes=3},
-// log_records=2: LogRecord}}}.
+// Resource{attributes=1}, scope_logs=2: ScopeLogs{scope=1: InstrumentationScope{name=1, version=2,
+// attributes=3}, log_records=2: LogRecord}}}.
 func rcvOTLPProto(b []byte) (req rcvOTLPReq, err error) {
 	err = rcvPB(b, func(num int, _ uint64, b []byte) error {
 		if num != 1 {
@@ -205,7 +215,18 @@ func rcvOTLPProto(b []byte) (req rcvOTLPReq, err error) {
 				err := rcvPB(b, func(num int, _ uint64, b []byte) error {
 					switch num {
 					case 1:
-						return rcvPBAttrs(b, 3, &sl.Scope.Attributes)
+						if err := rcvPBAttrs(b, 3, &sl.Scope.Attributes); err != nil {
+							return err
+						}
+						return rcvPB(b, func(num int, _ uint64, b []byte) error {
+							switch num {
+							case 1:
+								sl.Scope.Name = string(b)
+							case 2:
+								sl.Scope.Version = string(b)
+							}
+							return nil
+						})
 					case 2:
 						r, err := rcvPBRecord(b)
 						sl.LogRecords = append(sl.LogRecords, r)
