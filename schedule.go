@@ -74,6 +74,11 @@ package main
 // empty), .value, .rule (its name), .state (firing or resolved; empty for other rules) and .query,
 // and .noData for a no-data alert. The title they give is put on one line; the others keep their lines.
 //
+// {"incident": {"title": "Errors on {{.labels.unit}}", "severity": "critical", "page": "platform"}} opens an
+// incident on the server (incidents.go): title is a template (default the rule's name), severity critical (the
+// default), major or minor, page an escalation chain to page. While the incident the alert is in is open, it joins
+// that one instead, and a resolution opens nothing.
+//
 // With "send": "route", a notice goes through the routes instead: the first whose match fits, then
 // the next ones too while a matching route says "continue"; none matching fails the step. Routes,
 // silences and the except of quiet hours match labels: the alert's series labels, rule (the rule's
@@ -91,6 +96,11 @@ package main
 // Once a group has gone out, more join the next one, groupInterval (default 5m) after. repeat sends
 // a firing alert again that often while it fires; a rule's again then runs its other actions but
 // doesn't send through that route.
+//
+// A route with "chain": "platform" instead of send pages that escalation chain (oncall.go): each
+// notification a page of its own, keyed by the rule and the alert's labels, so the same alert again
+// joins its open page, and its resolved notice (with "resolved": true on the rule) resolves it.
+// Quiet hours don't hold pages: the chain's schedules say who's awake.
 //
 //	"silences": [{"id": "s1", "match": {"unit": "nginx.service"}, "until": "2026-11-20T08:00",
 //	              "comment": "upgrading", "by": "tony"}]
@@ -327,8 +337,16 @@ type step struct {
 	Send     string            `json:"send,omitempty"`     // notify through this source's send action
 	Channels string            `json:"channels,omitempty"` // send: which of its channels
 	Title    string            `json:"title,omitempty"`    // send: the title
+	Incident *incidentStep     `json:"incident,omitempty"` // open an incident on the server (incidents.go)
 	wait     time.Duration
 	tmpl     map[string]*template.Template // notify, title and press args, as templates
+}
+
+// incidentStep opens an incident, or joins the alert to the open one it's in.
+type incidentStep struct {
+	Title    string `json:"title,omitempty"`    // a template; default the rule's name
+	Severity string `json:"severity,omitempty"` // critical (the default), major or minor
+	Page     string `json:"page,omitempty"`     // an escalation chain to page (on-call)
 }
 
 // ---- rules ready to run
@@ -774,7 +792,7 @@ var (
 
 func (s *step) check() error {
 	n := 0
-	for _, set := range []bool{s.Press != "", s.Wait != "", s.Notify != ""} {
+	for _, set := range []bool{s.Press != "", s.Wait != "", s.Notify != "", s.Incident != nil} {
 		if set {
 			n++
 		}
@@ -784,7 +802,19 @@ func (s *step) check() error {
 	}
 	switch {
 	case n != 1:
-		return errors.New("each action is one of press, wait or notify")
+		return errors.New("each action is one of press, wait, notify or incident")
+	case s.Incident != nil:
+		switch in := s.Incident; {
+		case in.Severity != "" && !slices.Contains(incidentSeverities, in.Severity):
+			return errors.New("incident: severity is critical, major or minor")
+		case len(in.Title) > 200:
+			return errors.New("incident: title: at most 200 characters")
+		case in.Page != "" && !nameRe.MatchString(in.Page):
+			return errors.New(`incident: page is an escalation chain's name, like "platform"`)
+		}
+		if err := s.parse("title", s.Incident.Title); err != nil {
+			return fmt.Errorf("incident: %v", err)
+		}
 	case s.Press != "":
 		if !buttonRe.MatchString(s.Press) || !nameRe.MatchString(s.Button) {
 			return errors.New(`press needs a server source, like "server/desk-power", and a button, like "shutdown"`)
@@ -1703,6 +1733,8 @@ func (s *step) text() string {
 		return t
 	case s.Wait != "":
 		return "wait " + human(s.wait)
+	case s.Incident != nil:
+		return "open an incident “" + cmp.Or(s.Incident.Title, "{{.rule}}") + "”"
 	case s.Send == "route":
 		return "notify through the routes “" + s.Notify + "”"
 	case s.Send != "":
@@ -2278,6 +2310,8 @@ func (s *scheduler) runSteps(ctx context.Context, r *rule, ev alertEvent, starte
 				res.Result, res.OK = "the scheduler stopped", false
 			case <-time.After(st.wait):
 			}
+		case st.Incident != nil:
+			res.Result, res.OK = s.incident(ctx, r, st, ev.vars)
 		default:
 			res.Result, res.OK = s.notify(ctx, r, st, ev.vars)
 		}
@@ -2357,6 +2391,40 @@ func (s *scheduler) notify(ctx context.Context, r *rule, st step, vars map[strin
 		return "no route matches " + labelsText(it.Labels), false
 	}
 	return strings.Join(out, "; "), ok
+}
+
+// incident opens an incident through the API, or joins this alert to the open one it's in; its later firings join
+// it by themselves. A resolution opens nothing: people close incidents.
+func (s *scheduler) incident(ctx context.Context, r *rule, st step, vars map[string]any) (string, bool) {
+	if vars["state"] == "resolved" {
+		return "resolved: the incident stays open until someone resolves it", true
+	}
+	title, err := st.render("title", cmp.Or(st.Incident.Title, r.title()), vars)
+	if err != nil {
+		return err.Error(), false
+	}
+	body, _ := json.Marshal(map[string]any{"title": title, "severity": st.Incident.Severity, "page": st.Incident.Page,
+		"alert": map[string]any{"rule": r.ID, "name": r.title(), "labels": vars["labels"], "value": vars["value"], "state": cmp.Or(vars["state"], any("firing"))}})
+	req, _ := http.NewRequestWithContext(ctx, "POST", s.base+"/api/incidents", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+s.token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return clip("failed: "+err.Error(), 500), false
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	var out struct {
+		ID     int
+		Joined bool
+	}
+	if resp.StatusCode >= 400 || json.Unmarshal(b, &out) != nil {
+		return clip(fmt.Sprintf("failed: %s: %s", resp.Status, strings.TrimSpace(string(b))), 500), false
+	}
+	if out.Joined {
+		return fmt.Sprintf("joined incident %d", out.ID), true
+	}
+	return fmt.Sprintf("opened incident %d", out.ID), true
 }
 
 func (s *scheduler) addHistory(rec runRecord) {
@@ -2671,7 +2739,8 @@ func matchAll(ms []matcher, labels map[string]string) bool {
 // route sends the notifications that match it (and reach it) to a notify source.
 type route struct {
 	Match         map[string]string `json:"match,omitempty"`
-	Send          string            `json:"send"`
+	Send          string            `json:"send,omitempty"`
+	Chain         string            `json:"chain,omitempty"` // or pages this escalation chain (oncall.go)
 	Channels      string            `json:"channels,omitempty"`
 	Continue      bool              `json:"continue,omitempty"`
 	GroupBy       []string          `json:"groupBy,omitempty"`
@@ -2698,7 +2767,15 @@ func (rt *route) check(*time.Location) error {
 	if rt.match, err = parseMatchers(rt.Match); err != nil {
 		return fmt.Errorf("match: %v", err)
 	}
-	if !buttonRe.MatchString(rt.Send) {
+	send := rt.Send
+	switch {
+	case rt.Chain != "" && rt.Send != "":
+		return errors.New("a route sends to a notify source or pages an escalation chain, not both")
+	case rt.Chain != "" && !nameRe.MatchString(rt.Chain):
+		return errors.New(`chain is an escalation chain's name, like "platform"`)
+	case rt.Chain != "":
+		send = "chain:" + rt.Chain // deliver pages it; groups and repeats keep it apart from notify sources
+	case !buttonRe.MatchString(rt.Send):
 		return errors.New(`send is a server source of the notify module, like "server/alerts"`)
 	}
 	if rt.Channels != "" && (len(rt.Channels) > 200 || !channelsRe.MatchString(rt.Channels)) {
@@ -2709,7 +2786,7 @@ func (rt *route) check(*time.Location) error {
 			return fmt.Errorf("groupBy: %q isn't a label name", k)
 		}
 	}
-	d := dest{Send: rt.Send, Channels: rt.Channels, GroupBy: rt.GroupBy, Group: rt.GroupBy != nil || rt.GroupWait != "", Wait: 30 * time.Second, Interval: 5 * time.Minute}
+	d := dest{Send: send, Channels: rt.Channels, GroupBy: rt.GroupBy, Group: rt.GroupBy != nil || rt.GroupWait != "", Wait: 30 * time.Second, Interval: 5 * time.Minute}
 	if !d.Group && rt.GroupInterval != "" {
 		return errors.New("groupInterval goes with groupBy or groupWait")
 	}
@@ -2944,6 +3021,9 @@ func (s *scheduler) hold(it outItem) {
 
 // deliver sends notifications for one source as one, except those quiet hours hold.
 func (s *scheduler) deliver(ctx context.Context, items []outItem, note string) (string, bool) {
+	if chain, ok := strings.CutPrefix(items[0].Dest.Send, "chain:"); ok {
+		return s.pageChain(ctx, chain, items) // who's on call is awake: quiet hours don't hold pages
+	}
 	now := s.clock()
 	var send []outItem
 	s.mu.Lock()
@@ -2965,6 +3045,37 @@ func (s *scheduler) deliver(ctx context.Context, items []outItem, note string) (
 	}
 	res, ok := s.press(ctx, step{Press: d.Send, Button: "send", Args: args}, nil)
 	return strings.Replace(res, "pressed send", "sent to "+d.Send, 1), ok
+}
+
+// pageChain pages an escalation chain (oncall.go) for each notification, or resolves the page of an alert that's
+// over. An alert's page has the rule and the alert's labels as its key, so the same alert again joins its open page.
+func (s *scheduler) pageChain(ctx context.Context, chain string, items []outItem) (string, bool) {
+	var out []string
+	ok := true
+	for _, it := range items {
+		body, _ := json.Marshal(map[string]string{"title": it.Title, "text": it.Text, "severity": it.Severity, "link": it.Link,
+			"key": it.Rule + "|" + it.Key, "state": it.State})
+		req, _ := http.NewRequestWithContext(ctx, "POST", s.base+"/api/oncall/chains/"+chain+"/page", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+s.token)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := s.client.Do(req)
+		if err == nil {
+			b, _ := io.ReadAll(io.LimitReader(res.Body, 2048))
+			res.Body.Close()
+			if res.StatusCode >= 400 {
+				err = fmt.Errorf("%s: %s", res.Status, strings.TrimSpace(string(b)))
+			}
+		}
+		switch {
+		case err != nil:
+			out, ok = append(out, "failed: "+err.Error()), false
+		case it.State == "resolved":
+			out = append(out, "resolved its page")
+		default:
+			out = append(out, "paged "+chain)
+		}
+	}
+	return clip(strings.Join(out, "; "), 500), ok
 }
 
 // combine makes notifications one: "3 alerts: <their titles>", their texts one after the other,

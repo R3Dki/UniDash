@@ -33,18 +33,19 @@ var (
 
 // Manifest is a module's module.json.
 type Manifest struct {
-	Name        string       `json:"name"`
-	Version     string       `json:"version,omitempty"`
-	Description string       `json:"description,omitempty"`
-	Interval    float64      `json:"interval,omitempty"` // seconds between runs, for scripts that exit
-	Keep        int          `json:"keep,omitempty"`     // recent messages kept for new viewers
-	Size        [2]int       `json:"size,omitempty"`     // default widget width and height
-	Min         [2]int       `json:"min,omitempty"`      // smallest widget width and height
-	Scale       string       `json:"scale,omitempty"`    // "zoom": the widget grows and shrinks with its card, like a picture
-	Widgets     []WidgetKind `json:"widgets,omitempty"`  // the widgets it offers; one from size, min and scale when it lists none
-	Settings    []Setting    `json:"settings,omitempty"`
-	Actions     []Action     `json:"actions,omitempty"`
-	Widget      bool         `json:"widget,omitempty"` // has a widget.js; set when loading
+	Name        string           `json:"name"`
+	Version     string           `json:"version,omitempty"`
+	Description string           `json:"description,omitempty"`
+	Interval    float64          `json:"interval,omitempty"` // seconds between runs, for scripts that exit
+	Keep        int              `json:"keep,omitempty"`     // recent messages kept for new viewers
+	Size        [2]int           `json:"size,omitempty"`     // default widget width and height
+	Min         [2]int           `json:"min,omitempty"`      // smallest widget width and height
+	Scale       string           `json:"scale,omitempty"`    // "zoom": the widget grows and shrinks with its card, like a picture
+	Widgets     []WidgetKind     `json:"widgets,omitempty"`  // the widgets it offers; one from size, min and scale when it lists none
+	Settings    []Setting        `json:"settings,omitempty"`
+	Actions     []Action         `json:"actions,omitempty"`
+	Widget      bool             `json:"widget,omitempty"` // has a widget.js; set when loading
+	Report      []map[string]any `json:"report,omitempty"` // what its widget shows in reports (report_module.go)
 
 	Runs         []string `json:"runs,omitempty"`         // "server" and/or "agent": where it runs; none = both
 	Capabilities []string `json:"capabilities,omitempty"` // what it can do, from the capabilities table
@@ -57,12 +58,20 @@ type Manifest struct {
 	// key goes there instead of Table.
 	Table  Columns            `json:"table,omitempty"`
 	Tables map[string]Columns `json:"tables,omitempty"`
+	// History says how its tables are compressed: their key columns' values keep points of their own (history.go).
+	History *HistorySpec `json:"history,omitempty"`
 	// Logs says its messages are log lines, kept in the log store instead (see logstore.go).
 	Logs *LogSpec `json:"logs,omitempty"`
 	// Traces and Profiles say it may print {"spans": [...]} and {"profiles": [...]}, kept in the log store's span and
 	// profile streams (spanstore.go).
 	Traces   *SignalSpec `json:"traces,omitempty"`
 	Profiles *SignalSpec `json:"profiles,omitempty"`
+}
+
+// HistorySpec is a module's "history": Key names text columns, like a probe's check, whose every value keeps its own
+// points when rows are averaged, so each check's history stays apart for as long as it's kept.
+type HistorySpec struct {
+	Key []string `json:"key"`
 }
 
 // spools says whether an agent keeps the module's messages until the server says they're saved: those of modules
@@ -104,12 +113,13 @@ var capabilities = []capability{
 
 // WidgetKind is one of the widgets a module offers. Sizes are in grid units: columns and rows.
 type WidgetKind struct {
-	Name        string `json:"name"` // its class's export name in widget.js; "" is the default export
-	Label       string `json:"label,omitempty"`
-	Description string `json:"description,omitempty"`
-	Size        [2]int `json:"size,omitempty"`
-	Min         [2]int `json:"min,omitempty"`
-	Scale       string `json:"scale,omitempty"`
+	Name        string           `json:"name"` // its class's export name in widget.js; "" is the default export
+	Label       string           `json:"label,omitempty"`
+	Description string           `json:"description,omitempty"`
+	Size        [2]int           `json:"size,omitempty"`
+	Min         [2]int           `json:"min,omitempty"`
+	Scale       string           `json:"scale,omitempty"`
+	Report      []map[string]any `json:"report,omitempty"` // what it shows in reports; none = the module's
 }
 
 type Setting struct {
@@ -174,6 +184,14 @@ func (m *Manifest) check(id string) error {
 		}
 		if k.Scale != "zoom" && k.Scale != "" {
 			return fmt.Errorf("widget %q: scale must be zoom or left out, not %q", k.Name, k.Scale)
+		}
+	}
+	if err := checkReport(m.Report, 0); err != nil {
+		return fmt.Errorf("report: %w", err)
+	}
+	for _, k := range m.Widgets {
+		if err := checkReport(k.Report, 0); err != nil {
+			return fmt.Errorf("widget %q: report: %w", k.Name, err)
 		}
 	}
 	for _, a := range m.Actions {
@@ -245,6 +263,20 @@ func (m *Manifest) check(id string) error {
 		}
 		if err := cols.check(true); err != nil {
 			return fmt.Errorf("table %s: %w", name, err)
+		}
+	}
+	if h := m.History; h != nil {
+		if len(h.Key) > 4 {
+			return errors.New("history: up to 4 key columns")
+		}
+		for _, k := range h.Key {
+			text := m.Table[k] == "text"
+			for _, cols := range m.Tables {
+				text = text || cols[k] == "text"
+			}
+			if !text {
+				return fmt.Errorf("history: key %q isn't a text column of its table or tables", k)
+			}
 		}
 	}
 	seen := map[string]bool{}

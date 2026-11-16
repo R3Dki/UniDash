@@ -1,7 +1,7 @@
 # Provisioning
 
 Provisioning sets up a whole server from files: dashboards, server sources, recording rules, organizations, groups,
-users, agents and the server settings. The files can be kept in git and rolled out with Ansible, NixOS, Docker or a
+users, agents, on-call schedules and escalation chains, SLOs, reports, and the server settings. The files can be kept in git and rolled out with Ansible, NixOS, Docker or a
 Kubernetes ConfigMap. Notification channels and scheduler rules are sources too (of the `notify` and `scheduler`
 modules), so the same files cover them. UniDash reads the files at start and checks them every 15 seconds. When one
 changes, what it defines is added, changed or removed. Provisioned items are read-only in the UI, and everything made
@@ -15,6 +15,9 @@ in the UI is left alone.
 - [Groups](#groups)
 - [Users](#users)
 - [Agents](#agents)
+- [On-call](#on-call)
+- [SLOs](#slos)
+- [Reports](#reports)
 - [Server settings](#server-settings)
 - [Secrets](#secrets)
 - [Read-only in the UI](#read-only-in-the-ui)
@@ -36,6 +39,10 @@ in the UI is left alone.
   dashboards/*.json
   sources/*.json
   recording/*.json
+  schedules/*.json
+  chains/*.json
+  slos/*.json
+  reports/*.json
   settings/*.json
 ```
 
@@ -237,6 +244,7 @@ An agent has what *Settings → Agents* sets for it:
   messages keep; none is all).
 - `fields` and `every`: what its built-in agent module sends, and how often in seconds (0: only when a module's
   status changes; default 30). Without `fields` it sends the default ones.
+- `tags`: up to 20, lowercase letters, digits and dashes, to pick agents for a [roll-out](catalog.md#rolling-out-a-module).
 - `editable`: see [Read-only in the UI](#read-only-in-the-ui).
 
 ```json
@@ -255,6 +263,76 @@ An agent has what *Settings → Agents* sets for it:
 
 Module settings are checked against the agent's modules while it's connected, else against the server's module of
 the same id; a module neither knows takes any settings. The modules an agent reports stay as it reports them.
+
+## On-call
+
+[On-call](oncall.md) schedules (in `schedules/`) and escalation chains (in `chains/`) take what the on-call page's
+editors set, with their `name` (lowercase letters, digits and dashes, unique on the server), `org` (none is 1) and
+`editable`:
+
+```json
+{
+  "name": "platform",
+  "zone": "Europe/Rome",
+  "layers": [
+    { "name": "Everyone", "people": ["amy", "tony", "ben"], "start": "2026-11-16T09:00", "days": 7 },
+    { "name": "Office", "people": ["cat"], "start": "2026-11-16", "days": 1,
+      "only": [{ "days": ["mon", "tue", "wed", "thu", "fri"], "from": "09:00", "to": "17:00" }] }
+  ],
+  "overrides": [{ "user": "ben", "from": "2026-12-24T00:00", "to": "2026-12-27T00:00" }]
+}
+```
+
+```json
+{
+  "name": "platform",
+  "steps": [
+    { "schedule": "platform", "wait": "10m" },
+    { "users": ["tony"], "wait": "30m" },
+    { "group": "ops", "wait": "30m" }
+  ],
+  "repeat": 1
+}
+```
+
+A chain may name schedules, groups and users that files higher up add. A provisioned schedule's people can still
+add and remove overrides in the UI: when the file changes, its own overrides are replaced and those added in the UI
+stay. Contact routes aren't provisioned: each person sets their own (or an admin does).
+
+## SLOs
+
+[SLOs](slo.md) (in `slos/`) take what the SLO editor sets, with their `id` (lowercase letters, digits and dashes, up
+to 28, unique on the server), `org` (none is 1) and `editable`. Good and total are `good` and `total` (two metric
+queries), `goodRule` and `totalRule` (two recording rules), or `feed`, `field`, `op` and `value`:
+
+```json
+[
+  { "id": "api", "name": "API availability", "target": 99.9, "window": "30d",
+    "good": "sum(count_over_time({app=\"api\"} | json | status < 500 [5m]))", "total": "sum(count_over_time({app=\"api\"} [5m]))",
+    "alerts": { "source": "alerts", "send": "route", "incident": true, "page": "platform" } },
+  { "id": "web-up", "name": "Website up", "target": 99.5, "window": "month",
+    "feed": "edge/probe", "field": "up", "op": "==", "value": 1 }
+]
+```
+
+An SLO's alerts need their scheduler source (`alerts` here) in the same organization: provision it in `sources/`. The
+SLO's recording rules and alerts come and go with it.
+
+## Reports
+
+[Reports](reports.md) (in `reports/`) take what *New report* sets, as `/api/reports` has them, with their `id`
+(lowercase letters, digits and dashes, unique on the server), `org` (none is 1), `owner` (a user: the report runs as
+them, with what they may see and send) and `editable`:
+
+```json
+{ "id": "ops-weekly", "name": "Ops, weekly", "owner": "ann", "dashboard": "ops", "time": { "from": "now-7d", "to": "now" },
+  "formats": ["pdf"], "paper": "a4", "landscape": true, "theme": "Daylight",
+  "every": "weekly", "day": "mon", "at": "08:00", "tz": "Europe/Rome", "send": "server/notify", "channels": "mail" }
+```
+
+The dashboard and the notify source are checked when the report runs, so they can come from other files, or the UI;
+a run that can't find them, or whose owner may not press the source's Send, fails and says why on the Reports page.
+A provisioned report's schedule starts when the file is first read.
 
 ## Server settings
 
@@ -279,6 +357,12 @@ A settings file sets some of the server's settings, each by its name in `state.j
 - `traces`: *Traces*, [tail sampling](traces.md#tail-sampling): `tailSampling`, `keepErrors`, `slowerThan`
   (seconds), `share` (percent), `services` (service → percent), `wait` (seconds) and `memory` (bytes). With a
   `profile` in `rules`, `memory` defaults to that profile's.
+- `assistant`: *Assistant*, [the chat](assistant.md#setting-it-up): `provider` (`anthropic` or `openai`), `url`,
+  `model`, `key` (give it as a secret, like `"${ANTHROPIC_API_KEY}"`; it's never sent to browsers), `users`, `groups`,
+  `orgs`, `requestTokens`, `userDayTokens`, `orgDayTokens`, `keepDays` and `keepPerUser`.
+- `oncall`: [on-call](oncall.md)'s `keepDays`, how long resolved pages are kept (default 30).
+- `catalogs`: *Modules*, the [module catalogs](catalog.md#catalogs): a list of `{"name", "url", "branch", "key"}`
+  (`branch` and the pinned publisher `key` may be left out).
 - `editable`: see [Read-only in the UI](#read-only-in-the-ui).
 
 A setting is set as a whole: what it leaves out is as on a new server, not as it was. Settings it doesn't name stay
@@ -320,7 +404,7 @@ nothing secret.
 ## Read-only in the UI
 
 Provisioned items carry a *Provisioned* badge: on the dashboard list and in the menu, in *Server sources*,
-*Recording rules*, *Users*, *Groups*, *Agents* and *Organizations*, and on each server setting a file sets. The UI
+*Recording rules*, *Users*, *Groups*, *Agents*, *Organizations*, *On-call* and *SLOs*, and on each server setting a file sets. The UI
 doesn't offer to change or delete them, and the API refuses to, with `409 Conflict` and `provisioned from <file>:
 change the file instead`. That goes for a dashboard's settings, widgets, background and restoring a version; for a
 user's permissions, limits, memberships of organizations and own password; for an agent's configuration; and for an

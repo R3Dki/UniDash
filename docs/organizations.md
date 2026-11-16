@@ -16,7 +16,7 @@ lines it takes in, how much it keeps, how hard it queries, how many dashboards a
 ## What an organization has
 
 Each organization has its own dashboards (with their folders, versions and snapshots), playlists, library widgets,
-groups, agents, server sources, tokens, recording rules, annotations, audit entries, log lines, and, if it wants,
+groups, agents, server sources, tokens, recording rules, [SLOs](slo.md), [incidents](incidents.md), annotations, audit entries, log lines, and, if it wants,
 [history settings](#history-and-deleting-log-lines). Nobody sees
 another organization's: they aren't listed, and asking for one by name answers *not found*. The live data of its
 agents and sources only reaches its own dashboards, and a `*/<module>` widget merges its own machines only.
@@ -122,7 +122,8 @@ under *Organization settings*. Limits work with organizations off too: organizat
 | Dashboards | ✓ | ✓ (those they own) | *429* when making one |
 | Users | ✓ | | *429* when adding a member (or, for organization 1, making a user) |
 | Agents | ✓ | | *429* when adding one |
-| Alert rules | ✓ | | *429* when saving a scheduler source with more: the rules of all its scheduler sources count |
+| Alert rules | ✓ | | *429* when saving a scheduler source or an [SLO](slo.md) with more: the rules of all its scheduler sources count, and 3 for each SLO with burn-rate alerts |
+| Assistant tokens a day | ✓ | ✓ | The [assistant](assistant.md#limits) stops and says so; it takes the place of *Server settings → Assistant*'s daily limit |
 
 The answer always says which limit was hit, like *over the organization's limit of 120 queries a minute*. Queries are
 `/api/query` and its volume, patterns and fields, and Loki's `query`, `query_range` and `volume_range`; trace searches,

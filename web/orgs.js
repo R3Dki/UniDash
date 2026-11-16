@@ -23,6 +23,7 @@ const LIMITS = [
   ['users', 'Users', 'n'],
   ['agents', 'Agents', 'n'],
   ['alertRules', 'Alert rules', 'n'],
+  ['assistantTokens', 'Assistant tokens a day', 'n', true],
 ];
 const scale = unit => ({ bytes: 1 << 20, kb: 1024, days: 86400 })[unit] || 1;
 const unitName = unit => ({ bytes: ' (MB)', kb: ' (KB)', days: ' (days)' })[unit] || '';

@@ -41,6 +41,14 @@ func (s *Server) who(r *http.Request) (string, *User) {
 // valid login. Users are replaced on change, never edited, so u can be read after unlocking. org is the
 // organization its credentials act in (a token's, a source's, another instance's for it), 0 if they don't say.
 func (s *Server) account(r *http.Request) (name string, u *User, org int) {
+	if as, ok := r.Context().Value(runAsKey{}).(runAs); ok { // a scheduled report, as its owner (reports.go); only Go code sets it
+		s.st.view(func(st *State) {
+			if st.Users[as.user] != nil {
+				name, u = as.user, st.Users[as.user]
+			}
+		})
+		return name, u, as.org
+	}
 	if as := s.actingAs(r); as != "" { // another instance of the cluster, passing on this user's request
 		org, _ = strconv.Atoi(r.Header.Get("X-Unidash-Org"))
 		s.st.view(func(st *State) {
@@ -451,6 +459,7 @@ func (s *Server) putUser(w http.ResponseWriter, r *http.Request) {
 		} else if hash != "" {
 			dropLogins(st, name)
 		}
+		forgetLeftOrgs(st, name, old, u, time.Now()) // oncall.go: no longer an admin, so out of organizations they weren't in
 		st.Users[name] = u
 		return nil
 	})
@@ -499,6 +508,7 @@ func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(st.Users, name)
 		dropLogins(st, name)
+		forgetOnCallUser(st, name, 0, time.Now()) // oncall.go
 		return nil
 	})
 	if err != nil {
@@ -515,7 +525,7 @@ func (s *Server) listPermissions(w http.ResponseWriter, r *http.Request) {
 		Name    string   `json:"name"`
 		Actions []Action `json:"actions"`
 	}
-	ids := slices.Collect(maps.Keys(s.mods))
+	ids := slices.Collect(maps.Keys(s.modules()))
 	org, mine := s.orgOf(r), map[string]bool{}
 	s.st.view(func(st *State) {
 		for name, a := range st.Agents {
@@ -540,6 +550,7 @@ func (s *Server) listPermissions(w http.ResponseWriter, r *http.Request) {
 		}
 		out[id] = m
 	}
+	out["oncall"] = mod{"On-call", []Action{{Name: "page", Label: "Page an escalation chain"}}} // oncall.go's mayPage
 	writeJSON(w, map[string]any{"modules": out})
 }
 

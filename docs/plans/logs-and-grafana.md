@@ -1,7 +1,7 @@
 # Plan: everything Loki and Grafana have that UniDash doesn't
 
-Status (2026-11-15): phases 1 to 9 are built; phase 10 (traces and profiles) is being built, as
-[traces.md](traces.md) says.
+Status (2026-11-16): phases 1 to 10 are built; phase 11 (operations) is being built, as
+[operations.md](operations.md) says.
 - Phase 1: the log format and `logs` in module.json, the log store, retention, limits, profiles, backups, moving old
   tables, the agent's state folder and its confirmed log queue, the journal module on the store.
 - Phase 2: LogQL over logs and numeric history, the query API (volume, patterns, fields, labels, context, live tail,
@@ -266,7 +266,7 @@ and a company can switch on the rest:
 |---|---|---|---|
 | 88 | Synthetic checks from chosen agents: HTTP, TCP, ping, DNS, certificate expiry, multi-step HTTP | M | 11 |
 | 89 | On-call: schedules, rotations, overrides, escalation chains (notify A, then B after 10 minutes), acknowledge and resolve from the message | S + W | 11 |
-| 90 | Phone call and SMS channels | M | 11 |
+| 90 | ~~Phone call and SMS channels~~ (dropped on 2026-11-16) | M | 11 |
 | 91 | Incidents: a timeline gathering alerts, notes, annotations and who did what | S + W | 11 |
 | 92 | SLOs: objectives on good and total queries, error budgets, burn-rate alerts over several windows, made as rules | S + W | 11 |
 | 93 | Load tests: scripted load from chosen agents, reported as feeds | M | 11 |
@@ -548,3 +548,6 @@ Made on 2026-11-14:
 - **Organizations**: a user can belong to several, with a role in each, and switches between them.
 - **Traces and profiles** (2026-11-15): profiles kept raw for a while, then merged per minute; UniDash answers the
   Tempo and Pyroscope APIs for Grafana; optional tail sampling, off by default. See [traces.md](traces.md).
+- **Operations** (2026-11-16): the assistant acts only after the viewer confirms; reports are drawn by UniDash itself
+  (PDF and PNG, no browser); module catalogs are git repositories for now (signed HTTPS catalogs left open); no SMS or
+  phone channels, so item 90 is dropped. See [operations.md](operations.md).

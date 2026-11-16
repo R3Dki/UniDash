@@ -4,7 +4,7 @@
 // behave like ui.chart: the same colors, .ui-tip hover readout, keyboard focus and "open larger" view.
 //
 // ui.js re-exports this file, so the imports below are used only inside functions, never at the top level.
-import { h, icon, format, level, input, empty, expand, moreButton, _ } from './ui.js';
+import { h, icon, format, level, input, empty, expand, moreButton, button, _ } from './ui.js';
 
 const ms = t => t instanceof Date ? +t : typeof t === 'string' && isNaN(t) ? Date.parse(t) : +t;
 
@@ -465,14 +465,14 @@ function mdLink(url, kids, title, links) {
 //     severity: 'critical' }], { group: 'host' })
 // Each has a state badge, how long it's been so ("for 12 min", or "3 min ago" once resolved, kept up to date), its value,
 // severity and labels as chips. group puts them under a heading per value of that label. empty is the text when there
-// are none. set(alerts) replaces them.
+// are none. action(alert) may give a button for an alert: { label, onclick }, or nothing. set(alerts) replaces them.
 const ALERT = { firing: ['Firing', 'bad', 0], pending: ['Pending', 'warn', 1], resolved: ['Resolved', 'good', 2] };
 const SEVERITY = { critical: 'bad', high: 'bad', error: 'bad', warning: 'warn', warn: 'warn', medium: 'warn', info: 'accent', low: 'neutral' };
 const ages = new Set(); // alert lists, whose times move on
 let ticking = 0;
 const age = t => (t.dataset.k === 'resolved' ? '' : 'for ') + dur(Date.now() - t.dataset.t) + (t.dataset.k === 'resolved' ? ' ago' : '');
 
-export function alertList(alerts, { group, empty: text = 'No alerts' } = {}) {
+export function alertList(alerts, { group, empty: text = 'No alerts', action } = {}) {
   const el = h('div', { class: 'ui-alerts' });
   ages.add(new WeakRef(el));
   ticking ||= setInterval(() => {
@@ -494,7 +494,8 @@ export function alertList(alerts, { group, empty: text = 'No alerts' } = {}) {
     return h('li', { 'data-state': a.state }, b, h('span', { class: 'name' }, String(a.name ?? ''), a.value != null && h('span', { class: 'v' }, typeof a.value === 'number' ? format(a.value) : String(a.value))),
       Number.isFinite(t) ? h('time', { dateTime: new Date(t).toISOString(), title: new Date(t).toLocaleString(), 'data-t': t, 'data-k': a.state }) : h('span'),
       h('span', { class: 'chips' }, a.severity && h('span', { class: 'ui-chip', 'data-tone': SEVERITY[sv] || 'neutral' }, String(a.severity)),
-        Object.entries(a.labels || {}).filter(([k]) => k !== group).map(([k, v]) => h('span', { class: 'ui-chip' }, h('small', {}, k + '='), String(v)))));
+        Object.entries(a.labels || {}).filter(([k]) => k !== group).map(([k, v]) => h('span', { class: 'ui-chip' }, h('small', {}, k + '='), String(v))),
+        (act => act && button(act.label, act.onclick, { small: true, kind: 'ghost' }))(action?.(a))));
   };
   el.set = list => {
     const all = [...(list || [])].sort(order), groups = new Map();

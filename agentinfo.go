@@ -42,6 +42,7 @@ var agentFields = []agentField{
 	{"modules", "Modules", true},
 	{"sent", "Data sent", true},
 	{"received", "Data received", true},
+	{"policy", "Local policy", true},
 	{"publicIP", "Public address", false},
 	{"fields", "Selected fields", false},
 }
@@ -288,6 +289,8 @@ func (a *agent) info(keys []string) map[string]any {
 			m[k] = a.sent.Load()
 		case "received":
 			m[k] = a.received.Load()
+		case "policy":
+			m[k] = policySummary(a.policy)
 		case "publicIP":
 			m[k] = a.publicIP()
 		case "fields":

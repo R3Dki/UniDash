@@ -27,7 +27,7 @@ func TestAuditAndModuleLogs(t *testing.T) {
 		st.Instances["tick"] = &Instance{Module: "tick"}
 		st.Agents["desk"] = &AgentInfo{Token: hashToken("desk-token")}
 	})
-	s.mods = loadModules(dir)
+	s.setModules(loadModules(dir), nil)
 	s.openLogDB()
 	defer s.closeLogDB()
 	ts := httptest.NewServer(s.handler())

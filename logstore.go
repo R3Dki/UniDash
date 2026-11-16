@@ -466,7 +466,7 @@ func (s *Server) defineLogs(ls *logStore) {
 	for id, m := range builtinModules {
 		ls.define(id, m)
 	}
-	for id, m := range s.mods {
+	for id, m := range s.modules() {
 		ls.define(id, &m.Manifest)
 	}
 	s.mu.Lock()
@@ -474,7 +474,7 @@ func (s *Server) defineLogs(ls *logStore) {
 	s.mu.Unlock()
 	for _, c := range agents {
 		for id, m := range c.mods {
-			if s.mods[id] == nil { // the server's own copy of a module decides
+			if s.mod(id) == nil { // the server's own copy of a module decides
 				ls.define(id, m)
 			}
 		}
@@ -503,7 +503,7 @@ func (s *Server) replayLogs(ls *logStore) {
 		}
 		if f.keep <= 1 {
 			f.keep = 500 // a module only agents have: its count comes when one connects
-			if m := s.mods[module]; m != nil {
+			if m := s.mod(module); m != nil {
 				f.keep = m.Keep
 			}
 		}

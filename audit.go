@@ -457,6 +457,9 @@ func (s *Server) audited(next http.Handler) http.Handler {
 		if src != "" {
 			e.Via, e.Device = "source "+src, ""
 		}
+		if via, _ := r.Context().Value(viaKey{}).(string); via != "" { // the assistant's proposal, approved by the user (assistant.go)
+			e.Via = via
+		}
 		if !e.OK {
 			e.Error = strings.TrimSpace(string(rec.text))
 			if e.Error == "" {
@@ -527,6 +530,16 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 		return "Changed playlist " + v("slug"), "playlist:" + v("slug")
 	case "DELETE /api/playlists/{slug}":
 		return "Deleted playlist " + v("slug"), "playlist:" + v("slug")
+	case "POST /api/reports": // reports.go; each run logs itself too, as "Sent report …"
+		return "Made report " + in.Name, ""
+	case "PUT /api/reports/{id}":
+		return "Changed report " + v("id"), "report:" + v("id")
+	case "DELETE /api/reports/{id}":
+		return "Deleted report " + v("id"), "report:" + v("id")
+	case "POST /api/reports/{id}/run":
+		return "Pressed Report now on report " + v("id"), "report:" + v("id")
+	case "POST /api/reports/preview":
+		return "Previewed a report", ""
 	case "POST /api/library":
 		return "Added a widget to the library", ""
 	case "PUT /api/library/{id}":
@@ -578,6 +591,10 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 		return "Changed the rules", ""
 	case "PUT /api/audit/settings":
 		return "Changed the audit settings", ""
+	case "PUT /api/assistant/settings":
+		return "Changed the assistant settings", ""
+	case "POST /api/assistant/chat", "POST /api/assistant/proposals/{id}", "DELETE /api/assistant/conversations/{id}":
+		return "", "" // asking changes nothing, and a chat is one's own; an approved proposal's request is audited itself
 	case "PUT /api/backups/settings":
 		return "Changed the backup settings", ""
 	case "PUT /api/history/settings":
@@ -589,6 +606,15 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 			return "Restored backup " + v("name") + " with its settings", ""
 		}
 		return "Restored backup " + v("name"), ""
+	}
+	if what, target, ok := describeOnCall(r); ok { // oncall.go
+		return what, target
+	}
+	if what, target, ok := describeOps(r); ok { // incidents.go: SLOs and incidents
+		return what, target
+	}
+	if what, target, ok := describeFleet(r); ok { // fleet.go: catalogs and roll-outs
+		return what, target
 	}
 	return r.Method + " " + r.URL.Path, ""
 }

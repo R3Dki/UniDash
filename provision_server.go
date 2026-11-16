@@ -1,7 +1,7 @@
 package main
 
-// Provisioning (provision.go) of the server's own things: organizations, groups, users, agents and the server
-// settings. They follow the same rules as dashboards and sources: one item or a list per file, unknown keys make the
+// Provisioning (provision.go) of the server's own things: organizations, groups, users, agents, on-call schedules
+// and escalation chains (oncall.go), reports (reports.go), and the server settings. They follow the same rules as dashboards and sources: one item or a list per file, unknown keys make the
 // file bad, provisioned items are read-only in the UI, and items gone from the files are removed. Users, agents and
 // settings may read secrets (${ENV_NAME}, $__file{/path}) in any value. provGuard keeps the UI from changing them.
 // See docs/provisioning.md.
@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // provMember is a user's membership of an organization other than 1, in a users file.
@@ -60,6 +61,7 @@ type provAgent struct {
 	Modules   map[string]*AgentModule `json:"modules"`   // as Configure sets them
 	Fields    []string                `json:"fields"`    // what its built-in agent module sends; nil = the defaults
 	Every     int                     `json:"every"`
+	Tags      []string                `json:"tags"` // to pick agents for a roll-out by (fleet.go)
 	Editable  bool                    `json:"editable"`
 }
 
@@ -70,7 +72,7 @@ type provSetting struct {
 }
 
 // provSettingKeys are the settings a settings file may set, by their names in state.json.
-var provSettingKeys = []string{"rules", "history", "backup", "login", "audit", "objectStore", "cluster", "orgsOn", "traces"}
+var provSettingKeys = []string{"rules", "history", "backup", "login", "audit", "objectStore", "cluster", "orgsOn", "traces", "assistant", "oncall", "catalogs"}
 
 // provServerItem reads one item of an orgs, groups, users, agents or settings file into f.
 func (s *Server) provServerItem(p *provisioner, kind, rel string, raw []byte, f *provFile) error {
@@ -164,6 +166,116 @@ func (s *Server) provServerItem(p *provisioner, kind, rel string, raw []byte, f 
 			return fmt.Errorf("agent %q: %w", x.Name, err)
 		}
 		f.agents[x.Name] = a
+	case "schedules":
+		var x struct {
+			Name string `json:"name"`
+			OnCallSchedule
+		}
+		if err := dec.Decode(&x); err != nil {
+			return err
+		}
+		sc := x.OnCallSchedule
+		_, err := sc.compile()
+		switch {
+		case !nameRe.MatchString(x.Name):
+			return fmt.Errorf("schedule %q: use lowercase letters, digits and dashes for the name", x.Name)
+		case err != nil:
+			return fmt.Errorf("schedule %s: %w", x.Name, err)
+		case !p.orgKnown(s, sc.Org):
+			return fmt.Errorf("schedule %s: there's no organization %d", x.Name, sc.Org)
+		case f.schedules[x.Name] != nil:
+			return fmt.Errorf("schedule %s is in the file twice", x.Name)
+		}
+		for _, l := range sc.Layers {
+			for _, u := range l.People {
+				if !p.userKnown(s, u) {
+					return fmt.Errorf("schedule %s: %s isn't a user", x.Name, u)
+				}
+			}
+		}
+		for i := range sc.Overrides { // ids of their own, the same each time the file is read
+			sc.Overrides[i].ID, sc.Overrides[i].By = "file-"+strconv.Itoa(i+1), ""
+			if !p.userKnown(s, sc.Overrides[i].User) {
+				return fmt.Errorf("schedule %s: %s isn't a user", x.Name, sc.Overrides[i].User)
+			}
+		}
+		sc.Org, sc.Prov = orgTag(sc.Org), Prov{rel, sc.Editable}
+		f.schedules[x.Name] = &sc
+	case "chains":
+		var x struct {
+			Name string `json:"name"`
+			Chain
+		}
+		if err := dec.Decode(&x); err != nil {
+			return err
+		}
+		c, org := x.Chain, orgID(x.Org)
+		err := c.check(func(what, name string) bool {
+			switch what {
+			case "schedule":
+				return p.scheduleKnown(s, name, org)
+			case "group":
+				return p.groupKnown(s, name, org)
+			}
+			return p.userKnown(s, name)
+		})
+		switch {
+		case !nameRe.MatchString(x.Name):
+			return fmt.Errorf("chain %q: use lowercase letters, digits and dashes for the name", x.Name)
+		case err != nil:
+			return fmt.Errorf("chain %s: %w", x.Name, err)
+		case !p.orgKnown(s, org):
+			return fmt.Errorf("chain %s: there's no organization %d", x.Name, org)
+		case f.chains[x.Name] != nil:
+			return fmt.Errorf("chain %s is in the file twice", x.Name)
+		}
+		c.Org, c.Prov = orgTag(org), Prov{rel, c.Editable}
+		f.chains[x.Name] = &c
+	case "slos": // slo.go
+		var x struct {
+			ID string `json:"id"`
+			SLO
+		}
+		if err := dec.Decode(&x); err != nil {
+			return err
+		}
+		o := x.SLO
+		if !sloIDRe.MatchString(x.ID) {
+			return fmt.Errorf("SLO %q: the id is lowercase letters, digits and dashes, up to 28", x.ID)
+		}
+		switch err := o.check(); {
+		case err != nil:
+			return fmt.Errorf("SLO %s: %w", x.ID, err)
+		case !p.orgKnown(s, o.Org):
+			return fmt.Errorf("SLO %s: there's no organization %d", x.ID, o.Org)
+		case f.slos[x.ID] != nil:
+			return fmt.Errorf("SLO %s is in the file twice", x.ID)
+		}
+		o.Org, o.Prov = orgTag(o.Org), Prov{rel, o.Editable}
+		f.slos[x.ID] = &o
+	case "reports": // reports.go
+		var x struct {
+			ID string `json:"id"`
+			Report
+		}
+		if err := dec.Decode(&x); err != nil {
+			return err
+		}
+		rp := x.Report
+		switch err := rp.check(); {
+		case !reportIDRe.MatchString(x.ID):
+			return fmt.Errorf("report %q: the id is lowercase letters, digits and dashes", x.ID)
+		case err != nil:
+			return fmt.Errorf("report %s: %w", x.ID, err)
+		case !p.orgKnown(s, rp.Org):
+			return fmt.Errorf("report %s: there's no organization %d", x.ID, rp.Org)
+		case !p.userKnown(s, rp.Owner):
+			return fmt.Errorf("report %s: its owner %q isn't a user", x.ID, rp.Owner)
+		case f.reports[x.ID] != nil:
+			return fmt.Errorf("report %s is in the file twice", x.ID)
+		}
+		rp.ID, rp.Org, rp.Created, rp.Prov = x.ID, orgTag(rp.Org), 0, Prov{rel, rp.Editable}
+		f.reports[x.ID] = &rp
 	case "settings":
 		var x map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &x); err != nil {
@@ -312,7 +424,10 @@ func (s *Server) agentFromFile(p *provisioner, x *provAgent, rel string) (*Agent
 	if x.Token != "" {
 		tok = hashToken(x.Token)
 	}
-	return &AgentInfo{Token: tok, Config: cfg, Setup: &AgentSetup{Fields: fields, Every: x.Every}, Org: orgTag(x.Org), Prov: Prov{rel, x.Editable}}, nil
+	if err := checkTags(x.Tags); err != nil {
+		return nil, err
+	}
+	return &AgentInfo{Token: tok, Config: cfg, Setup: &AgentSetup{Fields: fields, Every: x.Every}, Org: orgTag(x.Org), Tags: x.Tags, Prov: Prov{rel, x.Editable}}, nil
 }
 
 // checkSetting checks the setting k of st, as its handler does.
@@ -335,6 +450,12 @@ func checkSetting(st *State, k string) error {
 		return st.ObjStore.check()
 	case "traces":
 		return st.Traces.check()
+	case "assistant":
+		return st.Assistant.check()
+	case "catalogs":
+		return checkCatalogs(st.Catalogs)
+	case "oncall":
+		return st.OnCall.check()
 	case "cluster": // as putClusterSettings
 		if c := st.Cluster; c.Replicas < 1 || c.Replicas > 100 || c.Storage != "local" && c.Storage != "shared" || c.FolderMax < 0 {
 			return errors.New(`keep each log stream on 1 to 100 ingesters (replicas), storage is "local" or "shared", and folderMax can't be negative`)
@@ -451,6 +572,17 @@ func (p *provisioner) groupKnown(s *Server, name string, org int) (ok bool) {
 	return ok
 }
 
+// scheduleKnown says whether an organization has an on-call schedule, or a file read before this one adds it there.
+func (p *provisioner) scheduleKnown(s *Server, name string, org int) (ok bool) {
+	for _, f := range p.files {
+		if sc := f.schedules[name]; sc != nil && orgID(sc.Org) == org {
+			return true
+		}
+	}
+	s.st.view(func(st *State) { ok = st.Schedules[name] != nil && orgID(st.Schedules[name].Org) == org })
+	return ok
+}
+
 // userKnown says whether there's a user, or a file read before this one adds them.
 func (p *provisioner) userKnown(s *Server, name string) bool {
 	for _, f := range p.files {
@@ -502,25 +634,36 @@ type noteFunc = func(target, format string, a ...any)
 // provServer is what the files want of the server's things, and what applying it changed that has to follow
 // outside the store's lock.
 type provServer struct {
-	orgs     map[string]*Org
-	groups   map[string]*Group
-	users    map[string]*User
-	agents   map[string]*AgentInfo
-	settings map[string]provSetting
-	changes  []stateChange // for stateChanged, as if another instance had made them
-	kick     []string      // agents whose token changed
+	orgs      map[string]*Org
+	groups    map[string]*Group
+	users     map[string]*User
+	agents    map[string]*AgentInfo
+	settings  map[string]provSetting
+	slos      map[string]*SLO
+	schedules map[string]*OnCallSchedule
+	chains    map[string]*Chain
+	reports   map[string]*Report
+	changes   []stateChange // for stateChanged, as if another instance had made them
+	kick      []string      // agents whose token changed
 }
 
 // wantServer collects the files' items; the first file by path has an item that several have.
 func (p *provisioner) wantServer(changed map[string]bool) *provServer {
-	w := &provServer{orgs: map[string]*Org{}, groups: map[string]*Group{}, agents: map[string]*AgentInfo{}, settings: map[string]provSetting{}}
+	w := &provServer{orgs: map[string]*Org{}, groups: map[string]*Group{}, agents: map[string]*AgentInfo{}, settings: map[string]provSetting{}, slos: map[string]*SLO{},
+		schedules: map[string]*OnCallSchedule{}, chains: map[string]*Chain{}, reports: map[string]*Report{}}
 	ownO, ownG, ownA, ownS := map[string]string{}, map[string]string{}, map[string]string{}, map[string]string{}
+	ownSLO := map[string]string{}
+	ownSc, ownC, ownR := map[string]string{}, map[string]string{}, map[string]string{}
 	for _, rel := range slices.Sorted(maps.Keys(p.files)) {
 		f := p.files[rel]
 		claimAll(w.orgs, ownO, f.orgs, rel, "organization", changed[rel])
 		claimAll(w.groups, ownG, f.groups, rel, "group", changed[rel])
 		claimAll(w.agents, ownA, f.agents, rel, "agent", changed[rel])
 		claimAll(w.settings, ownS, f.settings, rel, "setting", changed[rel])
+		claimAll(w.slos, ownSLO, f.slos, rel, "SLO", changed[rel])
+		claimAll(w.schedules, ownSc, f.schedules, rel, "schedule", changed[rel])
+		claimAll(w.chains, ownC, f.chains, rel, "chain", changed[rel])
+		claimAll(w.reports, ownR, f.reports, rel, "report", changed[rel])
 	}
 	w.users = p.wantUsers(changed)
 	return w
@@ -601,6 +744,7 @@ func (s *Server) putServer(st *State, p *provisioner, w *provServer, changed map
 					dropLogins(st, name) // logged out everywhere, as for a new password in the UI
 				}
 			}
+			forgetLeftOrgs(st, name, old, &n, time.Now()) // oncall.go: organizations the file takes them out of
 			return &n
 		}, note)
 	}
@@ -623,6 +767,38 @@ func (s *Server) putServer(st *State, p *provisioner, w *provServer, changed map
 	}, note) {
 		w.changes = append(w.changes, stateChange{"agents", name})
 	}
+	if st.Schedules == nil && len(w.schedules) > 0 {
+		st.Schedules = map[string]*OnCallSchedule{}
+	}
+	putItems(st.Schedules, w.schedules, changed, "schedule", func(x *OnCallSchedule) *Prov { return &x.Prov }, func(_ string, old, x *OnCallSchedule) *OnCallSchedule {
+		if old == nil {
+			return x
+		}
+		n := *x // overrides added in the UI stay
+		n.Overrides = append(slices.Clone(x.Overrides), slices.DeleteFunc(slices.Clone(old.Overrides), func(o Override) bool { return o.By == "" })...)
+		return &n
+	}, note)
+	if st.Chains == nil && len(w.chains) > 0 {
+		st.Chains = map[string]*Chain{}
+	}
+	putItems(st.Chains, w.chains, changed, "chain", func(x *Chain) *Prov { return &x.Prov }, func(_ string, _, x *Chain) *Chain { return x }, note)
+	if st.SLOs == nil && len(w.slos) > 0 {
+		st.SLOs = map[string]*SLO{}
+	}
+	for _, id := range putItems(st.SLOs, w.slos, changed, "SLO", func(o *SLO) *Prov { return &o.Prov }, func(_ string, _, x *SLO) *SLO { return x }, note) {
+		w.changes = append(w.changes, stateChange{"slos", id}) // their alert rules go to their schedulers (slo.go)
+	}
+	if st.Reports == nil && len(w.reports) > 0 {
+		st.Reports = map[string]*Report{}
+	}
+	putItems(st.Reports, w.reports, changed, "report", func(x *Report) *Prov { return &x.Prov }, func(_ string, old, x *Report) *Report {
+		n := *x // its schedule starts when it's first read, not again each time
+		n.Created = time.Now().Unix()
+		if old != nil {
+			n.Created = old.Created
+		}
+		return &n
+	}, note)
 	s.putSettings(st, w, changed, note)
 }
 
@@ -714,6 +890,30 @@ func (s *Server) putSettings(st *State, w *provServer, changed map[string]bool, 
 // dropServer removes what's gone from the files, in the reverse order: agents, users, groups, organizations. A
 // setting gone from them stays as it is, no longer provisioned.
 func (s *Server) dropServer(st *State, p *provisioner, w *provServer, note noteFunc) {
+	dropItems(p, st.Reports, w.reports, "report", func(x *Report) *Prov { return &x.Prov }, func(id string, _ *Report) string {
+		delete(st.Reports, id)
+		delete(st.ReportRuns, id)
+		return ""
+	}, note)
+	for _, id := range dropItems(p, st.SLOs, w.slos, "SLO", func(o *SLO) *Prov { return &o.Prov }, func(id string, _ *SLO) string {
+		delete(st.SLOs, id)
+		return ""
+	}, note) {
+		w.changes = append(w.changes, stateChange{"slos", id})
+	}
+	dropItems(p, st.Chains, w.chains, "chain", func(x *Chain) *Prov { return &x.Prov }, func(name string, _ *Chain) string {
+		delete(st.Chains, name)
+		return ""
+	}, note)
+	dropItems(p, st.Schedules, w.schedules, "schedule", func(x *OnCallSchedule) *Prov { return &x.Prov }, func(name string, _ *OnCallSchedule) string {
+		for _, n := range slices.Sorted(maps.Keys(st.Chains)) {
+			if slices.ContainsFunc(st.Chains[n].Steps, func(x ChainStep) bool { return x.Schedule == name }) {
+				return "escalation chain " + n + " uses it"
+			}
+		}
+		delete(st.Schedules, name)
+		return ""
+	}, note)
 	for _, name := range dropItems(p, st.Agents, w.agents, "agent", func(a *AgentInfo) *Prov { return &a.Prov }, func(name string, _ *AgentInfo) string {
 		delete(st.Agents, name)
 		return ""
@@ -726,6 +926,7 @@ func (s *Server) dropServer(st *State, p *provisioner, w *provServer, note noteF
 		}
 		delete(st.Users, name)
 		dropLogins(st, name)
+		forgetOnCallUser(st, name, 0, time.Now()) // oncall.go
 		return ""
 	}, note)
 	dropItems(p, st.Groups, w.groups, "group", func(g *Group) *Prov { return &g.Prov }, func(name string, old *Group) string {
@@ -906,7 +1107,25 @@ func (s *Server) provGuard(next http.Handler) http.Handler {
 			return a.Prov, orgID(a.Org)
 		}
 		return Prov{}, 0
-	}, "DELETE /api/agents/{name}", "PUT /api/agents/{name}/config", "PUT /api/agents/{name}/fields")
+	}, "DELETE /api/agents/{name}", "PUT /api/agents/{name}/config", "PUT /api/agents/{name}/fields", "PUT /api/fleet/agents/{name}/tags")
+	lock(1, func(st *State, r *http.Request, _ string, _ *User) (Prov, int) {
+		if sc := st.Schedules[r.PathValue("name")]; sc != nil {
+			return sc.Prov, orgID(sc.Org)
+		}
+		return Prov{}, 0
+	}, "PUT /api/oncall/schedules/{name}", "DELETE /api/oncall/schedules/{name}")
+	lock(1, func(st *State, r *http.Request, _ string, _ *User) (Prov, int) {
+		if c := st.Chains[r.PathValue("name")]; c != nil {
+			return c.Prov, orgID(c.Org)
+		}
+		return Prov{}, 0
+	}, "PUT /api/oncall/chains/{name}", "DELETE /api/oncall/chains/{name}")
+	lock(1, func(st *State, r *http.Request, _ string, _ *User) (Prov, int) {
+		if rp := st.Reports[r.PathValue("id")]; rp != nil {
+			return rp.Prov, orgID(rp.Org)
+		}
+		return Prov{}, 0
+	}, "PUT /api/reports/{id}", "DELETE /api/reports/{id}")
 	lock(2, func(st *State, r *http.Request, _ string, _ *User) (Prov, int) {
 		if o := st.Orgs[r.PathValue("id")]; o != nil {
 			return o.Prov, 0
@@ -921,7 +1140,8 @@ func (s *Server) provGuard(next http.Handler) http.Handler {
 	}, "PUT /api/org/history", "DELETE /api/org/history")
 	for pat, k := range map[string]string{"PUT /api/rules": "rules", "PUT /api/history/settings": "history", "PUT /api/backups/settings": "backup",
 		"PUT /api/login-settings": "login", "PUT /api/audit/settings": "audit", "PUT /api/logs/objectstore": "objectStore",
-		"PUT /api/cluster/settings": "cluster", "PUT /api/orgs/settings": "orgsOn", "PUT /api/sampling": "traces"} {
+		"PUT /api/cluster/settings": "cluster", "PUT /api/orgs/settings": "orgsOn", "PUT /api/sampling": "traces", "PUT /api/oncall/settings": "oncall",
+		"PUT /api/assistant/settings": "assistant", "PUT /api/catalogs": "catalogs"} {
 		lock(2, func(st *State, _ *http.Request, _ string, _ *User) (Prov, int) { return st.ProvSettings[k], 0 }, pat)
 	}
 	return mux

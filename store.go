@@ -52,6 +52,31 @@ type State struct {
 	OrgSeq int             `json:"orgSeq,omitempty"` // the last id given, so a deleted organization's is never given again
 
 	ProvSettings map[string]Prov `json:"provSettings,omitempty"` // the settings above a provisioning file sets, by name; see provision_server.go
+
+	SLOs      map[string]*SLO      `json:"slos,omitempty"`      // by id; see slo.go
+	SLOFills  map[string]*SLOFill  `json:"sloFills,omitempty"`  // by SLO id: how far their past is filled in
+	Incidents map[string]*Incident `json:"incidents,omitempty"` // from before incidents had a table, by id: incidents.go moves them there
+
+	// Reports (reports.go) by id, and how each one's last run went.
+	Reports    map[string]*Report    `json:"reports,omitempty"`
+	ReportRuns map[string]*ReportRun `json:"reportRuns,omitempty"`
+
+	// On-call (oncall.go): schedules and escalation chains by name, contact routes by user and organization, pages by
+	// id, and the key that signs notifications' links.
+	Schedules map[string]*OnCallSchedule   `json:"schedules,omitempty"`
+	Chains    map[string]*Chain            `json:"chains,omitempty"`
+	Contacts  map[string]map[int][]Contact `json:"contacts,omitempty"`
+	Pages     map[string]*Page             `json:"pages,omitempty"`
+	PageKey   string                       `json:"pageKey,omitempty"` // never sent to browsers
+	OnCall    OnCallSettings               `json:"oncall"`
+
+	// The assistant (assistant.go): Server settings → Assistant, and the tokens used today by "org 2" and "user ann".
+	Assistant    AssistantSettings    `json:"assistant"`
+	AssistantUse map[string]*TokenUse `json:"assistantUse,omitempty"`
+
+	Catalogs  []Catalog                   `json:"catalogs,omitempty"`  // Server settings → Modules → Catalogs (catalog.go)
+	Installed map[string]*InstalledModule `json:"installed,omitempty"` // modules installed from catalogs, which every instance installs (catalog.go)
+	Rollouts  map[string]*Rollout         `json:"rollouts,omitempty"`  // module and agent versions going out to agents, by id (fleet.go)
 }
 
 // An APIToken lets a program use the API as a user: Grafana reading logs, a script, a log
@@ -156,6 +181,7 @@ type AgentInfo struct {
 	Config  map[string]*AgentModule `json:"config,omitempty"` // module id → settings from the server
 	Setup   *AgentSetup             `json:"setup,omitempty"`  // what its built-in agent module sends; nil = the defaults
 	Org     int                     `json:"org,omitempty"`    // 0 = 1
+	Tags    []string                `json:"tags,omitempty"`   // to pick agents for a roll-out by (fleet.go)
 	Prov                            // from a provisioning file? See provision_server.go
 }
 

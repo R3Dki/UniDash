@@ -79,7 +79,9 @@ async function route() {
   try {
     if (kiosk) await import('/static/organize.js');
     await (m ? openDashboard(m[1]) : snap ? openSnapshot(snap[1]) : play ? (await import('/static/organize.js')).play(play[1])
-      : location.pathname === '/explore' ? showExplore() : showHome());
+      : location.pathname === '/explore' ? showExplore() : /^\/oncall(\/|$)/.test(location.pathname) ? showOnCall()
+      : /^\/slo(\/|$)/.test(location.pathname) ? showSLO() : /^\/incidents(\/|$)/.test(location.pathname) ? showIncidents()
+      : location.pathname === '/reports' ? showReports() : location.pathname === '/fleet' ? showFleet() : showHome());
   } catch (e) {
     document.body.className = 'home';
     bar.hidden = true;
@@ -148,7 +150,7 @@ main.before(pill);
 // updateNav redraws what shows the page's name: the pill, and the toolbar while editing.
 function updateNav() {
   const n = cur?.d.widgets.length;
-  pill.replaceChildren(...[icon('menu', 18), h('span', {}, cur ? cur.d.name : location.pathname === '/explore' ? 'Explore' : 'Dashboards'), cur && h('small', {}, `${n} widget${n === 1 ? '' : 's'}`)].filter(Boolean));
+  pill.replaceChildren(...[icon('menu', 18), h('span', {}, cur ? cur.d.name : location.pathname === '/explore' ? 'Explore' : location.pathname.startsWith('/oncall') ? 'On-call' : /^\/slo(\/|$)/.test(location.pathname) ? 'SLOs' : location.pathname.startsWith('/incidents') ? 'Incidents' : location.pathname === '/reports' ? 'Reports' : 'Dashboards'), cur && h('small', {}, `${n} widget${n === 1 ? '' : 's'}`)].filter(Boolean));
   if (cur?.editing) toolbar();
 }
 
@@ -165,7 +167,7 @@ for (const ev of ['pointermove', 'pointerdown', 'keydown']) addEventListener(ev,
 
 async function openDrawer() {
   if (document.querySelector('dialog.drawer[open]')) return;
-  const list = await api('/dashboards').catch(() => []);
+  const [list, ai] = await Promise.all([api('/dashboards').catch(() => []), me.user ? api('/assistant').catch(() => ({})) : {}]);
   const d = h('dialog', { class: 'drawer', 'aria-label': 'Menu', onclose: () => ui.leave(d), onclick: e => e.target === d && d.close() });
   const then = fn => () => {
     d.close();
@@ -177,6 +179,12 @@ async function openDrawer() {
     dash?.edit && item('sliders', 'Dashboard settings', settingsPanel),
     dash && me.user && item('download', 'Export this dashboard', () => exportDashboard(dash.slug)),
     (me.user || me.admin) && item('search', 'Explore', () => go('/explore')),
+    (me.user || me.admin) && item('bell', 'On-call', () => go('/oncall')),
+    me.user && item('activity', 'SLOs', () => go('/slo')),
+    me.user && item('alert', 'Incidents', () => go('/incidents')),
+    (me.create || me.admin) && item('download', 'Reports', () => go('/reports')),
+    me.serverAdmin && item('cpu', 'Fleet', () => go('/fleet')),
+    ai.on && item('chat', 'Assistant (Ctrl+/)', assistant),
     me.admin && item('server', settingsTitle(), settingsDialog)].filter(Boolean);
   // The organization switcher (orgs.go), for those in more than one.
   const orgPick = me.orgsOn && me.orgs?.length > 1 && field('Organization', h('select', { onchange: e => switchOrg(+e.target.value) },
@@ -232,6 +240,53 @@ async function showExplore() {
   applyTheme({}, '');
   updateNav();
   await (await import('/static/explore.js')).explore(main);
+}
+
+// showOnCall is the on-call page, or a notification's link to a page (oncall.js).
+async function showOnCall() {
+  document.body.className = 'home';
+  document.title = 'On-call';
+  bar.hidden = true;
+  applyTheme({}, '');
+  updateNav();
+  await (await import('/static/oncall.js')).onCallPage(main);
+}
+
+// showSLO and showIncidents are the SLO and Incidents pages, and one SLO or incident: /slo/<id>, /incidents/<id>
+// (slo.js, incidents.js).
+async function showSLO() {
+  document.body.className = 'home explore';
+  document.title = 'SLOs';
+  bar.hidden = true;
+  applyTheme({}, '');
+  updateNav();
+  await (await import('/static/slo.js')).sloPage(main, location.pathname.split('/')[2]);
+}
+// showReports is the Reports page: dashboards as PDF and PNG, now or on a schedule (reports.js).
+async function showReports() {
+  document.body.className = 'home';
+  document.title = 'Reports';
+  bar.hidden = true;
+  applyTheme({}, '');
+  updateNav();
+  await (await import('/static/reports.js')).reportsPage(main);
+}
+async function showIncidents() {
+  document.body.className = 'home explore';
+  document.title = 'Incidents';
+  bar.hidden = true;
+  applyTheme({}, '');
+  updateNav();
+  await (await import('/static/incidents.js')).incidentsPage(main, location.pathname.split('/')[2]);
+}
+// showFleet is the fleet page: agents' versions, modules and policies, and roll-outs (fleet.js).
+async function showFleet() {
+  document.body.className = 'home explore';
+  document.title = 'Fleet';
+  bar.hidden = true;
+  applyTheme({}, '');
+  updateNav();
+  await (await import('/static/fleet.js')).fleetPage(main);
 }
 
 function newDashboard() {
@@ -600,11 +655,17 @@ const PANEL = { name: 'Query panel', size: [6, 4], description: 'A chart, table 
   { name: '', label: 'Query panel', sub: 'Logs and metrics', description: 'A chart, table or logs from a query of the log store' },
   { name: 'text', label: 'Text', sub: 'Markdown', size: [4, 3], options: { viz: 'text' }, description: 'Notes in Markdown, with the dashboard’s variables filled in' },
   { name: 'dashboards', label: 'Dashboard list', sub: 'Links, starred first', size: [3, 4], tag: 'w-dashlist', description: 'Links to dashboards, starred ones first' },
+  { name: 'oncall', label: 'Who’s on call', sub: 'On-call schedules', size: [3, 3], tag: 'w-oncall', description: 'Who is on call now and next on each schedule, and who is being paged' },
+  { name: 'slo', label: 'SLO', sub: 'Error budget', size: [3, 3], tag: 'w-slo', description: 'One SLO: how it does against its objective, and the error budget left' },
+  { name: 'incidents', label: 'Incidents', sub: 'Open incidents', size: [4, 3], tag: 'w-incidents', description: 'The open incidents, with their severity and status' },
+  { name: 'assistant', label: 'Assistant', sub: 'Ask about this dashboard', size: [4, 6], tag: 'w-assistant', description: 'A chat with the assistant about this dashboard, when a server admin has set it up' },
 ] };
 let panelCode = null;
-const loadPanel = () => panelCode ||= import('/static/panel.js').then(m => {
+const loadPanel = () => panelCode ||= Promise.all([import('/static/panel.js').then(m => {
   if (!customElements.get('w-panel') && typeof m.default === 'function') customElements.define('w-panel', m.default);
-}, e => console.warn('query panel:', e));
+}, e => console.warn('query panel:', e)), import('/static/assistant.js').catch(e => console.warn('assistant:', e)), // w-assistant
+  import('/static/oncall.js').catch(e => console.warn('on-call:', e)), // w-oncall
+  import('/static/slo.js').catch(e => console.warn('SLO:', e)), import('/static/incidents.js').catch(e => console.warn('incidents:', e))]); // w-slo, w-incidents
 
 // openDashboard shows a dashboard, or snapshot snap of it (whose data snapshot.js has the API answer with).
 export async function openDashboard(slug, snap) {
@@ -1121,6 +1182,15 @@ addEventListener('keydown', e => {
   if (e.key === 'Escape' && panel && !document.querySelector('dialog[open]') && !e.target.closest?.('select')) closePanel('cancel');
 });
 
+// assistant opens or closes the assistant's chat (assistant.js), told what the viewer is looking at; Ctrl+/ too.
+const assistant = async () => (await import('/static/assistant.js')).toggle(() => ({ page: location.pathname + location.search, title: document.title,
+  dashboard: cur?.d.slug, from: cur && new Date(cur.range.from).toISOString(), to: cur && new Date(cur.range.to).toISOString(), vars: cur?.vars }));
+addEventListener('keydown', e => {
+  if (e.key === '/' && (e.ctrlKey || e.metaKey) && me.user && !location.pathname.startsWith('/s/')) {
+    e.preventDefault();
+    assistant();
+  }
+});
 
 // settingsPanel edits the dashboard's name, sharing, grid, background and style, previewing every change live.
 // Outside edit mode Done saves at once; while editing, the toolbar's Done saves it with the widgets.
@@ -1460,11 +1530,11 @@ async function settingsDialog() {
       import('/static/backups.js'), import('/static/users.js'), import('/static/logs.js'), import('/static/history.js'), import('/static/tokens.js'), import('/static/cluster.js'),
       import('/static/orgs.js')]);
     const server = me.serverAdmin; // the rest is the organization's, or everything while organizations are off
-    body.replaceChildren(...await Promise.all([sourcesSection(fill), agentsSection(fill),
+    body.replaceChildren(...await Promise.all([sourcesSection(fill), agentsSection(fill), server && import('/static/catalog.js').then(m => m.catalogSection(fill)),
       server ? users.usersSection(changed, me.orgsOn) : users.groupsSection(fill), me.orgsOn && orgs.membersSection(fill),
       server && users.loginsSection(changed), server && users.loginSection(changed), tokensSection(), server && rulesSection(),
       (server || me.orgsOn) && historySection(server, me.orgsOn && me.orgName), server && tracesSection(), recordingSection(), server && backupsSection(fill), availabilitySection(), server && clusterSection(), auditSection(),
-      server ? orgs.orgsSection(fill) : me.orgsOn && orgs.usageSection()].filter(Boolean)));
+      server ? orgs.orgsSection(fill) : me.orgsOn && orgs.usageSection(), server && import('/static/assistant.js').then(m => m.assistantSection())].filter(Boolean)));
     if (server) await markProvisioned(body);
   };
   // changed: users or login settings changed, so me may have too (logged out, login turned off or on).

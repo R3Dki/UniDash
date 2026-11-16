@@ -243,7 +243,7 @@ func TestRestore(t *testing.T) {
 	// New messages go on after the restored ones, and both survive a restart.
 	s.hub.publish(f, []byte(`{"n":"next"}`))
 	s.closeLogDB()
-	s2 := newServer(t.Context(), s.st, s.mods, "")
+	s2 := newServer(t.Context(), s.st, s.modules(), "")
 	s2.openLogDB()
 	defer s2.closeLogDB()
 	if got, want := kept(s2, "pc/logs"), `{"n":"old1"} {"n":"old2"} {"n":"next"}`; got != want {

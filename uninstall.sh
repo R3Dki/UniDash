@@ -20,6 +20,10 @@ fi
 
 systemctl disable --now "$unit.service" 2> /dev/null || true
 rm -f "/etc/systemd/system/$unit.service"
+if [ "$role" = agent ]; then
+	systemctl disable --now unidash-agent-update.path 2> /dev/null || true
+	rm -f /etc/systemd/system/unidash-agent-update.path /etc/systemd/system/unidash-agent-update.service
+fi
 systemctl daemon-reload
 
 if [ "$role" = agent ]; then
@@ -33,7 +37,8 @@ userdel "$unit" 2> /dev/null || true
 
 # The binary and modules are shared, so they go once neither the server nor the agent is installed.
 if [ ! -e /etc/systemd/system/unidash.service ] && [ ! -e /etc/systemd/system/unidash-agent.service ]; then
-	rm -f /usr/local/bin/unidash
+	rm -f /usr/local/bin/unidash /usr/local/bin/unidash.old
+	rm -rf /usr/local/lib/unidash/bin
 	if [ "$purge" = --purge ]; then
 		rm -rf /usr/local/lib/unidash /etc/unidash/policy.json
 	fi # without it the modules stay, and so do their approvals

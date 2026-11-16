@@ -10,6 +10,7 @@ draws it. This guide covers how modules work, how to write one, and how to give 
 - [Widgets](#widgets)
 - [Sizes and scaling](#sizes-and-scaling)
 - [Standard UI elements](#standard-ui-elements)
+- [Report layouts](#report-layouts)
 - [Talking to UniDash](#talking-to-unidash)
 - [History tables](#history-tables)
 - [Log modules](#log-modules)
@@ -185,8 +186,10 @@ when the server has a public address (*Server settings → Login*).
 | `settings` | what users fill in (below) |
 | `actions` | its buttons (below) |
 | `table`, `tables` | what its history saves (see [History tables](#history-tables)) |
+| `history` | `{"key": ["check"]}`: text columns whose values keep points of their own as history is averaged (see [Keys](#history-tables)) |
 | `logs` | its messages are log lines, kept in the log store (see [Log modules](#log-modules)); not with `table` |
 | `traces`, `profiles` | it may print spans and profiles, kept in the log store too (see [Trace and profile modules](#trace-and-profile-modules)); not with `table` |
+| `report` | what its widget shows in [reports](reports.md), drawn without a browser (see [Report layouts](#report-layouts)); also on each of `widgets` |
 
 `capabilities` says what the module does, from this list: `read` (only reports data), `network` (contacts other hosts), `power` (wakes, shuts down or restarts machines), `control` (changes the machine: services, files, settings), `shell` (runs any command or opens a terminal) and `remote-desktop` (sees the screen or sends input). People see them before installing. Without the field, a module counts as `read`, or `control` if it has actions. `requires` lists programs it needs on the PATH; if one is missing, the module is blocked and says which. `depends` lists modules it needs on the same machine (see [Installing](#installing-approving-and-publishing)).
 
@@ -286,7 +289,7 @@ theme. For your own CSS, `addStyle(css)` from `/static/app.js` adds a stylesheet
 instead of fixed colors, so it works in light and dark themes. A widget is a block unless its CSS says otherwise.
 
 
-Dashboards can also show built-in query panels (`"feed": "query"`): a `<w-panel>` from `/static/panel.js`, drawn from a LogQL query with these same elements, so it needs no module. It uses the same contract as any widget: `this.options`, `this.range` and `this.vars`, with `options(o)`, `range(r)` and `vars(v)` called when they change, and a static `editor(options)`. The other built-in widgets are kinds of the same feed: `"kind": "text"` is a query panel made with `{"viz": "text", "text": "…"}`, and `"kind": "dashboards"` is a `<w-dashlist>`, the dashboard list, with options `{"tag": "home", "starred": true}`.
+Dashboards can also show built-in query panels (`"feed": "query"`): a `<w-panel>` from `/static/panel.js`, drawn from a LogQL query with these same elements, so it needs no module. It uses the same contract as any widget: `this.options`, `this.range` and `this.vars`, with `options(o)`, `range(r)` and `vars(v)` called when they change, and a static `editor(options)`. The other built-in widgets are kinds of the same feed: `"kind": "text"` is a query panel made with `{"viz": "text", "text": "…"}`, `"kind": "dashboards"` is a `<w-dashlist>`, the dashboard list, with options `{"tag": "home", "starred": true}`, and `"kind": "oncall"` is a `<w-oncall>` from `/static/oncall.js`, who's on call ([on-call](oncall.md)), with options `{"schedule": "platform"}`.
 
 ### Data sources
 
@@ -469,6 +472,64 @@ ui.worldMap(traffic, { links, flow: 'comet', linkColor: '#22d3ee', flowColor: '#
 
 `web/world.json` is `countries-110m.json` from the [world-atlas](https://github.com/topojson/world-atlas) package, made from [Natural Earth](https://www.naturalearthdata.com)'s public domain data. Replace it with any TopoJSON or GeoJSON of countries with ISO ids for more detail. Without it, `worldMap` falls back to a simplified hand-drawn world where regions are continents.
 
+## Report layouts
+
+[Reports](reports.md) are drawn by UniDash itself, without a browser, so a `widget.js` can't draw them. Instead,
+`module.json` says what the widget shows with `"report"`: a list of elements, top to bottom in its card, named and
+set like the [standard UI elements](#standard-ui-elements) (the same names and options, as JSON):
+
+```json
+"report": [
+  { "element": "bar", "label": "CPU", "value": "cpu", "detail": "{cpu|0}% · load {load.0}", "warn": 70, "bad": 90 },
+  { "element": "bar", "label": "Memory", "value": "mem", "detail": "{memUsed|kb} / {memTotal|kb}" },
+  { "element": "keyValue", "items": [["CPU", "{temps.cpu|0}°C"], ["GPU", "{temps.gpu|0}°C"]], "when": "temps" },
+  { "element": "chart", "series": [{ "key": "cpu", "label": "CPU" }, { "key": "mem", "label": "Memory" }], "unit": "%", "min": 0, "max": 100 },
+  { "element": "row", "items": [{ "element": "text", "text": "{host}", "muted": true }, { "element": "text", "text": "up {uptime|duration}", "muted": true }] }
+]
+```
+
+With several widgets, each in `widgets` can have its own `"report"`; one without uses the module's. A module without
+any shows its latest message as a table, and a log module its kept lines.
+
+**Data** comes from the feed as the report's dashboard has it, for the report's time range:
+
+- `"value"` is a path into the feed's latest message: `"cpu"`, `"temps.cpu"`, `"load.0"` (an array's first item).
+- Text options (`text`, `label`, `detail`, `sub`, `unit` and the values in `items`) fill in `{path}` from the latest
+  message, with an optional format after `|`: a number of decimals (`{cpu|0}`), `bytes` or `kb` (a size in bytes or
+  kibibytes, written as `1.5 GB`), `duration` (seconds, as `3d 4h`), `time` (Unix seconds or milliseconds, or ISO
+  text, as a date and time), `day` (the same, as a weekday: `Mon`), `upper`, `series` (a series' labels as data
+  sources name it: `name{host="desk"}`). A missing value is `—`.
+- `chart`, `sparkline`, `statusHistory` and `histogram` read their keys from the feed's **history** over the range
+  (the fields its `table` saves, like `cpu` or `temps.cpu`), or, without history, from the kept messages;
+  `stateTimeline` reads the kept messages, a state as long as it lasts.
+- `"map"` turns a value into text and `"tones"` into a tone: `{ "true": "On", "false": "Off", "*": "Unknown" }`,
+  a range of numbers as `"45-48"`, `*` for any other value (indicator, badge, stat, text, a table's column, a list
+  item's `tones`).
+- `"when": "path"` draws the element only when that value is there (not missing, empty or `false`).
+- Lists: `table` and `list` take `"rows": "containers"`, a path to an array of objects, or `"rows": "*"`: the kept
+  messages, newest first (with `"unique": "labels"`, only the newest of each value there: each series); table
+  columns are `{ "key", "label", "unit", "format", "type", "map" }` (`format` as after `|` above; `type: "check"` or `"badge"`), a list's
+  `"item"` is `{ "label", "sub", "value", "tone" }` with `{key}` placeholders from each object. A table can instead
+  take a path to an array for each column, `{ "label": "High", "value": "daily.max", "unit": "°" }`: row *i* has item
+  *i* of each.
+- `logs` shows the kept log lines (`{ ts, line, level, labels }`), with `"source"` naming the label shown before each
+  line, like `"container"`.
+
+**Elements**: `text`, `label`, `stat`, `bar`, `stackedBar` (`parts: [{ label, value, tone }]`, values as paths),
+`gauge`, `indicator`, `badge`, `keyValue` (`items`: `[label, text]` pairs, in their order, or an object of them, in
+alphabetical order; or `value`: a path to an object in the message, its keys in alphabetical order, its values with
+`format` and `unit`), `table`, `list`,
+`chart` (`series`, `type`, `stacked`, `unit`, `min`, `max`, `zones`, `warn`, `bad`, `curve`, `legend`), `sparkline`,
+`columns` (`value` and `labels`: paths to arrays), `logs`, `markdown`, `stateTimeline` (`value` and `states`),
+`statusHistory`, `histogram`, `worldMap` (`value`: a path to `{ "IT": 12 }` or to points `[{ lat, lon, value }]`;
+drawn simplified), `flame` (`value`: a path to a flame graph's JSON), `alertList` (`rows`), `divider`, `empty`, and
+`row`, `col` and `grid` (`n` columns) holding more in `"items"`.
+
+**Sizes**: text, values, bars and gauges take the height they need; charts, tables, lists, logs, timelines,
+histograms, maps and flame graphs share what's left of the card, unless `"height"` says how many pixels (at the
+dashboard's scale). An element that doesn't fit is cut at the card's edge; a table or list says how many rows it left
+out.
+
 ## Talking to UniDash
 
 A module can fetch any feed's latest data, or trigger a fresh reading, through the API. It gets `$UNIDASH_URL` and `$UNIDASH_TOKEN` for this:
@@ -489,7 +550,7 @@ curl -X POST -H "Authorization: Bearer $UNIDASH_TOKEN" -H 'Content-Type: applica
 
 A module can query the log store with LogQL, like a widget showing the errors of the last hour or a rule counting them: `GET $UNIDASH_URL/api/query?q=<query>&from=<time>&to=<time>` with the token. A log query (`{unit="nginx.service"} |= "error"`) returns `{"kind": "lines", "lines": [{"ts", "line", "labels", "stream"}]}`, newest first (`limit`, `direction=forward`); a metric query (`sum by (unit) (rate({module="logs"}[5m]))`) returns `{"kind": "series", "series": [{"labels", "points": [{"t", "v"}]}]}` every `step`. The README's [Searching logs](../README.md#searching-logs) lists the language and the other endpoints.
 
-Rules in the scheduler module can watch such queries and alert on them, with routes, grouping, silences and quiet hours (the README's [The scheduler](../README.md#the-scheduler)), and send through the `notify` module: any module can too, by pressing its hidden `send` button with `{"args": {"title", "text", "severity", "link", "channels"}}`.
+Rules in the scheduler module can watch such queries and alert on them, with routes, grouping, silences and quiet hours (the README's [The scheduler](../README.md#the-scheduler)), and send through the `notify` module: any module can too, by pressing its hidden `send` button with `{"args": {"title", "text", "severity", "link", "channels"}}`. [On-call](oncall.md) adds `to` (a person's address on the channels, or a channel URL of their own), `ack` and `resolve` (links that make buttons on ntfy and Telegram); a module of your own with a `send` action can be a contact route's source if it takes the same arguments.
 
 ### Following feeds live
 
@@ -509,7 +570,7 @@ A module gets `$UNIDASH_STATE`, a private folder of its own, for whatever it kee
 
 ### Reading history
 
-`GET $UNIDASH_URL/api/history?feed=desk/system&from=<unix time>&to=<unix time>&points=300&fields=cpu` returns the feed's numbers in about that many points, each field as `[average, lowest, highest, readings]`.
+`GET $UNIDASH_URL/api/history?feed=desk/system&from=<unix time>&to=<unix time>&points=300&fields=cpu` returns the feed's numbers in about that many points, each field as `[average, lowest, highest, readings]`, and `fields`: every number its recent rows have (rows of several shapes, like the probe's checks, each fill their own) and its averaged points. Without `fields=`, it gives all of them.
 
 ### What a module may do
 
@@ -527,9 +588,24 @@ numbers), `real` (decimals), `text` or `bool`. The time and the feed are added o
 - Keys that aren't columns are shown but not saved, so a module can send more than it keeps, like the weather forecast.
 - A module without a table isn't saved at all.
 - `tables` adds more tables, named `<module>/<name>` (`load/disks`); a message goes to one by naming it in its `"table"`
-  key, and to `table` otherwise.
+  key, and to `table` otherwise. Their fields are named apart in charts (`disks/used`) and queries (`disks_used`), so
+  they never mix with the main table's.
 - A new version can add columns; columns it no longer declares keep their data. A column whose type changes loses its
   saved values (a migrator is planned), so update every machine together when a type changes.
+
+**Keys**: as history ages, its rows are averaged into points, one per feed and field every 5 minutes, then every
+hour. A module whose rows are about several things, like the probe's checks, names the text columns that tell them
+apart, and each value keeps its own points:
+
+```json
+"history": { "key": ["check"] }
+```
+
+Up to 4 text columns of its tables (a table without one ignores it). Queries then filter and group on them for as long
+as history is kept (`{feed="desk/probe"} | check="site"`, `… by (check)`, `sum by (check) (…)`), while `/api/history` still averages all of
+them into each field, as it does the rows. A manifest without `history` leaves the keys as they were, so machines
+still running an older version don't undo them; `"key": []` removes them. Points averaged before a key was declared
+stay as they were.
 
 How long history is kept, and how it's compressed as it ages, is set in *Server settings → History* (see the
 [README](../README.md#history-and-backups)), or for an organization with settings of its own in *Organization
@@ -673,8 +749,14 @@ restarts UniDash there. The approval records a hash of the module's files: a mod
 blocked until it's installed again (or approved again with `sudo unidash policy update`). The README's
 [Installing modules](../README.md#installing-modules) has the details.
 
-`widget.js` is served by the server, from its own copy of the module. So a module that only runs on agents still needs
-installing on the server for its widget to show; without it, its cards show the latest message as a table.
+Or, without logging in to each machine: publish modules in a **catalog** (a git repository with a `catalog.json`),
+sign them with `unidash catalog sign`, install them on the server from *Server settings → Modules*, and roll them
+out to agents from the *Fleet* page. Each machine still decides: it runs a module only if root approved its files
+there or trusts the key it's signed with (`unidash policy trust`). See [catalog.md](catalog.md).
+
+`widget.js` and report layouts are served by the server, from its own copy of the module. So a module that only runs
+on agents still needs installing on the server (by root, or from a catalog) for its widget to show; the server doesn't
+run it. Without it, its cards show the latest message as a table.
 
 Before publishing a module:
 
@@ -683,8 +765,10 @@ Before publishing a module:
 - Give each setting a hint that says what an empty value means.
 - Give buttons that are hard to undo `"confirm": true`.
 - Check its widgets at their `min` size, at a large size, on a phone, and in a light theme (Daylight).
-- Bump `version` when anything changes.
+- Bump `version` when anything changes, and sign it again if you publish it in a catalog: a signature covers the
+  version and every file.
 
 The [UniDash-Modules](http://192.168.1.51:3000/tony/UniDash-Modules) repository has complete examples: `system` (two
 widgets, zoom and fill), `power` (actions), `logs` (all machines in one widget), `weather` (a script that exits) and
-`scheduler` (an editor in the widget).
+`scheduler` (an editor in the widget), `probe` (a widget comparing several machines) and `load` (actions that
+start and stop a run of its long-running script; both run engines built into `unidash`, see [docs/checks.md](checks.md)).

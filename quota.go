@@ -42,12 +42,14 @@ type Limits struct {
 
 	SpansPerSec        int64 `json:"spansPerSec,omitempty"`        // spans taken in a second (spanstore.go)
 	ProfileBytesPerSec int64 `json:"profileBytesPerSec,omitempty"` // bytes of profiles, uncompressed
+
+	AssistantTokens int64 `json:"assistantTokens,omitempty"` // tokens the assistant may use a day (assistant.go); 0: its own setting
 }
 
 func (l *Limits) check() error {
 	if l.LinesPerSec < 0 || l.BytesPerSec < 0 || l.Streams < 0 || l.StoredBytes < 0 || l.Retention < 0 || l.Queries < 0 ||
 		l.QueriesPerMin < 0 || l.QueryRange < 0 || l.Dashboards < 0 || l.Users < 0 || l.Agents < 0 || l.AlertRules < 0 ||
-		l.SpansPerSec < 0 || l.ProfileBytesPerSec < 0 {
+		l.SpansPerSec < 0 || l.ProfileBytesPerSec < 0 || l.AssistantTokens < 0 {
 		return errors.New("limits can't be negative; 0 is no limit")
 	}
 	return nil
@@ -68,6 +70,8 @@ type Usage struct {
 
 	SpansPerSec        float64 `json:"spansPerSec"`
 	ProfileBytesPerSec float64 `json:"profileBytesPerSec"`
+
+	AssistantTokens int64 `json:"assistantTokens"` // today
 }
 
 // A quotaError is a limit that was hit; the API answers 429 with it.
@@ -485,7 +489,7 @@ func alertRules(st *State, org int) (n int) {
 			}
 		}
 	}
-	return n
+	return n + sloAlertRules(st, org) // slo.go: SLOs' burn-rate alerts
 }
 
 // alertRulesQuota says whether org may have its scheduler sources' rules with in as source name, in place of
@@ -522,6 +526,7 @@ func (s *Server) orgUsage(org int) Usage {
 		}
 	})
 	s.meterUsage(&u, "org "+strconv.Itoa(org))
+	u.AssistantTokens = s.tokensToday("org " + strconv.Itoa(org)) // assistant.go: saved, and counted here since
 	if ls := s.hub.logs.Load(); ls != nil {
 		u.Streams, u.StoredBytes = s.orgKept(ls, org)
 	}
@@ -689,11 +694,12 @@ func (s *Server) getUserLimits(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.meterUsage(&u, "user "+name)
+	u.AssistantTokens = s.tokensToday("user " + name)
 	writeJSON(w, map[string]any{"limits": lim, "usage": u})
 }
 
 // putUserLimits sets a user's limits: lines, bytes, spans and profile bytes a second, queries at once and a minute,
-// the longest query range and dashboards; the rest are organizations' only.
+// the longest query range, dashboards and assistant tokens a day; the rest are organizations' only.
 func (s *Server) putUserLimits(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	var in Limits
@@ -711,7 +717,8 @@ func (s *Server) putUserLimits(w http.ResponseWriter, r *http.Request) {
 		}
 		nu := *u
 		nu.Limits = &Limits{LinesPerSec: in.LinesPerSec, BytesPerSec: in.BytesPerSec, Queries: in.Queries, QueriesPerMin: in.QueriesPerMin,
-			QueryRange: in.QueryRange, Dashboards: in.Dashboards, SpansPerSec: in.SpansPerSec, ProfileBytesPerSec: in.ProfileBytesPerSec}
+			QueryRange: in.QueryRange, Dashboards: in.Dashboards, SpansPerSec: in.SpansPerSec, ProfileBytesPerSec: in.ProfileBytesPerSec,
+			AssistantTokens: in.AssistantTokens}
 		if *nu.Limits == (Limits{}) {
 			nu.Limits = nil
 		}

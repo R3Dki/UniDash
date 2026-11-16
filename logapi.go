@@ -587,14 +587,15 @@ func historyRows(db *logDB, feed, module string, labels map[string]string, from,
 		return true
 	}
 	defer rows.Close()
-	var cur *lineCtx
+	at, cur, order := int64(-1), map[string]*lineCtx{}, []string{} // a line per key's values at each time (history.go)
 	flush := func() bool {
-		if cur == nil {
-			return true
+		for _, k := range order {
+			if !emit(cur[k]) {
+				return false
+			}
 		}
-		c := cur
-		cur = nil
-		return emit(c)
+		cur, order = map[string]*lineCtx{}, order[:0]
+		return true
 	}
 	for rows.Next() {
 		var t int64
@@ -603,14 +604,23 @@ func historyRows(db *logDB, feed, module string, labels map[string]string, from,
 		if rows.Scan(&t, &field, &avg) != nil {
 			continue
 		}
-		if cur != nil && cur.ts != t*1e9 && !flush() {
+		if t != at && !flush() {
 			return false
 		}
-		if cur == nil {
-			cur = &lineCtx{ts: t * 1e9, labels: maps.Clone(labels), line: "(averaged)"}
+		at = t
+		name, key := pointField(field)
+		c := cur[field[len(name):]]
+		if c == nil {
+			c = &lineCtx{ts: t * 1e9, labels: maps.Clone(labels), line: "(averaged)"}
+			for _, k := range slices.Sorted(maps.Keys(key)) { // labelled as its rows were
+				c.labels[labelName(k)] = key[k]
+				c.fields = append(c.fields, labelName(k))
+			}
+			cur[field[len(name):]] = c
+			order = append(order, field[len(name):])
 		}
-		cur.labels[labelName(field)] = strconv.FormatFloat(avg, 'f', -1, 64)
-		cur.fields = append(cur.fields, labelName(field))
+		c.labels[labelName(name)] = strconv.FormatFloat(avg, 'f', -1, 64)
+		c.fields = append(c.fields, labelName(name))
 	}
 	return flush()
 }

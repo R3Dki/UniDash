@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,12 +23,50 @@ import (
 // The local policy lists the modules that root approved on this machine, with a hash of their
 // files. Installing a module with "unidash module install" approves it; a module that isn't
 // approved, or whose files changed since, doesn't run. Root owns the file, so neither the server
-// nor a module can approve anything.
+// nor a module can approve anything. Root may also trust publishers' keys (catalog.go): a module
+// whose signature by one of them holds runs without its own approval. And it says whether the
+// agent takes new versions of itself from the server (fleet.go).
 const defaultPolicy = "/etc/unidash/policy.json"
 
 type Policy struct {
 	Enforce bool                `json:"enforce"`
 	Modules map[string]Approval `json:"modules"`
+	Trust   []TrustedKey        `json:"trust,omitempty"`
+	Updates string              `json:"updates,omitempty"` // "server": the agent updates itself to versions the server offers; "" or "off": never
+}
+
+// TrustedKey is a publisher whose signed modules run on this machine.
+type TrustedKey struct {
+	Publisher string `json:"publisher"`
+	Key       string `json:"key"` // base64 ed25519 public key
+}
+
+func (p *Policy) trusts(key string) bool {
+	return slices.ContainsFunc(p.Trust, func(t TrustedKey) bool { return t.Key == key })
+}
+
+// blocks says why the policy doesn't let m run, or "" if it does: a valid signature by a trusted key, or root's
+// approval of its files as they are now.
+func (p *Policy) blocks(m *Module) string {
+	sig, serr := checkSig(m)
+	if serr == nil && sig != nil && p.trusts(sig.Key) {
+		return ""
+	}
+	ap, ok := p.Modules[m.ID]
+	if ok {
+		if sum, err := moduleHash(m.Dir); err == nil && sum == ap.SHA256 {
+			return ""
+		}
+	}
+	switch {
+	case ok:
+		return "its files changed since this machine's local policy approved them: reinstall it with unidash module install"
+	case serr != nil && len(p.Trust) > 0:
+		return "its signature doesn't hold (" + serr.Error() + "), and this machine's local policy didn't approve it"
+	case sig != nil:
+		return fmt.Sprintf("signed by %q with a key this machine's local policy doesn't trust: trust it with unidash policy trust, or install the module with unidash module install", sig.Publisher)
+	}
+	return "not approved by this machine's local policy: install it with unidash module install"
 }
 
 type Approval struct {
@@ -66,7 +105,7 @@ func applyPolicy(mods map[string]*Module, path string) {
 		log.Printf("the local policy %s is turned off, so modules aren't checked", path)
 		return
 	}
-	for id, m := range mods {
+	for _, m := range mods {
 		if m.Blocked != "" {
 			continue
 		}
@@ -74,15 +113,24 @@ func applyPolicy(mods map[string]*Module, path string) {
 			m.Blocked = "the local policy file can't be read"
 			continue
 		}
-		ap, ok := p.Modules[id]
-		sum, herr := moduleHash(m.Dir)
-		switch {
-		case !ok:
-			m.Blocked = "not approved by this machine's local policy: install it with unidash module install"
-		case herr != nil || sum != ap.SHA256:
-			m.Blocked = "its files changed since this machine's local policy approved them: reinstall it with unidash module install"
-		}
+		m.Blocked = p.blocks(m)
 	}
+}
+
+// policySummary is what an agent says about its local policy on its agent feed, for the fleet page.
+func policySummary(path string) map[string]any {
+	p, err := loadPolicy(path)
+	switch {
+	case err != nil:
+		return map[string]any{"file": true, "error": "can't be read"}
+	case p == nil:
+		return map[string]any{"file": false}
+	}
+	trust := []string{}
+	for _, t := range p.Trust {
+		trust = append(trust, t.Publisher)
+	}
+	return map[string]any{"file": true, "enforce": p.Enforce, "trust": trust, "updates": cmp.Or(p.Updates, "off")}
 }
 
 // moduleHash hashes the names, kinds, execute bits and contents of every file in a module's folder.
@@ -310,7 +358,8 @@ func installModules(dir, policy string, srcs []string, yes bool) error {
 	return nil
 }
 
-// policyCmd: "update" approves every installed module as it is now, "on" and "off" turn checking on and off.
+// policyCmd: "update" approves every installed module as it is now, "on" and "off" turn checking on and off,
+// "trust" and "untrust" a publisher's key, and "updates server|off" whether the agent takes versions from the server.
 func policyCmd(args []string) {
 	if len(args) == 0 {
 		usage()
@@ -320,6 +369,7 @@ func policyCmd(args []string) {
 	path := fl.String("policy", defaultPolicy, "local policy file")
 	yes := fl.Bool("y", false, "don't ask")
 	restart := fl.Bool("restart", true, "restart the services on this machine afterwards")
+	publisher := fl.String("publisher", "", "for trust: the publisher's name")
 	fl.Parse(args[1:])
 	p := readPolicyForUpdate(*path)
 	switch args[0] {
@@ -339,6 +389,30 @@ func policyCmd(args []string) {
 		}
 	case "on", "off":
 		p.Enforce = args[0] == "on"
+	case "trust", "untrust":
+		if fl.NArg() != 1 {
+			usage()
+		}
+		key := strings.TrimSpace(fl.Arg(0))
+		if _, err := parseKey(key); err != nil {
+			log.Fatal(err)
+		}
+		p.Trust = slices.DeleteFunc(p.Trust, func(t TrustedKey) bool { return t.Key == key })
+		if args[0] == "trust" {
+			if *publisher == "" {
+				log.Fatal("name the publisher with -publisher, as their catalog.json does")
+			}
+			fmt.Printf("Modules signed by %s with this key will run on this machine without approving each one.\n", *publisher)
+			if !*yes && !ask("Trust this publisher?") {
+				return
+			}
+			p.Trust = append(p.Trust, TrustedKey{Publisher: *publisher, Key: key})
+		}
+	case "updates":
+		if fl.NArg() != 1 || fl.Arg(0) != "server" && fl.Arg(0) != "off" {
+			usage()
+		}
+		p.Updates = fl.Arg(0)
 	default:
 		usage()
 	}

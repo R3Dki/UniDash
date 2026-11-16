@@ -23,7 +23,7 @@ func provTest(t *testing.T) (*Server, *provisioner, func(rel, content string)) {
 		st.Instances["ui"] = &Instance{Module: "prom", Settings: map[string]string{"url": "http://ui"}}
 		st.Recording = []RecordingRule{{Name: "ui", Query: "vector(1)", Every: 60}}
 	})
-	s.mods["prom"] = &Module{ID: "prom", Manifest: Manifest{Blocked: "not in tests", Settings: []Setting{
+	s.modules()["prom"] = &Module{ID: "prom", Manifest: Manifest{Blocked: "not in tests", Settings: []Setting{
 		{Key: "url", Label: "URL", Required: true}, {Key: "auth", Label: "Authorization", Secret: true}}}}
 	dir := t.TempDir()
 	p := &provisioner{dir: dir, del: true, files: map[string]*provFile{}}

@@ -11,6 +11,8 @@ machine remotely (SSH, terminal, remote desktop) exists.
 | Audit log of what users and server sources do | built |
 | A key per server source, limited to a user's permissions (Runs as) | built |
 | Groups, single sign-on (OpenID Connect) and login through a trusted proxy | built |
+| An assistant that reads as the viewer and changes things only once they approve | built |
+| Signed modules, publishers trusted in the local policy, roll-outs and agent updates checked on each machine | built |
 | Second key for remote sessions (password choice) | decided, built with the first remote module |
 | Remote session protections, each one optional | decided, built with the first remote module |
 | Network limits, per-machine grants, panic button, token rotation | planned |
@@ -97,6 +99,11 @@ What it protects against: a module changed or dropped in by anything other than 
 a server or module trying to make a machine run something its owner never approved. It can't protect against
 root installing a malicious module, which is what signing (7) is for.
 
+- **Trusted publishers** (`"trust"`, `sudo unidash policy trust -publisher NAME KEY`): a module whose signature by one
+  of those keys holds runs without its own approval. See 7.
+- **Agent updates** (`"updates": "server"`, `sudo unidash policy updates server`; off by default): whether the agent
+  takes new versions of itself that the server offers. See 7.
+
 ### 3. Server security settings (planned)
 
 - **Second key for remote sessions** (decided). Per machine, one of:
@@ -179,12 +186,36 @@ Each protection is a setting the admin can turn on or off, all on by default:
   become root itself.
 - **Local consent:** someone at the machine has to accept, for example through a desktop notification.
 
-### 7. Module trust
+### 7. Module trust (built: signatures, trust, roll-outs, agent updates)
 
-- **Root installs modules.** Already true, and it stays that way.
+- **Root installs modules**, or trusts publishers. Both live in the root-owned local policy (2).
 - **Hash pins** are part of the local policy (built).
-- **Later:** signed module bundles for community modules, and a per-module sandbox. For example, a `read`
-  module gets no network and a read-only filesystem.
+- **Signatures**: each module version can carry `module.sig`, its publisher's ed25519 signature over the module's id,
+  version and every file's sha256 ([catalog.md](catalog.md#signatures)). Publishers make keys and sign with
+  `unidash catalog keygen` and `sign`; the private key never goes near a server.
+- **Later:** a per-module sandbox. For example, a `read` module gets no network and a read-only filesystem.
+
+**What each machine trusts, and why:**
+
+| Machine | Trusts | Not |
+|---|---|---|
+| Any machine running modules | its own local policy, which only root writes: root's approval of exact files, and the publishers' keys root chose | where a module came from (a catalog's URL, the server), and a catalog's own `catalog.json` |
+| The server, for catalogs | git, to fetch; nothing about the result. A pinned key only decides what the catalog page calls *valid* | the repository: it runs nothing from it but what its own policy allows |
+| An agent, for a roll-out | the server, to say which module or version to get and to serve the files over the pinned connection | the server, to decide whether it runs: the agent checks the files against its own policy before installing, and again at every start |
+| An agent, for its own update | the server's word, over the pinned HTTPS connection, on the binary's size and sha256; root's `"updates": "server"` | plain HTTP (refused), a binary that doesn't run or isn't the offered version, and anything its own user wrote: the root updater reads only root's `agent.env` and policy and asks the server itself |
+| An agent, rolling back | the server's word on the version and sha256 it had before (what it said on connecting), and root's `"updates": "server"` | a kept binary with another sha256, or that doesn't run as that version: it stays where it is |
+| A cluster's instances | each other's signed requests, for a module or binary whose sum the shared state or roll-out names | a copy whose files don't match that sum; and each instance's own local policy still decides what runs there |
+
+So a compromised server can offer agents a module, but they run it only if a publisher they trust signed it or root
+approved it there. It can't make an agent take a version of itself unless root allowed updates on that machine, and
+then only a binary the server has; which is why updates are off by default and need the pinned connection. The
+fleet's installed copies live in the service's own state folder (`/var/lib/unidash-agent/installed`, the server's
+`data/installed`), which the service may write, so every load checks them again: a module that changed there stops
+matching its signature and is blocked. A module running as the agent's user could still change files there, but
+gains nothing by it: it already runs as that user.
+
+A publisher's stolen private key signs anything as them: machines trusting that key should `unidash policy untrust`
+it, and the publisher makes a new one.
 
 ### 8. Groups, single sign-on and proxy login (built)
 
@@ -252,6 +283,28 @@ Off by default; see [Organizations and limits](organizations.md).
 - **Limits** hold each organization, and each user, to its share of what comes in, what's kept and how hard it
   queries, and answer with the limit that was hit.
 
+### 10. The assistant (built)
+
+Off until a server admin sets it up; see [The assistant](assistant.md).
+
+- **It sees what the viewer sees**: each tool call is a request through the server's own handler, with the viewer's
+  credentials and in the organization the conversation started in, so every check above applies to it as to them.
+  What it reads (log lines, dashboards, settings without their secrets) goes to the model's provider, which a local
+  model keeps on the network.
+- **It acts only after the viewer confirms**: tools that change something only make a proposal, shown with the
+  request and what it changes. Approving sends that request as the approver, who must be the one it was made for,
+  through the same handler, so their permissions are checked again then; it doesn't run if what it changes changed
+  meanwhile. The audit log has it under the approver's name, *via assistant*. Text in data that tries to steer the
+  model can at most make it propose something the viewer sees first.
+- **Off limits** even as the viewer: logging in and out, passwords, API tokens (which it would see), signed-in
+  devices, changing users, its own settings, and the agents' and cluster's own API.
+- **The key** is a secret like the others: never sent to browsers (the form says only whether one is saved), from
+  `${ENV}` or a file in provisioning, and kept only for the provider and address it was given with.
+- **Conversations** (with what the tools answered) are kept in PostgreSQL or in `assistant.sqlite`, readable only by
+  the server's user, for as long as the settings say; each is its owner's alone, and they can delete it.
+- **Limits**: tokens per question, and a day per user and per organization, counted across a cluster.
+- The chat shows the model's text as text, so it can't make the browser load a link or an image.
+
 ## What's next
 
 1. **With the first remote module**:
@@ -266,8 +319,9 @@ Off by default; see [Organizations and limits](organizations.md).
    - panic button
    - token rotation
 3. **Ecosystem**:
-   - signed modules
+   - signed modules (built)
    - per-module sandboxing
+   - signed catalogs over HTTPS, as another way to fetch the same signed modules
 
 ## Open questions
 

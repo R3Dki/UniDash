@@ -49,9 +49,9 @@ const (
 )
 
 // dashTables hold dashboard data: in PostgreSQL with -db, else in the log database.
-var dashTables = []string{"_versions", "_snapshots", "_annotations"}
+var dashTables = []string{"_versions", "_snapshots", "_annotations", "_incidents"} // _incidents: incidents.go
 
-const dashSchema = versionSchema + snapshotSchema + annotationSchema
+const dashSchema = versionSchema + snapshotSchema + annotationSchema + incidentSchema
 
 type pgState struct {
 	db      *sql.DB
@@ -169,7 +169,7 @@ func (st *store) moveIn() error {
 		return nil
 	})
 	if err == nil && moved {
-		log.Printf("moved %s into PostgreSQL: state.json, dashboard backgrounds, versions, snapshots and annotations", st.dir)
+		log.Printf("moved %s into PostgreSQL: state.json, dashboard backgrounds, versions, snapshots, annotations and incidents", st.dir)
 	}
 	return err
 }

@@ -2,7 +2,7 @@ package main
 
 // Provisioning: dashboards, server sources (which includes notification channels and scheduler rules, being
 // sources of the notify and scheduler modules) and recording rules from files in a folder, for Ansible, NixOS,
-// Docker and Kubernetes; users, groups, organizations, agents and the server settings in provision_server.go. The folder is read at start and checked every provisionEvery; a file that changed
+// Docker and Kubernetes; users, groups, organizations, agents, on-call schedules and escalation chains, SLOs and the server settings in provision_server.go. The folder is read at start and checked every provisionEvery; a file that changed
 // is read again. What its files define is added, changed or removed; what was made in the UI is left alone.
 // Provisioned items are read-only in the UI unless their file says "editable". See docs/provisioning.md.
 
@@ -30,7 +30,7 @@ const (
 
 // provKinds are the provisioning folder's subfolders, in the order they're read: a file may name what a file of
 // an earlier kind adds in the same pass, like a dashboard its organization.
-var provKinds = []string{"orgs", "groups", "users", "agents", "dashboards", "sources", "recording", "settings"}
+var provKinds = []string{"orgs", "groups", "users", "agents", "dashboards", "sources", "recording", "schedules", "chains", "slos", "reports", "slos", "settings"}
 
 // Prov marks an item that comes from a provisioning file.
 type Prov struct {
@@ -87,6 +87,10 @@ type provFile struct {
 	users      map[string]*User
 	agents     map[string]*AgentInfo
 	settings   map[string]provSetting
+	slos       map[string]*SLO
+	schedules  map[string]*OnCallSchedule // oncall.go
+	chains     map[string]*Chain
+	reports    map[string]*Report // reports.go
 }
 
 type provDash struct {
@@ -248,7 +252,8 @@ func stamp(paths ...string) string {
 // readProvFile reads and checks one file: one item (a JSON object) or a list of them.
 func (s *Server) readProvFile(p *provisioner, kind, rel, full string) (f *provFile, err error) {
 	f = &provFile{stamp: stamp(full), sources: map[string]*Instance{}, orgs: map[string]*Org{}, groups: map[string]*Group{},
-		users: map[string]*User{}, agents: map[string]*AgentInfo{}, settings: map[string]provSetting{}}
+		users: map[string]*User{}, agents: map[string]*AgentInfo{}, settings: map[string]provSetting{}, slos: map[string]*SLO{}, schedules: map[string]*OnCallSchedule{},
+		chains: map[string]*Chain{}, reports: map[string]*Report{}}
 	defer func() { f.stamp += stamp(f.deps...) }()
 	b, err := os.ReadFile(full)
 	if err != nil {
@@ -308,7 +313,7 @@ func (s *Server) provItem(p *provisioner, kind, rel string, raw []byte, f *provF
 		if err := dec.Decode(&x); err != nil {
 			return err
 		}
-		m := s.mods[x.Module]
+		m := s.mod(x.Module)
 		switch {
 		case !nameRe.MatchString(x.Name) || builtinModules[x.Name] != nil:
 			return fmt.Errorf("source %q: use lowercase letters, digits and dashes for the name (not unidash, push or recorded)", x.Name)

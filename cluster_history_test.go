@@ -47,7 +47,7 @@ func histSQL(db *logDB, query string) string {
 // TestPGSharedHistory runs the history tests with the history in PostgreSQL.
 func TestPGSharedHistory(t *testing.T) {
 	for name, test := range map[string]func(*testing.T){"compaction": TestHistoryCompaction, "off": TestHistoryOff,
-		"replay": TestLogDBReplay, "tables": TestLogDBTables, "query": TestQueryHistory, "orgs": TestHistoryOrgs} {
+		"replay": TestLogDBReplay, "tables": TestLogDBTables, "query": TestQueryHistory, "orgs": TestHistoryOrgs, "keys": TestHistoryKeys} {
 		t.Run(name, func(t *testing.T) {
 			testPG, testShared = pgURL(t), true
 			defer func() { testPG, testShared = "", false }()
@@ -205,7 +205,7 @@ func TestClusterHistoryShared(t *testing.T) {
 	}
 	now := time.Now().Unix()
 	code, h := historyOf(t, b, "sess", fmt.Sprintf("feed=desk/pc&from=%d&to=%d&points=1", now-60, now+1))
-	if code != 200 || fmt.Sprint(h.Fields) != "[disks/used uptime]" || len(h.Points) != 1 || h.Points[0].V["uptime"] != (stat{6, 5, 7, 2}) {
+	if code != 200 || fmt.Sprint(h.Fields) != "[disks/used temps.cpu uptime]" || len(h.Points) != 1 || h.Points[0].V["uptime"] != (stat{6, 5, 7, 2}) {
 		t.Errorf("a.s history read by b: %d %+v", code, h)
 	}
 	b.s.hub.lookup("desk/pc").setKeep(10)
@@ -250,6 +250,7 @@ func TestClusterHistoryShared(t *testing.T) {
 		insert(t, n.s, now, 60, name+"/system", "system", `{"cpu":1,"fan":900}`)
 		n.s.hub.db.Load().sql.Exec(`INSERT INTO _points VALUES ('desk/system', 'cpu', 300, ?, 40, 40, 40, 1)`, now-10*day)
 		n.s.hub.db.Load().sql.Exec(`INSERT INTO _feeds VALUES ('desk/system', 'system')`)
+		n.s.hub.db.Load().sql.Exec(`INSERT INTO _histkeys VALUES ('probe', 'check')`)
 		if i == 0 { // c's db opens on PostgreSQL without copying, so both copy at once below
 			n.s.closeLogDB()
 			n.s.st.update(func(st *State) error { st.Cluster.Storage = "shared"; return nil })
@@ -274,6 +275,9 @@ func TestClusterHistoryShared(t *testing.T) {
 	}
 	if got := moved(); got != "2 2 2 [30 10 40 4]" || !d.s.hub.db.Load().hist.pg {
 		t.Errorf("rows with fan 900, instances moved, feeds, desk's point: %s; d in PostgreSQL: %v", got, d.s.hub.db.Load().hist.pg)
+	}
+	if n := pgCount(`SELECT count(*) FROM unidash_histkeys WHERE module = 'probe' AND keys = 'check'`); n != 1 {
+		t.Errorf("the history keys should have moved too: %d", n)
 	}
 	// Back to local and to shared again: nothing is copied twice.
 	d.s.st.update(func(st *State) error { st.Cluster.Storage = "local"; return nil })

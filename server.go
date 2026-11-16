@@ -36,7 +36,7 @@ type Server struct {
 	answers  actionCache // actioncache.go: data actions' recent answers
 	ctx      context.Context
 	st       *store
-	mods     map[string]*Module
+	mods     atomic.Pointer[modSet] // catalog.go: the modules on this server; read through modules() and mod()
 	hub      *hub
 	url      string  // where the server's own modules reach the API
 	internal string  // API token for the server's own modules
@@ -51,6 +51,7 @@ type Server struct {
 	cluster  *cluster        // cluster mode (-peers, cluster.go); nil otherwise
 	quota    quotas          // what limits count against (quota.go)
 	bases    *profileBases   // the main port's pushes of whole profiles keep their bases here (cluster_profiles.go)
+	assist   assistant       // the assistant's conversations, and the handler its tools go through (assistant.go)
 
 	lastErrMu sync.Mutex
 	lastErr   map[string]string // feed → its error as last logged in events
@@ -66,6 +67,17 @@ type Server struct {
 	mu      sync.Mutex // guards agents and runners; never held while taking st.mu
 	agents  map[string]*agentConn
 	runners map[string]*serverRunner
+
+	slo sloRuntime // slo.go: the SLO alert rules each scheduler source was started with
+
+	oncallMu   sync.Mutex    // one escalation pass at a time (oncall.go)
+	oncallWake chan struct{} // makes the escalation loop look now
+
+	modDir  string         // root's modules folder (-modules), for catalog.go and fleet.go
+	policy  string         // the local policy file (-policy)
+	release string         // the release bundle's binaries, offered to agents (-release, selfupdate.go)
+	cat     catalogRuntime // catalog.go: how the catalogs' pulls went
+	fleet   fleetRuntime   // fleet.go: requests to agents on their way
 }
 
 type serverRunner struct {
@@ -75,8 +87,9 @@ type serverRunner struct {
 }
 
 func newServer(ctx context.Context, st *store, mods map[string]*Module, url string) *Server {
-	s := &Server{ctx: ctx, st: st, mods: mods, url: url, internal: rand.Text(),
-		agents: map[string]*agentConn{}, runners: map[string]*serverRunner{}}
+	s := &Server{ctx: ctx, st: st, url: url, internal: rand.Text(),
+		agents: map[string]*agentConn{}, runners: map[string]*serverRunner{}, oncallWake: make(chan struct{}, 1)}
+	s.setModules(mods, nil)
 	st.view(func(state *State) {
 		r := state.Rules
 		s.rules.Store(&r)
@@ -106,7 +119,7 @@ func (s *Server) rule() *Rules { return s.rules.Load() }
 // start sets up a first dashboard on a fresh install and starts the server's modules.
 func (s *Server) start() {
 	s.st.update(func(st *State) error {
-		if len(st.Dashboards) > 0 || len(st.Instances) > 0 || s.mods["system"] == nil {
+		if len(st.Dashboards) > 0 || len(st.Instances) > 0 || s.mod("system") == nil {
 			return errUnchanged
 		}
 		st.Instances["system"] = &Instance{Module: "system", Settings: map[string]string{}}
@@ -126,6 +139,11 @@ func (s *Server) start() {
 	go func() {
 		defer s.wg.Done()
 		s.recordingLoop()
+	}()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.sloLoop() // slo.go: SLOs' good and total; alerts joining incidents
 	}()
 	if db := s.hub.db.Load(); db != nil {
 		s.wg.Add(1)
@@ -157,12 +175,31 @@ func (s *Server) start() {
 		defer s.wg.Done()
 		s.backupLoop()
 	}()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.reportLoop() // reports.go: scheduled reports
+	}()
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.oncallLoop() // oncall.go: escalation steps
+	}()
+	s.wg.Add(2)
+	go func() {
+		defer s.wg.Done()
+		s.catalogLoop() // catalog.go: pulls the module catalogs
+	}()
+	go func() {
+		defer s.wg.Done()
+		s.fleetLoop() // fleet.go: roll-outs to agents
+	}()
 	s.startLive() // cluster_live.go: feeds from the other instances, and where server sources run
 }
 
 func (s *Server) startRunner(name string, inst *Instance) {
 	s.stopRunner(name)
-	m := s.mods[inst.Module]
+	m := s.mod(inst.Module)
 	if m == nil {
 		log.Printf("source %s: module %s is not installed", name, inst.Module)
 		return
@@ -177,7 +214,7 @@ func (s *Server) startRunner(name string, inst *Instance) {
 		log.Printf("source %s: module %s can't run: %s", name, m.ID, m.Blocked)
 		return
 	}
-	r := newRunner(m, m.env(s.sourceEnv(name), inst.Settings), func() int { return s.rule().MaxMessage },
+	r := newRunner(m, m.env(s.sourceEnv(name), s.sourceSettings(name, inst)), func() int { return s.rule().MaxMessage },
 		func(line []byte) { s.hub.publish(f, line) },
 		func(msg string) { s.hub.setStatus(f, false, msg) })
 	ctx, stop := context.WithCancel(s.ctx)
@@ -215,6 +252,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /explore", page)
 	mux.HandleFunc("GET /dashboards", page)
 	mux.HandleFunc("GET /play/{slug}", page)
+	mux.HandleFunc("GET /oncall", page)
+	mux.HandleFunc("GET /oncall/p/{token}", page) // a notification's link (oncall.go)
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
 	mux.HandleFunc("GET /modules/{name}/widget.js", s.widgetJS)
 
@@ -285,12 +324,20 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/backups/{name}/restore", s.serverAdmin(s.restoreBackup))
 	mux.HandleFunc("GET /api/availability", s.admin(s.getAvailability))
 	mux.HandleFunc("GET /api/history", s.getHistory)
-	s.logRoutes(mux)      // logroutes.go: queries, Loki, pushes, tokens, recording
-	s.accessRoutes(mux)   // groups.go: groups and single sign-on (/api/groups, /login/oidc, /login/oidc/callback)
-	s.libraryRoutes(mux)  // library.go: widgets shared by dashboards (/api/library)
-	s.snapshotRoutes(mux) // snapshots.go: frozen dashboards at /s/<key> (/api/snapshots, /api/dashboards/{slug}/snapshots)
-	s.clusterRoutes(mux)  // cluster.go: gossip between instances, Settings → Cluster (/api/cluster)
-	s.tailRoutes(mux)     // tailsample.go: Settings → Traces (/api/sampling), spans to their trace's owner
+	s.logRoutes(mux)       // logroutes.go: queries, Loki, pushes, tokens, recording
+	s.accessRoutes(mux)    // groups.go: groups and single sign-on (/api/groups, /login/oidc, /login/oidc/callback)
+	s.libraryRoutes(mux)   // library.go: widgets shared by dashboards (/api/library)
+	s.snapshotRoutes(mux)  // snapshots.go: frozen dashboards at /s/<key> (/api/snapshots, /api/dashboards/{slug}/snapshots)
+	s.reportRoutes(mux)    // reports.go: dashboards as PDF and PNG, on a schedule (/reports, /api/reports)
+	s.clusterRoutes(mux)   // cluster.go: gossip between instances, Settings → Cluster (/api/cluster)
+	s.tailRoutes(mux)      // tailsample.go: Settings → Traces (/api/sampling), spans to their trace's owner
+	s.oncallRoutes(mux)    // oncall.go: schedules, escalation chains, contact routes, pages (/api/oncall)
+	s.assistantRoutes(mux) // assistant.go: the chat, its proposals, Settings → Assistant (/api/assistant)
+	// slo.go and incidents.go: SLOs (/slo, /api/slos) and incidents (/incidents, /api/incidents)
+	s.sloRoutes(mux, page)
+	s.incidentRoutes(mux, page)
+	// fleet.go and catalog.go: the fleet page, roll-outs and catalogs (/fleet, /api/fleet, /api/catalogs, /api/agent/fleet)
+	s.fleetRoutes(mux, page)
 	mux.HandleFunc("GET /api/history/settings", s.serverAdmin(s.getHistorySettings))
 	mux.HandleFunc("PUT /api/history/settings", s.serverAdmin(s.putHistorySettings))
 	mux.HandleFunc("GET /api/audit", s.admin(s.getAudit)) // an organization's admin gets its entries
@@ -302,7 +349,9 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/agent/upload", s.agentUpload)
 	mux.HandleFunc("POST /api/agent/bye", s.agentBye)
 
-	return s.clustered(securityHeaders(http.NewCrossOriginProtection().Handler(s.audited(s.orgGate(s.provGuard(mux)))))) // roles.go, orgs.go, provision_server.go
+	h := s.clustered(securityHeaders(http.NewCrossOriginProtection().Handler(s.audited(s.orgGate(s.provGuard(mux)))))) // roles.go, orgs.go, provision_server.go
+	s.assist.api = h                                                                                                   // the assistant's tools send the viewer's requests through all of it
+	return h
 }
 
 func securityHeaders(next http.Handler) http.Handler {
@@ -1167,11 +1216,14 @@ func moduleIn(st *State, id string) string {
 
 // manifest returns a module's manifest from this server, or else from an agent that has it.
 func (s *Server) manifest(mod string) *Manifest {
-	if m := s.mods[mod]; m != nil {
+	if m := s.mod(mod); m != nil {
 		return &m.Manifest
 	}
 	if m := builtinModules[mod]; m != nil {
 		return m
+	}
+	if m := s.mods.Load().all[mod]; m != nil { // on the server for agents only: its copy decides its widgets and reports
+		return &m.Manifest
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1333,10 +1385,10 @@ func (s *Server) act(ctx context.Context, id, action string, args map[string]str
 	if src == "server" {
 		var inst *Instance
 		s.st.view(func(st *State) { inst = st.Instances[name] })
-		if inst == nil || s.mods[inst.Module] == nil {
+		if inst == nil || s.mod(inst.Module) == nil {
 			return "", errNotFound
 		}
-		m := s.mods[inst.Module]
+		m := s.mod(inst.Module)
 		return m.act(ctx, m.env(s.sourceEnv(name), inst.Settings), action, args)
 	}
 	s.mu.Lock()
@@ -1424,7 +1476,7 @@ func (s *Server) feeds(ctx context.Context, see func(module string) bool) []feed
 
 func (s *Server) listModules(w http.ResponseWriter, r *http.Request) {
 	out := map[string]*Manifest{}
-	for id, m := range s.mods {
+	for id, m := range s.modules() {
 		out[id] = &m.Manifest
 	}
 	writeJSON(w, out)
@@ -1447,7 +1499,7 @@ func (s *Server) listInstances(w http.ResponseWriter, r *http.Request) {
 			}
 			v := view{name, in.Module, map[string]string{}, in.RunAs, in.Prov}
 			for k, val := range in.Settings {
-				if m := s.mods[in.Module]; m == nil || !m.secret(k) {
+				if m := s.mod(in.Module); m == nil || !m.secret(k) {
 					v.Settings[k] = val
 				}
 			}
@@ -1464,7 +1516,7 @@ func (s *Server) putInstance(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	m := s.mods[in.Module]
+	m := s.mod(in.Module)
 	if !nameRe.MatchString(name) || m == nil || builtinModules[name] != nil {
 		http.Error(w, "use lowercase letters, digits and dashes for the name (not unidash, push or recorded, the server's own), and an installed module", http.StatusBadRequest)
 		return
@@ -1714,7 +1766,7 @@ func (s *Server) agentManifest(c *agentConn, id string) *Manifest {
 	if c != nil && c.mods[id] != nil {
 		return c.mods[id]
 	}
-	if m := s.mods[id]; m != nil {
+	if m := s.mod(id); m != nil {
 		return &m.Manifest
 	}
 	return nil
@@ -1846,7 +1898,7 @@ func (s *Server) applyRules(in Rules) {
 }
 
 func (s *Server) widgetJS(w http.ResponseWriter, r *http.Request) {
-	m := s.mods[r.PathValue("name")]
+	m := s.mods.Load().all[r.PathValue("name")] // also modules on the server only for agents (docs/modules.md)
 	if m == nil || !m.Widget {
 		http.NotFound(w, r)
 		return

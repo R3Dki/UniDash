@@ -51,7 +51,7 @@ Stars and home are per user, so visitors who aren't logged in don't get them.
 
 On a dashboard, move the mouse (or tap) and the menu button shows at the bottom left: it lists your dashboards and
 has *All dashboards and playlists*, *Edit this dashboard*, *Dashboard settings*, *Export this dashboard*,
-*Explore*, *Server settings* (for admins; *Organization settings* for an organization's admins) and your
+*Explore*, *Assistant* (when it's [set up](assistant.md); Ctrl+/ on any page), *Server settings* (for admins; *Organization settings* for an organization's admins) and your
 account. With [organizations](organizations.md) on, someone in several gets an *Organization* picker at the top.
 
 Widgets work like any page: buttons, menus and charts respond to the mouse, touch and keyboard. Charts, graphs and
@@ -70,7 +70,11 @@ the changes away.
   [text](#query-panels), and *Built in → Dashboard list* links to the dashboards you may see, starred ones first,
   with a search box, tag chips and a star on each to star or unstar it; its options show only one tag's dashboards
   or only starred ones. Visitors who aren't logged in see a public dashboard's text and dashboard list (listing only
-  public dashboards, without stars), but not its query panels. *From the library* lists the [library widgets](#library-widgets) you may see.
+  public dashboards, without stars), but not its query panels. *Built in → Assistant* is a chat with the
+  [assistant](assistant.md) about the dashboard, once a server admin has set it up. *Built in → Who's on call* shows who is on call
+  now and next on each [on-call](oncall.md) schedule (or one its options pick) and how many pages are open. *Built in → SLO* shows one
+  [SLO](slo.md): its SLI, its error budget left and whether it's burning; *Built in → Incidents* lists the open
+  [incidents](incidents.md). *From the library* lists the [library widgets](#library-widgets) you may see.
 - **Move** a widget by dragging it, and **resize** it by dragging its bottom right corner. It snaps to the cells and
   never overlaps another. With the keyboard: Tab to a widget, then the arrow keys move it and Shift+arrows resize it.
 - **Edit** (the pencil on a widget) changes which feed it shows, which of the module's widgets shows it, and its
@@ -281,7 +285,8 @@ A snapshot is a dashboard frozen with its data for a time range, at a link anyon
 the time range and variables shown, and lists the dashboard's snapshots, for whoever may change it.
 
 - **What it holds**: the dashboard as its maker sees it, with each widget's latest messages, each feed's history for
-  the range, each query panel's answer for the range, and the [annotations](../README.md#searching-logs) in the range
+  the range, each query panel's answer for the range, the [SLO](slo.md) and [Incidents](incidents.md) widgets'
+  answers as they were, and the [annotations](../README.md#searching-logs) in the range
   its charts may show: this dashboard's and those for every dashboard, about none of its feeds or one of them,
   without who added them. It's taken as its maker, so it never holds more than they may see: widgets of modules they
   may not see aren't in it at all, and nor are annotations they may not see.
@@ -298,6 +303,10 @@ They're kept in `logdb.sqlite`, compressed, so backups carry them. The API: `POS
 takes one (`from` and `to` in unix milliseconds, `vars` like `{"host": ["desk"]}`, `expires` in seconds: 0, 3600,
 86400, 604800 or 2592000) and answers with its `id`, `key` and `url`; `GET /api/dashboards/<slug>/snapshots` lists them,
 `DELETE /api/dashboards/<slug>/snapshots/<id>` deletes one, and `GET /api/snapshots/<key>` sends one to anyone.
+
+To send a dashboard to people as a PDF or PNG, now or every day, week or month, make a [report](reports.md)
+(*Menu → Reports*): it takes the same data as a snapshot, draws it, and sends it with a snapshot's link. Query panels
+draw in reports as they do here; module widgets as their module's [report layout](modules.md#report-layouts) says.
 
 ## Playlists and wall screens
 

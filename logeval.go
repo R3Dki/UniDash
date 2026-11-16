@@ -545,35 +545,15 @@ func (q *runQuery) eval(ctx context.Context, e lqExpr, at []int64) (*queryResult
 		}
 		return &queryResult{Kind: "series", Series: []metricSeries{s}}, nil
 	case *lqRangeAgg:
-		steps, err := compilePipeline(x.Log.Pipeline)
-		if err != nil {
-			return nil, err
-		}
-		rq := rangeQuery{fn: x.Op, rng: int64(x.Range), offset: int64(x.Offset), param: x.Param}
-		if x.Op == "rate_counter" {
-			rq.fn = "rate" // shortcut: rate over a counter's resets isn't modeled; it's the rate of the values' sum
-		}
-		if x.Unwrap != nil {
-			rq.unwrap = unwrapper(x.Unwrap)
-		}
-		if x.Grouping != nil {
-			rq.by, rq.without, rq.grouped = x.Grouping.Labels, x.Grouping.Without, true
-		}
-		var more moreLines
-		if q.history != nil {
-			more = q.history(x.Log.Matchers)
-		}
-		series, st, err := q.ls.queryRange(ctx, q.streams(x.Log.Matchers), at, steps, rq, more)
-		if err != nil {
-			return nil, err
-		}
-		q.add(st)
-		if len(series) > maxQuerySeries {
-			return nil, fmt.Errorf("the query gives %d series, over %d: group them with sum by (…)", len(series), maxQuerySeries)
-		}
-		return &queryResult{Kind: "series", Series: series}, nil
+		return q.evalRange(ctx, x, at, nil)
 	case *lqVectorAgg:
-		in, err := q.eval(ctx, x.Inner, at)
+		var in *queryResult
+		var err error
+		if ra, ok := x.Inner.(*lqRangeAgg); ok && ra.Grouping == nil && x.Grouping != nil && !x.Grouping.Without {
+			in, err = q.evalRange(ctx, ra, at, x.Grouping.Labels) // sum by (check) (count_over_time(…)): check stays
+		} else {
+			in, err = q.eval(ctx, x.Inner, at)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -631,6 +611,38 @@ func (q *runQuery) eval(ctx context.Context, e lqExpr, at []int64) (*queryResult
 		return nil, errors.New("a log query can't be part of a metric expression: wrap it in a range function, like count_over_time(…[5m])")
 	}
 	return nil, fmt.Errorf("can't run %s yet", e)
+}
+
+// evalRange evaluates a range function. Its lines' fields (history columns, stored fields) aren't labels of its
+// series unless it groups by them, or keep names them: what the aggregation around it groups by.
+func (q *runQuery) evalRange(ctx context.Context, x *lqRangeAgg, at []int64, keep []string) (*queryResult, error) {
+	steps, err := compilePipeline(x.Log.Pipeline)
+	if err != nil {
+		return nil, err
+	}
+	rq := rangeQuery{fn: x.Op, rng: int64(x.Range), offset: int64(x.Offset), param: x.Param, keep: keep}
+	if x.Op == "rate_counter" {
+		rq.fn = "rate" // shortcut: rate over a counter's resets isn't modeled; it's the rate of the values' sum
+	}
+	if x.Unwrap != nil {
+		rq.unwrap = unwrapper(x.Unwrap)
+	}
+	if x.Grouping != nil {
+		rq.by, rq.without, rq.grouped = x.Grouping.Labels, x.Grouping.Without, true
+	}
+	var more moreLines
+	if q.history != nil {
+		more = q.history(x.Log.Matchers)
+	}
+	series, st, err := q.ls.queryRange(ctx, q.streams(x.Log.Matchers), at, steps, rq, more)
+	if err != nil {
+		return nil, err
+	}
+	q.add(st)
+	if len(series) > maxQuerySeries {
+		return nil, fmt.Errorf("the query gives %d series, over %d: group them with sum by (…)", len(series), maxQuerySeries)
+	}
+	return &queryResult{Kind: "series", Series: series}, nil
 }
 
 // binaryMatched applies a binary operation between two sets of series, pairing them on all

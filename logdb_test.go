@@ -90,7 +90,7 @@ func TestLogDBReplay(t *testing.T) {
 	s.closeLogDB()
 	s.hub.publish(logs, []byte(`{"n":"after close"}`))
 
-	s2 := newServer(t.Context(), s.st, s.mods, "")
+	s2 := newServer(t.Context(), s.st, s.modules(), "")
 	sharedForTest(t, s2)
 	s2.openLogDB()
 	defer s2.closeLogDB()
@@ -158,7 +158,7 @@ func TestLogDBTables(t *testing.T) {
 
 	// Replay rebuilds messages from all tables, nested as they came, oldest first.
 	s.closeLogDB()
-	s2 := newServer(t.Context(), s.st, s.mods, "")
+	s2 := newServer(t.Context(), s.st, s.modules(), "")
 	sharedForTest(t, s2)
 	s2.openLogDB()
 	defer s2.closeLogDB()
@@ -209,7 +209,7 @@ func TestLogDBTables(t *testing.T) {
 func TestShippedTables(t *testing.T) {
 	mods := loadModules(modulesRepo(t))
 	s := newTestServer(t)
-	s.mods = mods
+	s.setModules(mods, nil)
 	s.openLogDB()
 	defer s.closeLogDB()
 	db := s.hub.db.Load()

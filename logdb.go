@@ -38,6 +38,7 @@ type logDB struct {
 
 	tmu    sync.RWMutex
 	tables map[string]map[string]*tableDef // module → table name ("" for its main table) → table
+	keys   map[string][]string             // module → its history's key columns (Manifest.History), kept in _histkeys
 	loaded time.Time                       // when tables was last read from PostgreSQL
 
 	mu      sync.Mutex
@@ -61,6 +62,7 @@ const historySchema = `
 CREATE TABLE IF NOT EXISTS _feeds (feed TEXT PRIMARY KEY, module TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS _points (feed TEXT NOT NULL, field TEXT NOT NULL, every INTEGER NOT NULL, t INTEGER NOT NULL,
 	avg REAL NOT NULL, min REAL NOT NULL, max REAL NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (feed, field, every, t)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS _histkeys (module TEXT PRIMARY KEY, keys TEXT NOT NULL) WITHOUT ROWID;
 `
 
 const schema = historySchema + `
@@ -176,7 +178,7 @@ func (s *Server) defineTables(db *logDB) {
 			log.Printf("log database: %v", err)
 		}
 	}
-	for id, m := range s.mods {
+	for id, m := range s.modules() {
 		if err := db.define(id, &m.Manifest); err != nil {
 			log.Printf("log database: module %s: %v", id, err)
 		}
@@ -261,8 +263,25 @@ func (db *logDB) loadTables() error {
 		}
 		tables[td.module][td.extra] = td
 	}
-	db.tables, db.loaded = tables, time.Now()
+	keys := map[string][]string{} // kept in the database: whoever compacts may not know the module's manifest
+	if rows, err := db.hist.Query("SELECT module, keys FROM _histkeys"); err == nil {
+		for rows.Next() {
+			var m, k string
+			if rows.Scan(&m, &k) == nil && k != "" {
+				keys[m] = strings.Split(k, ",")
+			}
+		}
+		rows.Close()
+	}
+	db.tables, db.keys, db.loaded = tables, keys, time.Now()
 	return nil
+}
+
+// keysOf returns the key columns of a module's history.
+func (db *logDB) keysOf(module string) []string {
+	db.tmu.RLock()
+	defer db.tmu.RUnlock()
+	return db.keys[module]
 }
 
 // sqliteTables reads the module tables of an SQLite log database: each one's columns and their types.
@@ -335,6 +354,22 @@ func (db *logDB) define(module string, m *Manifest) error {
 		}
 		tabs[extra] = td
 		db.tables[module] = tabs
+	}
+	// Only a manifest that says so changes the keys, so older versions of a module, still running on some agents,
+	// don't take them away again.
+	if h := m.History; h != nil && !slices.Equal(db.keys[module], h.Key) {
+		var err error
+		if len(h.Key) == 0 {
+			_, err = db.hist.Exec("DELETE FROM _histkeys WHERE module = ?", module)
+		} else {
+			_, err = db.hist.Exec("INSERT INTO _histkeys (module, keys) VALUES (?, ?) ON CONFLICT (module) DO UPDATE SET keys = excluded.keys",
+				module, strings.Join(h.Key, ","))
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("history keys: %w", err))
+		} else {
+			db.keys[module] = slices.Clone(h.Key)
+		}
 	}
 	return errors.Join(errs...)
 }
@@ -786,7 +821,7 @@ func (s *Server) replay() {
 		f := s.hub.ensure(id, mod, !strings.HasPrefix(id, "server/"))
 		f.mu.Lock()
 		if f.keep <= 1 {
-			if m := s.mods[mod]; m != nil {
+			if m := s.mod(mod); m != nil {
 				f.keep = m.Keep
 			}
 		}

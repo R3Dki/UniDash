@@ -8,7 +8,7 @@ Everything shown comes from **modules**: small scripts that print JSON. The prog
 - Multiple dashboards, each public or login-only, with its own layout, background, colors and custom CSS.
 - Live updates: whatever a module prints reaches the browser immediately.
 - Controls: modules can have actions, such as turning a PC on (Wake-on-LAN) or off.
-- Modules are installed separately, from the [UniDash-Modules](http://192.168.1.51:3000/tony/UniDash-Modules) repository: `system` (CPU, memory, disk, temperatures), `weather`, `power`, `logs` (systemd journal, one machine or all of them), `files` (log files), `docker` (container logs), `syslog`, `loki` and `otlp` (logs pushed from routers, log shippers and OpenTelemetry; `otlp` also takes traces and profiles, over HTTP and gRPC), `zipkin` and `jaeger` (traces from Zipkin and Jaeger clients), `notify` (ntfy, Telegram, email, Discord, Slack, Matrix, Pushover, Gotify, webhooks), `prometheus`, `influxdb`, `sql` and `jsonapi` (data sources: values polled into the log store and queries for query panels), `scheduler` (rules that press buttons, wait, notify and alert on log queries: once, on a repeating schedule, on a weekly plan or when data changes, with conditions), or your own. Only the agent's built-in `agent` module comes with UniDash.
+- Modules are installed separately, from the [UniDash-Modules](http://192.168.1.51:3000/tony/UniDash-Modules) repository: `system` (CPU, memory, disk, temperatures), `weather`, `power`, `logs` (systemd journal, one machine or all of them), `files` (log files), `docker` (container logs), `syslog`, `loki` and `otlp` (logs pushed from routers, log shippers and OpenTelemetry; `otlp` also takes traces and profiles, over HTTP and gRPC), `zipkin` and `jaeger` (traces from Zipkin and Jaeger clients), `notify` (ntfy, Telegram, email, Discord, Slack, Matrix, Pushover, Gotify, webhooks), `prometheus`, `influxdb`, `sql` and `jsonapi` (data sources: values polled into the log store and queries for query panels), `scheduler` (rules that press buttons, wait, notify and alert on log queries: once, on a repeating schedule, on a weekly plan or when data changes, with conditions), `probe` (synthetic checks: HTTP, TCP, ping, DNS, certificates) and `load` (load tests), or your own. Only the agent's built-in `agent` module comes with UniDash.
 - Keeps the history of everything, compressed as it ages, with charts.
 
 ## Documentation
@@ -16,8 +16,15 @@ Everything shown comes from **modules**: small scripts that print JSON. The prog
 - [Dashboards](docs/dashboards.md): widgets, the grid, editing, settings, sharing, export and import.
 - [Making modules](docs/modules.md): how modules work and how to write one, with its widgets.
 - [Themes](docs/themes.md): the theme template, every variable, import and export.
+- [Synthetic checks and load tests](docs/checks.md): the probe and load modules, from one machine or several.
+- [SLOs](docs/slo.md): objectives like 99.9 % good over 30 days, their error budget and burn rates, and multi-window burn-rate alerts routed like any alert.
+- [Incidents](docs/incidents.md): open one by hand, from an alert or by a rule; status, severity, roles, a timeline of notes, alerts, annotations and actions, paging, and a Markdown summary for the postmortem.
+- [On-call](docs/oncall.md): schedules of who's on call, escalation chains that page people until someone acknowledges, and acknowledging from the notification (links, ntfy and Telegram buttons).
+- [Reports](docs/reports.md): a dashboard as PDF or PNG, drawn by UniDash itself, now or daily, weekly or monthly, sent through the notify module with the files attached (or a snapshot link).
+- [Module catalogs and the fleet](docs/catalog.md): git catalogs of signed modules, trusting publishers in each machine's policy, rolling modules out to agents in stages, and agents updating themselves.
 - [Provisioning](docs/provisioning.md): dashboards, sources (also notification channels) and recording rules from files, kept in sync.
 - [Organizations and limits](docs/organizations.md): one server for several teams or customers, each with its own members, dashboards, agents and logs, and limits per organization and per user.
+- [The assistant](docs/assistant.md): a chat that reads your dashboards, logs, traces and alerts as you, and proposes changes you approve; Claude or any OpenAI-compatible model, local ones too.
 - [Security design](docs/security.md).
 
 ## Build
@@ -97,6 +104,10 @@ The approvals live in `/etc/unidash/policy.json`, with a hash of each module's f
 
 - `sudo unidash policy update` approves every installed module as it is now, for example after copying one in by hand.
 - `sudo unidash policy off` turns the checks off, and `sudo unidash policy on` turns them back on.
+- `sudo unidash policy trust -publisher NAME KEY` trusts a publisher: modules signed with that key run without approving each one (`untrust KEY` takes it back).
+- `sudo unidash policy updates server` lets the agent update itself to the version the server offers (`off`, the default, never).
+
+**Catalogs and the fleet**: *Server settings → Modules* fetches git catalogs of modules (the server needs `git`), shows each module's signature, and installs one on the server. *Fleet* in the menu shows every agent's version, modules and policy, and rolls a module, or a new agent version from the release bundle, out to chosen agents, a tag or all of them, a few first and the rest once those are healthy, with pause and roll-back. Each agent checks what it gets against its own policy. Publishers sign with `unidash catalog keygen` and `unidash catalog sign`. See [docs/catalog.md](docs/catalog.md).
 
 ## Users and logging in
 
@@ -111,7 +122,9 @@ The installer creates the `admin` account. Under **Server settings → Users** y
 
 A dashboard's owner, or an admin, chooses who else sees or changes it under *Dashboard settings → Who can see it*; admins can also hand a dashboard to another owner. Changing a dashboard doesn't allow deleting it: only its owner or an admin can. Public dashboards can be viewed by anyone without logging in.
 
-**Organizations**: to share one server between teams or customers, turn on *Server settings → Organizations*. Each organization has its own members (with a role and permissions in each), dashboards, sources, agents, groups, tokens and logs, and users in several switch in the menu. Organizations and users can also have **limits**: log lines and bytes a second, streams, stored bytes, retention, queries, dashboards, users, agents and alert rules. See [docs/organizations.md](docs/organizations.md).
+**Organizations**: to share one server between teams or customers, turn on *Server settings → Organizations*. Each organization has its own members (with a role and permissions in each), dashboards, sources, agents, groups, tokens and logs, and users in several switch in the menu. Organizations and users can also have **limits**: log lines and bytes a second, streams, stored bytes, retention, queries, dashboards, users, agents, alert rules and assistant tokens a day. See [docs/organizations.md](docs/organizations.md).
+
+**Assistant**: once a server admin sets up a provider under *Server settings → Assistant* (Anthropic's Claude, or any OpenAI-compatible endpoint: OpenAI, Ollama, LM Studio, vLLM, OpenRouter), *Assistant* in the menu or Ctrl+/ opens a chat on any page, and *Built in → Assistant* puts one on a dashboard. It lists and queries what you may see, as you, and anything it would change is a proposal you approve first; the key never reaches a browser. See [docs/assistant.md](docs/assistant.md).
 
 **Audit**: *Server settings → Audit* lists what each user did, newest first: logins and failed logins, every button pressed (with its result), and every change to dashboards, sources, agents, users, rules and backups, with the device and address it came from. It's kept in `/var/lib/unidash/audit.sqlite` and copied into backups, but restoring a backup never rolls it back.
 
@@ -282,10 +295,10 @@ Add a server source with the scheduler module, put its widget on a dashboard and
 
 - **When**: a single date and time, each day of a period, a repeating schedule (every few minutes, hours, days, weeks, months or years, at set times and days, until a date, for a while or a number of times), a weekly plan with its own times each day, or whenever a feed's data changes (optionally only once it has held for a while, or for a number of readings, and again every so often while it holds).
 - **If**: checks on live values (above, below, between, is, changed), a device that has sent nothing for a while, the time of day, days of the week and dates, grouped as *all of* or *any of*, nested as deep as needed, and *not*.
-- **Do**: press buttons of other server sources (with retries), wait, and show notices in the widget or send them through the notify module.
+- **Do**: press buttons of other server sources (with retries), wait, show notices in the widget or send them through the notify module, and open an [incident](docs/incidents.md) (`{"incident": {"title", "severity", "page"}}`), which the same alert joins again while it's open.
 - **Alerts on log queries**: a rule can watch a LogQL metric query, like `sum by (unit) (rate({module="logs"} | level="error" [5m])) > 0.1 for 5m`, checked every minute (or as often as `every` says). Each series (each `unit` here) is an alert of its own: *pending*, then *firing* once it has held for `for`, then *resolved*. The actions run once for each series that starts firing, again every `again` while it fires, and when it's resolved if asked. `noData` fires when the query returns nothing for a while, like a feed gone silent. The widget shows what's firing and pending, and the History tab keeps every firing and resolution.
 - **Notifications**: a notify step can go through a source of the `notify` module (ntfy, Telegram, email, Discord, Slack, Matrix, Pushover, Gotify or a webhook) instead of the widget, with a title, the channels to use, a severity from its tone, and a link to Explore with the query. Text and title are templates: `Errors on {{.labels.unit}}: {{.value}}/s`. The scheduler's *Runs as* user needs the notify source's `send` button and must be allowed to see the feeds it queries.
-- **Routing**: a notify step set to send *through the routes* goes to the first route whose labels match (the alert's labels plus `rule` and `severity`, with `=`, `!=`, `=~`, `!~` as in LogQL). A route can continue to the next ones, group notices that come together into one ("3 alerts: …"), and repeat a firing alert every few hours.
+- **Routing**: a notify step set to send *through the routes* goes to the first route whose labels match (the alert's labels plus `rule` and `severity`, with `=`, `!=`, `=~`, `!~` as in LogQL). A route can continue to the next ones, group notices that come together into one ("3 alerts: …"), and repeat a firing alert every few hours. A route can also page an [on-call](docs/oncall.md) escalation chain instead: each alert pages it until someone acknowledges, and the alert's end resolves the page.
 - **Silences**: from a firing alert, *Silence* keeps its notices in for an hour, a day, a week or until a time. Its alert still fires and shows in the widget, marked silenced.
 - **Quiet hours**: at night (or any time on chosen days), notices to phones, mail and chat wait, except those that match an exception like `severity=critical`. When quiet hours end, they go out as one summary; an alert that was resolved meanwhile is dropped. Routes, silences and quiet hours are on the widget's *Alerting* tab and saved with the rules (admins only).
 
@@ -293,7 +306,8 @@ Every rule appears as a plain sentence with its next and last run, and a History
 
 ## Security notes
 
-- Modules run with the service's permissions, so only install modules you trust. The web interface can't add or change scripts, and each machine only runs modules root approved there.
+- Modules run with the service's permissions, so only install modules you trust. The web interface can't add or change scripts, and each machine only runs modules root approved there, or that a publisher root trusts there signed. Roll-outs from the server change nothing on that.
+- Trust a publisher's key only if you'd let them install software on the machine, and allow agent updates (`"updates": "server"`) only for agents whose `agent.env` has the server's HTTPS address and pin.
 - A server source's API key has full access unless its *Runs as* names a user; give modules that press buttons, like the scheduler, a user with only the buttons they need.
 - Traffic is encrypted with the built-in HTTPS. With `TLS=off`, keep it behind an HTTPS reverse proxy or a VPN such as Tailscale: over plain HTTP, passwords and agent tokens travel unencrypted.
 - "Viewers can use its buttons" on a public dashboard means anyone who can open it can, for example, shut down your PC.

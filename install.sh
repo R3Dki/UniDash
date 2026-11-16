@@ -51,6 +51,10 @@ chmod -R go-w "$lib"
 [ -e /etc/unidash/policy.json ] || /usr/local/bin/unidash policy on -restart=false
 
 if [ "$role" = server ]; then
+	# Every CPU's binary and the bundle's version, for agents that take updates from the server (docs/catalog.md).
+	install -d -m 755 "$lib/bin"
+	install -m 644 "$here"/bin/unidash-* "$lib/bin/"
+	if [ -e "$here/bin/VERSION" ]; then install -m 644 "$here/bin/VERSION" "$lib/bin/VERSION"; fi
 	port=${PORT:-8080}
 	scheme=https tls=
 	if [ "${TLS:-on}" = off ]; then scheme=http tls=" -tls=false"; fi
@@ -148,7 +152,30 @@ KillMode=mixed
 [Install]
 WantedBy=multi-user.target
 EOF
+# The root updater: the agent's user can't replace the binary, so when the server offers a new version the agent
+# touches a file and this runs "unidash update" as root. It reads only root's files and asks the server itself, and
+# does nothing unless the local policy says "updates": "server" (unidash policy updates server, as root).
+cat > /etc/systemd/system/unidash-agent-update.service << EOF
+[Unit]
+Description=UniDash agent update, when the server offers one and the local policy takes it
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/unidash/agent.env
+ExecStart=/usr/local/bin/unidash update
+EOF
+cat > /etc/systemd/system/unidash-agent-update.path << EOF
+[Unit]
+Description=Wakes the UniDash agent's root updater
+
+[Path]
+PathModified=/var/lib/unidash-agent/update-request
+
+[Install]
+WantedBy=multi-user.target
+EOF
 systemctl daemon-reload
 systemctl enable unidash-agent.service
+systemctl enable --now unidash-agent-update.path
 systemctl restart unidash-agent.service
 echo "The agent is running and connecting to $server (logs: journalctl -u unidash-agent)"

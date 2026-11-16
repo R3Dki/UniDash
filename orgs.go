@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 )
 
@@ -529,6 +530,21 @@ func orgCounts(st *State, id int) map[string]int {
 			c["recording"]++
 		}
 	}
+	for _, x := range st.SLOs {
+		if in(x.Org) {
+			c["SLOs"]++
+		}
+	}
+	for _, x := range st.Schedules {
+		if in(x.Org) {
+			c["on-call schedules"]++
+		}
+	}
+	for _, x := range st.Chains {
+		if in(x.Org) {
+			c["escalation chains"]++
+		}
+	}
 	for _, u := range st.Users {
 		if membershipOf(u, id) != nil {
 			c["members"]++
@@ -686,7 +702,7 @@ func (s *Server) putOrgSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 // deleteOrg deletes an organization and everything in it: dashboards (with their versions and snapshots), folders,
-// playlists, library widgets, groups, agents, sources, tokens, recording rules, annotations and log lines. Its
+// playlists, library widgets, groups, agents, sources, tokens, recording rules, SLOs, incidents, annotations and log lines. Its
 // members stay users. Organization 1 can't be deleted.
 func (s *Server) deleteOrg(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.Atoi(r.PathValue("id"))
@@ -721,6 +737,21 @@ func (s *Server) deleteOrg(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
+		for _, x := range st.SLOs {
+			if err := x.locked(); in(x.Org) && err != nil {
+				return err
+			}
+		}
+		for _, x := range st.Schedules {
+			if err := x.locked(); in(x.Org) && err != nil {
+				return err
+			}
+		}
+		for _, x := range st.Chains {
+			if err := x.locked(); in(x.Org) && err != nil {
+				return err
+			}
+		}
 		for _, k := range slugs {
 			delete(st.Dashboards, k)
 			forgetDashboard(st, k)
@@ -739,6 +770,9 @@ func (s *Server) deleteOrg(w http.ResponseWriter, r *http.Request) {
 		maps.DeleteFunc(st.Playlists, func(_ string, p *Playlist) bool { return in(p.Org) })
 		maps.DeleteFunc(st.Library, func(_ string, it *LibraryWidget) bool { return in(it.Org) })
 		st.Recording = slices.DeleteFunc(slices.Clone(st.Recording), func(x RecordingRule) bool { return in(x.Org) })
+		maps.DeleteFunc(st.SLOs, func(_ string, o *SLO) bool { return in(o.Org) })
+		maps.DeleteFunc(st.Incidents, func(_ string, x *Incident) bool { return in(x.Org) })
+		dropOnCallOrg(st, id) // oncall.go: schedules, chains, pages, contact routes
 		for n, u := range st.Users {
 			if u.Orgs[id] != nil || u.LastOrg == id {
 				nu := setMember(u, id, nil)
@@ -773,6 +807,9 @@ func (s *Server) deleteOrg(w http.ResponseWriter, r *http.Request) {
 	}
 	if db, err := s.annotationDB(); err == nil {
 		db.Exec("DELETE FROM _annotations WHERE org = ?", id)
+	}
+	if db, err := s.incidentDB(); err == nil { // incidents.go
+		db.Exec("DELETE FROM _incidents WHERE org = ?", id)
 	}
 	if ls := s.hub.logs.Load(); ls != nil && ls.cluster == nil {
 		// shortcut: in a cluster, a deleted organization's lines stay on the ingesters until retention takes them;
@@ -874,6 +911,7 @@ func (s *Server) deleteMember(w http.ResponseWriter, r *http.Request) {
 		}
 		st.Users[name] = nu
 		maps.DeleteFunc(st.Tokens, func(_ string, t *APIToken) bool { return t.User == name && orgID(t.Org) == org })
+		forgetOnCallUser(st, name, org, time.Now()) // oncall.go
 		return nil
 	})
 	if err != nil {

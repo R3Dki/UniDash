@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -198,7 +199,7 @@ while :; do i=$((i+1)); echo "{\"n\":$i}"; echo "not json"; sleep 0.05; done
 // TestCheckDashboardGrid checks that widgets must fit the dashboard's own column count, and the theme's limits.
 func TestWidgetKinds(t *testing.T) {
 	m := &Manifest{Name: "Sys", Size: [2]int{4, 3}, Min: [2]int{2, 2}, Scale: "zoom"}
-	if err := m.check("sys"); err != nil || len(m.Widgets) != 1 || m.Widgets[0] != (WidgetKind{Label: "Sys", Size: [2]int{4, 3}, Min: [2]int{2, 2}, Scale: "zoom"}) {
+	if err := m.check("sys"); err != nil || len(m.Widgets) != 1 || !reflect.DeepEqual(m.Widgets[0], WidgetKind{Label: "Sys", Size: [2]int{4, 3}, Min: [2]int{2, 2}, Scale: "zoom"}) {
 		t.Fatalf("one widget from size and min: %v %+v", err, m.Widgets)
 	}
 	if err := m.check("sys"); err != nil || len(m.Widgets) != 1 { // agents' manifests are checked twice

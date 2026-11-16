@@ -8,7 +8,7 @@ the state in a database, to survive a machine going down, or to spread a big loa
 Without it, an instance keeps its settings in `state.json` in its data folder. With PostgreSQL, the settings live in
 the database instead: users and their sign-ins, dashboards, folders, playlists, library widgets, server sources,
 agents, rules, tokens and every other setting, along with uploaded dashboard backgrounds and the dashboards'
-versions, snapshots and annotations. Any instance may use it, and a cluster must. Several instances on one database
+versions, snapshots, annotations and incidents. Any instance may use it, and a cluster must. Several instances on one database
 share all of it, and each sees the others' changes within a moment: a dashboard saved on one reloads for its viewers
 on all of them.
 
@@ -34,7 +34,7 @@ Two instances on one database without `-peers` each run every server source and 
 (below) shares that work out.
 
 **Moving an existing instance in.** Stop it, make an empty database, and start it with `-db`. On its first start
-with an empty database, it copies in its `state.json`, its backgrounds, and the versions, snapshots and annotations
+with an empty database, it copies in its `state.json`, its backgrounds, and the versions, snapshots, annotations and incidents
 from `logdb.sqlite`, and logs `moved … into PostgreSQL`. `state.json` stays where it was, but isn't read or written
 any more: starting without `-db` goes back to it, without the changes made since. More instances then start with
 `-db` and an empty data folder. A database that already has settings is never overwritten by a `state.json`.
@@ -44,7 +44,7 @@ not be in use by a running instance, but with `-db` any folder will do, such as 
 keep running: they all get the new password at once, and the user is logged out everywhere.
 
 **Backups.** Each instance still makes its backups in its data folder, and with `-db` they hold what's in
-PostgreSQL: the settings and backgrounds in `settings/`, the versions, snapshots and annotations inside the backup's
+PostgreSQL: the settings and backgrounds in `settings/`, the versions, snapshots, annotations and incidents inside the backup's
 `logdb.sqlite`, where they'd be without it. Restoring writes them back to PostgreSQL, so every instance gets them. A
 backup made before `-db` can be restored into PostgreSQL, and one made with it can be restored without. These
 backups don't replace backing up the database itself, with `pg_dump`.

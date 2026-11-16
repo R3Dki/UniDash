@@ -97,6 +97,7 @@ type snapshot struct {
 	Frames     []json.RawMessage          `json:"frames"`               // what the event stream sent first
 	History    map[string]json.RawMessage `json:"history"`              // feed → GET /api/history for the range
 	Queries    map[string]answer          `json:"queries"`              // query panel answers, by "q:<query>" or "s:<source> <query>"
+	APIs       map[string]answer          `json:"apis,omitempty"`       // other built-in widgets' API answers, by path and query (incidents.go)
 	Notes      []annotation               `json:"annotations"`          // GET /api/annotations for the range and the dashboard, about its feeds or none
 	Background string                     `json:"background,omitempty"` // its uploaded background's type, at /api/snapshots/{key}/background
 }
@@ -179,20 +180,26 @@ func (s *Server) createSnapshot(w http.ResponseWriter, r *http.Request) {
 	if in.Expires > 0 {
 		sn.Expires = now.Unix() + in.Expires
 	}
+	id, err := storeSnapshot(db, key, d.Slug, sn, bg)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, map[string]any{"id": id, "key": key, "url": "/s/" + key, "expires": sn.Expires})
+}
+
+// storeSnapshot keeps a snapshot of dashboard slug, compressed, under key; reports keep theirs too (reports.go).
+func storeSnapshot(db *sqlDB, key, slug string, sn *snapshot, bg []byte) (int64, error) {
 	data, _ := json.Marshal(sn)
 	var z bytes.Buffer
 	zw := gzip.NewWriter(&z)
 	zw.Write(data)
 	zw.Close()
 	var id int64
-	err = db.QueryRow(`INSERT INTO _snapshots (key, slug, t, expires, "user", name, range_from, range_to, size, data, background)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, key, d.Slug, sn.Created, sn.Expires, name, sn.Name, in.From, in.To,
+	err := db.QueryRow(`INSERT INTO _snapshots (key, slug, t, expires, "user", name, range_from, range_to, size, data, background)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`, key, slug, sn.Created, sn.Expires, sn.By, sn.Name, sn.From, sn.To,
 		len(data)+len(bg), z.Bytes(), bg).Scan(&id)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	writeJSON(w, map[string]any{"id": id, "key": key, "url": "/s/" + key, "expires": sn.Expires})
+	return id, err
 }
 
 // takeSnapshot records dashboard d and its data for [from, to) (unix ms) as r's user gets them, and its background.
@@ -263,6 +270,9 @@ func (s *Server) takeSnapshot(r *http.Request, d *Dashboard, key string, from, t
 	for _, wd := range widgets {
 		if wd.Feed == "query" {
 			if err := s.recordPanel(c, sn, wd.Options); err != nil {
+				return nil, nil, err
+			}
+			if err := s.recordOps(c, sn, wd); err != nil { // incidents.go: the SLO and Incidents widgets
 				return nil, nil, err
 			}
 		}

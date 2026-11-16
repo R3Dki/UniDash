@@ -52,6 +52,14 @@ type agentCommand struct {
 	Fields  []string                `json:"fields,omitempty"` // for Info; nil = the standing selection
 	Pin     string                  `json:"pin,omitempty"`    // the server's HTTPS key, sent to agents on plain HTTP
 	Ack     int64                   `json:"ack,omitempty"`    // this many of the session's log messages are saved
+
+	// The fleet (fleet.go, selfupdate.go): install a module at a version, roll a module back, update the agent itself.
+	Install  string `json:"install,omitempty"`
+	Version  string `json:"version,omitempty"`
+	Rollback string `json:"rollback,omitempty"`
+	Update   string `json:"update,omitempty"`
+	Revert   string `json:"revert,omitempty"` // back to this version, the binary it kept
+	SHA256   string `json:"sha256,omitempty"` // for Revert: the kept binary's
 }
 
 // ---- server side
@@ -68,6 +76,7 @@ type agentConn struct {
 	bye    atomic.Pointer[string] // why the agent said it is leaving, if it did
 	rules  *atomic.Pointer[Rules]
 	acks   ackQueue
+	binSum string // the sha256 of the agent's binary, as it said (fleet.go: what a roll-back goes back to)
 	// spoolsAll: the agent said its spool also keeps the messages of modules with traces or profiles; older
 	// agents keep only log modules' there, and acks must count what they count.
 	spoolsAll bool
@@ -158,12 +167,13 @@ func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
 	var hello struct {
 		Modules   map[string]*Manifest `json:"modules"`
 		SpoolsAll bool                 `json:"spoolsAll"` // agents from before traces and profiles leave it out
+		SHA256    string               `json:"sha256"`    // its binary's
 	}
 	if !readJSON(w, r, &hello) {
 		return
 	}
 	c := &agentConn{name: name, addr: remoteHost(r), mods: map[string]*Manifest{}, feeds: map[string]*feed{},
-		cmds: make(chan []byte, 64), kicked: make(chan struct{}), rules: &s.rules, spoolsAll: hello.SpoolsAll}
+		cmds: make(chan []byte, 64), kicked: make(chan struct{}), rules: &s.rules, spoolsAll: hello.SpoolsAll, binSum: clip(hello.SHA256, 64)}
 	org := 1
 	s.st.view(func(st *State) {
 		if a := st.Agents[name]; a != nil {
@@ -183,7 +193,7 @@ func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
 				log.Printf("log database: agent %s, module %s: %v", name, id, err)
 			}
 		}
-		if ls := s.hub.logs.Load(); ls != nil && s.mods[id] == nil { // the server's own copy of a module decides
+		if ls := s.hub.logs.Load(); ls != nil && s.mod(id) == nil { // the server's own copy of a module decides
 			ls.define(id, m)
 			if db := s.hub.db.Load(); db != nil && m.Logs != nil {
 				go func() { // not while the agent waits for its answer
@@ -254,10 +264,13 @@ func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
 	defer acks.Stop()
 	msg := []byte("{}\n")
 	for {
-		rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
-		if _, err := w.Write(msg); err != nil || rc.Flush() != nil {
-			return
+		if msg != nil {
+			rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
+			if _, err := w.Write(msg); err != nil || rc.Flush() != nil {
+				return
+			}
 		}
+		msg = nil // written once: an ack tick with no news writes nothing, never the last command again
 		select {
 		case <-r.Context().Done():
 			return
@@ -442,6 +455,8 @@ type agent struct {
 	status   atomic.Value // the agent module's "status": "running" until it leaves
 	moving   atomic.Bool  // checking the server's HTTPS
 	restart  func()       // stops the agent and starts it again; nil in tests
+	policy   string       // the local policy file, checked again before the fleet installs anything
+	fleetMu  sync.Mutex   // one install or update at a time
 
 	mu   sync.Mutex
 	errs map[string]string // modules failing right now, re-sent on every new session
@@ -449,6 +464,9 @@ type agent struct {
 	spool     *spool      // log modules' lines until the server has them; nil without a state folder
 	acked     chan int64  // the server's latest {"ack": n}, for write
 	setupSeen atomic.Bool // this session's setup has come: whether the server confirms lines is known
+
+	seen     map[string]bool // the last commands' ids, so a repeated one is ignored; only handle uses them
+	seenList []string
 
 	ipMu sync.Mutex // the public address, cached
 	ip   string
@@ -489,6 +507,8 @@ var agentClient = &http.Client{Transport: &http.Transport{
 }}
 
 func agentCmd(args []string) {
+	exe, _ := ownBinary()
+	pending := exe != "" && startPending(exe, execAgent) // first: a new binary that keeps crashing goes back here
 	fs := flag.NewFlagSet("agent", flag.ExitOnError)
 	server := fs.String("server", os.Getenv("UNIDASH_SERVER"), "server URL, or several separated by commas to fail over between")
 	token := fs.String("token", os.Getenv("UNIDASH_TOKEN"), "agent token")
@@ -521,9 +541,9 @@ func agentCmd(args []string) {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	mods := onlyFor(loadModules(*dir), "agent")
-	applyPolicy(mods, *policy)
+	mods, _ := loadAll(*dir, agentInstalledDir(), "agent", *policy)
 	a := newAgent(ctx, strings.Join(urls, ","), *token, mods)
+	a.policy = *policy
 	for i := range a.targets {
 		a.targets[i].from, a.targets[i].client = from[i], clients[i]
 	}
@@ -532,6 +552,14 @@ func agentCmd(args []string) {
 		restarting.Store(true)
 		a.leave("restart")
 		cancel()
+	}
+	if os.Getenv(updateCheckEnv) != "" || pending { // just updated in place (selfupdate.go)
+		os.Unsetenv(updateCheckEnv)
+		go a.watchUpdate(exe + ".old")
+	}
+	if why := os.Getenv(updateFailedEnv); why != "" { // just went back to the binary it had
+		os.Unsetenv(updateFailedEnv)
+		go a.reportUpdateFailed(why)
 	}
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
@@ -848,7 +876,7 @@ func (a *agent) session() error {
 	for id, m := range a.mods {
 		manifests[id] = &m.Manifest
 	}
-	hello, _ := json.Marshal(map[string]any{"modules": manifests, "spoolsAll": true}) // modules with traces or profiles spool too
+	hello, _ := json.Marshal(map[string]any{"modules": manifests, "spoolsAll": true, "sha256": ownSum()}) // modules with traces or profiles spool too
 	t := a.target()
 	resp, err := a.request(ctx, t, "/api/agent/connect", bytes.NewReader(hello))
 	if err != nil {
@@ -968,7 +996,32 @@ func (a *agent) write(ctx context.Context, pw *io.PipeWriter) error {
 	}
 }
 
+// seenCommands is how many command ids an agent remembers to ignore repeats of.
+const seenCommands = 1000
+
+// repeated says whether a command with this id came already (and remembers it if not): a command runs once, even when
+// it arrives twice. Sessions come one at a time, so only one goroutine calls it.
+func (a *agent) repeated(id string) bool {
+	if id == "" || a.seen[id] {
+		return id != ""
+	}
+	if a.seen == nil {
+		a.seen = map[string]bool{}
+	}
+	a.seen[id] = true
+	a.seenList = append(a.seenList, id)
+	if len(a.seenList) > seenCommands {
+		delete(a.seen, a.seenList[0])
+		a.seenList = a.seenList[1:]
+	}
+	return false
+}
+
 func (a *agent) handle(c agentCommand) {
+	if a.repeated(c.ID) {
+		log.Printf("ignored command %s: it came already", c.ID)
+		return
+	}
 	r := a.runs[c.Module]
 	switch {
 	case c.Config != nil:
@@ -992,6 +1045,14 @@ func (a *agent) handle(c agentCommand) {
 		go a.answer(c.ID, c.Fields)
 	case c.Pin != "":
 		go a.moveToHTTPS(c.Pin)
+	case c.Install != "":
+		go func() { out, err := a.installModule(c.Install, c.Version); a.result(c.ID, out, err) }()
+	case c.Rollback != "":
+		go func() { out, err := a.rollbackModule(c.Rollback); a.result(c.ID, out, err) }()
+	case c.Update != "":
+		go func() { out, err := a.updateAgent(c.Update, ""); a.result(c.ID, out, err) }()
+	case c.Revert != "" && c.SHA256 != "":
+		go func() { out, err := a.updateAgent(c.Revert, c.SHA256); a.result(c.ID, out, err) }()
 	case c.Module == "": // ping
 	case c.Module == "agent" && c.Refresh:
 		a.wakeReport()

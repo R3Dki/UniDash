@@ -24,6 +24,10 @@ func (s *Server) stateChanged(changes []stateChange) {
 		case "agents":
 			s.agentMoved(c.Key) // orgs.go
 			s.agentChanged(c.Key)
+		case "installed": // a module installed from a catalog on another instance (catalog.go)
+			s.wakeCatalogs()
+		case "slos": // their alert rules, in their scheduler sources (slo.go)
+			s.slosChanged()
 		case "orgs": // an organization's own history settings (history.go)
 			s.hub.noHistory.Store(s.noHistory())
 		case "settings":

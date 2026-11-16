@@ -156,7 +156,7 @@ func TestPermissionsHTTP(t *testing.T) {
 			&Widget{ID: "list", Feed: "query", Kind: "dashboards"},
 			&Widget{ID: "q", Feed: "query", Kind: "text", Options: json.RawMessage(`{"viz":"logs","query":"{module=\"x\"}"}`)})}
 	})
-	s.mods = loadModules(dir)
+	s.setModules(loadModules(dir), nil)
 	ts := httptest.NewServer(s.handler())
 	defer ts.Close()
 

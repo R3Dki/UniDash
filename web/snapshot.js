@@ -37,6 +37,7 @@ function recorded(snap, prefix, step, limit) {
 // answer is what the snapshot has for one request: { data } or { error }, or nothing.
 function answer(snap, u, init) {
   const p = u.pathname, q = u.searchParams;
+  if (snap.apis?.[p + u.search]) return snap.apis[p + u.search]; // the SLO and Incidents widgets' answers
   if (p === '/api/history') return { data: snap.history[q.get('feed')] || { fields: [], points: [] } }; // its range, whatever was asked
   if (p === '/api/query') return recorded(snap, 'q:' + q.get('q'), +q.get('step'), q.get('limit'));
   if (p === '/api/annotations') { // as the server picks them: in the range (ms, as ui.annotations asks), on the dashboard or everywhere, about the feed or none, with every tag

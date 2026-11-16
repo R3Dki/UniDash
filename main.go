@@ -51,10 +51,20 @@ func main() {
 		receiveCmd(args)
 	case "pipe":
 		pipeCmd(args)
+	case "probe":
+		probeCmd(args)
+	case "load":
+		loadCmd(args)
 	case "module":
 		moduleCmd(args)
 	case "policy":
 		policyCmd(args)
+	case "catalog":
+		catalogCmd(args)
+	case "update":
+		updateCmd(args)
+	case "version":
+		fmt.Println(version)
 	default:
 		usage()
 	}
@@ -62,7 +72,7 @@ func main() {
 
 func usage() {
 	fmt.Fprint(os.Stderr, `usage:
-  unidash serve  [-addr :8080] [-data DIR] [-modules DIR] [-policy FILE] [-tls=false]
+  unidash serve  [-addr :8080] [-data DIR] [-modules DIR] [-policy FILE] [-release DIR] [-tls=false]
                  [-provision DIR] [-provision-delete-removed=false] [-db URL (or UNIDASH_DB)]
                  [-peers LIST -roles all|web,ingest,query,rules,compact -advertise URL -name NAME]
                  (cluster mode; each also from UNIDASH_PEERS, UNIDASH_ROLES, UNIDASH_ADVERTISE, UNIDASH_NAME)
@@ -85,11 +95,24 @@ func usage() {
                  inside a log module: takes logs pushed to it (syslog, Loki push, OpenTelemetry)
   unidash pipe [-config FILE | -stages JSON]
                  inside a log module: parses, labels, drops, redacts and rate-limits log entries
+  unidash probe [-checks JSON] [-once]
+                 the probe module's engine: runs the checks in $SETTING_CHECKS (docs/checks.md)
+  unidash load [start|stop] [-run FILE]
+                 the load module's engine: runs load tests its start action asks for (docs/checks.md)
   unidash module install [-y] FOLDER...
                  shows what each module can do and needs, installs it and approves it
   unidash policy update [-y]     approves every installed module as it is now
   unidash policy on | off        turns checking modules against the local policy on or off
+  unidash policy trust -publisher NAME KEY | untrust KEY
+                 trusts a publisher's key: modules it signed run without approving each one
+  unidash policy updates server | off
+                 whether the agent takes new versions of itself from the server
                  (module and policy take -modules DIR and -policy FILE, default /etc/unidash/policy.json)
+  unidash catalog keygen [-out FILE]   makes a publisher's key pair (docs/catalog.md)
+  unidash catalog sign [-key FILE] [-publisher NAME] FOLDER...
+                 signs module folders, or every module of a catalog folder (module.sig)
+  unidash update                 the agent's root updater, run by unidash-agent-update.service
+  unidash version                prints the version
 `)
 	os.Exit(2)
 }
@@ -100,6 +123,7 @@ func serveCmd(args []string) {
 	data := fs.String("data", "data", "data directory")
 	mods := fs.String("modules", "modules", "modules directory")
 	policy := fs.String("policy", defaultPolicy, "local policy file")
+	release := fs.String("release", "/usr/local/lib/unidash/bin", "the release bundle's agent binaries, offered to agents (fleet)")
 	useTLS := fs.Bool("tls", true, "serve HTTPS with a self-signed certificate; turn off behind an HTTPS reverse proxy")
 	provision := fs.String("provision", "", "folder of dashboards, sources, users, agents and settings to keep in sync (default "+defaultProvision+" if it exists)")
 	provDelete := fs.Bool("provision-delete-removed", true, "delete items gone from the provisioning files; false keeps them, made editable")
@@ -139,10 +163,11 @@ func serveCmd(args []string) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	modules := onlyFor(loadModules(*mods), "server")
-	applyPolicy(modules, *policy)
+	modules, all := loadAll(*mods, filepath.Join(*data, "installed"), "server", *policy) // installed: from catalogs (catalog.go)
 	s := newServer(ctx, st, modules, localURL(own.Addr()))
+	s.setModules(modules, all)
 	s.pin = pin
+	s.modDir, s.policy, s.release = *mods, *policy, *release
 	if *peers != "" {
 		if s.pg == nil {
 			log.Fatal("-peers needs -db: a cluster keeps its shared state in PostgreSQL")

@@ -176,7 +176,7 @@ func (s *Server) startCluster(peers, roles, advertise, name string, addr net.Add
 		// The first contact with a seed takes any certificate; gossip checks it against the pin in the seed's signed reply.
 		seed: &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}}}}
 	var mods []string
-	for id, m := range s.mods {
+	for id, m := range s.modules() {
 		if m.Blocked == "" {
 			mods = append(mods, id)
 		}

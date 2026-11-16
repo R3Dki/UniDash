@@ -155,6 +155,10 @@ func copyHistory(db *logDB, name string) (int, error) {
 		n, err = copyRows(db.sql, tx, "_points", "_points", []string{"feed", "field", "every", "t", "avg", "min", "max", "n"}, addPoint)
 		total += n
 	}
+	if err == nil { // the key columns too, where PostgreSQL has none yet (defines there may have set newer ones)
+		n, err = copyRows(db.sql, tx, "_histkeys", "_histkeys", []string{"module", "keys"}, " ON CONFLICT DO NOTHING")
+		total += n
+	}
 	for table, cols := range local {
 		if err != nil {
 			break

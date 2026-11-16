@@ -815,7 +815,7 @@ func (s *Server) place() time.Time {
 	s.st.view(func(st *State) { maps.Copy(insts, st.Instances) })
 	me, rules := c.self(), c.alive("rules")
 	for name, inst := range insts {
-		lease, m := "module:"+name, s.mods[inst.Module]
+		lease, m := "module:"+name, s.mod(inst.Module)
 		first := firstChoice(rules, inst.Module, lease)
 		switch {
 		case !me.has("rules") || m == nil: // it can't run here

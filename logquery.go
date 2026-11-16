@@ -104,6 +104,7 @@ type rangeQuery struct {
 	by      []string                                 // for unwrapped functions: group by these labels…
 	without bool                                     // …or by all but them
 	grouped bool                                     // by or without was given
+	keep    []string                                 // fields kept as labels when not grouped
 }
 
 // moreLines feeds lines that aren't in the log store (rows of numeric history) into a range
@@ -151,7 +152,9 @@ func (ls *logStore) queryRange(ctx context.Context, streams []*logStream, at []i
 			labels = groupLabels(labels, q.by, q.without)
 		} else {
 			for _, k := range c.fields {
-				delete(labels, k)
+				if !slices.Contains(q.keep, k) {
+					delete(labels, k)
+				}
 			}
 		}
 		key := labelKey(labels)

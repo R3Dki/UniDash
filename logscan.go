@@ -229,7 +229,7 @@ func (ls *logStore) deleteLines(ctx context.Context, streams []*logStream, from,
 	for _, s := range streams {
 		ls.mu.Lock()
 		var seqs []int64
-		kept := s.head[:0]
+		kept, walled := s.head[:0], s.walled
 		for i, e := range s.head {
 			if !match(&e) {
 				kept = append(kept, e)
@@ -239,7 +239,7 @@ func (ls *logStore) deleteLines(ctx context.Context, streams []*logStream, from,
 			s.bytes -= e.size()
 			ls.memory -= int64(e.size())
 			delete(s.seen, e.hash())
-			if i < s.walled { // walled counts written lines from the start of the head
+			if i < walled { // walled counts written lines from the start of the head, as it was before this loop
 				s.walled--
 			}
 		}

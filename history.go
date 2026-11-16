@@ -244,12 +244,44 @@ func single(nums map[string]float64) map[string]stat {
 	return v
 }
 
-// bucketKey identifies a point being built: which stage, which feed, which bucket.
+// bucketKey identifies a point being built: which stage, which feed, which key's values, which bucket.
 type bucketKey struct {
 	every int64
 	feed  string
+	key   string
 	t     int64
 }
+
+// A keyed point's field carries its key's values after its name, as JSON: duration{"check":"site"}. So the stages,
+// backups and a move to shared storage keep them apart with nothing more, and field names never have a {.
+
+// pointKey is how a row's key values (cols are their columns) ride along its fields' names in _points; "" for none.
+func (td *tableDef) pointKey(cols []int, vals []sql.NullString) string {
+	key := map[string]string{}
+	for j, i := range cols {
+		if vals[j].Valid {
+			key[td.field(td.cols[i])] = vals[j].String
+		}
+	}
+	if len(key) == 0 {
+		return ""
+	}
+	b, _ := json.Marshal(key) // sorted keys: the same values always make the same field
+	return string(b)
+}
+
+// pointField splits a field of _points into its name and its key's values (nil for none).
+func pointField(f string) (string, map[string]string) {
+	name, rest, ok := strings.Cut(f, "{")
+	if !ok {
+		return f, nil
+	}
+	var key map[string]string
+	json.Unmarshal([]byte("{"+rest), &key)
+	return name, key
+}
+
+var likeEscape = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
 // ---- compaction
 
@@ -485,11 +517,17 @@ func (db *logDB) trimLocal() error {
 // columns, in the stages their feed's settings (setOf) say, then deletes them, 5000 at a time so new messages
 // never wait long.
 func (db *logDB) compress(td *tableDef, setOf func(feed string) *HistorySettings, now int64, where string, args ...any) error {
-	var nums []int // which columns get averaged
+	var nums, keys []int // which columns get averaged, and which keep points apart (Manifest.History)
 	cols := "rowid, t, feed"
 	for i, c := range td.cols {
 		if td.numeric(i) {
 			nums = append(nums, i)
+			cols += ", " + quote(c)
+		}
+	}
+	for i, c := range td.cols {
+		if !td.numeric(i) && slices.Contains(db.keysOf(td.module), c) {
+			keys = append(keys, i)
 			cols += ", " + quote(c)
 		}
 	}
@@ -504,9 +542,13 @@ func (db *logDB) compress(td *tableDef, setOf func(feed string) *HistorySettings
 			var id, t int64
 			var feed string
 			vals := make([]sql.NullFloat64, len(nums))
+			kv := make([]sql.NullString, len(keys))
 			ptrs := []any{&id, &t, &feed}
 			for i := range vals {
 				ptrs = append(ptrs, &vals[i])
+			}
+			for i := range kv {
+				ptrs = append(ptrs, &kv[i])
 			}
 			if err := rows.Scan(ptrs...); err != nil {
 				rows.Close()
@@ -527,7 +569,7 @@ func (db *logDB) compress(td *tableDef, setOf func(feed string) *HistorySettings
 			if len(v) == 0 {
 				continue
 			}
-			k := bucketKey{every, feed, t - t%every}
+			k := bucketKey{every: every, feed: feed, key: td.pointKey(keys, kv), t: t - t%every}
 			p := points[k]
 			if p == nil {
 				p = &point{F: feed, T: k.t}
@@ -562,7 +604,7 @@ func (db *logDB) savePoints(td *tableDef, points map[bucketKey]*point, ids []any
 	}
 	for k, p := range points {
 		for field, v := range p.V {
-			if _, err := up.Exec(k.feed, field, k.every, k.t, v[0], v[1], v[2], int64(v[3])); err != nil {
+			if _, err := up.Exec(k.feed, field+k.key, k.every, k.t, v[0], v[1], v[2], int64(v[3])); err != nil {
 				return err
 			}
 		}
@@ -645,8 +687,9 @@ func (db *logDB) module(feed string) string {
 	return m
 }
 
-// fields lists the numbers a feed has: the int and real columns filled in its newest row of each
-// of its module's tables, and those in its points.
+// fields lists the numbers a feed has: the int and real columns filled in any of its newest rows of
+// each of its module's tables (rows of several shapes, like the probe's checks, fill different
+// ones), and those in its points.
 func (db *logDB) fields(feed string) ([]string, error) {
 	set := map[string]bool{}
 	for _, td := range db.tablesOf(db.module(feed)) {
@@ -661,20 +704,22 @@ func (db *logDB) fields(feed string) ([]string, error) {
 		if len(cols) == 0 {
 			continue
 		}
-		vals := make([]any, len(cols))
+		counts := make([]string, len(cols))
+		for i, c := range cols {
+			counts[i] = "count(" + c + ")"
+		}
+		vals := make([]int64, len(cols))
 		ptrs := make([]any, len(vals))
 		for i := range vals {
 			ptrs[i] = &vals[i]
 		}
-		err := db.hist.QueryRow("SELECT "+strings.Join(cols, ", ")+" FROM "+td.table+" WHERE feed = ? ORDER BY t DESC LIMIT 1", feed).Scan(ptrs...)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
+		err := db.hist.QueryRow("SELECT "+strings.Join(counts, ", ")+" FROM (SELECT "+strings.Join(cols, ", ")+" FROM "+td.table+
+			" WHERE feed = ? ORDER BY t DESC LIMIT 500) AS recent", feed).Scan(ptrs...)
 		if err != nil {
 			return nil, err
 		}
-		for i, v := range vals {
-			if v != nil {
+		for i, n := range vals {
+			if n > 0 {
 				set[td.field(td.cols[idx[i]])] = true
 			}
 		}
@@ -687,7 +732,8 @@ func (db *logDB) fields(feed string) ([]string, error) {
 	for rows.Next() {
 		var f string
 		rows.Scan(&f)
-		set[f] = true
+		name, _ := pointField(f)
+		set[name] = true
 	}
 	return slices.Sorted(maps.Keys(set)), rows.Err()
 }
@@ -747,11 +793,13 @@ func (db *logDB) history(feed string, from, to, width int64, fields []string) (m
 	}
 	args := []any{from, width, feed, from, to}
 	in := ""
-	if len(fields) > 0 {
-		in = " AND field IN (?" + strings.Repeat(",?", len(fields)-1) + ")"
+	if len(fields) > 0 { // each field, and its keyed points: those of every key's values, averaged together here
+		var or []string
 		for _, f := range fields {
-			args = append(args, f)
+			or = append(or, "field = ?", `field LIKE ? ESCAPE '\'`)
+			args = append(args, f, likeEscape.Replace(f)+"{%")
 		}
+		in = " AND (" + strings.Join(or, " OR ") + ")"
 	}
 	rows, err := db.hist.Query(`SELECT field, (t - ?1) / ?2 AS b, sum(avg * n) / sum(n), min(min), max(max), sum(n)
 		FROM _points WHERE feed = ?3 AND t >= ?4 AND t < ?5`+in+` GROUP BY field, b`, args...)
@@ -766,7 +814,9 @@ func (db *logDB) history(feed string, from, to, width int64, fields []string) (m
 		if err := rows.Scan(&field, &b, &v[0], &v[1], &v[2], &v[3]); err != nil {
 			return nil, err
 		}
-		add(b, field, v)
+		if name, _ := pointField(field); len(fields) == 0 || slices.Contains(fields, name) { // LIKE ignores case in SQLite
+			add(b, name, v)
+		}
 	}
 	return buckets, rows.Err()
 }

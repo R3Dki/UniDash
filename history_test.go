@@ -290,3 +290,110 @@ func TestOrgLogRetention(t *testing.T) {
 		t.Errorf("2 keeps lines a day, 1 the server's 30: %d in 1, %d in 2 left", chunks(1), chunks(2))
 	}
 }
+
+// TestHistoryKeys checks a module's history keys: each check's points stay apart as rows are averaged and as points
+// move on to bigger stages, so charts and queries per check go on past the raw time, while the history API still
+// averages them all as it does the rows. And the load module's runs, a table of their own, stay out of its
+// per-second fields.
+func TestHistoryKeys(t *testing.T) {
+	s, get := queryRig(t)
+	if err := (&Manifest{Table: Columns{"up": "int"}, History: &HistorySpec{Key: []string{"up"}}}).check("x"); err == nil {
+		t.Error("a number as a history key passed")
+	}
+	define(t, s, "probe", Manifest{Table: Columns{"check": "text", "up": "int", "duration": "real"}, History: &HistorySpec{Key: []string{"check"}}})
+	define(t, s, "load", Manifest{Table: Columns{"state": "text", "rps": "real"}, Tables: map[string]Columns{"runs": {"scenario": "text", "rps": "real"}},
+		History: &HistorySpec{Key: []string{"scenario"}}})
+	define(t, s, "probe", Manifest{Table: Columns{"check": "text", "up": "int", "duration": "real"}}) // an older version: the keys stay
+	now := time.Now().Unix()
+	now -= now % 3600
+	ten := int64(10 * day)
+	for _, m := range []struct {
+		age       int64
+		feed, msg string
+	}{
+		{ten, "desk/probe", `{"check":"site","up":1,"duration":0.25}`},
+		{ten - 60, "desk/probe", `{"check":"site","up":1,"duration":0.75}`},
+		{ten, "desk/probe", `{"check":"nas","up":0,"duration":2}`},
+		{ten, "desk/probe", `{"up":1,"duration":1}`}, // no check: a point without a key
+		{ten, "desk/load", `{"state":"running","rps":10}`},
+		{ten - 60, "desk/load", `{"table":"runs","scenario":"shop","rps":99}`},
+	} {
+		insert(t, s, now, m.age, m.feed, strings.Split(m.feed, "/")[1], m.msg)
+	}
+	points := func(every int64) string {
+		rows, err := s.hub.db.Load().hist.Query("SELECT field, avg, n FROM _points WHERE every = ? ORDER BY feed, field", every)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var field string
+			var avg, n float64
+			rows.Scan(&field, &avg, &n)
+			out = append(out, fmt.Sprintf("%s=%g/%g", field, avg, n))
+		}
+		return strings.Join(out, " ")
+	}
+	if err := s.compactHistory(now); err != nil {
+		t.Fatal(err)
+	}
+	want := `rps=10/1 runs/rps{"runs/scenario":"shop"}=99/1 duration=1/1 duration{"check":"nas"}=2/1 duration{"check":"site"}=0.5/2 ` +
+		`up=1/1 up{"check":"nas"}=0/1 up{"check":"site"}=1/2`
+	if got := points(300); got != want {
+		t.Errorf("5-minute points:\n got %s\nwant %s", got, want)
+	}
+	if err := s.compactHistory(now + 95*day); err != nil { // 105 days old: the hourly stage
+		t.Fatal(err)
+	}
+	if got := points(3600); got != want || points(300) != "" {
+		t.Errorf("hourly points should keep the keys apart:\n got %s\nwant %s", got, want)
+	}
+
+	from, to := now-ten-1800, now-ten+1800
+	code, body := get(fmt.Sprintf("/api/history?feed=desk/probe&fields=duration&from=%d&to=%d&points=1", from, to), "sess")
+	var h historyAnswer
+	json.Unmarshal([]byte(body), &h)
+	if code != 200 || strings.Join(h.Fields, ",") != "duration,up" || len(h.Points) != 1 || h.Points[0].V["duration"] != (stat{1, 0.25, 2, 4}) {
+		t.Errorf("the history API averages every check: %d %s", code, body)
+	}
+	q := func(query string) string {
+		_, body := get(fmt.Sprintf("/api/query?q=%s&from=%d&to=%d&step=3600", urlq(query), from, to), "sess")
+		return body
+	}
+	if body := q(`avg_over_time({feed="desk/probe"} | check="site" | unwrap duration [1h])`); !strings.Contains(body, `"v":0.5}`) || strings.Contains(body, `"v":2}`) {
+		t.Errorf("one check, averaged: %s", body)
+	}
+	if body := q(`max_over_time({feed="desk/probe"} | check!="" | unwrap duration [1h]) by (check)`); !strings.Contains(body, `"labels":{"check":"nas"}`) || !strings.Contains(body, `"v":2}`) {
+		t.Errorf("by check, averaged: %s", body)
+	}
+	if body := q(`sum by (check) (count_over_time({feed="desk/probe"} | check!="" [1h]))`); !strings.Contains(body, `"labels":{"check":"nas"}`) || !strings.Contains(body, `"labels":{"check":"site"}`) {
+		t.Errorf("an aggregation by check around an ungrouped range: %s", body)
+	}
+	if body := q(`max_over_time({feed="desk/load"} | unwrap rps [1h])`); !strings.Contains(body, `"v":10}`) || strings.Contains(body, `"v":99}`) {
+		t.Errorf("per-second rps should leave the runs out: %s", body)
+	}
+	if body := q(`max_over_time({feed="desk/load"} | unwrap runs_rps [1h]) by (runs_scenario)`); !strings.Contains(body, `"runs_scenario":"shop"`) || !strings.Contains(body, `"v":99}`) {
+		t.Errorf("the runs, by scenario: %s", body)
+	}
+	_, body = get(fmt.Sprintf("/api/history?feed=desk/load&fields=rps&from=%d&to=%d&points=1", from, to), "sess")
+	if json.Unmarshal([]byte(body), &h); len(h.Points) != 1 || h.Points[0].V["rps"] != (stat{10, 10, 10, 1}) {
+		t.Errorf("the history API's rps should leave the runs out: %s", body)
+	}
+}
+
+// TestHistoryFieldsOfShapes: a feed whose rows fill different columns, like the probe's checks, lists every field
+// its recent rows have, not only the newest row's.
+func TestHistoryFieldsOfShapes(t *testing.T) {
+	s, get := queryRig(t)
+	define(t, s, "probe", Manifest{Table: Columns{"check": "text", "up": "int", "connect": "real", "days_left": "real"}})
+	now := time.Now().Unix()
+	insert(t, s, now, 120, "desk/probe", "probe", `{"check":"site","up":1,"days_left":40}`)
+	insert(t, s, now, 60, "desk/probe", "probe", `{"check":"nas","up":1,"connect":0.01}`)
+	code, body := get(fmt.Sprintf("/api/history?feed=desk/probe&from=%d&to=%d", now-600, now+1), "sess")
+	var h historyAnswer
+	json.Unmarshal([]byte(body), &h)
+	if code != 200 || strings.Join(h.Fields, ",") != "connect,days_left,up" {
+		t.Errorf("fields: %d %s", code, body)
+	}
+}
