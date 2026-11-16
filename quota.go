@@ -336,13 +336,16 @@ func (s *Server) pushQuotaOf(org int, name string, u *User, counts []rateCount) 
 	return nil
 }
 
-// countsAsQuery says whether a request runs a log query: those count against the queries limits. Label lists
-// and tails don't.
+// countsAsQuery says whether a request runs a log, trace or profile query: those count against the queries limits.
+// Label lists and tails don't.
 func countsAsQuery(p string) bool {
 	switch p {
 	case "/api/query", "/api/query/volume", "/api/query/patterns", "/api/query/fields",
 		"/api/spans/search", "/api/spans/query", "/api/spans/servicegraph", "/api/search", "/api/metrics/query_range", "/api/metrics/query",
-		"/tempopb.StreamingQuerier/Search", "/tempopb.StreamingQuerier/MetricsQueryRange", "/tempopb.StreamingQuerier/MetricsQueryInstant":
+		"/tempopb.StreamingQuerier/Search", "/tempopb.StreamingQuerier/MetricsQueryRange", "/tempopb.StreamingQuerier/MetricsQueryInstant",
+		"/api/profiles/merge", "/api/profiles/series", "/api/profiles/diff",
+		"/querier.v1.QuerierService/SelectMergeStacktraces", "/querier.v1.QuerierService/SelectMergeProfile",
+		"/querier.v1.QuerierService/SelectMergeSpanProfile", "/querier.v1.QuerierService/SelectSeries", "/querier.v1.QuerierService/Diff":
 		return true
 	}
 	if rest, ok := strings.CutPrefix(p, "/loki/api/v1/"); ok {

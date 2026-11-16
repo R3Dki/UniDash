@@ -324,6 +324,17 @@ func TestPushToServer(t *testing.T) {
 	if code := post("/push.v1.PusherService/Push", "udt_read", "application/json", "{}"); code != 401 {
 		t.Errorf("a read token pushed a profile: %d", code)
 	}
+	// A profile keeps the pyroscope module's labels, and OpenTelemetry's deployment.environment.
+	labels := `[{"name":"service_name","value":"shop"},{"name":"env","value":"prod"},{"name":"instance","value":"i1"},` +
+		`{"name":"deployment.environment","value":"staging"},{"name":"other","value":"x"}]`
+	raw, _ := json.Marshal(testPprof(time.Now().UnixNano(), map[string]int64{"main;work": 5}))
+	if code := post("/push.v1.PusherService/Push", "udt_push", "application/json", `{"series":[{"labels":`+labels+`,"samples":[{"rawProfile":`+string(raw)+`}]}]}`); code != 200 {
+		t.Errorf("a profile push: %d", code)
+	}
+	s.hub.logs.Load().sync()
+	if _, body := get("/api/profiles/labels", "sess"); body != `{"labels":["deployment_environment","env","feed","instance","module","service_name"]}`+"\n" {
+		t.Errorf("a pushed profile's labels: %s", body)
+	}
 	if code := post("/loki/api/v1/push", "udt_push", "application/json", loki); code != 204 {
 		t.Errorf("loki push: %d", code)
 	}

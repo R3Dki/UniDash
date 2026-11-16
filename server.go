@@ -50,6 +50,7 @@ type Server struct {
 	auditFwd *auditForwarder // sends audit entries on to a SIEM (audit.go)
 	cluster  *cluster        // cluster mode (-peers, cluster.go); nil otherwise
 	quota    quotas          // what limits count against (quota.go)
+	bases    *profileBases   // the main port's pushes of whole profiles keep their bases here (cluster_profiles.go)
 
 	lastErrMu sync.Mutex
 	lastErr   map[string]string // feed → its error as last logged in events
@@ -85,6 +86,8 @@ func newServer(ctx context.Context, st *store, mods map[string]*Module, url stri
 	s.openAudit()
 	s.lastErr = map[string]string{}
 	s.keys, s.keyOf = map[string]string{}, map[string]string{}
+	s.bases = newProfileBases()
+	s.bases.use(filepath.Join(st.dir, "profile-bases"))
 	s.hub.orgOf, s.hub.intake = s.feedOrg, s.intake // orgs.go, quota.go
 	s.hub.signals = s.publishSignals                // spanstore.go
 	if st.pg != nil {                               // follow other instances' changes (pgstate.go)

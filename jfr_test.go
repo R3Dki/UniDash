@@ -284,7 +284,7 @@ func TestJFR(t *testing.T) {
 	mw.Close()
 	r := httptest.NewRequest("POST", "/ingest?name=shop.itimer%7Benv%3Dprod%7D&format=jfr&sampleRate=100&spyName=javaspy", &body)
 	r.Header.Set("Content-Type", mw.FormDataContentType())
-	ms, err := pyroscopeIngest(r, "")
+	ms, err := pyroscopeIngest(r, newProfileBases().baser())
 	if err != nil || len(ms) != 6 {
 		t.Fatalf("ingest: %v, %d", err, len(ms))
 	}

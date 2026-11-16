@@ -47,7 +47,7 @@ program was) and a value (CPU time, bytes, objects, waits). UniDash keeps them i
 |---|---|---|
 | The `pyroscope` module | Pyroscope's pushes: `POST /ingest` (pprof, or folded stacks) from Pyroscope's SDKs, and `push.v1.PusherService/Push` from Grafana Alloy | `:4040` |
 | The `otlp` module (*OpenTelemetry*) | OTLP profiles over HTTP (`POST /v1development/profiles` and `/v1/profiles`, protobuf or JSON) and gRPC | `:4318`, `:4317` |
-| UniDash's own port | `POST /ingest`, `push.v1.PusherService/Push`, `POST /v1development/profiles` and `/v1/profiles`, with an API token, into the feed `server/push` | yours |
+| UniDash's own port | `POST /ingest`, `push.v1.PusherService/Push`, `POST /v1development/profiles` and `/v1/profiles`, with an API token, into the feed `server/push`, keeping the labels `env`, `region`, `namespace` and `instance` (as the `pyroscope` module does) and `service_namespace` and `deployment_environment` (`service.namespace`, `deployment.environment`) | yours |
 
 Add the modules from UniDash-Modules under *Server settings → Server sources*; each one's *Push key*, when set, is
 what senders must send as `Authorization: Bearer KEY` or as a basic auth password. Each runs `unidash receive`
@@ -90,8 +90,9 @@ pyroscope.write "unidash" {
 Alloy sends Go's allocations, mutex and block profiles whole (as counted since the program started, labelled
 `__delta__="false"`); UniDash keeps the difference from the one before of the same series, as Pyroscope does, so the
 first one of each series only starts the count. On UniDash's own port each organization's series are its own, even
-with the same labels. A profile whose counts went down (the program restarted) is kept
-whole. It remembers the last one of up to 1,000 series (48 MB at most, the oldest going first), and saves them every
+with the same labels, and in a cluster each series' last profile is kept on one instance, whichever instance a load
+balancer sends its pushes to (see [docs/cluster.md](cluster.md#logs)). A profile whose counts went down (the program
+restarted) is kept whole. It remembers the last one of up to 1,000 series (48 MB at most, the oldest going first), and saves them every
 30 seconds (`profile-bases` in the data folder, or in the module's state folder), so a restart of UniDash or the
 module carries on. After up to an hour without one, the next one holds everything counted meanwhile, at its own
 time; after a longer gap it only starts the count again, as the first one does.
@@ -125,11 +126,12 @@ id and the labels set in the program) become the samples' labels. The JDK's own 
 the slow calls, not all of them. Events without a stack to draw (garbage collections, class loading, compilation…)
 aren't read, nor recordings written without compressed integers (a JDK setting nobody changes).
 
-**OpenTelemetry Collector**, with profiles turned on (`--feature-gates=service.profilesSupport`):
+**OpenTelemetry Collector**, with profiles turned on (`--feature-gates=service.profilesSupport`; collectors before
+0.144 call the `otlp_http` exporter `otlphttp`, which later ones still take):
 
 ```yaml
 exporters:
-  otlphttp/unidash:
+  otlp_http/unidash:
     endpoint: http://192.168.1.10:4318
     headers:
       Authorization: "Bearer KEY"
@@ -137,7 +139,7 @@ service:
   pipelines:
     profiles:
       receivers: [otlp]
-      exporters: [otlphttp/unidash]
+      exporters: [otlp_http/unidash]
 ```
 
 **By hand**, any pprof (gzipped or not), JFR recording or folded stacks (`main;work;spin 120` a line, root first):
@@ -190,7 +192,8 @@ function spent itself, *total* that plus what it called.
 
 ## The API
 
-With a session or an API token, as `/api/query`, and organizations as for logs. Times are unix seconds,
+With a session or an API token, as `/api/query`, and organizations as for logs; merges, series and diffs count as
+queries for an organization's or user's *Queries at once* and *Queries a minute*. Times are unix seconds,
 nanoseconds or RFC 3339; the range defaults to the last hour. `q` is a label selector, as LogQL's
 (`{service_name="checkout", env=~"prod|stage"}`); empty or `{}` takes every stream.
 

@@ -447,7 +447,7 @@ func TestProfileSpansAndMore(t *testing.T) {
 	// Two in-use snapshots sent to be averaged (aggregationType=average): they count as their average.
 	for i, v := range []string{"10", "30"} {
 		r := httptest.NewRequest("POST", "/ingest?name=cache.inuse_space&aggregationType=average&from="+strconv.FormatInt(ts/1e9+int64(i), 10), strings.NewReader("main;fill "+v))
-		ms, err := pyroscopeIngest(r, "")
+		ms, err := pyroscopeIngest(r, newProfileBases().baser())
 		if err != nil {
 			t.Fatal(err)
 		}

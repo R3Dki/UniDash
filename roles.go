@@ -48,10 +48,24 @@ func roleFor(path string) string {
 		path == "/v1development/profiles", path == "/api/v2/spans", path == "/api/v1/spans", path == "/api/traces", path == "/ingest",
 		path == "/push.v1.PusherService/Push": // push.go
 		return "ingest"
-	case path == "/api/query", strings.HasPrefix(path, "/api/query/"), strings.HasPrefix(path, "/loki/api/"), strings.HasPrefix(path, "/api/v1/"):
+	case path == "/api/query", strings.HasPrefix(path, "/api/query/"), strings.HasPrefix(path, "/loki/api/"), strings.HasPrefix(path, "/api/v1/"),
+		strings.HasPrefix(path, "/api/spans/"), strings.HasPrefix(path, "/api/profiles/"), tempoQueryPath(path),
+		strings.HasPrefix(path, "/querier.v1.QuerierService/"), strings.HasPrefix(path, "/tempopb.StreamingQuerier/"):
 		return "query"
 	}
 	return "web"
+}
+
+// tempoQueryPath says whether path is one of Tempo's query API's (tempoapi.go); POST /api/traces, Jaeger's push,
+// isn't.
+func tempoQueryPath(path string) bool {
+	switch {
+	case path == "/api/echo", path == "/api/status/buildinfo", path == "/api/search", strings.HasPrefix(path, "/api/search/"),
+		strings.HasPrefix(path, "/api/v2/search/"), strings.HasPrefix(path, "/api/traces/"), strings.HasPrefix(path, "/api/v2/traces/"),
+		strings.HasPrefix(path, "/api/metrics/"):
+		return true
+	}
+	return false
 }
 
 // clustered checks requests signed by other instances, and sends requests that need a role this instance

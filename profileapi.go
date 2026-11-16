@@ -7,17 +7,17 @@ package main
 import (
 	"context"
 	"net/http"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// profileRoutes registers the profile API, and Pyroscope's (pyroscopeapi.go). The main port's pushes of whole
-// profiles keep their bases in the data folder (receive_pyroscope.go).
+// profileRoutes registers the profile API, and Pyroscope's (pyroscopeapi.go).
 func (s *Server) profileRoutes(mux *http.ServeMux) {
-	useProfileBases(filepath.Join(s.st.dir, "profile-bases"))
+	if s.cluster != nil {
+		mux.HandleFunc("POST /api/cluster/profilebase", s.postClusterProfileBase) // cluster_profiles.go
+	}
 	mux.HandleFunc("GET /api/profiles/types", s.getProfileTypes)
 	mux.HandleFunc("GET /api/profiles/labels", s.getProfileLabels)
 	mux.HandleFunc("GET /api/profiles/labels/{name}/values", s.getProfileLabels)

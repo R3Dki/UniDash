@@ -29,7 +29,7 @@ func TestPyroscopeIngest(t *testing.T) {
 	ingest := func(query, ctype string, body []byte) ([]profileMsg, error) {
 		r := httptest.NewRequest("POST", "/ingest?"+query, bytes.NewReader(body))
 		r.Header.Set("Content-Type", ctype)
-		return pyroscopeIngest(r, "")
+		return pyroscopeIngest(r, newProfileBases().baser())
 	}
 	ms, err := ingest("name=app.cpu%7Benv%3Dprod%2Cregion%3Deu%7D&from=1700000000&until=1700000010&sampleRate=100&spyName=pyspy", "",
 		[]byte("main;work;spin 10\nmain;idle 5\n"))
@@ -141,7 +141,8 @@ func TestPyroscopePush(t *testing.T) {
 		return b
 	}
 	pp := testPprof(1_700_000_000e9, map[string]int64{"main;work": 4})
-	ms, err := pyroscopePushBody(push(map[string]string{"__name__": "process_cpu", "service_name": "api", "__session_id__": "x"}, gzipPprof(pp), pp), true, "")
+	bases := newProfileBases().baser()
+	ms, err := pyroscopePushBody(push(map[string]string{"__name__": "process_cpu", "service_name": "api", "__session_id__": "x"}, gzipPprof(pp), pp), true, bases)
 	if err != nil || len(ms) != 2 || ms[0].Labels["__name__"] != "process_cpu" || ms[0].Labels["__session_id__"] != "" || ms[0].Labels["service_name"] != "api" {
 		t.Fatalf("push: %v %+v", err, ms)
 	}
@@ -151,10 +152,10 @@ func TestPyroscopePush(t *testing.T) {
 
 	// Sent whole (Alloy scraping Go's allocations): the first is the base, then each the difference.
 	labels := map[string]string{"__name__": "memory", "service_name": "whole", "__delta__": "false"}
-	if ms, err := pyroscopePushBody(push(labels, allocPprof(100, 40)), true, ""); err != nil || len(ms) != 0 {
+	if ms, err := pyroscopePushBody(push(labels, allocPprof(100, 40)), true, bases); err != nil || len(ms) != 0 {
 		t.Fatalf("the first whole profile: %v %d", err, len(ms))
 	}
-	ms, err = pyroscopePushBody(push(labels, allocPprof(130, 20)), true, "")
+	ms, err = pyroscopePushBody(push(labels, allocPprof(130, 20)), true, bases)
 	if err != nil || len(ms) != 1 {
 		t.Fatalf("the second whole profile: %v", err)
 	}
@@ -162,23 +163,13 @@ func TestPyroscopePush(t *testing.T) {
 	if v := p.samples[0].values; v[0] != 30 || v[1] != 20 {
 		t.Errorf("delta of whole profiles: %v", v)
 	}
-	// Another organization's series of the same labels has bases of its own: its first only starts its count.
-	if ms, err := pyroscopePushBody(push(labels, allocPprof(500, 40)), true, "org2"); err != nil || len(ms) != 0 {
-		t.Errorf("another scope's first whole profile: %v %d", err, len(ms))
-	}
-	if ms, err = pyroscopePushBody(push(labels, allocPprof(150, 20)), true, ""); err != nil || len(ms) != 1 {
-		t.Fatalf("the third whole profile: %v", err)
-	}
-	if p, _ := decodePprof(ms[0].Pprof); p.samples[0].values[0] != 20 {
-		t.Errorf("delta after another scope's: %v", p.samples[0].values)
-	}
 
 	js, _ := json.Marshal(map[string]any{"series": []any{map[string]any{"labels": []any{map[string]string{"name": "service_name", "value": "js"}},
 		"samples": []any{map[string]string{"rawProfile": base64.StdEncoding.EncodeToString(pp), "ID": "x"}}}}})
-	if ms, err := pyroscopePushBody(js, false, ""); err != nil || len(ms) != 1 || ms[0].Labels["service_name"] != "js" {
+	if ms, err := pyroscopePushBody(js, false, bases); err != nil || len(ms) != 1 || ms[0].Labels["service_name"] != "js" {
 		t.Errorf("push as JSON: %v %+v", err, ms)
 	}
-	if _, err := pyroscopePushBody([]byte{0x0a, 0x09}, true, ""); err == nil {
+	if _, err := pyroscopePushBody([]byte{0x0a, 0x09}, true, bases); err == nil {
 		t.Error("a broken push passed")
 	}
 }
@@ -226,38 +217,32 @@ func TestPyroscopeReceiver(t *testing.T) {
 
 func TestProfileBasesKept(t *testing.T) {
 	file := t.TempDir() + "/profile-bases"
-	useProfileBases(file)
-	t.Cleanup(func() {
-		profileBases.Lock()
-		profileBases.file, profileBases.m, profileBases.bytes = "", map[string]profileBaseOf{}, 0
-		profileBases.Unlock()
-	})
+	b := newProfileBases()
+	b.use(file)
 	labels := map[string]string{"__name__": "memory", "service_name": "kept", "__delta__": "false"}
+	key := labelKey(labels)
 	p := func(alloc, inuse int64) *pprofProfile { q, _ := decodePprof(allocPprof(alloc, inuse)); return q }
-	if profileBase(p(100, 40), labels, "") != nil {
+	if b.base(p(100, 40), labels, key) != nil {
 		t.Fatal("the first whole profile was kept")
 	}
-	if err := saveProfileBases(); err != nil {
+	if err := b.save(); err != nil {
 		t.Fatal(err)
 	}
-	profileBases.Lock() // as after a restart
-	profileBases.m, profileBases.bytes = map[string]profileBaseOf{}, 0
-	profileBases.Unlock()
-	useProfileBases(file)
-	d := profileBase(p(150, 10), labels, "")
+	b = newProfileBases() // as after a restart
+	b.use(file)
+	d := b.base(p(150, 10), labels, key)
 	if d == nil || valueSum(d, 0) != 50 || valueSum(d, 1) != 10 {
 		t.Fatalf("after a restart: %+v", d)
 	}
-	if d := profileBase(p(20, 5), labels, ""); d == nil || valueSum(d, 0) != 20 { // counts went down: the program restarted
+	if d := b.base(p(20, 5), labels, key); d == nil || valueSum(d, 0) != 20 { // counts went down: the program restarted
 		t.Errorf("after the program restarted: %+v", d)
 	}
-	profileBases.Lock()
-	key := labelKey(labels)
-	b := profileBases.m[key]
-	b.t -= 2 * profileBaseGap
-	profileBases.m[key] = b
-	profileBases.Unlock()
-	if d := profileBase(p(500, 5), labels, ""); d != nil {
+	b.Lock()
+	x := b.m[key]
+	x.t -= 2 * profileBaseGap
+	b.m[key] = x
+	b.Unlock()
+	if d := b.base(p(500, 5), labels, key); d != nil {
 		t.Errorf("after a long gap: %+v", d)
 	}
 }

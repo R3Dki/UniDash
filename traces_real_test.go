@@ -1,15 +1,19 @@
+//go:build linux
+
 package main
 
 import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/pprof"
 	"net/url"
 	"os"
@@ -17,13 +21,14 @@ import (
 	"path/filepath"
 	rpprof "runtime/pprof"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
 // Real tracing and profiling programs against UniDash, in containers named unidash-test-*: OpenTelemetry's
-// telemetrygen, Jaeger's HotROD demo, the OpenTelemetry Collector's zipkin and otlphttp exporters, Grafana Alloy
+// telemetrygen, Jaeger's HotROD demo, the OpenTelemetry Collector's zipkin and otlp_http exporters, Grafana Alloy
 // scraping this test's own net/http/pprof, and Grafana's Tempo and Pyroscope data sources. They need Docker, the
 // images below, and UniDash-Modules beside this repo (or UNIDASH_TEST_MODULES).
 // Run: UNIDASH_TEST_TRACES=1 go test -p 1 -run TestTracesReal .
@@ -170,6 +175,8 @@ func TestTracesReal(t *testing.T) {
 	t.Run("collector", func(t *testing.T) { testCollectorZipkin(t, r) })
 	t.Run("alloy", func(t *testing.T) { testAlloyProfiles(t, r) })
 	t.Run("grafana", func(t *testing.T) { testGrafana(t, r) })
+	t.Run("tailsampling", func(t *testing.T) { testTailSampling(t, r) })
+	t.Run("cluster", testTracesCluster)
 }
 
 // testTelemetrygen sends 50 traces of a root and 3 children over OTLP gRPC to the otlp module and 50 over OTLP
@@ -323,7 +330,7 @@ func testHotROD(t *testing.T, r *traceRig) {
 }
 
 // testCollectorZipkin sends telemetrygen's traces through the OpenTelemetry Collector, which passes each span three
-// ways: its zipkin exporter in JSON and in protobuf to the zipkin module, and its otlphttp exporter to UniDash's port
+// ways: its zipkin exporter in JSON and in protobuf to the zipkin module, and its otlp_http exporter to UniDash's port
 // with an API token. The three copies of each span must agree.
 func testCollectorZipkin(t *testing.T, r *traceRig) {
 	config := fmt.Sprintf(`
@@ -345,14 +352,14 @@ exporters:
     endpoint: http://host.docker.internal:%[1]d/api/v2/spans
     format: proto
     headers: {Authorization: "Bearer zipkey"}
-  otlphttp:
+  otlp_http:
     endpoint: http://host.docker.internal:%[2]d
     headers: {Authorization: "Bearer %[3]s"}
 service:
   pipelines:
     traces/zj: {receivers: [otlp], processors: [resource/zj, batch], exporters: [zipkin/json]}
     traces/zp: {receivers: [otlp], processors: [resource/zp, batch], exporters: [zipkin/proto]}
-    traces/oh: {receivers: [otlp], processors: [resource/oh, batch], exporters: [otlphttp]}
+    traces/oh: {receivers: [otlp], processors: [resource/oh, batch], exporters: [otlp_http]}
 `, r.zipkinPort, r.port, r.token)
 	testContainer(t, "otelcol", collectorImage, map[string]string{"config.yaml": config}, nil, "--config=/data/config.yaml")
 	gen := func() error {
@@ -889,4 +896,191 @@ func (r *traceRig) scopedToken(scope string) string {
 		r.t.Fatalf("no %s token: %d", scope, resp.StatusCode)
 	}
 	return out.Token
+}
+
+// sampling calls /api/sampling as the admin: GET into out, or PUT in.
+func (r *traceRig) sampling(method string, in, out any) {
+	r.t.Helper()
+	b, _ := json.Marshal(in)
+	req, _ := http.NewRequest(method, fmt.Sprintf("http://127.0.0.1:%d/api/sampling", r.port), bytes.NewReader(b))
+	req.AddCookie(&http.Cookie{Name: "session", Value: "sess"})
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		r.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode >= 300 || out != nil && json.Unmarshal(body, out) != nil {
+		r.t.Fatalf("%s /api/sampling: %d %s", method, resp.StatusCode, body)
+	}
+}
+
+// testTailSampling turns tail sampling on (errors kept, none of the rest) and sends telemetrygen's traces, 20 failed
+// and 30 fine, to UniDash's port: the failed ones are kept whole, the others dropped.
+func testTailSampling(t *testing.T, r *traceRig) {
+	type counts struct{ Counts map[string]int64 }
+	var before counts
+	r.sampling("GET", nil, &before)
+	r.sampling("PUT", map[string]any{"tailSampling": true, "keepErrors": true, "slowerThan": 0, "share": 0, "wait": 2}, nil)
+	t.Cleanup(func() { r.sampling("PUT", map[string]any{"tailSampling": false}, nil) })
+	gen := func(name, status string, traces int) {
+		runContainer(t, name, telemetrygenImage, []string{"--add-host=host.docker.internal:host-gateway"}, "traces",
+			"--traces", fmt.Sprint(traces), "--child-spans", "2", "--rate", "0", "--otlp-insecure", "--otlp-http", "--service", "tg-tail",
+			"--status-code", status, "--otlp-endpoint", fmt.Sprintf("host.docker.internal:%d", r.port),
+			"--otlp-header", `Authorization="Bearer `+r.token+`"`)
+	}
+	gen("tg-tail-failed", "Error", 20)
+	gen("tg-tail-fine", "Unset", 30)
+	var now counts
+	waitFor(t, 30*time.Second, "the traces to be decided", func() error {
+		r.sampling("GET", nil, &now)
+		if now.Counts["kept"]-before.Counts["kept"] != 20 || now.Counts["dropped"]-before.Counts["dropped"] != 30 || now.Counts["spansWaiting"] != 0 {
+			return fmt.Errorf("counts %v, before %v", now.Counts, before.Counts)
+		}
+		return nil
+	})
+	if d := now.Counts["spansDropped"] - before.Counts["spansDropped"]; d != 90 {
+		t.Errorf("%d spans dropped, want 90", d)
+	}
+	rng := []string{"from", fmt.Sprint(time.Now().Add(-10 * time.Minute).Unix()), "to", fmt.Sprint(time.Now().Add(time.Minute).Unix())}
+	var found spanSearch
+	waitFor(t, 10*time.Second, "the kept traces stored", func() error {
+		r.getJSON(&found, "/api/spans/search", append([]string{"q", `{ resource.service.name = "tg-tail" }`, "limit", "100"}, rng...)...)
+		if len(found.Traces) != 20 {
+			return fmt.Errorf("%d traces", len(found.Traces))
+		}
+		return nil
+	})
+	for _, tr := range found.Traces {
+		if tr.Spans != 3 || tr.Services["tg-tail"].Errors != 3 {
+			t.Errorf("a kept trace: %+v", tr)
+		}
+	}
+}
+
+// testTracesCluster runs three `unidash serve` processes on one PostgreSQL (without HTTPS, as HotROD's exporter
+// can't use it): telemetrygen sends traces to the first, HotROD to the second, and the third answers searches, trace
+// lookups and the service graph. It needs UNIDASH_TEST_PG.
+func testTracesCluster(t *testing.T) {
+	db := pgURL(t) // dropped after the processes stop: cleanups run last first
+	tmp := t.TempDir()
+	bin := filepath.Join(tmp, "unidash")
+	if out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	password := rand.Text() // never printed
+	pw := exec.Command(bin, "passwd", "-db", db, "-data", filepath.Join(tmp, "passwd"), "-user", "admin")
+	pw.Stdin = strings.NewReader(password + "\n")
+	if out, err := pw.CombinedOutput(); err != nil {
+		t.Fatalf("passwd: %v\n%s", err, out)
+	}
+	ports := freePorts(t, 3)
+	var peers []string
+	for _, p := range ports {
+		peers = append(peers, "127.0.0.1:"+strconv.Itoa(p))
+	}
+	mods := filepath.Join(tmp, "modules")
+	os.Mkdir(mods, 0o755)
+	servers := make([]*e2eServer, 3)
+	for i, port := range ports {
+		name := fmt.Sprintf("s%d", i+1)
+		p := startProc(t, name, bin, []string{"serve", "-addr", "0.0.0.0:" + strconv.Itoa(port), "-tls=false", "-data", filepath.Join(tmp, name),
+			"-modules", mods, "-policy", filepath.Join(tmp, "no-policy.json"), "-db", db, "-peers", strings.Join(peers, ","), "-name", name,
+			"-advertise", "http://" + peers[i]}, nil)
+		servers[i] = &e2eServer{e2eProc: p, url: "http://" + peers[i]}
+	}
+	for _, s := range servers {
+		waitFor(t, 30*time.Second, s.name+" to listen", func() error {
+			if !s.running() {
+				t.Fatalf("%s stopped:\n%s", s.name, s.out.String())
+			}
+			if !strings.Contains(s.out.String(), "listening on") {
+				return fmt.Errorf("not yet")
+			}
+			return nil
+		})
+		jar, _ := cookiejar.New(nil)
+		s.c = &http.Client{Jar: jar, Timeout: 20 * time.Second}
+		if err := s.do("POST", "/api/login", 0, map[string]any{"user": "admin", "password": password}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, 30*time.Second, "every server to see three alive", func() error {
+		for _, s := range servers {
+			st, err := s.status()
+			if err != nil {
+				return err
+			}
+			if n := strings.Count(fmt.Sprint(st.Members), "alive"); n != 3 {
+				return fmt.Errorf("%s sees %+v", s.name, st.Members)
+			}
+		}
+		return nil
+	})
+	if err := servers[0].do("PUT", "/api/cluster/settings", 0, ClusterSettings{Replicas: 2, Storage: "local"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var tok struct{ Token string }
+	if err := servers[0].do("POST", "/api/tokens", 0, map[string]any{"name": "senders", "user": "admin", "scope": "full"}, &tok); err != nil {
+		t.Fatal(err)
+	}
+
+	runContainer(t, "tg-cluster", telemetrygenImage, []string{"--add-host=host.docker.internal:host-gateway"}, "traces",
+		"--traces", "20", "--child-spans", "2", "--rate", "0", "--otlp-insecure", "--otlp-http", "--service", "tg-cluster",
+		"--otlp-endpoint", fmt.Sprintf("host.docker.internal:%d", ports[0]), "--otlp-header", `Authorization="Bearer `+tok.Token+`"`)
+	testContainer(t, "hotrod-cluster", hotrodImage, nil, []string{"-p", "127.0.0.1::8080",
+		"-e", fmt.Sprintf("OTEL_EXPORTER_OTLP_ENDPOINT=http://host.docker.internal:%d", ports[1]),
+		"-e", "OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer%20" + tok.Token}, "all")
+	front := "http://" + hostPort(t, "hotrod-cluster", 8080)
+	for i := range 4 {
+		waitFor(t, 20*time.Second, "HotROD's dispatch", func() error {
+			resp, err := http.Get(fmt.Sprintf("%s/dispatch?customer=%d&nonse=%d", front, []int{123, 392, 731, 567}[i], i))
+			if err != nil {
+				return err
+			}
+			resp.Body.Close()
+			if resp.StatusCode != 200 {
+				return fmt.Errorf("dispatch: %d", resp.StatusCode)
+			}
+			return nil
+		})
+	}
+
+	third := servers[2]
+	rng := fmt.Sprintf("&from=%d&to=%d", time.Now().Add(-10*time.Minute).Unix(), time.Now().Add(time.Minute).Unix())
+	var found spanSearch
+	waitFor(t, 30*time.Second, "telemetrygen's traces on the third", func() error {
+		if err := third.do("GET", "/api/spans/search?limit=100&q="+url.QueryEscape(`{ resource.service.name = "tg-cluster" }`)+rng, 0, nil, &found); err != nil {
+			return err
+		}
+		if len(found.Traces) != 20 || found.Traces[0].Spans != 3 {
+			return fmt.Errorf("%d traces", len(found.Traces))
+		}
+		return nil
+	})
+	var tr spanTrace
+	if err := third.do("GET", "/api/spans/trace/"+found.Traces[0].TraceID, 0, nil, &tr); err != nil || len(tr.Spans) != 3 {
+		t.Errorf("a telemetrygen trace on the third: %v %d spans", err, len(tr.Spans))
+	}
+	want := []string{"customer>mysql", "driver>redis-manual", "frontend>customer", "frontend>driver", "frontend>route", "redis-manual>redis"}
+	waitFor(t, 30*time.Second, "HotROD's service graph on the third", func() error {
+		var g serviceGraph
+		if err := third.do("GET", "/api/spans/servicegraph?"+rng[1:], 0, nil, &g); err != nil {
+			return err
+		}
+		var edges []string
+		for _, e := range g.Edges {
+			edges = append(edges, e.Source+">"+e.Target)
+		}
+		if fmt.Sprint(edges) != fmt.Sprint(want) {
+			return fmt.Errorf("edges %v", edges)
+		}
+		return nil
+	})
+	if err := third.do("GET", "/api/spans/search?limit=1&q="+url.QueryEscape(`{ resource.service.name = "frontend" && name = "GET /dispatch" }`)+rng, 0, nil, &found); err != nil || len(found.Traces) == 0 {
+		t.Fatalf("a HotROD trace on the third: %v %+v", err, found)
+	}
+	if err := third.do("GET", "/api/spans/trace/"+found.Traces[0].TraceID, 0, nil, &tr); err != nil || len(tr.Spans) != found.Traces[0].Spans || len(tr.Spans) < 20 {
+		t.Errorf("a HotROD trace of %d spans on the third: %v %d", found.Traces[0].Spans, err, len(tr.Spans))
+	}
 }

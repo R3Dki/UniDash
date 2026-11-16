@@ -339,7 +339,7 @@ func TestClusterSettings(t *testing.T) {
 func TestClusterForward(t *testing.T) {
 	fastGossip(t)
 	web := newNode(t, "web", nodeOpts{roles: "web"})
-	back := newNode(t, "back", nodeOpts{roles: "ingest,query", peers: []string{web.host()}})
+	back := logNode(t, "back", nodeOpts{roles: "ingest,query", peers: []string{web.host()}})
 	waitForT(t, "the two to know each other", func() bool { return web.state("back") == "alive" && back.state("web") == "alive" })
 
 	before := web.hits.Load()
@@ -351,6 +351,29 @@ func TestClusterForward(t *testing.T) {
 	}
 	if _, body := back.get(t, "/api/me", map[string]string{"X-Unidash-As": "admin"}); meUser(t, body) != "" {
 		t.Errorf("a client's X-Unidash-As went through: %s", body)
+	}
+
+	// Trace and profile queries are the query role's, Tempo's streaming gRPC with its trailers too.
+	for path, role := range map[string]string{"/api/spans/search": "query", "/api/profiles/merge": "query", "/api/search": "query",
+		"/api/v2/search/tags": "query", "/api/traces/0af7651916cd43dd8448eb211c80319c": "query", "/api/metrics/query_range": "query",
+		"/querier.v1.QuerierService/SelectSeries": "query", "/tempopb.StreamingQuerier/Search": "query",
+		"/api/traces": "ingest", "/push.v1.PusherService/Push": "ingest", "/api/me": "web"} {
+		if got := roleFor(path); got != role {
+			t.Errorf("roleFor(%s) = %s, want %s", path, got, role)
+		}
+	}
+	before = back.hits.Load()
+	req, _ := http.NewRequest("POST", web.url+"/tempopb.StreamingQuerier/Search", bytes.NewReader([]byte{0, 0, 0, 0, 0}))
+	req.Header.Set("Content-Type", "application/grpc")
+	req.Header.Set("Cookie", "session=sess")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if back.hits.Load() == before || resp.Trailer.Get("Grpc-Status") != "0" {
+		t.Errorf("a streaming search through web: %d %v %v", resp.StatusCode, resp.Header, resp.Trailer)
 	}
 
 	// An agent sent to web learns of back, the ingester, and connects there.

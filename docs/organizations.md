@@ -125,8 +125,11 @@ under *Organization settings*. Limits work with organizations off too: organizat
 | Alert rules | ✓ | | *429* when saving a scheduler source with more: the rules of all its scheduler sources count |
 
 The answer always says which limit was hit, like *over the organization's limit of 120 queries a minute*. Queries are
-`/api/query` and its volume, patterns and fields, and Loki's `query`, `query_range` and `volume_range`; label lists
-and live tails don't count.
+`/api/query` and its volume, patterns and fields, and Loki's `query`, `query_range` and `volume_range`; trace searches,
+TraceQL metrics and the service graph (`/api/spans/…`, Tempo's `/api/search` and `/api/metrics/…`, its streaming
+ones); and profile merges, series and diffs (`/api/profiles/merge`, `series`, `diff`, and Pyroscope's
+`SelectMergeStacktraces`, `SelectMergeProfile`, `SelectMergeSpanProfile`, `SelectSeries` and `Diff`). Label lists,
+trace lookups and live tails don't count.
 
 ## In a cluster
 

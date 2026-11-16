@@ -40,10 +40,10 @@ func (o *rcvOut) profiles(ms []profileMsg) { rcvPrint(o, "profiles", ms) }
 // pushes (Alloy with gRPC on) go to the gRPC handler.
 func (c *rcvConfig) pyroscopeHandler(sem chan struct{}, out *rcvOut, decode func(r *http.Request) ([]profileMsg, error), connect bool) http.HandlerFunc {
 	if dir := os.Getenv("UNIDASH_STATE"); dir != "" { // a module's own folder
-		useProfileBases(filepath.Join(dir, "profile-bases"))
+		rcvBases.use(filepath.Join(dir, "profile-bases"))
 	}
 	viaGRPC := c.grpc(sem, func(msg []byte) ([]byte, error) {
-		ms, err := pyroscopePushBody(msg, true, "")
+		ms, err := pyroscopePushBody(msg, true, rcvBases.baser())
 		out.profiles(ms)
 		return nil, err
 	})
@@ -128,8 +128,8 @@ func pyroscopeName(s string) (service, suffix string, labels map[string]string, 
 // &sampleRate=&spyName=&units=&aggregationType=: a pprof body, a multipart one (profile, prev_profile,
 // sample_type_config), folded stacks ("main;work;spin 120" a line), or a JFR recording (jfr.go; multipart: jfr and
 // labels). aggregationType=average, or sample_type_config's "aggregation": "average", marks profiles to be averaged
-// over time rather than added up (pprofProfile.averaged). scope is profileBase's.
-func pyroscopeIngest(r *http.Request, scope string) ([]profileMsg, error) {
+// over time rather than added up (pprofProfile.averaged). base keeps the series sent whole.
+func pyroscopeIngest(r *http.Request, base profileBaser) ([]profileMsg, error) {
 	q := r.URL.Query()
 	_, suffix, labels, err := pyroscopeName(q.Get("name"))
 	if err != nil {
@@ -259,7 +259,7 @@ func pyroscopeIngest(r *http.Request, scope string) ([]profileMsg, error) {
 		p.comments = append(p.comments, p.addString(profileAverage))
 	}
 	when(p)
-	if p = profileBase(p, labels, scope); p == nil {
+	if p = base(p, labels); p == nil {
 		return nil, nil
 	}
 	return []profileMsg{profileMsgOf(p, nil, labels)}, nil
@@ -328,12 +328,12 @@ func pyroscopePush(r *http.Request) ([]profileMsg, error) {
 	if err != nil {
 		return nil, err
 	}
-	return pyroscopePushBody(body, !strings.Contains(r.Header.Get("Content-Type"), "json"), "")
+	return pyroscopePushBody(body, !strings.Contains(r.Header.Get("Content-Type"), "json"), rcvBases.baser())
 }
 
 // pyroscopePushBody decodes PushRequest{series=1: RawProfileSeries{labels=1: LabelPair{name=1, value=2},
-// samples=2: RawSample{raw_profile=1, ID=2}}}, protobuf or JSON; scope is profileBase's.
-func pyroscopePushBody(body []byte, proto bool, scope string) ([]profileMsg, error) {
+// samples=2: RawSample{raw_profile=1, ID=2}}}, protobuf or JSON; base keeps the series sent whole.
+func pyroscopePushBody(body []byte, proto bool, base profileBaser) ([]profileMsg, error) {
 	type series struct {
 		labels map[string]string
 		raws   [][]byte
@@ -405,7 +405,7 @@ func pyroscopePushBody(body []byte, proto bool, scope string) ([]profileMsg, err
 			if p.timeNanos == 0 {
 				p.timeNanos = time.Now().UnixNano()
 			}
-			kept := profileBase(p, s.labels, scope)
+			kept := base(p, s.labels)
 			if kept == nil {
 				continue
 			}
@@ -424,15 +424,31 @@ func pyroscopePushBody(body []byte, proto bool, scope string) ([]profileMsg, err
 var profileCumulative = map[string]bool{"alloc_objects": true, "alloc_space": true, "contentions": true, "delay": true}
 
 // profileBases holds each series' last profile sent whole (labelled __delta__="false", as Alloy scrapes Go's
-// allocations, mutex and block profiles), so the next one is kept as the difference. They're saved in a file
-// (useProfileBases) at most every 30 seconds, so a restart carries on.
-var profileBases = struct {
+// allocations, mutex and block profiles), so the next one is kept as the difference. They're saved in a file (use)
+// at most every 30 seconds, so a restart carries on. A receiver keeps its in rcvBases; the server its own
+// (Server.bases), each organization's apart, on one instance per series in a cluster (cluster_profiles.go).
+type profileBases struct {
 	sync.Mutex
-	m     map[string]profileBaseOf // by labelKey of the series' labels
+	m     map[string]profileBaseOf // by key: the series' labelKey, after its sender's scope
 	bytes int
 	file  string
 	dirty bool // a save is due
-}{m: map[string]profileBaseOf{}}
+}
+
+func newProfileBases() *profileBases { return &profileBases{m: map[string]profileBaseOf{}} }
+
+// rcvBases are a receiver's: one process, one sender.
+var rcvBases = newProfileBases()
+
+// A profileBaser gives a profile as kept (profileBases.base): the decoders take one.
+type profileBaser func(p *pprofProfile, labels map[string]string) *pprofProfile
+
+// baser keeps each series by its labels.
+func (b *profileBases) baser() profileBaser {
+	return func(p *pprofProfile, labels map[string]string) *pprofProfile {
+		return b.base(p, labels, labelKey(labels))
+	}
+}
 
 type profileBaseOf struct {
 	t    int64  // unix ns, when it came
@@ -445,34 +461,40 @@ const (
 	profileBaseBytes = 48 << 20         // under what gunzipPprof reads back
 )
 
-// profileBase is p as kept: for a series sent whole, its cumulative sample types less the series' last profile's.
-// nil for one that only starts the count: the series' first, or the first after more than profileBaseGap without
-// one (the difference would pile the whole gap onto one moment). A profile whose counts went down (the program
-// restarted) is kept whole: what it counted since it started. scope keeps series of different senders apart (an
-// organization's on UniDash's port; "" in a receiver).
-func profileBase(p *pprofProfile, labels map[string]string, scope string) *pprofProfile {
+// profileCumulativeTypes says which of p's sample types are cumulative when p is sent whole; nil when it needs no
+// base.
+func profileCumulativeTypes(p *pprofProfile, labels map[string]string) []bool {
 	if labels["__delta__"] != "false" {
-		return p
+		return nil
 	}
 	cumulative := make([]bool, len(p.sampleType))
 	for i, t := range p.sampleType {
 		cumulative[i] = profileCumulative[p.strs[t.typ]]
 	}
 	if !slices.Contains(cumulative, true) {
+		return nil
+	}
+	return cumulative
+}
+
+// base is p as kept, its series' base under key: for a series sent whole, its cumulative sample types less the
+// series' last profile's. nil for one that only starts the count: the series' first, or the first after more than
+// profileBaseGap without one (the difference would pile the whole gap onto one moment). A profile whose counts went
+// down (the program restarted) is kept whole: what it counted since it started.
+func (b *profileBases) base(p *pprofProfile, labels map[string]string, key string) *pprofProfile {
+	cumulative := profileCumulativeTypes(p, labels)
+	if cumulative == nil {
 		return p
 	}
-	key, now := labelKey(labels), time.Now().UnixNano()
-	if scope != "" {
-		key = scope + "\x00" + key
+	now := time.Now().UnixNano()
+	b.Lock()
+	prev, had := b.m[key]
+	b.put(key, profileBaseOf{now, p.encode()})
+	if b.file != "" && !b.dirty {
+		b.dirty = true
+		time.AfterFunc(30*time.Second, func() { b.save() })
 	}
-	profileBases.Lock()
-	prev, had := profileBases.m[key]
-	putProfileBase(key, profileBaseOf{now, p.encode()})
-	if profileBases.file != "" && !profileBases.dirty {
-		profileBases.dirty = true
-		time.AfterFunc(30*time.Second, func() { saveProfileBases() })
-	}
-	profileBases.Unlock()
+	b.Unlock()
 	if !had || now-prev.t > profileBaseGap {
 		return nil
 	}
@@ -499,33 +521,32 @@ func valueSum(p *pprofProfile, i int) (t int64) {
 	return t
 }
 
-// putProfileBase keeps a base, the oldest going while there are too many. The caller holds profileBases.
-func putProfileBase(key string, b profileBaseOf) {
-	m := &profileBases
-	m.bytes += len(b.data) - len(m.m[key].data)
-	m.m[key] = b
-	for len(m.m) > profileBaseMax || m.bytes > profileBaseBytes {
+// put keeps a base, the oldest going while there are too many. The caller holds b.
+func (b *profileBases) put(key string, x profileBaseOf) {
+	b.bytes += len(x.data) - len(b.m[key].data)
+	b.m[key] = x
+	for len(b.m) > profileBaseMax || b.bytes > profileBaseBytes {
 		oldest := ""
-		for k, x := range m.m {
-			if oldest == "" || x.t < m.m[oldest].t {
+		for k, y := range b.m {
+			if oldest == "" || y.t < b.m[oldest].t {
 				oldest = k
 			}
 		}
-		m.bytes -= len(m.m[oldest].data)
-		delete(m.m, oldest)
+		b.bytes -= len(b.m[oldest].data)
+		delete(b.m, oldest)
 	}
 }
 
-// useProfileBases keeps the bases in file from now on, taking the ones it has that aren't too old.
-func useProfileBases(file string) {
+// use keeps the bases in file from now on, taking the ones it has that aren't too old.
+func (b *profileBases) use(file string) {
 	raw, _ := os.ReadFile(file)
 	if len(raw) > 0 {
 		raw, _ = gunzipPprof(raw) // a gzip of at most profileBaseBytes and change
 	}
 	now := time.Now().UnixNano()
-	profileBases.Lock()
-	defer profileBases.Unlock()
-	profileBases.file = file
+	b.Lock()
+	defer b.Unlock()
+	b.file = file
 	for len(raw) > 0 {
 		key, rest, ok := takeBytes(raw)
 		t, n := binary.Varint(rest)
@@ -537,28 +558,28 @@ func useProfileBases(file string) {
 			break
 		}
 		if now-t <= profileBaseGap {
-			if _, have := profileBases.m[string(key)]; !have {
-				putProfileBase(string(key), profileBaseOf{t, slices.Clone(data)})
+			if _, have := b.m[string(key)]; !have {
+				b.put(string(key), profileBaseOf{t, slices.Clone(data)})
 			}
 		}
 		raw = rest
 	}
 }
 
-// saveProfileBases writes the bases to their file, gzipped: each one's key, time and pprof, the lengths as varints.
-func saveProfileBases() error {
-	profileBases.Lock()
-	file, list := profileBases.file, maps.Clone(profileBases.m)
-	profileBases.dirty = false
-	profileBases.Unlock()
+// save writes the bases to their file, gzipped: each one's key, time and pprof, the lengths as varints.
+func (b *profileBases) save() error {
+	b.Lock()
+	file, list := b.file, maps.Clone(b.m)
+	b.dirty = false
+	b.Unlock()
 	if file == "" {
 		return nil
 	}
 	var raw []byte
-	for k, b := range list {
+	for k, x := range list {
 		raw = append(binary.AppendUvarint(raw, uint64(len(k))), k...)
-		raw = binary.AppendVarint(raw, b.t)
-		raw = append(binary.AppendUvarint(raw, uint64(len(b.data))), b.data...)
+		raw = binary.AppendVarint(raw, x.t)
+		raw = append(binary.AppendUvarint(raw, uint64(len(x.data))), x.data...)
 	}
 	return writeAtomic(file, gzipPprof(raw))
 }

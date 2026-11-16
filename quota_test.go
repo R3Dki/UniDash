@@ -145,6 +145,21 @@ func TestQuotaQueries(t *testing.T) {
 	if _, err := s.queryQuota(req("carol")); err == nil || err.Error() != "over your limit of 1 queries at once" {
 		t.Errorf("carol's second query at once: %v", err)
 	}
+	for _, p := range []string{"/querier.v1.QuerierService/SelectMergeStacktraces", "/api/profiles/merge", "/api/spans/search"} {
+		r := req("carol")
+		r.URL.Path = p
+		if _, err := s.queryQuota(r); err == nil {
+			t.Errorf("carol's %s while a query runs: no limit", p)
+		}
+	}
+	if r := req("carol"); true {
+		r.URL.Path = "/querier.v1.QuerierService/LabelNames" // a label list isn't a query
+		if end, err := s.queryQuota(r); err != nil {
+			t.Errorf("carol's label list: %v", err)
+		} else {
+			end()
+		}
+	}
 	end()
 	if end, err := s.queryQuota(req("carol")); err != nil {
 		t.Errorf("carol's query once the first ended: %v", err)

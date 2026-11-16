@@ -630,10 +630,11 @@ func (s *Server) tempoStream(params func(msg []byte) (url.Values, error), answer
 			fail(cmp.Or(code, grpcInvalid), err.Error())
 			return
 		}
+		h.Set("Trailer", "Grpc-Status") // declared first, so HTTP/1.1 keeps it too: a cluster passes a query on that way
 		w.WriteHeader(http.StatusOK)
 		w.Write(binary.BigEndian.AppendUint32([]byte{0}, uint32(len(reply))))
 		w.Write(reply)
-		h.Set(http.TrailerPrefix+"Grpc-Status", "0")
+		h.Set("Grpc-Status", "0")
 	}
 }
 

@@ -400,7 +400,7 @@ func rcvHandler(c rcvConfig, out *rcvOut) http.Handler {
 		}))
 		otlpProfileRoutes(mux, out, push, grpc) // receive_otlp_profiles.go: /v1development/profiles, /v1/profiles and gRPC
 	case "pyroscope": // receive_pyroscope.go
-		mux.HandleFunc("POST /ingest", c.pyroscopeHandler(sem, out, func(r *http.Request) ([]profileMsg, error) { return pyroscopeIngest(r, "") }, false))
+		mux.HandleFunc("POST /ingest", c.pyroscopeHandler(sem, out, func(r *http.Request) ([]profileMsg, error) { return pyroscopeIngest(r, rcvBases.baser()) }, false))
 		mux.HandleFunc("POST /push.v1.PusherService/Push", c.pyroscopeHandler(sem, out, pyroscopePush, true))
 	case "zipkin":
 		mux.HandleFunc("POST /api/v2/spans", spans(zipkinSpans, http.StatusAccepted))

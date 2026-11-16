@@ -116,8 +116,8 @@ Each instance does the work of its roles; by default, all of them.
 | Role | Does |
 |---|---|
 | `web` | The UI, and the API for browsers and programs |
-| `ingest` | Agents connect here, and log pushes (`/loki/api/v1/push`, `/v1/logs`) come here |
-| `query` | Log queries: `/api/query…` and the Loki API (`/loki/api/…`, `/api/v1/…`) |
+| `ingest` | Agents connect here, and log, span and profile pushes (`/loki/api/v1/push`, `/v1/logs`, `/v1/traces`, `/ingest`…) come here |
+| `query` | Log, trace and profile queries: `/api/query…`, `/api/spans/…`, `/api/profiles/…`, and the Loki, Tempo and Pyroscope APIs (`/loki/api/…`, `/api/v1/…`, `/api/search…`, `/api/traces/<id>`, `/api/metrics/…`, Tempo's streaming gRPC, `querier.v1.QuerierService`) |
 | `rules` | Recording rules, on the holder of the rules lease, and server sources, each on the holder of its lease |
 | `compact` | Retention and compaction in shared storage, on the holder of the compact lease |
 
@@ -232,6 +232,12 @@ in its journal, synced to disk with *safe* durability. An owner that doesn't ans
 so a trace whose owner goes down (or that an instance joining takes over) while its spans come in may be decided
 twice, a part on each. In either storage mode this holds the same, and *Settings → Traces* adds up every instance's
 counts.
+
+**Profiles sent whole** (Grafana Alloy's Go allocations, mutex and block profiles, [docs/profiles.md](profiles.md))
+to UniDash's own port are kept as the difference from the series' profile before, so each series' last one is kept on
+one instance, its owner: the first live ingester for `profile:<series>` on the ring. The instance a push comes in on,
+whichever a load balancer picked, has the owner work out the difference, then stores it as any profile. An owner that
+doesn't answer is passed over for the next one, whose first profile of the series only starts its count again.
 
 **Losing an ingester for good** (a dead disk, say): 15 seconds after it stops answering it's off the ring, and its
 streams get a new owner for new lines. Their older lines are on the other copies, but those lines have one copy fewer

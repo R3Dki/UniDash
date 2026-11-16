@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -21,7 +20,10 @@ const pushModule = "push"
 
 var pushManifest = Manifest{Name: "Pushed logs", Description: "Logs pushed to UniDash's own port with the Loki or OpenTelemetry API.",
 	Keep: 500, Size: [2]int{6, 4}, Capabilities: []string{"read"},
-	Logs: &LogSpec{Labels: map[string]string{"service_name": "", "job": "", "host": "", "container": "", "app": "", "namespace": ""}}}
+	Logs: &LogSpec{Labels: map[string]string{"service_name": "", "job": "", "host": "", "container": "", "app": "", "namespace": ""}},
+	// The pyroscope module's profile labels, and OpenTelemetry's that spans get by default.
+	Profiles: &SignalSpec{Labels: map[string]string{"env": "", "region": "", "namespace": "", "instance": "",
+		"service_namespace": "service.namespace", "deployment_environment": "deployment.environment"}}}
 
 func init() {
 	if err := pushManifest.check(pushModule); err != nil {
@@ -154,7 +156,7 @@ func (s *Server) signalPush(readBody bool, decode func(r *http.Request, body []b
 		s.intakeAll(f, org, counts) // counted; not held, as the push was at the door
 		if !s.hub.unsaved(f) {
 			_, err1 := ls.appendSpans(org, f.id, pushModule, spans, nil)
-			_, err2 := ls.appendProfiles(org, f.id, pushModule, profs, nil)
+			_, err2 := ls.appendProfiles(org, f.id, pushModule, profs, pushManifest.Profiles)
 			err = errors.Join(err1, err2)
 			s.hub.saved(f, err)
 		}
@@ -218,14 +220,12 @@ func (s *Server) signalRoutes(mux *http.ServeMux) {
 		}, nil)
 	mux.HandleFunc("POST /v1/profiles", otlp)
 	mux.HandleFunc("POST /v1development/profiles", otlp)
-	// Each organization's series sent whole have their own bases (profileBase), as the same labels may come from both.
-	scope := func(r *http.Request) string { _, u := s.who(r); return "org" + strconv.Itoa(u.inOrg()) }
-	mux.HandleFunc("POST /ingest", profiles(false, func(r *http.Request, _ []byte) ([]profileMsg, error) { return pyroscopeIngest(r, scope(r)) },
+	mux.HandleFunc("POST /ingest", profiles(false, func(r *http.Request, _ []byte) ([]profileMsg, error) { return pyroscopeIngest(r, s.profileBaser(r)) },
 		func(w http.ResponseWriter, r *http.Request) {}, nil))
 	// Connect unary, protobuf or JSON, as Grafana Alloy's pyroscope.write sends.
 	// shortcut: no gRPC on the main port (Alloy uses Connect by default); the pyroscope module takes gRPC pushes.
 	mux.HandleFunc("POST /push.v1.PusherService/Push", profiles(true, func(r *http.Request, b []byte) ([]profileMsg, error) {
-		return pyroscopePushBody(b, connectProto(r), scope(r))
+		return pyroscopePushBody(b, connectProto(r), s.profileBaser(r))
 	}, func(w http.ResponseWriter, r *http.Request) { connectReply(w, r, nil, struct{}{}) }, func(w http.ResponseWriter, msg string, status int) {
 		code := map[int]string{http.StatusBadRequest: "invalid_argument", http.StatusUnauthorized: "unauthenticated",
 			http.StatusTooManyRequests: "resource_exhausted", http.StatusRequestEntityTooLarge: "resource_exhausted"}[status]
