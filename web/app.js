@@ -148,7 +148,7 @@ main.before(pill);
 // updateNav redraws what shows the page's name: the pill, and the toolbar while editing.
 function updateNav() {
   const n = cur?.d.widgets.length;
-  pill.replaceChildren(...[icon('menu', 18), h('span', {}, cur ? cur.d.name : location.pathname === '/explore' ? 'Explore logs' : 'Dashboards'), cur && h('small', {}, `${n} widget${n === 1 ? '' : 's'}`)].filter(Boolean));
+  pill.replaceChildren(...[icon('menu', 18), h('span', {}, cur ? cur.d.name : location.pathname === '/explore' ? 'Explore' : 'Dashboards'), cur && h('small', {}, `${n} widget${n === 1 ? '' : 's'}`)].filter(Boolean));
   if (cur?.editing) toolbar();
 }
 
@@ -176,7 +176,7 @@ async function openDrawer() {
   const tools = [dash?.edit && !cur.editing && item('pencil', 'Edit this dashboard', () => setEditing(true)),
     dash?.edit && item('sliders', 'Dashboard settings', settingsPanel),
     dash && me.user && item('download', 'Export this dashboard', () => exportDashboard(dash.slug)),
-    (me.user || me.admin) && item('search', 'Explore logs', () => go('/explore')),
+    (me.user || me.admin) && item('search', 'Explore', () => go('/explore')),
     me.admin && item('server', settingsTitle(), settingsDialog)].filter(Boolean);
   // The organization switcher (orgs.go), for those in more than one.
   const orgPick = me.orgsOn && me.orgs?.length > 1 && field('Organization', h('select', { onchange: e => switchOrg(+e.target.value) },
@@ -224,10 +224,10 @@ async function showHome() {
   if (!list.length && !me.create) main.append(h('p', { class: 'empty' }, me.user ? 'No dashboards to show yet.' : 'No public dashboards. Log in to see the rest.'));
 }
 
-// showExplore is the Explore page: log and metric queries over the log store (explore.js, loaded when first opened).
+// showExplore is the Explore page: logs, traces and profiles in the log store (explore.js, loaded when first opened).
 async function showExplore() {
   document.body.className = 'home explore';
-  document.title = 'Explore logs';
+  document.title = 'Explore'; // explore.js names the view
   bar.hidden = true;
   applyTheme({}, '');
   updateNav();
@@ -1456,14 +1456,14 @@ async function settingsDialog() {
   const d = modal(settingsTitle(), body, buttons(h('button', { class: 'primary', onclick: () => d.close() }, 'Close')));
   const fill = async () => {
     // imported late: they import this file
-    const [{ backupsSection, availabilitySection }, users, { auditSection }, { historySection, recordingSection }, { tokensSection }, { clusterSection }, orgs] = await Promise.all([
+    const [{ backupsSection, availabilitySection }, users, { auditSection }, { historySection, recordingSection, tracesSection }, { tokensSection }, { clusterSection }, orgs] = await Promise.all([
       import('/static/backups.js'), import('/static/users.js'), import('/static/logs.js'), import('/static/history.js'), import('/static/tokens.js'), import('/static/cluster.js'),
       import('/static/orgs.js')]);
     const server = me.serverAdmin; // the rest is the organization's, or everything while organizations are off
     body.replaceChildren(...await Promise.all([sourcesSection(fill), agentsSection(fill),
       server ? users.usersSection(changed, me.orgsOn) : users.groupsSection(fill), me.orgsOn && orgs.membersSection(fill),
       server && users.loginsSection(changed), server && users.loginSection(changed), tokensSection(), server && rulesSection(),
-      (server || me.orgsOn) && historySection(server, me.orgsOn && me.orgName), recordingSection(), server && backupsSection(fill), availabilitySection(), server && clusterSection(), auditSection(),
+      (server || me.orgsOn) && historySection(server, me.orgsOn && me.orgName), server && tracesSection(), recordingSection(), server && backupsSection(fill), availabilitySection(), server && clusterSection(), auditSection(),
       server ? orgs.orgsSection(fill) : me.orgsOn && orgs.usageSection()].filter(Boolean)));
     if (server) await markProvisioned(body);
   };
@@ -1705,7 +1705,8 @@ async function rulesSection() {
     ['logChunk', num(r.logChunk, { min: 16, max: 65536 }, KB), KB], ['maxLogRate', num(r.maxLogRate, { step: 1 }, 1), 1],
     ['maxLogLine', num(r.maxLogLine, { min: 1, max: 4096 }, KB), KB], ['maxStreams', num(r.maxStreams, { min: 1, step: 1 }, 1), 1],
     ['agentSpool', num(r.agentSpool), MB], ['querySplit', num(r.querySplit, { step: 1 }, 60), 60],
-    ['queryParallel', num(r.queryParallel, { min: 1, max: 256, step: 1 }, 1), 1], ['queryCache', num(r.queryCache), MB]];
+    ['queryParallel', num(r.queryParallel, { min: 1, max: 256, step: 1 }, 1), 1], ['queryCache', num(r.queryCache), MB],
+    ['maxSpanRate', num(r.maxSpanRate, { step: 1 }, 1), 1], ['maxProfile', num(r.maxProfile, { max: 64 }), MB], ['maxSpansRead', num(r.maxSpansRead, { step: 1 }, 1), 1]];
   const logIn = Object.fromEntries(logs.map(([k, el]) => [k, el]));
   const cacheUrl = h('input', { value: r.queryCacheUrl || '', placeholder: 'redis://user:password@host:6379/0 or memcached://user:password@host:11211' });
   const durability = h('select', {}, h('option', { value: 'safe', selected: r.logDurability !== 'fast' }, 'Safe: on disk within a second'),
@@ -1749,6 +1750,11 @@ async function rulesSection() {
       field('Parts of a query at once', logIn.queryParallel, 'More is faster on a machine with more cores.'),
       field('Results cache (MB)', logIn.queryCache, "Charts over past hours and days are kept here, so they don't have to be counted again. 0 turns it off."),
       field('Keep cached results in', cacheUrl, 'Empty keeps them in memory. A Redis or memcached address keeps them there instead, shared by all the servers of a cluster. rediss:// and memcacheds:// connect with TLS; add ?ca=/path/to/ca.pem when its certificate is from your own CA.')),
+    h('fieldset', {}, h('legend', {}, 'Traces and profiles'),
+      h('p', { class: 'hint' }, 'Spans and profiles are kept in the log store too, so its limits above apply to them. The profile fills these in as well.'),
+      field('Spans a second per feed', logIn.maxSpanRate, 'Faster sources are slowed down, not cut off. 0 means no limit.'),
+      field('Longest profile (MB)', logIn.maxProfile, 'Uncompressed. Bigger profiles are refused, with the reason. 0 means no limit.'),
+      field('Spans read per search', logIn.maxSpansRead, 'A trace search or lookup that would read more stops with an error: give it a shorter time range. 0 means no limit.')),
     buttons(h('button', { class: 'primary' }, 'Save rules'))));
 }
 

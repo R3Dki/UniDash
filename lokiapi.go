@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -175,7 +176,7 @@ func (s *Server) lokiStreams(w http.ResponseWriter, r *http.Request, query strin
 			return nil, false
 		}
 	}
-	match := func(map[string]string) bool { return true }
+	match := isLogStream
 	if query != "" {
 		expr, err := parseLogQL(query)
 		if err != nil {
@@ -202,7 +203,9 @@ func (s *Server) lokiLabels(w http.ResponseWriter, r *http.Request) {
 	names := map[string]bool{}
 	for _, st := range streams {
 		for k := range st.labels {
-			names[k] = true
+			if !strings.HasPrefix(k, "__") {
+				names[k] = true
+			}
 		}
 	}
 	out := []string{}

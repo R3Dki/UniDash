@@ -39,11 +39,15 @@ type Limits struct {
 	Users         int   `json:"users,omitempty"`      // members
 	Agents        int   `json:"agents,omitempty"`
 	AlertRules    int   `json:"alertRules,omitempty"` // the rules of its scheduler sources
+
+	SpansPerSec        int64 `json:"spansPerSec,omitempty"`        // spans taken in a second (spanstore.go)
+	ProfileBytesPerSec int64 `json:"profileBytesPerSec,omitempty"` // bytes of profiles, uncompressed
 }
 
 func (l *Limits) check() error {
 	if l.LinesPerSec < 0 || l.BytesPerSec < 0 || l.Streams < 0 || l.StoredBytes < 0 || l.Retention < 0 || l.Queries < 0 ||
-		l.QueriesPerMin < 0 || l.QueryRange < 0 || l.Dashboards < 0 || l.Users < 0 || l.Agents < 0 || l.AlertRules < 0 {
+		l.QueriesPerMin < 0 || l.QueryRange < 0 || l.Dashboards < 0 || l.Users < 0 || l.Agents < 0 || l.AlertRules < 0 ||
+		l.SpansPerSec < 0 || l.ProfileBytesPerSec < 0 {
 		return errors.New("limits can't be negative; 0 is no limit")
 	}
 	return nil
@@ -61,6 +65,9 @@ type Usage struct {
 	Users         int     `json:"users"`
 	Agents        int     `json:"agents"`
 	AlertRules    int     `json:"alertRules"`
+
+	SpansPerSec        float64 `json:"spansPerSec"`
+	ProfileBytesPerSec float64 `json:"profileBytesPerSec"`
 }
 
 // A quotaError is a limit that was hit; the API answers 429 with it.
@@ -239,59 +246,93 @@ func (g *rateGate) take(n int64, rate int64) bool {
 	return true
 }
 
+// A rateCount is an amount taken in against a rate limit: its key ("lines", "bytes", "spans", "profilebytes", as
+// gates and the gossip name them, with " org 2" or " user ann") and how many.
+type rateCount struct {
+	key string
+	n   int
+}
+
+// rateLimits are the limits a second each key is held to, and what they're called.
+var rateLimits = map[string]struct {
+	what string
+	of   func(l Limits) int64
+}{
+	"lines":        {"lines a second", func(l Limits) int64 { return l.LinesPerSec }},
+	"bytes":        {"bytes a second", func(l Limits) int64 { return l.BytesPerSec }},
+	"spans":        {"spans a second", func(l Limits) int64 { return l.SpansPerSec }},
+	"profilebytes": {"profile bytes a second", func(l Limits) int64 { return l.ProfileBytesPerSec }},
+}
+
 // intake holds lines a feed's module or agent sent to its organization's lines and bytes a second, by waiting,
 // and counts them. The server's own feeds aren't held: pushes are, at the door (pushQuota).
 func (s *Server) intake(f *feed, org int, lines, bytes int) {
+	s.intakeAll(f, org, []rateCount{{"lines", lines}, {"bytes", bytes}})
+}
+
+// intakeAll is intake for any amounts: spans and profile bytes too (spanstore.go).
+func (s *Server) intakeAll(f *feed, org int, counts []rateCount) {
 	lim := s.orgLimits()[org]
 	now := time.Now()
 	o := " org " + strconv.Itoa(org)
+	gates := make([]*rateGate, len(counts))
 	s.quota.mu.Lock()
-	lg, lm := s.quota.gate("lines" + o)
-	bg, bm := s.quota.gate("bytes" + o)
-	lm.add(int64(lines), now)
-	bm.add(int64(bytes), now)
+	for i, c := range counts {
+		g, m := s.quota.gate(c.key + o)
+		m.add(int64(c.n), now)
+		gates[i] = g
+	}
 	s.quota.mu.Unlock()
 	if !perOrgFeed(f.id) {
-		lg.wait(lines, s.share("lines"+o, lim.LinesPerSec))
-		bg.wait(bytes, s.share("bytes"+o, lim.BytesPerSec))
+		for i, c := range counts {
+			gates[i].wait(c.n, s.share(c.key+o, rateLimits[c.key].of(lim)))
+		}
 	}
 }
 
 // pushQuota counts a push of lines (bytes) by user name in org against both's lines and bytes a second, or says
 // which limit it's over.
 func (s *Server) pushQuota(org int, name string, u *User, lines, bytes int) error {
-	lim := s.orgLimits()[org]
+	return s.pushQuotaOf(org, name, u, []rateCount{{"lines", lines}, {"bytes", bytes}})
+}
+
+// pushQuotaOf is pushQuota for any amounts: spans and profile bytes too (spanstore.go).
+func (s *Server) pushQuotaOf(org int, name string, u *User, counts []rateCount) error {
 	var ul Limits
 	if u != nil && u.Limits != nil {
 		ul = *u.Limits
 	}
-	o, us := " org "+strconv.Itoa(org), " user "+name
-	olr, obr := s.share("lines"+o, lim.LinesPerSec), s.share("bytes"+o, lim.BytesPerSec)
-	ulr, ubr := s.share("lines"+us, ul.LinesPerSec), s.share("bytes"+us, ul.BytesPerSec)
+	type scope struct {
+		key, whose string
+		lim        Limits
+	}
+	scopes := []scope{{" org " + strconv.Itoa(org), "the organization's", s.orgLimits()[org]}, {" user " + name, "your", ul}}
+	rates := make([][]int64, len(scopes))
+	for i, sc := range scopes {
+		for _, c := range counts {
+			rates[i] = append(rates[i], s.share(c.key+sc.key, rateLimits[c.key].of(sc.lim)))
+		}
+	}
 	q := &s.quota
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	olg, _ := q.gate("lines" + o)
-	obg, _ := q.gate("bytes" + o)
-	ulg, ulm := q.gate("lines" + us)
-	ubg, ubm := q.gate("bytes" + us)
-	switch { // taking nothing says whether a gate is behind; then all of them count the push
-	case !olg.take(0, olr):
-		return overLimit("the organization's", "lines a second", lim.LinesPerSec)
-	case !obg.take(0, obr):
-		return overLimit("the organization's", "bytes a second", lim.BytesPerSec)
-	case !ulg.take(0, ulr):
-		return overLimit("your", "lines a second", ul.LinesPerSec)
-	case !ubg.take(0, ubr):
-		return overLimit("your", "bytes a second", ul.BytesPerSec)
+	for i, sc := range scopes { // taking nothing says whether a gate is behind; then all of them count the push
+		for j, c := range counts {
+			if g, _ := q.gate(c.key + sc.key); !g.take(0, rates[i][j]) {
+				return overLimit(sc.whose, rateLimits[c.key].what, rateLimits[c.key].of(sc.lim))
+			}
+		}
 	}
-	olg.take(int64(lines), olr)
-	obg.take(int64(bytes), obr)
-	ulg.take(int64(lines), ulr)
-	ubg.take(int64(bytes), ubr)
 	now := time.Now()
-	ulm.add(int64(lines), now)
-	ubm.add(int64(bytes), now)
+	for i, sc := range scopes {
+		for j, c := range counts {
+			g, m := q.gate(c.key + sc.key)
+			g.take(int64(c.n), rates[i][j])
+			if i > 0 { // the organization's are counted where the lines are taken in (intake)
+				m.add(int64(c.n), now)
+			}
+		}
+	}
 	return nil
 }
 
@@ -299,7 +340,9 @@ func (s *Server) pushQuota(org int, name string, u *User, lines, bytes int) erro
 // and tails don't.
 func countsAsQuery(p string) bool {
 	switch p {
-	case "/api/query", "/api/query/volume", "/api/query/patterns", "/api/query/fields":
+	case "/api/query", "/api/query/volume", "/api/query/patterns", "/api/query/fields",
+		"/api/spans/search", "/api/spans/query", "/api/spans/servicegraph", "/api/search", "/api/metrics/query_range", "/api/metrics/query",
+		"/tempopb.StreamingQuerier/Search", "/tempopb.StreamingQuerier/MetricsQueryRange", "/tempopb.StreamingQuerier/MetricsQueryInstant":
 		return true
 	}
 	if rest, ok := strings.CutPrefix(p, "/loki/api/v1/"); ok {
@@ -487,6 +530,7 @@ func (s *Server) meterUsage(u *Usage, key string) {
 	now := time.Now()
 	o := s.others().sum
 	u.LinesPerSec, u.BytesPerSec = o["lines "+key][1], o["bytes "+key][1]
+	u.SpansPerSec, u.ProfileBytesPerSec = o["spans "+key][1], o["profilebytes "+key][1]
 	u.Queries, u.QueriesPerMin = int(o[key][0]), int(o[key][1])
 	q := &s.quota
 	q.mu.Lock()
@@ -496,6 +540,12 @@ func (s *Server) meterUsage(u *Usage, key string) {
 	}
 	if m := q.meters["bytes "+key]; m != nil {
 		u.BytesPerSec += m.perSec(now)
+	}
+	if m := q.meters["spans "+key]; m != nil {
+		u.SpansPerSec += m.perSec(now)
+	}
+	if m := q.meters["profilebytes "+key]; m != nil {
+		u.ProfileBytesPerSec += m.perSec(now)
 	}
 	u.Queries += q.running[key]
 	for _, t := range q.started[key] {
@@ -639,8 +689,8 @@ func (s *Server) getUserLimits(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"limits": lim, "usage": u})
 }
 
-// putUserLimits sets a user's limits: lines and bytes a second, queries at once and a minute, the longest query
-// range and dashboards; the rest are organizations' only.
+// putUserLimits sets a user's limits: lines, bytes, spans and profile bytes a second, queries at once and a minute,
+// the longest query range and dashboards; the rest are organizations' only.
 func (s *Server) putUserLimits(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	var in Limits
@@ -658,7 +708,7 @@ func (s *Server) putUserLimits(w http.ResponseWriter, r *http.Request) {
 		}
 		nu := *u
 		nu.Limits = &Limits{LinesPerSec: in.LinesPerSec, BytesPerSec: in.BytesPerSec, Queries: in.Queries, QueriesPerMin: in.QueriesPerMin,
-			QueryRange: in.QueryRange, Dashboards: in.Dashboards}
+			QueryRange: in.QueryRange, Dashboards: in.Dashboards, SpansPerSec: in.SpansPerSec, ProfileBytesPerSec: in.ProfileBytesPerSec}
 		if *nu.Limits == (Limits{}) {
 			nu.Limits = nil
 		}

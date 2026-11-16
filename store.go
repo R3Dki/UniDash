@@ -41,6 +41,7 @@ type State struct {
 	Groups     map[string]*Group     `json:"groups"`              // users get their groups' permissions on top of their own; see groups.go
 	ObjStore   ObjectStoreSettings   `json:"objectStore"`         // older log chunks in a bucket; see objstore.go
 	Cluster    ClusterSettings       `json:"cluster"`             // shared by a cluster's instances; see cluster.go
+	Traces     TraceSettings         `json:"traces"`              // tail sampling; see tailsample.go
 
 	// Widgets shared by dashboards, by id; see library.go.
 	Library map[string]*LibraryWidget `json:"library,omitempty"`
@@ -259,16 +260,21 @@ type Rules struct {
 	QueryParallel int    `json:"queryParallel"` // parts of one query run at once
 	QueryCache    int64  `json:"queryCache"`    // bytes of memory for metric results of past intervals; 0 = no cache
 	QueryCacheURL string `json:"queryCacheUrl"` // "redis://[user:password@]host:6379[/db]" or "memcached://[user:password@]host:11211" keeps them there instead; rediss:// and memcacheds:// use TLS
+
+	// Traces and profiles (spanstore.go), in the same store.
+	MaxSpanRate  int64 `json:"maxSpanRate"`  // spans a second per feed; faster ones are slowed down; 0 = no limit
+	MaxProfile   int   `json:"maxProfile"`   // bytes of one profile, uncompressed; bigger ones are refused; 0 = no limit
+	MaxSpansRead int64 `json:"maxSpansRead"` // spans one trace search may read; 0 = no limit
 }
 
 // logProfiles are the presets for the log store's limits: a Raspberry Pi, a server, a cluster node.
 var logProfiles = map[string]Rules{
 	"small": {MaxLogStore: 2 << 30, MaxLogMemory: 32 << 20, LogChunk: 256 << 10, LogDurability: "safe", MaxLogRate: 2_000, MaxLogLine: 16 << 10, MaxStreams: 1_000, AgentSpool: 64 << 20,
-		QuerySplit: 6 * 3600, QueryParallel: 2, QueryCache: 16 << 20},
+		QuerySplit: 6 * 3600, QueryParallel: 2, QueryCache: 16 << 20, MaxSpanRate: 2_000, MaxProfile: 1 << 20, MaxSpansRead: 100_000},
 	"server": {MaxLogStore: 10 << 30, MaxLogMemory: 256 << 20, LogChunk: 1 << 20, LogDurability: "safe", MaxLogRate: 20_000, MaxLogLine: 64 << 10, MaxStreams: 5_000, AgentSpool: 256 << 20,
-		QuerySplit: 3600, QueryParallel: 8, QueryCache: 256 << 20},
+		QuerySplit: 3600, QueryParallel: 8, QueryCache: 256 << 20, MaxSpanRate: 50_000, MaxProfile: 4 << 20, MaxSpansRead: 5_000_000},
 	"cluster": {MaxLogStore: 100 << 30, MaxLogMemory: 2 << 30, LogChunk: 2 << 20, LogDurability: "safe", MaxLogRate: 100_000, MaxLogLine: 256 << 10, MaxStreams: 20_000, AgentSpool: 1 << 30,
-		QuerySplit: 3600, QueryParallel: 32, QueryCache: 1 << 30},
+		QuerySplit: 3600, QueryParallel: 32, QueryCache: 1 << 30, MaxSpanRate: 200_000, MaxProfile: 4 << 20, MaxSpansRead: 20_000_000},
 }
 
 var defaultRules = func() Rules {
@@ -302,9 +308,60 @@ func (r *Rules) check() error {
 		return errors.New("queries split into parts of 1 minute to 31 days, or 0 for never")
 	case r.QueryParallel < 1 || r.QueryParallel > 256 || r.QueryCache < 0:
 		return errors.New("1 to 256 parts of a query run at once, and the cache can't be negative")
+	case r.MaxSpanRate < 0 || r.MaxSpansRead < 0 || r.MaxProfile < 0 || r.MaxProfile > 64<<20:
+		return errors.New("span and profile limits can't be negative, and the longest profile is at most 64 MB")
 	case r.QueryCacheURL != "":
 		if _, _, err := cacheAddr(r.QueryCacheURL); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// TraceSettings are tail sampling's (Settings → Traces, tailsample.go), off by default: each trace's spans wait in
+// memory, then the trace is kept whole or dropped whole.
+type TraceSettings struct {
+	TailSampling bool               `json:"tailSampling"`
+	KeepErrors   bool               `json:"keepErrors"`         // keep every trace with a span whose status is error
+	SlowerThan   float64            `json:"slowerThan"`         // seconds: keep every trace that lasts longer; 0: none for that
+	Share        float64            `json:"share"`              // percent of the other traces kept, picked by trace id
+	Services     map[string]float64 `json:"services,omitempty"` // service → its percent instead, by the trace's root span's service
+	Wait         int64              `json:"wait"`               // seconds after a trace's last span before it's decided
+	Memory       int64              `json:"memory"`             // bytes of spans waiting; past it the oldest traces are decided early
+}
+
+var defaultTraces = TraceSettings{KeepErrors: true, SlowerThan: 1, Share: 10, Wait: 10, Memory: 512 << 20}
+
+// useProfile sets the memory for waiting spans to a Rules profile's: less on a Raspberry Pi.
+func (t *TraceSettings) useProfile(profile string) {
+	switch {
+	case profile == "small":
+		t.Memory = 32 << 20
+	case logProfiles[profile].LogChunk != 0:
+		t.Memory = 512 << 20
+	}
+}
+
+// check says what's wrong with the settings, if anything.
+func (t *TraceSettings) check() error {
+	switch {
+	case t.SlowerThan < 0 || t.SlowerThan > 86400:
+		return errors.New("slower than is 0 to 86,400 seconds")
+	case t.Share < 0 || t.Share > 100:
+		return errors.New("the share of the rest is 0 to 100 %")
+	case t.Wait < 1 || t.Wait > 600:
+		return errors.New("traces wait 1 to 600 seconds after their last span")
+	case t.Memory < 1<<20:
+		return errors.New("waiting spans need at least 1 MB of memory")
+	case len(t.Services) > 1000:
+		return errors.New("at most 1,000 services with shares of their own")
+	}
+	for svc, share := range t.Services {
+		if !okLabel(svc) {
+			return fmt.Errorf("service %q: a name of 1 to 128 bytes", svc)
+		}
+		if share < 0 || share > 100 {
+			return fmt.Errorf("service %s: its share is 0 to 100 %%", svc)
 		}
 	}
 	return nil
@@ -351,7 +408,7 @@ func parseState(b []byte) (*State, error) {
 	// Defaults first: fields missing from an older state.json keep them.
 	s := &State{Rules: defaultRules, Login: LoginSettings{AutoLogin: true, CreateUsers: true},
 		Backup: BackupSettings{Every: "daily", MaxAge: 30 * 24 * 3600, Limit: 7}, History: defaultHistory, ObjStore: defaultObjectStore,
-		Audit: AuditSettings{Keep: 365 * 24 * 3600}, Cluster: ClusterSettings{Replicas: 3, Storage: "local"}}
+		Audit: AuditSettings{Keep: 365 * 24 * 3600}, Cluster: ClusterSettings{Replicas: 3, Storage: "local"}, Traces: defaultTraces}
 	s.History.Stages = slices.Clone(defaultHistory.Stages)
 	s.History.Rules = map[string]HistoryRule{}
 	if b != nil {
@@ -385,6 +442,19 @@ func parseState(b []byte) (*State, error) {
 	}
 	if s.History.Rules == nil {
 		s.History.Rules = map[string]HistoryRule{}
+	}
+	if len(s.Orgs) > 0 && b != nil { // own history settings saved before spans and profiles take the server's times for them
+		var raw struct {
+			Orgs map[string]struct {
+				History json.RawMessage `json:"history"`
+			} `json:"orgs"`
+		}
+		json.Unmarshal(b, &raw)
+		for k, o := range s.Orgs {
+			if o != nil && o.History != nil && signalTimesLeftOut(raw.Orgs[k].History) {
+				o.History = o.History.withSignalTimes(&s.History)
+			}
+		}
 	}
 	if s.Agents == nil {
 		s.Agents = map[string]*AgentInfo{}

@@ -1,6 +1,7 @@
 # Plan: everything Loki and Grafana have that UniDash doesn't
 
-Status (2026-11-14): phases 1 to 9 are built.
+Status (2026-11-15): phases 1 to 9 are built; phase 10 (traces and profiles) is being built, as
+[traces.md](traces.md) says.
 - Phase 1: the log format and `logs` in module.json, the log store, retention, limits, profiles, backups, moving old
   tables, the agent's state folder and its confirmed log queue, the journal module on the store.
 - Phase 2: LogQL over logs and numeric history, the query API (volume, patterns, fields, labels, context, live tail,
@@ -545,3 +546,5 @@ Made on 2026-11-14:
   and queries ask them all. `shared`: chunks in a bucket, their index and chart history in PostgreSQL. See
   [cluster.md](cluster.md).
 - **Organizations**: a user can belong to several, with a role in each, and switches between them.
+- **Traces and profiles** (2026-11-15): profiles kept raw for a while, then merged per minute; UniDash answers the
+  Tempo and Pyroscope APIs for Grafana; optional tail sampling, off by default. See [traces.md](traces.md).

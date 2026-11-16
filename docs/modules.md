@@ -186,6 +186,7 @@ when the server has a public address (*Server settings → Login*).
 | `actions` | its buttons (below) |
 | `table`, `tables` | what its history saves (see [History tables](#history-tables)) |
 | `logs` | its messages are log lines, kept in the log store (see [Log modules](#log-modules)); not with `table` |
+| `traces`, `profiles` | it may print spans and profiles, kept in the log store too (see [Trace and profile modules](#trace-and-profile-modules)); not with `table` |
 
 `capabilities` says what the module does, from this list: `read` (only reports data), `network` (contacts other hosts), `power` (wakes, shuts down or restarts machines), `control` (changes the machine: services, files, settings), `shell` (runs any command or opens a terminal) and `remote-desktop` (sees the screen or sends input). People see them before installing. Without the field, a module counts as `read`, or `control` if it has actions. `requires` lists programs it needs on the PATH; if one is missing, the module is blocked and says which. `depends` lists modules it needs on the same machine (see [Installing](#installing-approving-and-publishing)).
 
@@ -361,8 +362,8 @@ fixed layout, like a status, a gauge or a clock. Zoom is off on phones, where ca
 
 **Fill**: charts and graphs made with `height: 'fill'` take the height their card leaves free, and follow it as the
 card is resized. The rest of the widget keeps its height. Several filling elements in one widget share the space,
-and none gets less than 60 pixels. It works with `chart`, `worldMap`, `sankey`, `treemap`, `network`, `chart3d`, `stateTimeline`, `statusHistory`, `histogram` and
-`logs`. Outside a widget, `'fill'` is the element's usual height.
+and none gets less than 60 pixels. It works with `chart`, `worldMap`, `sankey`, `treemap`, `network`, `chart3d`, `stateTimeline`, `statusHistory`, `histogram`,
+`waterfall`, `flame` and `logs`. Outside a widget, `'fill'` is the element's usual height.
 
 ```js
 this.chart = ui.chart([], { x: 't', series: ['cpu', 'mem'], unit: '%', height: 'fill' });
@@ -400,6 +401,7 @@ Every function in `/static/ui.js` returns a plain element that follows the dashb
 | Outputs | `bar(value, { label, max, unit, detail, warn, bad })` (`null` shows it busy) · `stackedBar(parts, { size, vertical, share })` (thick with `size`, standing up with `vertical`, shares in the legend) · `gauge(value, { label, max, unit, warn, bad, zones })` (a thin ring shows the levels: fine, high, critical) · `indicator(state, { shape, icon, label, pulse })` (shape `dot`, `square`, `ring`, `led`, `bar` or `icon`; state a tone, or `true`/`false`) · `badge(text, tone, { icon })` · `stat(value, { label, unit, sub, trend })` · `sparkline(values)` (and `.push(v)`) · `columns(values, { labels })` · `chart(rows, options)` (below; `annotations` marks events on time charts, `ui.annotations(from, to)` loads them) · `keyValue(object)` · `table(columns, rows, { sort, striped })` (column `type: 'check'` shows ✓ Yes and ✕ No badges, only ✓ and ✕ when the table is narrow; `type: 'badge'` a badge, `href(row)` a link; a table that still doesn't fit scrolls sideways) · `list(items)` (rows of `{ label, sub, icon, tone, value, onclick }`) · `output(text)` (read-only text with copy and open-larger buttons; `.push(line)` adds a line) · `steps(names, current, { failed, running })` (how far a process has got; `set(i)` moves it on one step after another, and `running` turns a ring around the current step) · `image(url, { caption, ratio, refresh })` (a click opens it over the page, to zoom and move around) · `carousel(elements, { auto })` (goes round, after the last comes the first) · `browser(url)` (a web page inside the widget; many public sites refuse it, devices on your network usually don't) · `spinner(label, { kind, size })` (kind `ring`, `dots`, `scan` (a dot going back and forth along a row), `spokes`) · `empty(text)` |
 | Panels | `stateTimeline(rows, { states, start, end, detail })` (states over time as colored bands, a row each: rows `{ label, points: [{ t, state }], end }`, each state lasting until the next point; `states: { online: 'good' }` gives tones or CSS colors, others take chart colors; hover shows the state, start, end and how long, and a legend lists them, or `legend: [[tone, text], …]` instead) · `statusHistory(rows, { buckets, warn, bad, colors, states })` (a grid of cells, rows by time, like uptime by day: rows `{ label, values }`, `buckets` the columns' times; numbers colored by `warn` and `bad` or a `colors` ramp, other values as states, `null` no data; `legend` as in `stateTimeline`) · `histogram(values, { buckets, min, max, marks, unit })` (values, or `{ value, weight }`, in bars of round widths, or `buckets` of them; `marks: [50, 95, 99]` draws those percentiles; bars past `warn` and `bad` take those tones) · `markdown(text, { links })` (headings, lists, code, tables, quotes and links; HTML stays text, only http, https and relative links work, `links: false` shows them as text) · `alertList(alerts, { group, empty })` (alerts `{ name, state, since, labels, value, severity }`, firing first, with how long and labels as chips; `group: 'host'` puts them under a heading per host) · `dashboardList(list, { search, starred })` (dashboards `{ slug, name, tags, starred }` linked to `/d/<slug>`, with search and tag chips, starred first; `onstar(d)` adds a star button to each, for you to save and `set()` again) |
 | Maps and graphs | `worldMap(data, { links, flow, view, zoom, highlight, detail })` (countries lit up by value, or points at `{ lat, lon }`, with animated links between countries or points; zoom with the wheel, pinch or `zoomTo('europe' \| 'IT' \| [lon0, lat0, lon1, lat1])`, or keep it static; hover shows the value and its share of the total; [options below](#world-maps)) · `sankey(links, { nodes, columns })` (flows from sources to targets) · `treemap(items, { color, other })` (parts of a whole, nested in groups, or colored by value; click a group to open it) · `network({ nodes, links })` (services and the calls between them, with stats and flowing dots) · `chart3d(data, { type })` (3D `bars`, `surface` or `scatter`; drag to turn) · `logs(lines, { numbers, wrap })` (a log viewer: colors by level, filters, search, follow, download, and a larger live view) |
+| Traces and profiles | `waterfall(spans, { onSelect })` (a trace's spans as a tree on a time axis: a row each under its parent, bars colored by service with a legend, errors marked, events as marks on the bars, the durations and a time ruler; spans as `/api/spans/trace/<id>` gives them, `{ span_id, parent_id, start, dur, name, resource: { 'service.name' }, status, … }` with times in nanoseconds; ▸ or ← → fold, + unfolds all under a span and − folds it, a click or Enter calls `onSelect(span)`; only the rows in sight are drawn, so thousands of spans stay quick) · `flame(tree, { base, icicle, unit })` (a flame graph from `/api/profiles/merge`'s JSON, or `/diff`'s, or nested `{ name, self, total, children }`; click to zoom, a search box, hover for self, total and share; `base` (another tree) or a diff tree colors by change, red grew and green shrank; `icicle: true` hangs it from the top; `find(text)` searches and `functions()` lists self and total by function; drawn on a canvas) · `duration(ns)` (nanoseconds as `1.25 ms`) · `spanColor(service)` (the color a service's spans have on the page) |
 | Messages | `toast(text, { tone, action })` (a few seconds at the bottom of the page, above everything) · `alert(text, { tone, title, actions, onclose })` (a box at the top of a widget or page) |
 | Text and layout | `label(text, icon)` · `text(text, { size, tone, muted, mono })` · `field(label, control, hint)` · `tabs([{ label, icon, content }])` (one page at a time; anything outside the tabs stays on every page) · `col(...)` · `row(...)` · `spread(...)` (to both ends) · `grid(n, ...)` · `divider()` · `icon(name, size)` (names in `ICONS`: general ones, and devices like `router`, `switch`, `firewall`, `nas` or `smartphone`; most devices also have a `-net` variant drawn as network diagrams do, like `router-net`; the gallery shows them all) · `format(value, { unit, digits })` · `level(value, { warn, bad })` · `h(tag, attrs, ...children)` |
 
@@ -593,7 +595,7 @@ arrive; lines a module prints with their own time keep that.
 
 **Ready-made readers**: `$UNIDASH_BIN tail [-state DIR] [-multiline REGEX] [-from end|start] GLOB...` follows log files for a module: globs with `**`, new files within 5 seconds, rotation by rename or copy-truncate, and multi-line entries (a line matching REGEX starts one; it's sent on the next start or after 2 seconds with nothing new). It prints `{"ts", "line", "labels": {"file": …}}` per entry and keeps each file's position in DIR/positions.json (default `$UNIDASH_STATE`). `$UNIDASH_BIN docker-logs [-socket PATH] [-state DIR] [-since 1h]` follows every running Docker or Podman container through the API socket (default `$DOCKER_HOST`, else the first that exists of `/var/run/docker.sock`, `$XDG_RUNTIME_DIR/docker.sock`, `~/.docker/run/docker.sock`, `~/.docker/desktop/docker.sock`, `$XDG_RUNTIME_DIR/podman/podman.sock` and `/run/podman/podman.sock`), picking up ones that start, even ones already gone by then, and prints `{"ts", "line", "labels": {"container", "image", "compose_project", "compose_service", "stream"}}` with Docker's own times, keeping each container's last time in DIR/containers.json until it's removed, so restarts neither repeat lines nor miss ones written meanwhile, even by containers that stopped meanwhile. The `files` and `docker` modules wrap them.
 
-**Receivers**: `$UNIDASH_BIN receive syslog|loki|otlp` listens on its own port and prints what it gets as log lines, for server sources that take logs pushed from elsewhere (the `syslog`, `loki` and `otlp` modules). `syslog` takes RFC 5424 and BSD syslog over UDP and TCP (`:5514`); `loki` takes Loki pushes, JSON or protobuf (`POST /loki/api/v1/push`, `:3100`), so Promtail, Alloy, Fluent Bit, Vector and Docker's Loki driver can send to it; `otlp` takes OpenTelemetry logs over HTTP, protobuf or JSON (`POST /v1/logs`, `:4318`). Bodies may be gzipped, and OTLP ones snappy too. Flags: `-listen ADDR`, `-labels a,b,c` (labels kept; the rest become fields), `-key KEY` (or `$SETTING_KEY`: HTTP clients must send it as a bearer token or basic-auth password) and `-tls-cert`/`-tls-key`. Syslog has no key: limit who can send with a firewall or the listen address. The default addresses are all the machine's: senders in containers on Docker Engine come from the bridge (`host.docker.internal` with `--add-host=host.docker.internal:host-gateway`), so `-listen 127.0.0.1:…` shuts them out.
+**Receivers**: `$UNIDASH_BIN receive syslog|loki|otlp|zipkin|jaeger|pyroscope` listens on its own ports and prints what it gets as log lines, spans as `{"spans": […]}` or profiles as `{"profiles": […]}`, for server sources that take logs, traces and profiles pushed from elsewhere (the `syslog`, `loki`, `otlp`, `zipkin`, `jaeger` and `pyroscope` modules). `syslog` takes RFC 5424 and BSD syslog over UDP and TCP (`:5514`); `loki` takes Loki pushes, JSON or protobuf (`POST /loki/api/v1/push`, `:3100`), so Promtail, Alloy, Fluent Bit, Vector and Docker's Loki driver can send to it; `otlp` takes OpenTelemetry logs and traces over HTTP, protobuf or JSON (`POST /v1/logs`, `POST /v1/traces`, `:4318`), and over gRPC (`-grpc :4317`), and profiles (`POST /v1development/profiles` and `/v1/profiles`, and gRPC; see [docs/profiles.md](profiles.md#getting-profiles-in)); `zipkin` takes Zipkin spans (`POST /api/v2/spans`, JSON or protobuf, and `/api/v1/spans`, JSON, `:9411`); `jaeger` takes Jaeger's Thrift over HTTP (`POST /api/traces`, `:14268`) and from clients over UDP (`-compact :6831`, `-binary :6832`), and agents' gRPC (`-grpc :14250`); `pyroscope` takes Pyroscope's pushes (`POST /ingest`, pprof, Java Flight Recorder recordings or folded stacks, and Connect's `push.v1.PusherService/Push` from Alloy, `:4040`). `off` turns one of those extra ports off. Bodies may be gzipped, and OTLP ones snappy too; gRPC messages gzipped. Flags: `-listen ADDR`, `-labels a,b,c` (log labels kept; the rest become fields), `-key KEY` (or `$SETTING_KEY`: HTTP and gRPC clients must send it as a bearer token or basic-auth password) and `-tls-cert`/`-tls-key` (HTTP and gRPC alike). Syslog and Jaeger's UDP ports have no key: limit who can send with a firewall or the listen address. The default addresses are all the machine's: senders in containers on Docker Engine come from the bridge (`host.docker.internal` with `--add-host=host.docker.internal:host-gateway`), so `-listen 127.0.0.1:…` shuts them out.
 
 **Shaping lines on the machine**: `$UNIDASH_BIN pipe [-config FILE | -stages JSON]` (default `$SETTING_PIPELINE`; empty passes lines through) reads entries, `{"lines": […]}` batches or text on stdin, runs them through a list of stages in order and prints what's left at once; unchanged entries go out as they came. Parse into fields with `{"json": {}}` (or `{"fields": ["a", "b.c"]}`; nested keys joined with `_`), `{"logfmt": {}}` or `{"regex": "(?P<status>\\d{3})"}`; set the level and time from a field with `{"level": "lvl"}` and `{"time": {"field": "t", "format": "rfc3339|unix|unixms|2006-01-02 15:04:05"}}`; `{"labels": ["service"]}` moves fields to labels (declare them in `logs.labels` too, or they're stored as fields). `{"drop": M}`, `{"keep": M}` and `{"sample": {"rate": 0.1, "match": M}}` filter, with M as `{"line": "regex", "field": {"level": "debug|trace"}}`. `{"redact": {"builtin": true, "patterns": […], "replace": "***", "emails": true}}` hides passwords, tokens, API and AWS keys, Authorization headers, private keys and card numbers. `{"limit": {"rate": 1000, "burst": 2000, "by": "labels.service"}}` drops lines over the rate and warns `pipe: dropped N lines over the limit` once a minute. `{"template": "{{.fields.method}} {{.fields.path}}"}` rewrites the line, and `{"multiline": {"start": "^\\d{4}-", "wait": "2s"}}` joins continuation lines. A bad config stops it at start, naming the stage:
 
@@ -606,6 +608,57 @@ with a `pipeline` setting (`"lines": true`) such as `[{"logfmt": {}}, {"labels":
 **Keeping its place**: a module that reads from a source with a position, like the journal or a file, should save it
 in `$UNIDASH_STATE` and carry on from there when it starts again (the `logs` module uses `journalctl --cursor-file`),
 so a restart neither repeats nor misses lines.
+
+## Trace and profile modules
+
+A module that declares `traces` may print spans, and one that declares `profiles` may print profiles. Both go to the
+log store, in streams of their own that log searches never see (see [docs/traces.md](traces.md#storage-and-retention)).
+A module can declare `logs`, `traces` and `profiles` together, like a receiver taking all three:
+
+```json
+"traces": { "labels": { "k8s_namespace": "k8s.namespace.name" } },
+"profiles": { "labels": { "region": "" } }
+```
+
+**Spans** come as `{"spans": [ … ]}`, each one a span with its `start` (nanoseconds since 1970 as a number, or RFC 3339)
+and `name`:
+
+```json
+{"spans": [{"start": 1763200000000000000, "name": "GET /api/users", "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "span_id": "00f067aa0ba902b7", "parent_id": "", "dur": 1500000, "kind": "server", "status": "error",
+  "status_message": "timeout", "scope_name": "net/http", "scope_version": "1.0",
+  "span": {"http.status_code": 504}, "resource": {"service.name": "api", "deployment.environment": "prod"},
+  "events": [{"t": 1763200000001000000, "name": "exception", "attrs": {"exception.type": "Timeout"}}],
+  "links": [{"trace_id": "…", "span_id": "…"}]}]}
+```
+
+Ids are lower-case hex: 32 digits for a trace (not all zeros), 16 for a span. `dur` is nanoseconds, `kind` is
+`server`, `client`, `producer`, `consumer`, `internal` or left out, and `status` is `ok`, `error` or left out. `span`
+and `resource` hold attributes by their dotted names. A span that doesn't fit these is refused and the feed says how
+many were; the others are kept.
+
+Each span's stream is labelled `service_name` (from the resource's `service.name`), `feed`, `module` and `agent`, and
+the labels `traces.labels` names: label → attribute, the resource's first, else the span's (an empty one is the label
+with `_` as `.`). Without any, `service_namespace` and `deployment_environment`; most modules declare just
+`"traces": {}`. `service_name` is always added, so it can't be declared, nor `feed`, `module`, `agent`, `level` or a
+label starting with `__`. As for log labels, keep them few, with few values.
+
+**Profiles** come as `{"profiles": [ … ]}`, each one `{"ts", "labels", "pprof"}`: when it was taken (as a log line's
+time; without one, when it arrived), the labels its sender gave (`service_name`, Pyroscope's `__name__` and others),
+and the pprof profile, gzipped as Go writes it, in base64. A pprof with several sample types (CPU time and samples,
+say) is kept as one profile per type, labelled `__type__` with Pyroscope's type id, like
+`process_cpu:cpu:nanoseconds:cpu:nanoseconds`. Its stream is labelled `service_name`, `feed`, `module`, `agent` and
+the sender's labels `profiles.labels` keeps: label → the sender's label (an empty one is the same name; dots may be
+`_`). Without any, `service_namespace` and `deployment_environment`; the same names can't be declared as for spans.
+
+**Limits**: a feed over *Spans a second per feed* (50,000; 2,000 with the Small profile) is slowed down, and a profile
+over *Longest profile* (4 MB uncompressed; 1 MB on Small) is refused, with that reason (*Server settings → Rules →
+Traces and profiles*). Organizations and users may have limits of *Spans a second* and *Profile bytes a second* too.
+Widgets don't get spans or profiles, only how many came in each message: `{"spans": 12, "t": <unix ms>}` or `{"profiles": 1, "t": …}`. Ask `/api/spans/search?feed=<feed>` for a source's traces (see [traces.md](traces.md)).
+
+**Nothing is lost on the way**: agents keep the messages of modules with `traces` or `profiles` on their disk until the
+server says they're saved, as they do log lines. (Agents older than the server's traces and profiles keep only log
+modules' messages that way; update them too.)
 
 ## Installing, approving and publishing
 

@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS chunks (id INTEGER PRIMARY KEY, stream INTEGER NOT NU
 	lines INTEGER NOT NULL, bytes INTEGER NOT NULL, filter BLOB, data BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS chunks_stream ON chunks (stream, t1);
 CREATE INDEX IF NOT EXISTS chunks_t1 ON chunks (t1);
+CREATE INDEX IF NOT EXISTS chunks_stream_t0 ON chunks (stream, t0);
 CREATE TABLE IF NOT EXISTS head (seq INTEGER PRIMARY KEY, stream INTEGER NOT NULL, t INTEGER NOT NULL, entry BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS head_stream ON head (stream, seq);
 `
@@ -88,8 +89,8 @@ func (sp *LogSpec) check() error {
 		return errors.New("logs: at most 15 labels")
 	}
 	for name, path := range sp.Labels {
-		if !labelRe.MatchString(name) || slices.Contains(builtinLabels, name) {
-			return fmt.Errorf("logs: label %q: use lowercase letters, digits and _, and not %s", name, strings.Join(builtinLabels, ", "))
+		if !labelRe.MatchString(name) || slices.Contains(builtinLabels, name) || strings.HasPrefix(name, "__") {
+			return fmt.Errorf("logs: label %q: use lowercase letters, digits and _, not starting with __, and not %s", name, strings.Join(builtinLabels, ", "))
 		}
 		if len(path) > 128 {
 			return fmt.Errorf("logs: label %q: path too long", name)
@@ -189,7 +190,7 @@ func (sp *LogSpec) entry(it any, now int64) parsedLine {
 			continue
 		}
 		s := text(v)
-		if sp.AnyLabels && len(l.labels) < 16 && labelRe.MatchString(k) && !slices.Contains(builtinLabels, k) && s != "" && len(s) <= 128 && !strings.ContainsRune(s, 0) {
+		if sp.AnyLabels && len(l.labels) < 16 && labelRe.MatchString(k) && !strings.HasPrefix(k, "__") && !slices.Contains(builtinLabels, k) && s != "" && len(s) <= 128 && !strings.ContainsRune(s, 0) {
 			l.labels[k] = s
 		} else {
 			fields[k] = v
@@ -352,10 +353,11 @@ type logStore struct {
 	sql   *sql.DB
 
 	smu   sync.RWMutex
-	specs map[string]*LogSpec // module → how its messages are log lines, for modules that write logs
+	specs map[string]*LogSpec       // module → how its messages are log lines, for modules that write logs
+	sigs  map[string][2]*SignalSpec // module → its traces and profiles specs, for modules that write either (spanstore.go)
 
 	rmu   sync.Mutex
-	rates map[string]*rateGate // feed → its lines-a-second limit
+	rates map[string]*rateGate // what and feed → its lines (or spans) a second limit (rateGate)
 
 	// wmu is held by the writer while it writes and flushes, so a reader's look at a stream's
 	// head and its chunks, or a delete, never falls between a head and the chunk it becomes.
@@ -382,8 +384,9 @@ type logStore struct {
 	queryMs    atomic.Int64
 	qcache     atomic.Pointer[queryCache] // past results of metric queries (logcache.go); nil for none
 	tails      []*logTail
-	obj        bucketState // object storage for older chunks (objstore.go)
-	cluster    *logCluster // cluster mode: where lines go and queries read (cluster_logs.go); nil outside it
+	obj        bucketState  // object storage for older chunks (objstore.go)
+	cluster    *logCluster  // cluster mode: where lines go and queries read (cluster_logs.go); nil outside it
+	sampler    *tailSampler // where spans wait to be decided while tail sampling is on (tailsample.go)
 	closed     bool
 	wake       chan struct{}
 	flushes    chan chan struct{}
@@ -401,6 +404,9 @@ type logStream struct {
 	since, last  time.Time         // when head's first and last lines came
 	seen, before map[uint64]bool   // the head's lines and the last chunk's, to drop repeats
 	holders      map[string]int64  // a cluster's stream: the sources keeping it, and its id in each (cluster_logs.go)
+	// oldest and newest are its lines' times (unix ns) in its chunks and head, 0 for none: the streams table's first
+	// and last, which flushes push out and refreshTimes pulls back after retention.
+	oldest, newest int64
 }
 
 // A logEntry is a line in a stream; the stream holds its labels.
@@ -446,6 +452,7 @@ func (s *Server) openLogStore() {
 		return
 	}
 	ls.orgStreams = s.orgStreams // quota.go
+	ls.sampler = s.tailSampler()
 	s.hub.logs.Store(ls)
 	s.applyObjectStore(ls)
 	s.defineLogs(ls)
@@ -523,7 +530,7 @@ func newLogStore(path string, rules *atomic.Pointer[Rules]) (*logStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	ls := &logStore{path: path, rules: rules, sql: sdb, specs: map[string]*LogSpec{}, migrating: map[string]bool{},
+	ls := &logStore{path: path, rules: rules, sql: sdb, specs: map[string]*LogSpec{}, sigs: map[string][2]*SignalSpec{}, migrating: map[string]bool{},
 		rates: map[string]*rateGate{}, streams: map[string]*logStream{}, byID: map[int64]*logStream{}, perFeed: map[string]int{}, perOrg: map[int]int{},
 		wake: make(chan struct{}, 1), flushes: make(chan chan struct{}), done: make(chan struct{})}
 	ls.cond = sync.NewCond(&ls.mu)
@@ -537,14 +544,14 @@ func newLogStore(path string, rules *atomic.Pointer[Rules]) (*logStore, error) {
 
 // load reads the streams and the lines in the head table.
 func (ls *logStore) load() error {
-	rows, err := ls.sql.Query("SELECT id, org, feed, module, labels FROM streams")
+	rows, err := ls.sql.Query("SELECT id, org, feed, module, labels, first, last FROM streams")
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
 		s := &logStream{seen: map[uint64]bool{}}
 		var labels string
-		if err := rows.Scan(&s.id, &s.org, &s.feed, &s.module, &labels); err != nil {
+		if err := rows.Scan(&s.id, &s.org, &s.feed, &s.module, &labels, &s.oldest, &s.newest); err != nil {
 			rows.Close()
 			return err
 		}
@@ -604,6 +611,7 @@ func (ls *logStore) load() error {
 			s.since = now
 		}
 		s.head = append(s.head, e)
+		s.saw(e.ts)
 		s.walled = len(s.head)
 		s.bytes += e.size()
 		s.last = now
@@ -633,7 +641,7 @@ func streamKey(org int, labels map[string]string) string {
 	return strconv.Itoa(org) + "\x00" + labelKey(labels) // no label name starts with a digit
 }
 
-// define records whether a module writes logs, and how.
+// define records whether a module writes logs, spans or profiles, and how.
 func (ls *logStore) define(module string, m *Manifest) {
 	ls.smu.Lock()
 	defer ls.smu.Unlock()
@@ -641,6 +649,11 @@ func (ls *logStore) define(module string, m *Manifest) {
 		ls.specs[module] = m.Logs
 	} else {
 		delete(ls.specs, module)
+	}
+	if m.Traces != nil || m.Profiles != nil {
+		ls.sigs[module] = [2]*SignalSpec{m.Traces, m.Profiles}
+	} else {
+		delete(ls.sigs, module)
 	}
 }
 
@@ -696,23 +709,28 @@ func (ls *logStore) append(feed, module string, lines []parsedLine) error {
 func (ls *logStore) appendLines(org int, feed, module string, lines []parsedLine, limit bool) (last int64, err error) {
 	r := ls.rules.Load()
 	if limit {
-		key := feed
-		if org > 1 { // the server's own feeds are one per organization
-			key = strconv.Itoa(org) + " " + feed
-		}
-		ls.rmu.Lock()
-		g := ls.rates[key]
-		if g == nil {
-			g = &rateGate{}
-			ls.rates[key] = g
-		}
-		ls.rmu.Unlock()
-		g.wait(len(lines), r.MaxLogRate)
+		ls.rateGate("", org, feed).wait(len(lines), r.MaxLogRate)
 	}
 	if ls.cluster != nil { // cluster_logs.go: to the streams' ingesters, this one or others
 		return ls.cluster.append(org, feed, module, lines)
 	}
 	return ls.appendLocal(org, feed, module, lines, r.MaxStreams)
+}
+
+// rateGate is a feed's gate for what (lines "", "spans"), made on first use.
+func (ls *logStore) rateGate(what string, org int, feed string) *rateGate {
+	key := what + " " + feed
+	if org > 1 { // the server's own feeds are one per organization
+		key = what + " " + strconv.Itoa(org) + " " + feed
+	}
+	ls.rmu.Lock()
+	defer ls.rmu.Unlock()
+	g := ls.rates[key]
+	if g == nil {
+		g = &rateGate{}
+		ls.rates[key] = g
+	}
+	return g
 }
 
 // appendLocal adds lines to this store, giving a feed at most maxStreams streams (0: no limit) and its
@@ -755,6 +773,7 @@ func (ls *logStore) appendLocal(org int, feed, module string, lines []parsedLine
 			s.since = now
 		}
 		s.head = append(s.head, e)
+		s.saw(e.ts)
 		s.seen[h] = true
 		s.bytes += e.size()
 		s.last = now
@@ -777,22 +796,65 @@ func (ls *logStore) appendLocal(org int, feed, module string, lines []parsedLine
 	return last, nil
 }
 
+// saw widens the stream's oldest and newest to a line's time. The caller holds mu.
+func (s *logStream) saw(ts int64) {
+	if s.oldest == 0 || ts < s.oldest {
+		s.oldest = ts
+	}
+	s.newest = max(s.newest, ts)
+}
+
+// refreshTimes sets each stream's first and last (and oldest and newest) to its chunks' and head's, for after
+// retention, deletes or rewrites changed its chunks: two index lookups a stream.
+func (ls *logStore) refreshTimes() error {
+	ls.wmu.Lock() // no flush moves lines from a head to a chunk meanwhile
+	defer ls.wmu.Unlock()
+	if _, err := ls.sql.Exec(`UPDATE streams SET first = coalesce((SELECT min(t0) FROM chunks WHERE stream = streams.id), 0),
+		last = coalesce((SELECT max(t1) FROM chunks WHERE stream = streams.id), 0)`); err != nil {
+		return err
+	}
+	rows, err := ls.sql.Query("SELECT id, first, last FROM streams")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	for rows.Next() {
+		var id, first, last int64
+		if rows.Scan(&id, &first, &last) != nil {
+			continue
+		}
+		if s := ls.byID[id]; s != nil {
+			s.oldest, s.newest = first, last
+			for i := range s.head {
+				s.saw(s.head[i].ts)
+			}
+		}
+	}
+	return rows.Err()
+}
+
 // partlySaved is an error for lines that were saved, but not quite as sent.
 type partlySaved string
 
 func (e partlySaved) Error() string { return string(e) }
 
-// stripLabels moves a line's labels but its level into its fields, for a feed over its streams.
+// stripLabels moves a line's labels but its level and the hidden ones (__kind, __type__; spanstore.go) into its
+// fields, for a feed over its streams.
 func stripLabels(l *parsedLine) {
 	fields := map[string]any{}
 	json.Unmarshal(l.fields, &fields)
+	kept := map[string]string{}
 	for k, v := range l.labels {
-		if k != "level" {
+		if k == "level" || strings.HasPrefix(k, "__") {
+			kept[k] = v
+		} else {
 			fields[k] = v
 		}
 	}
 	l.fields, _ = json.Marshal(fields)
-	l.labels = map[string]string{"level": l.labels["level"]}
+	l.labels = kept
 }
 
 // streamLabels are the labels of a feed's stream for a line's labels: those, and the built-in ones.
@@ -1012,7 +1074,7 @@ func (ls *logStore) flush(s *logStream) error {
 	t0, t1 := entries[0].ts, entries[len(entries)-1].ts
 	data, err := encodeChunk(entries)
 	if err == nil {
-		err = ls.saveChunk(s.id, t0, t1, len(entries), size, data, maxSeq)
+		err = ls.saveChunk(s.id, t0, t1, len(entries), size, data, chunkFilter(s.labels, entries), maxSeq) // spanstore.go
 	}
 	if err != nil { // back into the head, to try again
 		ls.mu.Lock()
@@ -1030,13 +1092,13 @@ func (ls *logStore) flush(s *logStream) error {
 }
 
 // saveChunk keeps a chunk here; in shared storage it's held until its stream's owner uploads it (cluster_logs_shared.go).
-func (ls *logStore) saveChunk(stream, t0, t1 int64, lines, size int, data []byte, maxSeq int64) error {
+func (ls *logStore) saveChunk(stream, t0, t1 int64, lines, size int, data, filter []byte, maxSeq int64) error {
 	tx, err := ls.sql.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec("INSERT INTO chunks (stream, t0, t1, lines, bytes, data) VALUES (?, ?, ?, ?, ?, ?)", stream, t0, t1, lines, size, data); err != nil {
+	if _, err := tx.Exec("INSERT INTO chunks (stream, t0, t1, lines, bytes, filter, data) VALUES (?, ?, ?, ?, ?, ?, ?)", stream, t0, t1, lines, size, filter, data); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("DELETE FROM head WHERE stream = ? AND seq <= ?", stream, maxSeq); err != nil {
@@ -1163,7 +1225,7 @@ func (ls *logStore) recentIn(org int, feed string, n int) ([]parsedLine, error) 
 	if n <= 0 {
 		return nil, nil
 	}
-	streams := slices.DeleteFunc(ls.streamsWhere(func(l map[string]string) bool { return l["feed"] == feed }),
+	streams := slices.DeleteFunc(ls.streamsWhere(func(l map[string]string) bool { return l["feed"] == feed && l["__kind"] == "" }),
 		func(s *logStream) bool { return !sameOrg(org, orgID(s.org)) })
 	var out []parsedLine
 	err := ls.lines(context.Background(), streams, 0, math.MaxInt64, true, func(s *logStream, e *logEntry) bool {
@@ -1310,6 +1372,9 @@ func (s *Server) replaceLogStore(src string) error {
 		return errors.New("the log store isn't open")
 	}
 	specs := old.allSpecs()
+	old.smu.RLock()
+	sigs := maps.Clone(old.sigs)
+	old.smu.RUnlock()
 	old.close()
 	for _, ext := range []string{"-wal", "-shm"} {
 		os.Remove(old.path + ext)
@@ -1320,10 +1385,10 @@ func (s *Server) replaceLogStore(src string) error {
 		s.hub.logs.Store(nil)
 		return errors.Join(err, oerr)
 	}
-	ls.specs = specs
+	ls.specs, ls.sigs = specs, sigs
 	ls.setBucket(old.obj.cur.Load())
 	ls.cluster = old.cluster
-	ls.orgStreams = old.orgStreams
+	ls.orgStreams, ls.sampler = old.orgStreams, old.sampler
 	s.hub.logs.Store(ls)
 	return err
 }

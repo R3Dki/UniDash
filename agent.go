@@ -68,7 +68,13 @@ type agentConn struct {
 	bye    atomic.Pointer[string] // why the agent said it is leaving, if it did
 	rules  *atomic.Pointer[Rules]
 	acks   ackQueue
+	// spoolsAll: the agent said its spool also keeps the messages of modules with traces or profiles; older
+	// agents keep only log modules' there, and acks must count what they count.
+	spoolsAll bool
 }
+
+// acked says whether the agent keeps a module's messages in its spool until they're confirmed, so they count for acks.
+func (c *agentConn) acked(m *Manifest) bool { return m.Logs != nil || c.spoolsAll && m.spools() }
 
 // ackQueue keeps, for an agent's session, each log message's place and the log store seq it
 // waits for, so the server can tell the agent how many are saved.
@@ -150,13 +156,14 @@ func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var hello struct {
-		Modules map[string]*Manifest `json:"modules"`
+		Modules   map[string]*Manifest `json:"modules"`
+		SpoolsAll bool                 `json:"spoolsAll"` // agents from before traces and profiles leave it out
 	}
 	if !readJSON(w, r, &hello) {
 		return
 	}
 	c := &agentConn{name: name, addr: remoteHost(r), mods: map[string]*Manifest{}, feeds: map[string]*feed{},
-		cmds: make(chan []byte, 64), kicked: make(chan struct{}), rules: &s.rules}
+		cmds: make(chan []byte, 64), kicked: make(chan struct{}), rules: &s.rules, spoolsAll: hello.SpoolsAll}
 	org := 1
 	s.st.view(func(st *State) {
 		if a := st.Agents[name]; a != nil {
@@ -334,7 +341,7 @@ func (s *Server) ingest(c *agentConn, line []byte) {
 			return
 		}
 		seq := s.hub.publish(f, toJSON(payload))
-		if m := c.mods[string(tag)]; m.Logs != nil { // the agent keeps it until told it's saved
+		if m := c.mods[string(tag)]; c.acked(m) { // the agent keeps it until told it's saved
 			c.acks.add(seq)
 		}
 	}
@@ -650,11 +657,14 @@ func (a *agent) start(id string, m *Module, settings map[string]string, keep []s
 			if k := run.keep.Load(); len(*k) > 0 {
 				line = keepFields(line, *k)
 			}
-			if m.Logs == nil {
+			if !m.spools() {
 				a.send(ctx, frame(id, line))
 				return
 			}
-			b := frame(id, stampLog(line, m.Logs, time.Now()))
+			b := frame(id, line)
+			if m.Logs != nil {
+				b = frame(id, stampLog(line, m.Logs, time.Now()))
+			}
 			if a.spool == nil {
 				a.send(ctx, b)
 				return
@@ -838,7 +848,7 @@ func (a *agent) session() error {
 	for id, m := range a.mods {
 		manifests[id] = &m.Manifest
 	}
-	hello, _ := json.Marshal(map[string]any{"modules": manifests})
+	hello, _ := json.Marshal(map[string]any{"modules": manifests, "spoolsAll": true}) // modules with traces or profiles spool too
 	t := a.target()
 	resp, err := a.request(ctx, t, "/api/agent/connect", bytes.NewReader(hello))
 	if err != nil {

@@ -11,6 +11,8 @@ const check = (text, checked, onchange) => h('label', { class: 'check' }, h('inp
 const LIMITS = [
   ['linesPerSec', 'Log lines a second', 'n', true],
   ['bytesPerSec', 'Log bytes a second', 'kb', true],
+  ['spansPerSec', 'Spans a second', 'n', true],
+  ['profileBytesPerSec', 'Profile bytes a second', 'kb', true],
   ['streams', 'Log streams', 'n'],
   ['storedBytes', 'Stored log bytes', 'bytes'],
   ['retention', 'Longest retention', 'days'],

@@ -1,9 +1,10 @@
 // How long history is kept (a Settings section), and a chart of one feed's history.
-import { h, addStyle, api, attempt, buttons, bytes, field, provLocked, provBadge } from '/static/app.js';
+import { h, addStyle, api, attempt, buttons, bytes, field, provLocked, provBadge, toast } from '/static/app.js';
 
 addStyle(`
 .hs-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 0.5rem; align-items: end; }
-.hs-rule { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr auto auto; gap: 0.5rem; align-items: end; }
+.hs-rule { display: grid; grid-template-columns: 2fr repeat(6, 1fr) auto auto; gap: 0.5rem; align-items: end; }
+@media (max-width: 900px) { .hs-rule { grid-template-columns: 1fr 1fr 1fr; } .hs-rule label:first-child { grid-column: 1 / -1; } }
 .hs-rule .check { margin-bottom: 0.5rem; white-space: nowrap; }
 .hs-box { border: 0; padding: 0; margin: 0; min-width: 0; }
 .hs-box:disabled { opacity: 0.55; } /* the server's apply until the organization has its own */
@@ -51,6 +52,9 @@ export async function historySection(server, orgName) {
 function historyForm(set, save, lead) {
   const raw = num(days(set.raw), { required: true }), del = num(days(set.delete), { required: true });
   const logs = num(days(set.logs), { required: true });
+  // Spans and profiles (spanstore.go): their times, as the Rules profile set them (Small keeps them shorter).
+  const traces = num(days(set.traces ?? 7 * DAY), { required: true }), rawProfiles = num(days(set.rawProfiles ?? DAY), { required: true });
+  const profiles = num(days(set.profiles ?? 30 * DAY), { required: true });
   const stageBox = h('div'), ruleBox = h('div');
   const stageRow = st => {
     const row = h('div', { class: 'hs-row' },
@@ -65,6 +69,9 @@ function historyForm(set, save, lead) {
       field('As received (days)', num(r.raw != null ? days(r.raw) : '', { placeholder: 'Default', class: 'raw' })),
       field('Delete after (days)', num(r.delete != null ? days(r.delete) : '', { placeholder: 'Default', class: 'del' })),
       field('Log lines (days)', num(r.logs != null ? days(r.logs) : '', { placeholder: 'Default', class: 'logs' })),
+      field('Spans (days)', num(r.traces != null ? days(r.traces) : '', { placeholder: 'Default', class: 'traces' })),
+      field('Raw profiles (days)', num(r.rawProfiles != null ? days(r.rawProfiles) : '', { placeholder: 'Default', class: 'rawProfiles' })),
+      field('Profiles (days)', num(r.profiles != null ? days(r.profiles) : '', { placeholder: 'Default', class: 'profiles' })),
       h('label', { class: 'check' }, h('input', { type: 'checkbox', checked: !!r.off, class: 'off' }), "Don't save"),
       h('button', { type: 'button', 'aria-label': 'Remove this exception', onclick: () => row.remove() }, '✕'));
     ruleBox.append(row);
@@ -78,10 +85,12 @@ function historyForm(set, save, lead) {
       const opt = v => v === '' ? undefined : Math.round(v * DAY);
       const body = {
         raw: Math.round(raw.value * DAY), delete: Math.round(del.value * DAY), logs: Math.round(logs.value * DAY),
+        traces: Math.round(traces.value * DAY), rawProfiles: Math.round(rawProfiles.value * DAY), profiles: Math.round(profiles.value * DAY),
         stages: [...stageBox.children].map(r => ({ after: Math.round(val(r, 'after') * DAY), every: Math.round(val(r, 'every') * 60) }))
           .sort((a, b) => a.after - b.after),
         rules: Object.fromEntries([...ruleBox.children].map(r => [val(r, 'key').trim(),
-          { raw: opt(val(r, 'raw')), delete: opt(val(r, 'del')), logs: opt(val(r, 'logs')), off: r.querySelector('.off').checked }])),
+          { raw: opt(val(r, 'raw')), delete: opt(val(r, 'del')), logs: opt(val(r, 'logs')), traces: opt(val(r, 'traces')),
+            rawProfiles: opt(val(r, 'rawProfiles')), profiles: opt(val(r, 'profiles')), off: r.querySelector('.off').checked }])),
       };
       await attempt(() => save(body), 'History settings saved');
     },
@@ -91,6 +100,9 @@ function historyForm(set, save, lead) {
       h('button', { type: 'button', onclick: () => stageRow({ after: 30 * DAY, every: 3600 }) }, 'Add a stage')),
     field('Delete after (days)', del, '0 keeps it forever.'),
     field('Keep log lines for (days)', logs, 'For modules that write logs. 0 keeps them until the log store is full.'),
+    field('Keep spans for (days)', traces, 'Traces, kept in the log store too. 7 days by default, 3 with the Small profile under Rules. 0 keeps them until the log store is full.'),
+    field('Keep raw profiles for (days)', rawProfiles, 'Profiles as they came. After this they are merged into one a minute for each service and type. 1 day by default, 0.25 with the Small profile.'),
+    field('Keep profiles for (days)', profiles, 'Merged profiles. 30 days by default, 7 with the Small profile. 0 keeps them until the log store is full.'),
     h('fieldset', {}, h('legend', {}, 'Exceptions'),
       h('p', { class: 'hint' }, 'For a module everywhere (logs), or one feed (desk/logs, server/weather). Empty boxes follow the settings above; a feed\'s exception wins over its module\'s.'),
       ruleBox, h('button', { type: 'button', onclick: () => ruleRow('') }, 'Add an exception'))),
@@ -219,4 +231,46 @@ export async function recordingSection() {
       },
     }, box, h('button', { type: 'button', onclick: () => row() }, 'Add a rule'),
     buttons(h('button', { class: 'primary' }, 'Save recording rules'))));
+}
+
+// Traces (a Settings section): tail sampling, off by default, with what it kept and dropped so far.
+export async function tracesSection() {
+  const t = await api('/sampling');
+  const MB = 1 << 20, c = t.counts || {}, n = v => (v || 0).toLocaleString();
+  const on = h('input', { type: 'checkbox', checked: t.tailSampling }), errors = h('input', { type: 'checkbox', checked: t.keepErrors });
+  const slow = num(t.slowerThan, { required: true, max: 86400 }), share = num(t.share, { required: true, max: 100 });
+  const wait = num(t.wait, { required: true, min: 1, max: 600, step: 1 }), mem = num(+(t.memory / MB).toFixed(1), { required: true, min: 1 });
+  const svcBox = h('div');
+  const svcRow = (name = '', v = '') => {
+    const row = h('div', { class: 'hs-row' },
+      field('Service', h('input', { value: name, required: true, maxlength: 128, class: 'svc', placeholder: 'checkout' })),
+      field('Share kept (%)', num(v, { required: true, max: 100, class: 'share' })),
+      h('button', { type: 'button', 'aria-label': 'Remove this service', onclick: () => row.remove() }, '✕'));
+    svcBox.append(row);
+  };
+  Object.entries(t.services || {}).sort().forEach(([k, v]) => svcRow(k, v));
+  return h('section', {}, h('h3', {}, 'Traces'),
+    h('p', { class: 'hint' }, 'Tail sampling keeps some traces whole and drops the rest whole: each trace\'s spans wait until it seems done, then it\'s kept if a span failed, if it was slow, or by chance. Waiting spans are kept on disk too, so a crash doesn\'t lose them. Off, every span is kept.'),
+    h('form', {
+      'data-setting': 'traces', // a provisioning file may set it (app.js)
+      onsubmit: async e => {
+        e.preventDefault();
+        const svcs = [...svcBox.children].map(r => [r.querySelector('.svc').value.trim(), +r.querySelector('.share').value]);
+        const twice = svcs.find(([n], i) => svcs.findIndex(([m]) => m === n) !== i);
+        if (twice) return toast(`The service ${twice[0]} is in the list twice`, true);
+        const body = { tailSampling: on.checked, keepErrors: errors.checked, slowerThan: +slow.value, share: +share.value,
+          services: Object.fromEntries(svcs), wait: Math.round(wait.value), memory: Math.round(mem.value * MB) };
+        await attempt(() => api('/sampling', { method: 'PUT', body }), 'Trace settings saved');
+      },
+    }, h('label', { class: 'check' }, on, 'Tail sampling'),
+    h('p', { class: 'hint' }, `Since UniDash started (in a cluster, every instance's added up): ${n(c.kept)} traces kept and ${n(c.dropped)} dropped, ${n(c.spansDropped)} spans dropped; ${n(c.spansWaiting)} spans waiting now.`),
+    h('label', { class: 'check' }, errors, 'Keep every trace with an error'),
+    field('Keep every trace slower than (seconds)', slow, 'From its first span\'s start to its last one\'s end. 0 keeps none for being slow.'),
+    field('Share of the rest kept (%)', share, 'Picked by trace id, so every instance of a cluster picks the same traces.'),
+    h('fieldset', {}, h('legend', {}, 'Shares by service'),
+      h('p', { class: 'hint' }, 'A share of its own for the traces a service starts (by its root span), instead of the one above.'),
+      svcBox, h('button', { type: 'button', onclick: () => svcRow() }, 'Add a service')),
+    field('Wait after a trace\'s last span (seconds)', wait, 'Spans of a trace that come later follow its decision for 10 minutes.'),
+    field('Memory for waiting spans (MB)', mem, 'When it\'s full, the traces that have waited longest are decided early. 32 MB with the Small profile under Rules, 512 MB otherwise.'),
+    buttons(h('button', { class: 'primary' }, 'Save trace settings'))));
 }

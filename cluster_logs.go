@@ -109,9 +109,10 @@ type (
 		Fields []byte
 	}
 	wireStream struct {
-		ID     int64
-		Labels map[string]string
-		Org    int
+		ID             int64
+		Labels         map[string]string
+		Org            int
+		Oldest, Newest int64 // its lines' times this source holds (logStream's), 0 for none or not known
 	}
 	wireLine struct {
 		Stream, TS int64
@@ -122,6 +123,7 @@ type (
 		IDs      []int64
 		From, To int64
 		Backward bool
+		Trace    string // a trace id: only the chunks whose filter may hold it (spanstore.go); an older instance reads all
 	}
 	lineBatch struct {
 		Lines []wireLine
@@ -593,6 +595,10 @@ func (c *logCluster) allStreams() []*logStream {
 				out = append(out, st)
 			}
 			st.holders[srcs[i].name()] = w.ID
+			if w.Oldest != 0 && (st.oldest == 0 || w.Oldest < st.oldest) {
+				st.oldest = w.Oldest
+			}
+			st.newest = max(st.newest, w.Newest)
 		}
 	}
 	slices.SortFunc(out, func(a, b *logStream) int { return cmp.Compare(a.id, b.id) })
@@ -656,7 +662,7 @@ func (h *cursorHeap) Pop() any {
 
 // lines is logStore.lines over the cluster's streams: each source's lines of them, merged in time order, the
 // copies of a line its replicas keep given once.
-func (c *logCluster) lines(ctx context.Context, streams []*logStream, from, to int64, backward bool, fn func(s *logStream, e *logEntry) bool) error {
+func (c *logCluster) lines(ctx context.Context, streams []*logStream, from, to int64, backward bool, trace string, fn func(s *logStream, e *logEntry) bool) error {
 	srcs := map[string]logSource{}
 	for _, src := range c.sources() {
 		srcs[src.name()] = src
@@ -699,7 +705,7 @@ func (c *logCluster) lines(ctx context.Context, streams []*logStream, from, to i
 			if name == sharedName {
 				heads.Wait()
 			}
-			cur.err = srcs[name].lines(ctx, linesRequest{list, from, to, backward}, func(b []wireLine) bool {
+			cur.err = srcs[name].lines(ctx, linesRequest{list, from, to, backward, trace}, func(b []wireLine) bool {
 				took()
 				select {
 				case cur.ch <- b:
@@ -1098,9 +1104,12 @@ func (l localSource) name() string { return l.self }
 
 func (l localSource) streams(context.Context) ([]wireStream, error) {
 	var out []wireStream
-	for _, st := range l.ls.localStreams(func(map[string]string) bool { return true }) {
-		out = append(out, wireStream{st.id, st.labels, st.org})
+	list := l.ls.localStreams(func(map[string]string) bool { return true })
+	l.ls.mu.Lock()
+	for _, st := range list {
+		out = append(out, wireStream{st.id, st.labels, st.org, st.oldest, st.newest})
 	}
+	l.ls.mu.Unlock()
 	return out, nil
 }
 
@@ -1115,7 +1124,7 @@ func (l localSource) lines(ctx context.Context, in linesRequest, emit func([]wir
 	l.ls.mu.Unlock()
 	var batch []wireLine
 	stopped := false
-	err := l.ls.localLines(ctx, streams, in.From, in.To, in.Backward, func(s *logStream, e *logEntry) bool {
+	err := l.ls.localLinesOf(ctx, streams, in.From, in.To, in.Backward, in.Trace, func(s *logStream, e *logEntry) bool {
 		if batch = append(batch, wireLine{s.id, e.ts, e.line, e.fields}); len(batch) < 512 {
 			return true
 		}
@@ -1130,7 +1139,7 @@ func (l localSource) lines(ctx context.Context, in linesRequest, emit func([]wir
 }
 
 func (l localSource) tail(ctx context.Context, emit func(tailBatch) bool) error {
-	t, stop := l.ls.localTail(func(*logStream) bool { return true })
+	t, stop := l.ls.localTail(func(st *logStream) bool { return isLogStream(st.labels) }) // tails are LogQL's: no spans or profiles
 	defer stop()
 	tick := time.NewTicker(200 * time.Millisecond)
 	defer tick.Stop()

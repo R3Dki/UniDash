@@ -59,7 +59,15 @@ type Manifest struct {
 	Tables map[string]Columns `json:"tables,omitempty"`
 	// Logs says its messages are log lines, kept in the log store instead (see logstore.go).
 	Logs *LogSpec `json:"logs,omitempty"`
+	// Traces and Profiles say it may print {"spans": [...]} and {"profiles": [...]}, kept in the log store's span and
+	// profile streams (spanstore.go).
+	Traces   *SignalSpec `json:"traces,omitempty"`
+	Profiles *SignalSpec `json:"profiles,omitempty"`
 }
+
+// spools says whether an agent keeps the module's messages until the server says they're saved: those of modules
+// with logs, traces or profiles.
+func (m *Manifest) spools() bool { return m.Logs != nil || m.Traces != nil || m.Profiles != nil }
 
 // Columns maps a column, a key of the module's messages or a path into them like "temps.cpu",
 // to its type.
@@ -181,6 +189,17 @@ func (m *Manifest) check(id string) error {
 			return errors.New("a module with logs can't have a table too")
 		}
 		if err := m.Logs.check(); err != nil {
+			return err
+		}
+	}
+	for what, sp := range map[string]*SignalSpec{"traces": m.Traces, "profiles": m.Profiles} {
+		if sp == nil {
+			continue
+		}
+		if len(m.Table) > 0 || len(m.Tables) > 0 {
+			return fmt.Errorf("a module with %s can't have a table too", what)
+		}
+		if err := sp.check(what); err != nil {
 			return err
 		}
 	}

@@ -15,8 +15,11 @@ func (s *Server) logRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/query/tail", s.getQueryTail)
 	mux.HandleFunc("POST /api/query/delete", s.admin(s.postQueryDelete)) // an organization's admins delete its lines only
 	s.lokiRoutes(mux)
+	s.profileRoutes(mux) // profileapi.go: /api/profiles and Pyroscope's query API
 	mux.HandleFunc("POST /loki/api/v1/push", s.pushHandler("loki"))
 	mux.HandleFunc("POST /v1/logs", s.pushHandler("otlp"))
+	s.signalRoutes(mux) // push.go: spans and profiles
+	s.spanRoutes(mux)   // spanapi.go: TraceQL, traces, the service graph, and Tempo's API
 	mux.HandleFunc("GET /api/tokens", s.admin(s.listTokens))
 	mux.HandleFunc("POST /api/tokens", s.admin(s.createToken))
 	mux.HandleFunc("DELETE /api/tokens/{id}", s.admin(s.deleteToken))

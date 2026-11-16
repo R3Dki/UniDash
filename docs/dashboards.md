@@ -51,7 +51,7 @@ Stars and home are per user, so visitors who aren't logged in don't get them.
 
 On a dashboard, move the mouse (or tap) and the menu button shows at the bottom left: it lists your dashboards and
 has *All dashboards and playlists*, *Edit this dashboard*, *Dashboard settings*, *Export this dashboard*,
-*Explore logs*, *Server settings* (for admins; *Organization settings* for an organization's admins) and your
+*Explore*, *Server settings* (for admins; *Organization settings* for an organization's admins) and your
 account. With [organizations](organizations.md) on, someone in several gets an *Organization* picker at the top.
 
 Widgets work like any page: buttons, menus and charts respond to the mouse, touch and keyboard. Charts, graphs and
@@ -138,11 +138,23 @@ be changed while editing.
 
 ## Query panels
 
-A query panel is a widget made from a query instead of a module: LogQL on UniDash's own logs, or a data source's language. Add it from *Add widget* (*Built in → Query
+A query panel is a widget made from a query instead of a module: LogQL on UniDash's own logs, TraceQL on its
+[traces](traces.md), or a data source's language. Add it from *Add widget* (*Built in → Query
 panel*) and write the query in its *Edit* dialog; **Run** (or Ctrl+Enter) shows it in the preview.
 
 - **Visualization**: time series (lines or areas, stacked), bars (over time, or one per series), stat (with a
-  sparkline), gauge, bar gauge, table, logs, heatmap, pie, state timeline, status history, histogram or text.
+  sparkline), gauge, bar gauge, table, logs, heatmap, pie, state timeline, status history, histogram, text, traces,
+  service graph or flame graph.
+- **TraceQL**: set *Language* to TraceQL. A metrics query (ending in `| rate()`, `| quantile_over_time(duration, 0.95)`
+  and the like) charts like a LogQL metric query, with every visualization above that takes series; a search shows
+  the traces found as a table, whatever the visualization.
+- **Traces**: a TraceQL search's traces (up to *Limit*, 20 by default): root service and name, services, start,
+  duration, spans and errors, sortable; a click opens the trace in Explore.
+- **Service graph**: the services and the calls between them in the dashboard's time range (see
+  [Service graph](traces.md#service-graph)). It runs no query, so the editor hides it.
+- **Flame graph**: a profile type (the editor lists those of the last week) and labels (the query, like
+  `{service_name="shop"}`, or `{}` for all) merged over the
+  time range, as in [Explore's profiles](profiles.md#looking-at-them): zoom, find a function, its share.
 - **State timeline** and **status history**: each value becomes a state, a value mapping's text or else the number,
   colored by the mapping or the thresholds. The timeline draws a row of bands per series, each state lasting until
   the next point; the status history draws a cell per step. With thresholds, the legend lists their bands instead
@@ -152,14 +164,16 @@ panel*) and write the query in its *Edit* dialog; **Run** (or Ctrl+Enter) shows 
   marks some, like `50, 95, 99`.
 - **Text**: Markdown (headings, lists, links, tables, code) with the dashboard's `$variables` filled in. It runs no
   query, so the editor hides the source and query for it.
-- **Source**: *UniDash (LogQL)*, the server's own log store, or a data-source module installed as a server source:
+- **Source**: *UniDash*, the server's own log store (LogQL or TraceQL), or a data-source module installed as a server source:
   [prometheus](../../UniDash-Modules/modules/prometheus) (PromQL), [sql](../../UniDash-Modules/modules/sql)
   (PostgreSQL, MySQL, SQLite), [influxdb](../../UniDash-Modules/modules/influxdb) (InfluxQL, Flux, SQL) or
   [jsonapi](../../UniDash-Modules/modules/jsonapi). The query is then in that source's language, keeping its lines
   (at most 4096 bytes). Rows without a time column show as a table, whatever the visualization. Any module with a
   hidden `query` action that `returns: "json"` is listed (see [Making modules](modules.md#data-sources)).
 - **Query**: `$name` and `${name}` are the dashboard's variables. *Step* is the seconds between points (empty:
-  automatic); *Lines* limits log queries.
+  automatic); *Limit* is the lines of a log query or the traces of a search. Traces, service graph and flame graph
+  draw their own way, so the editor hides the display options, thresholds, mappings, overrides, transformations and
+  data links for them.
 - **Display**: unit, decimals, min and max; *One value per series* (last, mean, max, min, total, count) for stats,
   gauges, pies and tables; the legend (none, list, or a table with last, mean and max); a series name like
   `{{level}} on {{host}}`; *Annotations*: time series and bars over time show the
@@ -186,8 +200,8 @@ panel*) and write the query in its *Edit* dialog; **Run** (or Ctrl+Enter) shows 
 
   The logs visualization has none (show the lines as a table for links), and text has no data to point at: write
   links in its Markdown instead.
-- The ⋯ button shows the data as a table with a CSV download, the query with its stats and timing, and opens it in
-  Explore.
+- The ⋯ button shows the data as a table with a CSV download (not for the service graph or a flame graph), the query
+  with its stats and timing, and opens it in Explore (logs, traces or profiles).
 - It refreshes every step (at least every 10 seconds) while the page is in sight, and when the time range or variables
   change.
 
@@ -340,8 +354,9 @@ size. Dragging and resizing widgets needs a bigger screen; the settings work eve
 
 ## Exploring logs
 
-*Explore logs* in the menu opens `/explore`, a page for searching the log store with LogQL (see the README's
-[Searching logs](../README.md#searching-logs)). It only shows the feeds you may see.
+*Explore* in the menu opens `/explore`, a page for searching the log store with LogQL (see the README's
+[Searching logs](../README.md#searching-logs)). It only shows the feeds you may see. The switch at the top goes to
+[Traces](traces.md#looking-at-traces) and [Profiles](profiles.md#looking-at-them).
 
 - **Query**: type a query and press Enter (Shift+Enter adds a line). Typing `{` suggests label names, and inside
   quotes a label's values; Ctrl+Space suggests at any point. **Labels** opens the label browser: pick labels and values
@@ -355,6 +370,7 @@ size. Dragging and resizing widgets needs a bigger screen; the settings work eve
 - **Patterns** groups the lines into patterns (`<_>` where they differ), each with a count and a sparkline. Click one
   to show only its lines (`|>`), or **−** to leave them out (`!>`).
 - **Fields** lists the fields found in JSON and key=value lines, with their top values to filter by.
+- A line with a `trace_id` label or field (OpenTelemetry's logs have one) has *Open trace*, which shows that trace.
 - **Metric queries**, like `sum by (level) (rate({module="logs"} [5m]))`, show a chart with last, mean and max per
   series, and the numbers in a table. A query that returns one number shows it large.
 - The address holds the query and time range, so **Copy link** shares exactly this view.

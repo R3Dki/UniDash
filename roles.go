@@ -44,7 +44,9 @@ func roleFor(path string) string {
 	switch {
 	case strings.HasPrefix(path, "/api/cluster/"):
 		return ""
-	case strings.HasPrefix(path, "/api/agent/"), path == "/loki/api/v1/push", path == "/v1/logs":
+	case strings.HasPrefix(path, "/api/agent/"), path == "/loki/api/v1/push", path == "/v1/logs", path == "/v1/traces", path == "/v1/profiles",
+		path == "/v1development/profiles", path == "/api/v2/spans", path == "/api/v1/spans", path == "/api/traces", path == "/ingest",
+		path == "/push.v1.PusherService/Push": // push.go
 		return "ingest"
 	case path == "/api/query", strings.HasPrefix(path, "/api/query/"), strings.HasPrefix(path, "/loki/api/"), strings.HasPrefix(path, "/api/v1/"):
 		return "query"

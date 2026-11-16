@@ -221,6 +221,18 @@ stream's owners on the ring.
   and their stream numbers never clash. Chunks moved before an instance joined a cluster keep their names, and are
   still read.
 
+**Spans and profiles** ([docs/traces.md](traces.md)) are streams of the same store, so all of this holds for them: their
+copies, quorum, queries, deletes and retention. Finding a trace asks every live ingester, and each reads only the
+chunks whose trace id filter may hold it.
+
+With **tail sampling** on ([docs/traces.md](traces.md#tail-sampling)), spans first go to the owner of their trace, the
+first live ingester for `trace:<id>` on the ring, where the trace's spans wait and it's decided; its kept spans then
+go to their streams' owners as above. The instance a span came in on answers its sender once the owner has it waiting
+in its journal, synced to disk with *safe* durability. An owner that doesn't answer is passed over for the next one,
+so a trace whose owner goes down (or that an instance joining takes over) while its spans come in may be decided
+twice, a part on each. In either storage mode this holds the same, and *Settings → Traces* adds up every instance's
+counts.
+
 **Losing an ingester for good** (a dead disk, say): 15 seconds after it stops answering it's off the ring, and its
 streams get a new owner for new lines. Their older lines are on the other copies, but those lines have one copy fewer
 from then on: UniDash doesn't copy them again. With 3 copies, losing one leaves at least 2 of everything; with 1,
@@ -268,7 +280,8 @@ them still find them. No instance reads the bucket to check.
   that's down keeps its own: delete again once it's back. An organization's administrator's delete reaches only its
   own streams.
 - **Retention** runs every 10 minutes on the holder of the compact lease, which deletes the chunks past each feed's
-  time, as its organization's history settings say, from the index, then their objects from the bucket.
+  time (for log lines, spans and profiles each), as its organization's history settings say, from the index, then
+  their objects from the bucket.
   Organizations' longest retention and stored bytes
   ([limits](organizations.md#limits)) apply there too, every 10 minutes on the same instance. The size limit under
   *Rules* applies to each instance's own disk, not to the bucket. While no instance with the `compact` role is up,
@@ -279,6 +292,8 @@ them still find them. No instance reads the bucket to check.
   downloaded. Each ingester's disk holds its recent lines and held chunks, usually a few minutes' worth. Owners
   upload in the background, a stream at a time, so a slow bucket holds up uploads but not writing.
 - **Backups** don't hold the chunks or their index: back up the bucket, and the database with `pg_dump`.
+- **Spans and profiles** are stored the same way. The index keeps each span chunk's trace id filter
+  (`unidash_log_chunks.filter`), so finding a trace downloads only the chunks that may hold it.
 
 **Switching to shared** (*Settings → Cluster*): each instance copies the chunks in its `logs.sqlite`, those it moved
 to the bucket included, into shared storage once, as soon as it learns of the change or on its next start. It then

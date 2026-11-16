@@ -14,6 +14,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -35,6 +36,31 @@ type HistorySettings struct {
 	Delete int64                  `json:"delete"` // seconds after which everything goes; 0 = never
 	Logs   int64                  `json:"logs"`   // seconds log lines are kept (modules with logs); 0 = until the store is full
 	Rules  map[string]HistoryRule `json:"rules"`  // by module ("system") or by feed ("desk/system"); the feed wins
+	// Spans and profiles are kept in the log store too (spanstore.go), for these many seconds; 0 = until it's full.
+	Traces      int64 `json:"traces"`
+	RawProfiles int64 `json:"rawProfiles"` // profiles as they came, before they're merged per minute
+	Profiles    int64 `json:"profiles"`
+
+	noSignals bool // an organization's provisioned settings left those three out: they take the server's (putServer)
+}
+
+// signalTimesLeftOut says whether history settings as JSON (an organization's own, saved before spans and profiles,
+// or a provisioning file's) leave out all three times for spans and profiles.
+func signalTimesLeftOut(raw []byte) bool {
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(raw, &keys) != nil {
+		return false
+	}
+	_, a := keys["traces"]
+	_, b := keys["rawProfiles"]
+	_, c := keys["profiles"]
+	return !a && !b && !c
+}
+
+// withSignalTimes is h with the server's times for spans and profiles.
+func (h HistorySettings) withSignalTimes(server *HistorySettings) *HistorySettings {
+	h.Traces, h.RawProfiles, h.Profiles, h.noSignals = server.Traces, server.RawProfiles, server.Profiles, false
+	return &h
 }
 
 type HistoryStage struct {
@@ -48,17 +74,41 @@ type HistoryRule struct {
 	Delete *int64 `json:"delete,omitempty"`
 	Logs   *int64 `json:"logs,omitempty"`
 	Off    bool   `json:"off,omitempty"` // not saved from now on
+
+	Traces      *int64 `json:"traces,omitempty"`
+	RawProfiles *int64 `json:"rawProfiles,omitempty"`
+	Profiles    *int64 `json:"profiles,omitempty"`
 }
 
 var defaultHistory = HistorySettings{Raw: 7 * day, Stages: []HistoryStage{{7 * day, 300}, {90 * day, 3600}}, Delete: 730 * day,
-	Logs: 30 * day, Rules: map[string]HistoryRule{}}
+	Logs: 30 * day, Rules: map[string]HistoryRule{}, Traces: 7 * day, RawProfiles: day, Profiles: 30 * day}
+
+// historyProfiles are the times for spans and profiles each Rules profile brings (Traces, RawProfiles, Profiles):
+// picking the Small one keeps them shorter, as a Raspberry Pi has less disk.
+var historyProfiles = map[string][3]int64{"small": {3 * day, 6 * 3600, 7 * day}, "server": {7 * day, day, 30 * day}, "cluster": {7 * day, day, 30 * day}}
+
+// useProfile sets the times for spans and profiles to those of a Rules profile.
+func (h *HistorySettings) useProfile(profile string) {
+	if p, ok := historyProfiles[profile]; ok {
+		h.Traces, h.RawProfiles, h.Profiles = p[0], p[1], p[2]
+	}
+}
 
 // logsOf returns how many seconds a feed's log lines are kept (0 = until the store is full).
-func (h *HistorySettings) logsOf(feed, module string) int64 {
-	keep := h.Logs
+func (h *HistorySettings) logsOf(feed, module string) int64 { return h.keepOf(feed, module, "") }
+
+// keepOf returns how many seconds a feed keeps its entries of a kind (spanstore.go): log lines (""), spans ("span"),
+// profiles ("profile"), or profiles as they came ("rawprofile"). 0 = until the store is full.
+func (h *HistorySettings) keepOf(feed, module, kind string) int64 {
+	pick := func(logs, traces, raw, profiles *int64) *int64 {
+		return map[string]*int64{"": logs, "span": traces, "rawprofile": raw, "profile": profiles}[kind]
+	}
+	keep := *pick(&h.Logs, &h.Traces, &h.RawProfiles, &h.Profiles)
 	for _, key := range []string{module, feed} {
-		if r, ok := h.Rules[key]; ok && r.Logs != nil {
-			keep = *r.Logs
+		if r, ok := h.Rules[key]; ok {
+			if v := pick(r.Logs, r.Traces, r.RawProfiles, r.Profiles); v != nil {
+				keep = *v
+			}
 		}
 	}
 	return keep
@@ -97,7 +147,7 @@ func (h *HistorySettings) stageFor(age int64) int64 {
 }
 
 func (h *HistorySettings) check() error {
-	if h.Raw < 0 || h.Delete < 0 || h.Logs < 0 {
+	if h.Raw < 0 || h.Delete < 0 || h.Logs < 0 || h.Traces < 0 || h.RawProfiles < 0 || h.Profiles < 0 {
 		return errors.New("times can't be negative")
 	}
 	if len(h.Stages) > 10 || len(h.Rules) > 1000 {
@@ -112,7 +162,7 @@ func (h *HistorySettings) check() error {
 		if !nameRe.MatchString(key) && !validFeed(key) || strings.HasPrefix(key, "*/") {
 			return fmt.Errorf("exception %q: use a module like system or a feed like desk/system", key)
 		}
-		if r.Raw != nil && *r.Raw < 0 || r.Delete != nil && *r.Delete < 0 || r.Logs != nil && *r.Logs < 0 {
+		if slices.ContainsFunc([]*int64{r.Raw, r.Delete, r.Logs, r.Traces, r.RawProfiles, r.Profiles}, func(v *int64) bool { return v != nil && *v < 0 }) {
 			return fmt.Errorf("exception %q: times can't be negative", key)
 		}
 	}
@@ -227,9 +277,9 @@ func (s *Server) historyByFeed() func(feed string) *HistorySettings {
 	}
 }
 
-// logsKeepIn is logsKeep (audit.go) for each organization: how many seconds its feed keeps its log lines, as the
-// settings it follows say.
-func (s *Server) logsKeepIn() func(org int, feed, module string) int64 {
+// logsKeepIn is logsKeep (audit.go) for each organization: how many seconds its feed keeps its log lines, spans
+// or profiles (kind, as keepOf), as the settings it follows say.
+func (s *Server) logsKeepIn() func(org int, feed, module, kind string) int64 {
 	var server HistorySettings
 	own := map[int]*HistorySettings{}
 	s.st.view(func(st *State) {
@@ -241,33 +291,41 @@ func (s *Server) logsKeepIn() func(org int, feed, module string) int64 {
 		}
 	})
 	keep := map[int]func(feed, module string) int64{0: s.logsKeep(server)}
+	sets := map[int]*HistorySettings{0: &server}
 	for id, h := range own {
-		keep[id] = s.logsKeep(*h)
+		keep[id], sets[id] = s.logsKeep(*h), h
 	}
-	return func(org int, feed, module string) int64 {
-		if k := keep[orgID(org)]; k != nil {
-			return k(feed, module)
+	return func(org int, feed, module, kind string) int64 {
+		id := orgID(org)
+		if keep[id] == nil {
+			id = 0 // it follows the server's
 		}
-		return keep[0](feed, module)
+		if kind != "" {
+			return sets[id].keepOf(feed, module, kind)
+		}
+		return keep[id](feed, module)
 	}
 }
 
-// retainLogs deletes the lines in ls past the time their organization's feed keeps them (keep, 0 = forever), and
-// returns, by feed, the shortest time any organization keeps it, for the results cache.
-func retainLogs(ls *logStore, now int64, keep func(org int, feed, module string) int64) (map[string]int64, error) {
+// retainLogs deletes the lines, spans and profiles in ls past the time their organization's feed keeps them (keep,
+// 0 = forever), and returns, by feed, the shortest time any organization keeps its log lines, for the results cache.
+func retainLogs(ls *logStore, now int64, keep func(org int, feed, module, kind string) int64) (map[string]int64, error) {
 	shortest := map[string]int64{}
 	var errs []error
 	for of, module := range ls.orgFeeds() {
-		k := keep(of.org, of.feed, module)
-		if k <= 0 {
-			continue
+		for _, kind := range streamKinds {
+			k := keep(of.org, of.feed, module, kind)
+			if k <= 0 {
+				continue
+			}
+			if s, ok := shortest[of.feed]; kind == "" && (!ok || k < s) {
+				shortest[of.feed] = k
+			}
+			cond, like := kindWhere(kind) // spanstore.go
+			_, err := ls.sql.Exec("DELETE FROM chunks WHERE t1 < ? AND stream IN (SELECT id FROM streams WHERE org = ? AND feed = ? AND "+cond+")",
+				(now-k)*1e9, orgID(of.org), of.feed, like)
+			errs = append(errs, err)
 		}
-		if s, ok := shortest[of.feed]; !ok || k < s {
-			shortest[of.feed] = k
-		}
-		_, err := ls.sql.Exec("DELETE FROM chunks WHERE t1 < ? AND stream IN (SELECT id FROM streams WHERE org = ? AND feed = ?)",
-			(now-k)*1e9, orgID(of.org), of.feed)
-		errs = append(errs, err)
 	}
 	return shortest, errors.Join(errs...)
 }
@@ -300,6 +358,11 @@ func (s *Server) historyLoop() {
 				log.Printf("log store: %v", err)
 			}
 			s.retainOrgs(ls, now) // quota.go: organizations' retention and stored bytes
+			// profiles.go: profiles past Raw profiles merged per stream and minute
+			s.compactProfiles(ls, now)
+			if err := ls.refreshTimes(); err != nil { // streams' first and last after the deletes and rewrites above
+				log.Printf("log store: %v", err)
+			}
 			ls.cacheRetained(now, func(feed, _ string) int64 { return shortest[feed] })
 		}
 		backupMu.Unlock()

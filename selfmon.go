@@ -9,6 +9,8 @@ import (
 // The server watches itself: every 10 seconds the built-in feed server/unidash says how the log
 // store is doing (lines in, how far behind writing is, memory, disk, and with object storage
 // uploads, failures and cache hits in those 10 seconds) and how much memory the server uses.
+// With tail sampling (tailsample.go), it says too how many traces were kept and dropped and spans dropped in
+// those 10 seconds, and how many spans wait to be decided.
 // It's saved like any module's data, so it can be charted and alerted on.
 
 const selfModule = "unidash"
@@ -17,7 +19,8 @@ var selfManifest = Manifest{Name: "UniDash", Description: "The server itself: it
 	Size: [2]int{4, 3}, Interval: 10, Capabilities: []string{"read"},
 	Table: Columns{"logs.lines": "int", "logs.rate": "real", "logs.streams": "int", "logs.memory": "int", "logs.behind": "int",
 		"logs.store": "int", "logs.chunks": "int", "logs.queries": "int", "logs.queryMs": "real", "memory": "int", "goroutines": "int",
-		"logs.uploads": "int", "logs.uploadBytes": "int", "logs.uploadErrors": "int", "logs.cacheHits": "int", "logs.cacheMisses": "int", "logs.fetchBytes": "int"}}
+		"logs.uploads": "int", "logs.uploadBytes": "int", "logs.uploadErrors": "int", "logs.cacheHits": "int", "logs.cacheMisses": "int", "logs.fetchBytes": "int",
+		"traces.kept": "int", "traces.dropped": "int", "traces.spansWaiting": "int", "traces.spansDropped": "int"}}
 
 func init() {
 	if err := selfManifest.check(selfModule); err != nil {
@@ -31,6 +34,7 @@ func (s *Server) selfLoop() {
 	tick := time.NewTicker(10 * time.Second)
 	defer tick.Stop()
 	var lastLines, lastQueries, lastMs int64
+	var lastTail map[string]int64
 	last := time.Now()
 	for {
 		select {
@@ -56,6 +60,12 @@ func (s *Server) selfLoop() {
 			lastLines, lastQueries, lastMs = lines, queries, ms
 			ls.bucketStats(st)
 			msg["logs"] = st
+			if ls.sampler != nil {
+				c := ls.sampler.counts()
+				msg["traces"] = map[string]int64{"kept": c["kept"] - lastTail["kept"], "dropped": c["dropped"] - lastTail["dropped"],
+					"spansWaiting": c["spansWaiting"], "spansDropped": c["spansDropped"] - lastTail["spansDropped"]}
+				lastTail = c
+			}
 		}
 		last = time.Now()
 		b, _ := json.Marshal(msg)

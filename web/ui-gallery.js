@@ -125,6 +125,55 @@ const services = {
   ],
 };
 
+// a trace: a request through the gateway to the services behind it (times in ns), and one of thousands of spans
+let spanNo = 0;
+const traceSpan = (parent, service, name, at, ms, more = {}) => ({ trace_id: '4bf92f3577b34da6a3ce929d0e0e4736', span_id: (++spanNo).toString(16).padStart(16, '0'),
+  parent_id: parent?.span_id, start: now * 1e6 + at * 1e6, dur: ms * 1e6, name, kind: parent ? 'client' : 'server', resource: { 'service.name': service }, ...more });
+const request = (() => {
+  const gw = traceSpan(null, 'api-gateway', 'GET /api/orders/42', 0, 48, { span: { 'http.method': 'GET', 'http.status_code': 200 } });
+  const auth = traceSpan(gw, 'auth', 'auth.Check', 1, 5, { events: [{ t: now * 1e6 + 2.9e6, name: 'cache miss', attrs: { key: 'session:42' } }] }), orders = traceSpan(gw, 'orders', 'orders.Get', 7, 38.5);
+  const cat = traceSpan(orders, 'catalog', 'catalog.Items', 21, 19);
+  return [gw, auth, traceSpan(auth, 'redis', 'GET session', 2, 0.8), orders, traceSpan(orders, 'postgres', 'SELECT orders', 8, 12), cat,
+    traceSpan(cat, 'redis', 'MGET item:*', 22, 1.6), traceSpan(cat, 'postgres', 'SELECT items', 24, 6, { status: 'error', status_message: 'deadlock detected',
+      events: [{ t: now * 1e6 + 29.5e6, name: 'exception', attrs: { 'exception.type': 'DeadlockError', 'exception.message': 'deadlock detected' } }] }),
+    traceSpan(cat, 'postgres', 'SELECT items (retry)', 31, 8.5), traceSpan(orders, 'orders', 'render', 41, 3.5, { kind: 'internal' })];
+})();
+const bigTrace = n => {
+  const out = [traceSpan(null, 'api-gateway', 'POST /api/import', 0, 9000)], names = ['parse', 'validate', 'INSERT row', 'cache.Set', 'notify'];
+  const svcs = ['orders', 'postgres', 'redis', 'catalog', 'auth', 'billing', 'search', 'kafka', 'mailer', 'images', 'cdn', 'geo', 'audit', 'ledger']; // past the 8 chart colors
+  for (let i = 1; i < n; i++) {
+    const p = out[Math.floor(noise(i * 7) * Math.min(i, 400))], at = (p.start - now * 1e6) / 1e6 + noise(i) * p.dur / 1e6 * 0.8;
+    out.push(traceSpan(p, svcs[i % svcs.length], names[i % 5], at, Math.max(0.05, (p.dur / 1e6 - (at - (p.start - now * 1e6) / 1e6)) * noise(i * 3)),
+      i % 97 ? {} : { status: 'error', status_message: 'timeout' }));
+  }
+  return out;
+};
+// a CPU profile from folded stacks ("main;serve;db.Query 120"), and the same an hour later for the diff
+const stacksTree = text => {
+  const root = { name: 'total', self: 0, total: 0, children: [] };
+  for (const [stack, n] of text.trim().split('\n').map(l => l.trim().split(' '))) {
+    let at = root;
+    root.total += +n;
+    for (const name of stack.split(';')) {
+      at = at.children.find(c => c.name === name) || at.children[at.children.push({ name, self: 0, total: 0, children: [] }) - 1];
+      at.total += +n;
+    }
+    at.self += +n;
+  }
+  return root;
+};
+const cpuStacks = `
+  runtime.main;main.main;net/http.(*Server).Serve;net/http.(*conn).serve;main.handleOrders;main.loadOrders;database/sql.(*DB).Query;runtime.netpoll 420
+  runtime.main;main.main;net/http.(*Server).Serve;net/http.(*conn).serve;main.handleOrders;main.loadOrders;encoding/json.Marshal;encoding/json.(*encodeState).reflectValue 260
+  runtime.main;main.main;net/http.(*Server).Serve;net/http.(*conn).serve;main.handleOrders;main.render;html/template.(*Template).Execute 180
+  runtime.main;main.main;net/http.(*Server).Serve;net/http.(*conn).serve;main.handleItems;main.loadItems;database/sql.(*DB).Query;runtime.netpoll 150
+  runtime.main;main.main;net/http.(*Server).Serve;net/http.(*conn).serve;main.handleItems;compress/gzip.(*Writer).Write;compress/flate.(*compressor).deflate 210
+  runtime.main;main.main;net/http.(*Server).Serve;net/http.(*conn).serve;net/http.(*response).finishRequest 40
+  runtime.gcBgMarkWorker;runtime.gcDrain;runtime.scanobject 190
+  runtime.gcBgMarkWorker;runtime.gcDrain;runtime.markroot 60
+  runtime.mcall;runtime.schedule;runtime.findRunnable 70`;
+const cpuNow = stacksTree(cpuStacks), cpuBefore = stacksTree(cpuStacks.replace(' 260', ' 120').replace(' 210', ' 330').replace(' 190', ' 90'));
+
 // 3D: a week of energy, a ripple surface, a spiral of points; and a server log that keeps growing
 const energy3d = days.map((day, i) => ({ day, solar: [2.1, 3.4, 1.2, 4.2, 3.8, 4.9, 5.2][i], grid: [5.1, 4.7, 5.2, 5.4, 5, 1.2, 0.8][i], battery: [1, 1.4, 0.6, 2, 1.7, 2.2, 2.5][i] }));
 const spiral = Array.from({ length: 120 }, (_, i) => ({ x: +((1 + i / 40) * Math.cos(i / 7)).toFixed(2), y: +((1 + i / 40) * Math.sin(i / 7)).toFixed(2), z: +(i / 10).toFixed(1), label: 'Sample ' + i, tone: i % 17 ? undefined : 'bad' }));
@@ -434,6 +483,16 @@ document.getElementById('main').append(
       ui.treemap(networks, { color: 'value', unit: '%', min: 0, max: 10, other: 0.01, label: 'DDoS attack share by network', detail: true })),
     wide('Network', "ui.network({ nodes: [{ id: 'gw', label: 'api-gateway', icon: 'cloud',\n  stats: { Requests: 288, Errors: 0 } }, …],\n  links: [{ from: 'gw', to: 'auth', value: 120 }, …] }, { unit: 'req/s' })\n// wheel or +/− to zoom, drag to pan or move a node",
       ui.network(services, { unit: 'req/s', label: 'Services', detail: true, height: 340 })),
+    wide('Trace waterfall', "ui.waterfall(spans, { onSelect: span => … })  // spans as /api/spans/trace/{id} gives them\n// ▸ or ← → fold, + unfolds all under a span, − folds it; click or Enter selects\nwf.set(spans)  // keeps what's folded and selected",
+      (() => {
+        const picked = ui.text('Click a span: it shows here.', { muted: true, size: 'sm' });
+        const wf = ui.waterfall(request, { label: 'GET /api/orders/42', onSelect: s => picked.set(`${s.resource['service.name']} · ${s.name}${s.status === 'error' ? ' · ' + s.status_message : ''}`) });
+        return ui.col(wf, ui.spread(picked, ui.segmented([['small', '10 spans'], ['big', '5,000 spans']], 'small', v => wf.set(v === 'big' ? bigTrace(5000) : request), { label: 'Trace' })));
+      })()),
+    two('Flame graph', "ui.flame(await api('/profiles/merge?type=…&q={…}'), { unit: 'nanoseconds' })\n// click a box to zoom in, find a function, ← → ↑ ↓ and Enter\nui.flame(tree, { icicle: true })  // from the top down",
+      ui.flame(cpuNow, { unit: 'samples', label: 'CPU' })),
+    demo('Flame graph: compare', "ui.flame(now, { base: before })\n// red grew, green shrank: by share of the total",
+      ui.flame(cpuNow, { base: cpuBefore, unit: 'samples', icicle: true, label: 'CPU, now against an hour ago' })),
     demo('3D charts', "ui.chart3d(rows, { x: 'day', unit: 'kWh', detail: true })  // drag to turn, wheel or pinch to zoom\nui.chart3d((x, y) => …, { type: 'surface', xRange: [-5, 5], yRange: [-5, 5] })\nui.chart3d(points, { type: 'scatter', spin: true })  // points: { x, y, z, label, tone }",
       ui.chart3d(energy3d, { x: 'day', unit: 'kWh', label: 'Energy this week', detail: true }),
       ui.chart3d((x, y) => Math.sin(Math.hypot(x, y) * 1.4) / (1 + Math.hypot(x, y) * 0.3), { type: 'surface', xRange: [-5, 5], yRange: [-5, 5], unit: 'm', label: 'Ripple', detail: true }),

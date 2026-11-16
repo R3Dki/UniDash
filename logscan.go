@@ -69,14 +69,25 @@ func (h *sourceHeap) Pop() any {
 // or with backward newest first, until fn returns false or ctx ends. Chunks are read one at a
 // time as the merge reaches them, so stopping early reads little.
 func (ls *logStore) lines(ctx context.Context, streams []*logStream, from, to int64, backward bool, fn func(s *logStream, e *logEntry) bool) error {
+	return ls.linesOf(ctx, streams, from, to, backward, "", fn)
+}
+
+// linesOf is lines that, given a trace id, skips the chunks whose trace id filter says they don't hold it
+// (spanstore.go). Heads, and chunks without a filter, are always read.
+func (ls *logStore) linesOf(ctx context.Context, streams []*logStream, from, to int64, backward bool, trace string, fn func(s *logStream, e *logEntry) bool) error {
 	if ls.cluster != nil { // the streams are the cluster's, from streamsWhere
-		return ls.cluster.lines(ctx, streams, from, to, backward, fn)
+		return ls.cluster.lines(ctx, streams, from, to, backward, trace, fn)
 	}
-	return ls.localLines(ctx, streams, from, to, backward, fn)
+	return ls.localLinesOf(ctx, streams, from, to, backward, trace, fn)
 }
 
 // localLines is lines for this store's own streams.
 func (ls *logStore) localLines(ctx context.Context, streams []*logStream, from, to int64, backward bool, fn func(s *logStream, e *logEntry) bool) error {
+	return ls.localLinesOf(ctx, streams, from, to, backward, "", fn)
+}
+
+// localLinesOf is linesOf for this store's own streams.
+func (ls *logStore) localLinesOf(ctx context.Context, streams []*logStream, from, to int64, backward bool, trace string, fn func(s *logStream, e *logEntry) bool) error {
 	h := &sourceHeap{backward: backward}
 	in := func(ts int64) bool { return ts >= from && ts < to }
 	add := func(src *lineSource) {
@@ -97,17 +108,21 @@ func (ls *logStore) localLines(ctx context.Context, streams []*logStream, from, 
 		head := slices.Clone(s.head)
 		ls.mu.Unlock()
 		add(&lineSource{s: s, entries: head})
-		rows, err := ls.sql.QueryContext(ctx, "SELECT id, t0, t1 FROM chunks WHERE stream = ? AND t1 >= ? AND t0 < ?", s.id, from, to)
+		rows, err := ls.sql.QueryContext(ctx, "SELECT id, t0, t1, filter FROM chunks WHERE stream = ? AND t1 >= ? AND t0 < ?", s.id, from, to)
 		if err != nil {
 			ls.wmu.RUnlock()
 			return err
 		}
 		for rows.Next() {
 			var id, t0, t1 int64
-			if err := rows.Scan(&id, &t0, &t1); err != nil {
+			var filter []byte
+			if err := rows.Scan(&id, &t0, &t1, &filter); err != nil {
 				rows.Close()
 				ls.wmu.RUnlock()
 				return err
+			}
+			if trace != "" && !filterHas(filter, trace) {
+				continue
 			}
 			key := t0
 			if backward {
@@ -300,8 +315,8 @@ func (ls *logStore) deleteLines(ctx context.Context, streams []*logStream, from,
 				size += c.keep[i].size()
 			}
 			// key = NULL: a chunk from the bucket is local again, and its old object goes
-			_, err = ls.sql.ExecContext(ctx, "UPDATE chunks SET data = ?, key = NULL, t0 = ?, t1 = ?, lines = ?, bytes = ?, filter = NULL WHERE id = ?",
-				data, c.keep[0].ts, c.keep[len(c.keep)-1].ts, len(c.keep), size, c.id)
+			_, err = ls.sql.ExecContext(ctx, "UPDATE chunks SET data = ?, key = NULL, t0 = ?, t1 = ?, lines = ?, bytes = ?, filter = ? WHERE id = ?",
+				data, c.keep[0].ts, c.keep[len(c.keep)-1].ts, len(c.keep), size, chunkFilter(s.labels, c.keep), c.id)
 			if err != nil {
 				return gone, err
 			}

@@ -286,6 +286,7 @@ func (c *cluster) leave() {
 func (c *cluster) round(ctx context.Context) {
 	now := time.Now()
 	use := c.s.quota.report(now)
+	c.s.tailUse(use) // tailsample.go: for Settings → Traces' counts
 	c.mu.Lock()
 	me := c.members[c.name]
 	me.Beat++

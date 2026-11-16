@@ -159,7 +159,12 @@ func serveCmd(args []string) {
 	s.startProvisioning(provisionDir(*provision), *provDelete)
 	s.start()
 	newHTTP := func(h http.Handler) *http.Server {
-		return &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, TLSConfig: tc}
+		srv := &http.Server{Handler: h, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute, TLSConfig: tc}
+		srv.Protocols = new(http.Protocols) // HTTP/2 over TLS as before, and without it too, for gRPC (Tempo's streaming)
+		srv.Protocols.SetHTTP1(true)
+		srv.Protocols.SetHTTP2(true)
+		srv.Protocols.SetUnencryptedHTTP2(true)
+		return srv
 	}
 	srv, ownSrv := newHTTP(s.handler()), newHTTP(s.handler())
 	go func() {

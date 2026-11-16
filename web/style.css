@@ -457,6 +457,62 @@ button .ui-spin { width: 14px; height: 14px; border-color: color-mix(in srgb, cu
 .ui-network .zoom button { color: var(--text); }
 .ui-network .box:hover .zoom, .ui-network .zoom:focus-within { opacity: 1; }
 
+/* Traces (ui.waterfall): a name column and a time track per row, rows exactly 24px (ui-traces.js counts on it) */
+.ui-waterfall { --wf-name: clamp(120px, 38%, 360px); display: grid; gap: 8px; min-width: 0; container-type: inline-size; }
+@container (max-width: 520px) { /* narrow: names get half the width, and the service shows only as its color */
+  .ui-waterfall .box { --wf-name: 50%; }
+  .wf-svc { display: none; }
+}
+.ui-waterfall .box { position: relative; display: flex; flex-direction: column; min-width: 0; height: 320px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--field); }
+.ui-waterfall .wf-head { flex: none; display: grid; grid-template-columns: var(--wf-name) 1fr; height: 25px; border-bottom: 1px solid var(--line); font-size: 11px; color: var(--muted); }
+.ui-waterfall .wf-head > span { align-self: center; padding-left: 10px; }
+.wf-ruler { position: relative; margin: 0 10px 0 4px; }
+.wf-ruler span { position: absolute; top: 6px; translate: -50% 0; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.wf-ruler span:first-child { translate: 0 0; }
+.wf-scroll { position: relative; flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; border-radius: 0 0 var(--radius-control) var(--radius-control); }
+.wf-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.wf-space { position: relative; min-height: 100%; }
+.wf-grid { position: absolute; top: 0; bottom: 0; left: calc(var(--wf-name) + 4px); right: 10px; pointer-events: none; }
+.wf-grid i { position: absolute; top: 0; bottom: 0; border-left: 1px solid var(--line); }
+.wf-rows { position: relative; }
+.wf-rows .none { margin: 0; padding: 12px; color: var(--muted); font-size: 13px; }
+.wf-row { display: grid; grid-template-columns: var(--wf-name) 1fr; height: 24px; font-size: 12px; cursor: pointer; }
+.wf-row:hover { background: var(--control); }
+.wf-row.on { background: var(--accent-soft); }
+.wf-scroll:focus-visible .wf-row.cur { box-shadow: inset 0 0 0 2px var(--accent); }
+.wf-name { display: flex; align-items: center; gap: 5px; min-width: 0; padding-left: calc(var(--d) * 12px + 2px); overflow: hidden; white-space: nowrap; }
+.wf-name > i { flex: none; width: 8px; height: 8px; border-radius: 2px; background: var(--c); }
+.wf-fold { flex: none; display: grid; place-items: center; width: 16px; height: 16px; border-radius: 4px; color: var(--muted); }
+.wf-fold:hover { background: var(--control-hover); color: var(--text); }
+.wf-row[aria-expanded=true] .wf-fold svg { rotate: 90deg; }
+.wf-svc { flex: none; max-width: 40%; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+.wf-nm { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.wf-n { flex: none; padding: 0 5px; border-radius: var(--radius-pill); background: var(--control-hover); color: var(--muted); font-size: 10px; }
+.wf-err { flex: none; display: grid; place-items: center; width: 14px; height: 14px; border-radius: 50%; background: var(--bad); color: var(--panel); font-size: 10px; }
+.wf-track { position: relative; margin: 0 10px 0 4px; }
+.wf-bar { position: absolute; top: 6px; height: 12px; border-radius: 3px; background: var(--c); }
+.wf-row.err .wf-bar { box-shadow: 0 0 0 1.5px var(--bad); background: repeating-linear-gradient(135deg, var(--c) 0 5px, color-mix(in srgb, var(--bad) 70%, var(--c)) 5px 8px); }
+.wf-ev { position: absolute; top: 3px; width: 3px; height: 18px; margin-left: -1.5px; border-radius: 2px; background: var(--text); box-shadow: 0 0 0 1px var(--field); }
+.wf-ev.x { background: var(--bad); }
+.wf-dur { position: absolute; top: 4px; font-size: 11px; line-height: 16px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; pointer-events: none; }
+
+/* Profiles (ui.flame): drawn on a canvas, with outlines on top for the box pointed at and the one the keys picked */
+.ui-flame { display: grid; gap: 8px; min-width: 0; }
+.ui-flame .fl-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.ui-flame .fl-bar .ui-input { flex: 0 1 260px; }
+.ui-flame .fl-found { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ui-flame .crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; min-width: 0; font-size: 12px; color: var(--muted); }
+.ui-flame .crumbs:empty { display: none; }
+.ui-flame .crumbs button { padding: 2px 6px; background: none; border: 0; border-radius: 4px; color: var(--accent); font: inherit; cursor: pointer; }
+.ui-flame .crumbs button:hover { background: var(--control); }
+.ui-flame .crumbs b { padding: 2px 6px; color: var(--text); font-weight: 600; overflow-wrap: anywhere; }
+.ui-flame .box { position: relative; min-width: 0; border-radius: 6px; }
+.ui-flame .box:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+.fl-scroll { position: absolute; inset: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
+.fl-scroll canvas { display: block; cursor: pointer; }
+.fl-mark { position: absolute; height: 18px; box-sizing: border-box; border: 2px solid var(--text); border-radius: 2px; pointer-events: none; }
+.fl-mark.cur { border-color: var(--accent); }
+
 /* 3D charts (ui.chart3d). The canvas reads its colors from the theme; the readout and legend are the charts' own. */
 .ui-chart3d { display: grid; gap: 8px; min-width: 0; }
 .ui-chart3d .box { position: relative; min-width: 0; border-radius: 6px; }
@@ -1310,9 +1366,11 @@ dialog[open]::backdrop { opacity: 1; }
 }
 dialog h2 { margin-bottom: 16px; font-size: 18px; }
 dialog h3 { margin: 20px 0 4px; font-size: 15px; }
-dialog form, dialog section { display: grid; gap: 12px; }
+/* one column no wider than the dialog: a wide table or field scrolls in its own box instead of widening the dialog */
+dialog form, dialog section { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
 dialog section { gap: 8px; }
-dialog fieldset { display: grid; gap: 12px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-control); }
+dialog code { overflow-wrap: anywhere; } /* long addresses in hints wrap */
+dialog fieldset { display: grid; gap: 12px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-control); grid-template-columns: minmax(0, 1fr); min-width: 0; }
 dialog legend { padding: 0 6px; font-weight: 600; }
 dialog .cols { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .buttons { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 4px; }

@@ -40,6 +40,9 @@ func (s *Server) visibleStreams(r *http.Request) func(st *logStream) bool {
 	}
 }
 
+// isLogStream says whether a stream holds log lines, not spans or profiles (spanstore.go), which LogQL never sees.
+func isLogStream(labels map[string]string) bool { return labels["__kind"] == "" }
+
 // queryTime reads a time parameter: unix seconds (with a fraction), nanoseconds, or RFC 3339.
 func queryTime(v string, def int64) (int64, bool) {
 	if v == "" {
@@ -88,10 +91,12 @@ func (s *Server) getQueryLabels(w http.ResponseWriter, r *http.Request) {
 	}
 	see := s.visibleStreams(r)
 	names := map[string]bool{}
-	for _, st := range ls.streamsWhere(func(map[string]string) bool { return true }) {
+	for _, st := range ls.streamsWhere(isLogStream) {
 		if see(st) {
 			for k := range st.labels {
-				names[k] = true
+				if !strings.HasPrefix(k, "__") {
+					names[k] = true
+				}
 			}
 		}
 	}
@@ -112,7 +117,7 @@ func (s *Server) getQueryLabelValues(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	see := s.visibleStreams(r)
 	vals := map[string]bool{}
-	for _, st := range ls.streamsWhere(func(l map[string]string) bool { _, ok := l[name]; return ok }) {
+	for _, st := range ls.streamsWhere(func(l map[string]string) bool { _, ok := l[name]; return ok && isLogStream(l) }) {
 		if see(st) {
 			vals[st.labels[name]] = true
 		}
@@ -150,7 +155,7 @@ func (s *Server) getQueryContext(w http.ResponseWriter, r *http.Request) {
 	if st := ls.streamByID(id); st != nil {
 		streams = append(streams, st)
 	}
-	if len(streams) == 0 || !s.visibleStreams(r)(streams[0]) {
+	if len(streams) == 0 || !isLogStream(streams[0].labels) || !s.visibleStreams(r)(streams[0]) {
 		http.Error(w, "no such stream", http.StatusNotFound)
 		return
 	}

@@ -3199,7 +3199,7 @@ export function browser(url, { title = 'Web page', height = 320 } = {}) {
   return el.set(url);
 }
 
-// ---- shared with the element files below (ui-graphs.js, ui-map.js, ui-3d.js, ui-logs.js, ui-panels.js), which ui.js passes on
+// ---- shared with the element files below (ui-graphs.js, ui-map.js, ui-3d.js, ui-logs.js, ui-panels.js, ui-traces.js), which ui.js passes on
 
 // expand opens content over the page in a large dialog with a title and a ×: the "open larger" view of graphs, maps
 // and logs. tools are elements put by the ×. Closing it takes it away. It returns the dialog.
@@ -3247,10 +3247,11 @@ function fitFills() {
   }
 }
 
-export const _ = { tall, svg, paint, ticks, tickText, textW, num, clamp, curvePath, segments, TONES, isOpts, setTone, still, wheelSteps, stepKey, compact, level, ramp };
+export const _ = { tall, svg, paint, ticks, tickText, textW, num, clamp, curvePath, segments, TONES, isOpts, setTone, still, wheelSteps, stepKey, compact, level, ramp, bytes };
 
 export * from './ui-map.js';
 export * from './ui-graphs.js';
 export * from './ui-3d.js';
 export * from './ui-logs.js';
 export * from './ui-panels.js';
+export * from './ui-traces.js';

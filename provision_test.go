@@ -492,8 +492,14 @@ func TestProvisionOrgHistory(t *testing.T) {
 		os.MkdirAll(filepath.Join(dir, filepath.Dir(rel)), 0o750)
 		os.WriteFile(filepath.Join(dir, rel), []byte(content), 0o600)
 	}
+	s.st.update(func(st *State) error { st.History.Traces = 5 * day; return nil })
 	p := &provisioner{dir: dir, del: true, files: map[string]*provFile{}}
 	p.pass(s, true)
+	s.st.view(func(st *State) {
+		if h := st.Orgs["2"].History; h == nil || h.Traces != 5*day || h.Profiles != 30*day {
+			t.Errorf("the file left out the times for spans and profiles: they're the server's: %+v", h)
+		}
+	})
 
 	if code, b := do("GET", "/api/org/history", "bob", ""); code != 200 || !strings.Contains(b, `"own":true`) || !strings.Contains(b, `"provisioned":"orgs/o.json"`) {
 		t.Errorf("organization 2's history: %d %s", code, b)

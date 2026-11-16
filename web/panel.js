@@ -1,16 +1,21 @@
-// panel.js: the query panel, a dashboard widget made from a LogQL query instead of a module, so it ships with the
-// server. A widget with "feed": "query" shows a <w-panel>. app.js gives it this.options, this.range ({ from, to } in
+// panel.js: the query panel, a dashboard widget made from a LogQL or TraceQL query instead of a module, so it ships
+// with the server. A widget with "feed": "query" shows a <w-panel>. app.js gives it this.options, this.range ({ from, to } in
 // ms), this.vars (the dashboard's variables) and this.size, and calls options(o), range(r), vars(v) and resize(size)
 // when they change. QueryPanel.editor(options) is the form in the widget's Edit dialog; its .value is the options.
 //
 // Options, all optional (the editor writes them; anything else is dropped):
-//   query       LogQL. $name and ${name} are replaced by the dashboard's variables (a list joins with |)
+//   query       LogQL, or TraceQL with lang. $name and ${name} are replaced by the dashboard's variables (a list joins
+//               with |). For viz flame it's the profiles' labels, like {service_name="api"}
+//   lang        'traceql': the query is TraceQL. A metrics query (ending in | rate(), | quantile_over_time(…) and the like)
+//               charts like a LogQL one; a search shows the traces found as a table
+//   profile     the profile type of viz flame, like process_cpu:cpu:nanoseconds:cpu:nanoseconds
 //   source      a data-source feed (like server/prom) whose module has a query action that returns json: the query is
 //               sent to it instead (PromQL, SQL, Flux…), and it answers like /api/query, or with a table
 //   step        seconds between points; left out it's automatic, about one point per 4 pixels
 //   limit       lines for a log query (default 100)
 //   viz         timeseries · bars · stat · gauge · bargauge · table · logs · heatmap · pie · timeline (state timeline) ·
-//               status (status history) · histogram · text (default timeseries)
+//               status (status history) · histogram · text · traces (a TraceQL search) · servicegraph (no query) ·
+//               flame (a profile's flame graph) (default timeseries)
 //   text        Markdown for viz text, with $name and ${name} filled in; it runs no query
 //   buckets     how many bars a histogram has (default: round widths)    marks  percentiles it marks, like [50, 95, 99]
 //   style       line or area (time series), donut (pie)      stacked  true or 'percent' (time series, bars)
@@ -39,7 +44,8 @@ import * as ui from './ui.js';
 import { h, addStyle, api, attempt, bytes, toast } from './app.js';
 
 const VIZ = { timeseries: 'Time series', bars: 'Bars', stat: 'Stat', gauge: 'Gauge', bargauge: 'Bar gauge', table: 'Table', logs: 'Logs', heatmap: 'Heatmap', pie: 'Pie',
-  timeline: 'State timeline', status: 'Status history', histogram: 'Histogram', text: 'Text' };
+  timeline: 'State timeline', status: 'Status history', histogram: 'Histogram', text: 'Text', traces: 'Traces', servicegraph: 'Service graph', flame: 'Flame graph' };
+const NO_QUERY = { text: 1, servicegraph: 1 }; // vizzes that run no query
 const CALCS = { last: 'Last', mean: 'Mean', max: 'Max', min: 'Min', sum: 'Total', count: 'Count' };
 const TONES = { accent: 'Accent', good: 'Good', warn: 'Warning', bad: 'Bad', neutral: 'Neutral', off: 'Off' };
 const COLOR = { '': 'Default', ...TONES };
@@ -73,7 +79,8 @@ const pick = (x, fields) => Object.fromEntries(fields.map(([k, , kind]) => [k, k
 export function clean(src) {
   const o = src && (typeof src === 'object' || typeof src === 'function') ? src : {}, out = {}; // a function: el.options read back
   const put = (k, v) => given(v) && !(Array.isArray(v) && !v.length) && (out[k] = v);
-  for (const k of ['query', 'unit', 'name']) put(k, typeof o[k] === 'string' && o[k].trim());
+  for (const k of ['query', 'unit', 'name', 'profile']) put(k, typeof o[k] === 'string' && o[k].trim());
+  put('lang', o.lang === 'traceql' && 'traceql');
   put('source', typeof o.source === 'string' && /^[\w.-]+\/[\w.-]+$/.test(o.source) && o.source);
   put('viz', VIZ[o.viz] && o.viz);
   put('style', ['line', 'area', 'donut'].includes(o.style) && o.style);
@@ -221,10 +228,25 @@ const TRANSFORM = {
   limit: (S, t) => S.slice(0, Math.max(0, t.n ?? 10)),
 };
 
-// frame is what an answer shows: { lines } for a log query, else { series, joined } after the transformations.
+// ask runs what the panel shows: a LogQL or TraceQL query, the service graph or a flame graph, with params (q, from, to,
+// step and limit). traces.js reads the answers of the trace APIs; frame reads what this returns.
+const METRICS = /\|\s*(rate|count_over_time|sum_over_time|avg_over_time|min_over_time|max_over_time|quantile_over_time|histogram_over_time)\s*\(/;
+async function ask(o, params) {
+  const w = { from: params.from, to: params.to }, list = (r, k) => Array.isArray(r) ? r : r?.[k] || [];
+  if (o.viz === 'flame') return { kind: 'flame', tree: await api('/profiles/merge?' + new URLSearchParams({ type: o.profile || '', q: params.q || '{}', ...w })) };
+  if (o.viz === 'servicegraph') return { kind: 'graph', graph: (await import('./traces.js')).graphOf(await api('/spans/servicegraph?' + new URLSearchParams(w))) };
+  if (o.lang !== 'traceql') return api('/query?' + new URLSearchParams(params));
+  if (METRICS.test(params.q)) return api('/spans/query?' + new URLSearchParams({ ...w, q: params.q, step: params.step }));
+  const r = await api('/spans/search?' + new URLSearchParams({ ...w, q: params.q, limit: o.limit || 20 }));
+  return { kind: 'traces', traces: list(r, 'traces').map((await import('./traces.js')).found) };
+}
+
+// frame is what an answer shows: { lines } for a log query, { traces }, { graph } or { tree } (a flame graph), else
+// { series, joined } after the transformations.
 export function frame(r, o, to = Date.now()) {
   if (r.error) throw new Error(r.error);
   if (r.kind === 'lines') return { lines: r.lines || [] };
+  if (r.kind === 'traces' || r.kind === 'graph' || r.kind === 'flame') return { [r.kind === 'flame' ? 'tree' : r.kind]: r[r.kind === 'flame' ? 'tree' : r.kind] };
   if (r.kind === 'table') return { table: { columns: r.columns || [], rows: r.rows || [] } };
   const raw = r.kind === 'scalar' ? [{ labels: {}, points: [{ t: to * 1e6, v: r.value }] }] : r.series || [];
   const f = { series: raw.map(s => ({ labels: s.labels || {}, name: nameOf(s.labels || {}, o.name), points: (s.points || []).map(p => [p.t / 1e6, p.v]) })) };
@@ -392,7 +414,8 @@ export default class QueryPanel extends HTMLElement {
   }
   // update runs the query again if what it asks changed, else only draws again
   #update(wait) {
-    const o = this.#o, key = JSON.stringify([fill(o.query || '', this.#vars), this.#range, this.#rangeAt, o.step, o.limit, o.viz === 'status']);
+    const o = this.#o, key = JSON.stringify([fill(o.query || '', this.#vars), this.#range, this.#rangeAt, o.step, o.limit, o.viz === 'status', o.lang, o.profile,
+      o.viz === 'flame' || o.viz === 'servicegraph' ? o.viz : '']);
     if (key !== this.#key || !this.#last) this.load(wait);
     else this.draw();
     this.#key = key;
@@ -451,7 +474,11 @@ export default class QueryPanel extends HTMLElement {
       this.#last = this.#frame = null;
       return this.draw();
     }
-    if (!q) {
+    if (o.viz === 'flame' && !o.profile) {
+      this.#last = this.#frame = null;
+      return this.#show(ui.empty('No profile type yet: pick one with Edit'), true);
+    }
+    if (!q && !NO_QUERY[o.viz] && o.viz !== 'flame') {
       this.#last = this.#frame = null;
       return this.#show(ui.empty('No query yet: write one with Edit'), true);
     }
@@ -472,7 +499,7 @@ export default class QueryPanel extends HTMLElement {
       res = { r: o.source
         ? await api(`/feeds/${o.source}/actions/query`, { method: 'POST', body: { args: { q,
           from: String(Math.floor(from / 1000 / step) * step), to: String(Math.ceil(to / 1000 / step) * step), step: String(step) } } })
-        : await api('/query?' + new URLSearchParams(params)) };
+        : await ask(o, params) };
     } catch (error) {
       res = { error };
     }
@@ -518,6 +545,12 @@ export default class QueryPanel extends HTMLElement {
       return this.#show(viz === 'table' ? this.#linesTable(f.lines) : this.#logs(f.lines));
     }
     if (f.table) return this.#show(f.table.rows.length ? this.#dataTable(f.table) : h('div', { class: 'pn-center' }, ui.empty('No rows')), !f.table.rows.length);
+    if (f.traces) return this.#show(f.traces.length ? this.#traces(f.traces) : h('div', { class: 'pn-center' }, ui.empty('No traces match in this time range')), !f.traces.length);
+    if (f.graph) return this.#show(f.graph.nodes.length ? this.#keep('graph' + JSON.stringify(o), () => ui.network(f.graph, { height: 'fill', label: 'Service graph' }), g => g.set(f.graph))
+      : h('div', { class: 'pn-center' }, ui.empty('No calls between services in this time range')), true);
+    if (f.tree) return f.tree.total || f.tree.total2 ? this.#show(this.#keep('flame' + JSON.stringify(o), () => ui.flame(f.tree, { height: 'fill', label: o.profile }), fl => fl.set(f.tree)))
+      : this.#show(h('div', { class: 'pn-center' }, ui.empty('No profiles in this time range')), true);
+    if (viz === 'traces') return this.#show(failure(new Error('The Traces visualization shows a TraceQL search: set the language to TraceQL, and leave out the metrics function')), true);
     const S = f.series.filter(s => s.points.length && !overrideFor(o, s).hide);
     if (!S.length) return this.#show(h('div', { class: 'pn-center' }, ui.empty(f.series.some(s => s.points.length) ? 'Every series is hidden by an override' : 'No data in this time range')), true);
     if (viz === 'stat') return this.#show(this.#stats(S), true);
@@ -693,6 +726,16 @@ export default class QueryPanel extends HTMLElement {
     return this.#keep('data' + JSON.stringify(columns), () => ui.table(cols, data, { sort: true }), t => t.set(data));
   }
 
+  // traces lists a TraceQL search's traces, each linked to its view in Explore
+  #traces(list) {
+    const L = this.#last, url = t => '/explore?' + new URLSearchParams({ kind: 'traces', trace: t.id, from: Math.floor(t.start / 1e6) - 6e4, to: Math.ceil((t.start + t.dur) / 1e6) + 6e4 });
+    const rows = list.map(t => ({ ...t, root: `${t.service}: ${t.name || '(no root span)'}`, ms: t.start / 1e6, nsvc: t.services.join(', ') }));
+    const cols = [{ key: 'root', label: 'Trace', align: 'left', href: url }, { key: 'nsvc', label: 'Services', align: 'left' },
+      { key: 'ms', label: 'Start', align: 'left', format: v => stamp(v, L.to - L.from > 864e5) }, { key: 'dur', label: 'Duration', format: v => ui.duration(v) },
+      { key: 'count', label: 'Spans' }, { key: 'errors', label: 'Errors', format: v => v ? ui.badge(String(v), 'bad') : '0' }];
+    return this.#keep('traces' + JSON.stringify(this.#o), () => ui.table(cols, rows, { sort: true }), t => t.set(rows));
+  }
+
   #long() { // the range is longer than a day, so times need their date
     return this.#last.to - this.#last.from > 864e5;
   }
@@ -767,18 +810,30 @@ export default class QueryPanel extends HTMLElement {
   #menu() {
     const L = this.#last;
     return [
-      { label: 'Inspect data', icon: 'grid', disabled: !this.#frame, onclick: () => this.#inspect() },
+      { label: 'Inspect data', icon: 'grid', disabled: !(this.#frame?.lines || this.#frame?.series || this.#frame?.traces), onclick: () => this.#inspect() },
       { label: 'Query', icon: 'info', disabled: !L, onclick: () => this.#queryInfo() },
-      { label: 'Open in Explore', icon: 'search', disabled: !L, onclick: () => location.assign('/explore?' + new URLSearchParams({ q: L.params.q, from: Math.round(L.from), to: Math.round(L.to) })) },
+      { label: 'Open in Explore', icon: 'search', disabled: !L, onclick: () => location.assign('/explore?' + new URLSearchParams(this.#explore(L))) },
       '-',
       { label: 'Refresh', icon: 'refresh', onclick: () => this.load(true) },
     ];
+  }
+
+  // explore is where Open in Explore goes: logs, traces (the service graph too) or profiles
+  #explore(L) {
+    const o = this.#o;
+    if (o.viz === 'flame') return { kind: 'profiles', type: o.profile, q: L.params.q || '{}' };
+    if (o.viz === 'servicegraph') return { kind: 'traces', tab: 'graph' };
+    if (o.lang === 'traceql') return { kind: 'traces', q: L.params.q };
+    return { q: L.params.q, from: Math.round(L.from), to: Math.round(L.to) };
   }
 
   // data is what the panel shows as columns and rows, for Inspect and its CSV
   #data() {
     const f = this.#frame, o = this.#o;
     const time = { key: 't', label: 'Time', align: 'left', format: v => stamp(v), csv: v => new Date(v).toISOString() };
+    if (f.traces) return { cols: [time, { key: 'id', label: 'Trace id', align: 'left' }, { key: 'root', label: 'Root span', align: 'left' },
+      { key: 'dur', label: 'Duration (ns)' }, { key: 'count', label: 'Spans' }, { key: 'errors', label: 'Errors' }],
+    rows: f.traces.map(t => ({ t: t.start / 1e6, id: t.id, root: `${t.service}: ${t.name}`, dur: t.dur, count: t.count, errors: t.errors })) };
     if (f.lines) return { cols: [time, { key: 'labels', label: 'Labels', align: 'left' }, { key: 'line', label: 'Line', align: 'left' }],
       rows: f.lines.map(l => ({ t: l.ts / 1e6, labels: labelText(l.labels), line: l.line })) };
     return { cols: [time, ...f.series.map((s, i) => ({ key: 's' + i, label: s.name, unit: overrideFor(o, s).unit ?? o.unit, digits: o.decimals }))],
@@ -819,32 +874,57 @@ export default class QueryPanel extends HTMLElement {
     const q = ui.textarea(o.query, v => (o.query = v), { label: 'Query', rows: 3, mono: true, live: true,
       placeholder: 'sum by (level) (count_over_time({module="logs"} [5m]))' });
     // sources: UniDash's own store, then the feeds whose module answers queries (prometheus, sql, influxdb, jsonapi)
-    const pickSource = opts => ui.select(opts, o.source ?? '', v => (o.source = v, run()), { label: 'Source' });
-    const source = h('span', { class: 'pn-source' }, pickSource([['', 'UniDash (LogQL)'], ...(o.source ? [[o.source, o.source]] : [])]));
+    const pickSource = opts => ui.select(opts, o.source ?? '', v => (o.source = v, mode(), run()), { label: 'Source' });
+    const source = h('span', { class: 'pn-source' }, pickSource([['', 'UniDash'], ...(o.source ? [[o.source, o.source]] : [])]));
     api('/feeds').then(feeds => {
       const ok = feeds.filter(f => !f.id.startsWith('*/') && f.manifest?.actions?.some(a => a.name === 'query' && a.returns === 'json'));
-      const opts = [['', 'UniDash (LogQL)'], ...ok.map(f => [f.id, `${f.label} (${f.manifest.name || f.module})`])];
+      const opts = [['', 'UniDash'], ...ok.map(f => [f.id, `${f.label} (${f.manifest.name || f.module})`])];
       if (o.source && !ok.some(f => f.id === o.source)) opts.push([o.source, o.source + ' (not found)']);
       source.replaceChildren(pickSource(opts));
     }, () => {});
     q.addEventListener('keydown', e => e.key === 'Enter' && (e.ctrlKey || e.metaKey) && (e.preventDefault(), run()));
+    const lang = ui.segmented([['', 'LogQL'], ['traceql', 'TraceQL']], o.lang || '', v => (o.lang = v, run()), { label: 'Language' });
+    // a flame graph's profile type, from the types the store has
+    const profile = h('select', { 'aria-label': 'Profile type', onchange: () => (o.profile = profile.value, update()) },
+      o.profile && h('option', { value: o.profile }, o.profile));
+    api('/profiles/types?' + new URLSearchParams({ from: String(Math.floor(Date.now() / 1000) - 7 * 86400) })).then(r => { // types of the last week
+      const ids = (Array.isArray(r) ? r : r?.types || []).map(t => typeof t === 'string' ? t : t?.id).filter(Boolean);
+      if (o.profile && !ids.includes(o.profile)) ids.push(o.profile);
+      profile.replaceChildren(...ids.map(id => h('option', { value: id }, id)));
+      profile.value = o.profile || ids.find(id => id.startsWith('process_cpu')) || ids[0] || '';
+    }, () => {});
     const name = 'pn' + Math.random().toString(36).slice(2);
+    const pickViz = v => {
+      o.viz = v;
+      if (v === 'traces' && !o.source) lang.set(o.lang = 'traceql');
+      if (v === 'flame' && !o.profile) o.profile = profile.value || undefined;
+      mode();
+      run();
+    };
     const vizzes = h('fieldset', { class: 'pn-vizzes', 'aria-label': 'Visualization' }, Object.entries(VIZ).map(([v, label]) => h('label', { class: 'pn-viz' },
-      h('input', { type: 'radio', name, value: v, checked: (o.viz || 'timeseries') === v, onchange: () => (o.viz = v, mode(), update()) }), thumb(v), h('span', {}, label))));
+      h('input', { type: 'radio', name, value: v, checked: (o.viz || 'timeseries') === v, onchange: () => pickViz(v) }), thumb(v), h('span', {}, label))));
     const input = (k, label, extra) => ui.field(label, ui.input(o[k], v => (o[k] = v), { live: true, label, ...extra }));
     const pickOne = (k, label, choices) => ui.field(label, ui.select(Object.entries(choices), o[k] ?? '', v => (o[k] = v, update()), { label }));
     const text = ui.field(['Text', ui.tip('Markdown: headings, **bold**, lists, links, tables and code. $name and ${name} are the dashboard variables.')],
       ui.textarea(o.text, v => (o.text = v), { label: 'Text', rows: 8, live: true, placeholder: '## Notes\nThe backup runs at 02:00 on $host.' }));
-    const forQuery = [ // what text, which runs no query, has no use for
-      ui.field(['Source', ui.tip('Where the query runs: UniDash\'s own log store (LogQL), or a data-source module such as Prometheus, SQL or InfluxDB, in its own language.')], source),
-      ui.field(['Query', ui.tip('LogQL, as in Explore: a log query shows lines, a metric query numbers over time. A data source takes its own language. $name and ${name} are the dashboard variables. Ctrl+Enter runs it.')], q),
+    const sourceField = ui.field(['Source', ui.tip('Where the query runs: UniDash\'s own log store (LogQL logs, TraceQL traces), or a data-source module such as Prometheus, SQL or InfluxDB, in its own language.')], source);
+    const langField = ui.field(['Language', ui.tip('LogQL for logs, TraceQL for traces. A TraceQL metrics query (ending in | rate() and the like) charts like LogQL; a search lists the traces found.')], lang);
+    const profileField = ui.field('Profile type', profile);
+    const forQuery = [ // what text and the service graph, which run no query, have no use for
+      h('div', { class: 'pn-q' }, sourceField, langField, profileField),
+      ui.field(['Query', ui.tip('LogQL or TraceQL, as in Explore: a log query shows lines, a metric query numbers over time, a TraceQL search traces. For a flame graph, the profiles\' labels, like {service_name="api"} ({} for all). A data source takes its own language. $name and ${name} are the dashboard variables. Ctrl+Enter runs it.')], q),
       h('div', { class: 'pn-q' },
         ui.button('Run', run, { icon: 'play', kind: 'primary' }),
         input('step', 'Step (seconds, empty: automatic)', { type: 'number', min: 1 }),
-        input('limit', 'Lines (log queries)', { type: 'number', min: 1, max: 5000, placeholder: '100' }))];
+        input('limit', 'Limit (lines, or traces)', { type: 'number', min: 1, max: 5000, placeholder: '100' }))];
     const mode = () => {
-      for (const x of [...forQuery, ...el.querySelectorAll(':scope > .pn-sec')]) x.hidden = o.viz === 'text';
-      text.hidden = o.viz !== 'text';
+      const v = o.viz, own = v === 'traces' || v === 'servicegraph' || v === 'flame'; // drawn their own way: no display options
+      for (const x of forQuery) x.hidden = v === 'text' || v === 'servicegraph';
+      for (const x of el.querySelectorAll(':scope > .pn-sec')) x.hidden = v === 'text' || own;
+      text.hidden = v !== 'text';
+      sourceField.hidden = v === 'flame';
+      langField.hidden = !!o.source || v === 'flame';
+      profileField.hidden = v !== 'flame';
     };
     const el = h('div', { class: 'pn-ed' },
       forQuery,
@@ -914,6 +994,10 @@ const THUMBS = {
   status: Array.from({ length: 24 }, (x, i) => `<rect class="f" x="${3 + (i % 8) * 5}" y="${4 + Math.floor(i / 8) * 7}" width="4" height="5" rx="1" opacity="${[5, 14, 19].includes(i) ? 0.3 : 1}"/>`).join(''),
   histogram: [4, 10, 18, 22, 14, 8, 3].map((v, i) => `<rect class="f" x="${3 + i * 5.7}" y="${26 - v}" width="4.7" height="${v}"/>`).join(''),
   text: '<path d="M3 5h20" stroke-width="3"/><path d="M3 12h38M3 18h38M3 24h24" opacity=".6"/>',
+  traces: '<path d="M3 5h10M3 12h8M3 19h12M3 26h6" opacity=".5"/><path class="f" d="M17 3h24v4H17zM20 10h14v4H20zM24 17h10v4H24zM30 24h6v4h-6z"/>',
+  servicegraph: '<circle cx="7" cy="14" r="4"/><circle cx="37" cy="6" r="4"/><circle cx="37" cy="22" r="4"/><path d="M11 12.5 33 7M11 15.5l22 5"/>',
+  flame: [[3, 22, 38, 1], [3, 16, 24, 0.8], [28, 16, 13, 0.6], [3, 10, 14, 0.6], [18, 10, 8, 1], [6, 4, 8, 0.8]]
+    .map(([x, y, w, a]) => `<rect class="f" x="${x}" y="${y}" width="${w}" height="5" rx="1" opacity="${a}"/>`).join(''),
 };
 function thumb(v) {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');

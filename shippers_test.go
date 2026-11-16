@@ -68,6 +68,14 @@ func newShipRig(t *testing.T, failFirst ...string) *shipRig {
 	if os.Getenv("UNIDASH_TEST_SHIPPERS") != "1" {
 		t.Skip("set UNIDASH_TEST_SHIPPERS=1 to test with Grafana Alloy and the OpenTelemetry Collector in Docker")
 	}
+	r := startShipRig(t, []string{"loki", "otlp"}, failFirst...)
+	r.lokiPort = r.receiver("loki", "lokikey")
+	r.otlpPort = r.receiver("otlp", "otlpkey")
+	return r
+}
+
+// startShipRig is newShipRig's server with the modules ids from UniDash-Modules, without receivers.
+func startShipRig(t *testing.T, ids []string, failFirst ...string) *shipRig {
 	modDir, _ := filepath.Abs(cmp.Or(os.Getenv("UNIDASH_TEST_MODULES"), "../UniDash-Modules/modules"))
 	st, err := openStore(t.TempDir())
 	if err != nil {
@@ -76,7 +84,7 @@ func newShipRig(t *testing.T, failFirst ...string) *shipRig {
 	t.Cleanup(func() { st.lock.Close() })
 	usePGForTest(t, st)
 	mods := map[string]*Module{}
-	for _, id := range []string{"loki", "otlp"} {
+	for _, id := range ids {
 		m, err := loadModule(filepath.Join(modDir, id))
 		if err != nil {
 			t.Skipf("needs UniDash-Modules (UNIDASH_TEST_MODULES): %v", err)
@@ -117,8 +125,6 @@ func newShipRig(t *testing.T, failFirst ...string) *shipRig {
 		}
 	}))
 	r.token, r.limited = r.makeToken("admin"), r.makeToken("limited")
-	r.lokiPort = r.receiver("loki", "lokikey")
-	r.otlpPort = r.receiver("otlp", "otlpkey")
 	return r
 }
 
@@ -149,6 +155,9 @@ func (r *shipRig) serve(h http.Handler) int {
 		r.t.Fatal(err)
 	}
 	srv := &http.Server{Handler: h}
+	srv.Protocols = new(http.Protocols) // as main.go has it: HTTP/2 without TLS too, for Tempo's streaming (gRPC)
+	srv.Protocols.SetHTTP1(true)
+	srv.Protocols.SetUnencryptedHTTP2(true)
 	go srv.Serve(ln)
 	r.t.Cleanup(func() { srv.Close() })
 	return ln.Addr().(*net.TCPAddr).Port
@@ -172,13 +181,13 @@ func (r *shipRig) makeToken(user string) string {
 }
 
 // receiver runs `unidash receive kind` with the module's default labels, publishing what it prints to the feed
-// server/<kind>mod as a server source's runner does, and returns its port.
-func (r *shipRig) receiver(kind, key string) int {
+// server/<kind>mod as a server source's runner does, and returns its port; more are its other ports (gRPC).
+func (r *shipRig) receiver(kind, key string, more ...net.Listener) int {
 	ln, err := net.Listen("tcp", "0.0.0.0:0")
 	if err != nil {
 		r.t.Fatal(err)
 	}
-	c := rcvConfig{kind: kind, key: key, labels: map[string]bool{}}
+	c := rcvConfig{kind: kind, key: key, labels: map[string]bool{}, more: more}
 	for _, l := range strings.Split(rcvDefaults[kind][1], ",") {
 		c.labels[l] = true
 	}
@@ -269,6 +278,7 @@ func testContainer(t *testing.T, name, image string, files map[string]string, op
 	dir := filepath.Join(t.TempDir(), "data")
 	os.Mkdir(dir, 0o755)
 	for f, body := range files {
+		os.MkdirAll(filepath.Dir(filepath.Join(dir, f)), 0o755)
 		if err := os.WriteFile(filepath.Join(dir, f), []byte(body), 0o644); err != nil {
 			t.Fatal(err)
 		}

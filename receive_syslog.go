@@ -22,7 +22,8 @@ var (
 	rcvSeverities = [...]string{"emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"}
 )
 
-func rcvUDP(ctx context.Context, pc net.PacketConn, c rcvConfig, out *rcvOut) error {
+// rcvUDP hands each packet on pc to take (syslog, Jaeger's agent ports) until ctx ends.
+func rcvUDP(ctx context.Context, pc net.PacketConn, take func(pkt []byte, from net.Addr)) error {
 	stop := context.AfterFunc(ctx, func() { pc.Close() })
 	defer stop()
 	if u, ok := pc.(*net.UDPConn); ok {
@@ -37,9 +38,7 @@ func rcvUDP(ctx context.Context, pc net.PacketConn, c rcvConfig, out *rcvOut) er
 			}
 			return err
 		}
-		if msg := bytes.TrimRight(buf[:n], "\r\n\x00"); len(msg) > 0 {
-			out.emit([]rcvEntry{c.syslog(string(msg), rcvHost(addr), time.Now())})
-		}
+		take(buf[:n], addr)
 	}
 }
 

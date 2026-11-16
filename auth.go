@@ -21,6 +21,12 @@ import (
 // sign-on often uses as names.
 var userRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._@-]{0,63}$`)
 
+// readOnlyRPC says whether a POST to path only reads, so a read token may send it: Pyroscope's queries and Tempo's
+// streaming ones, as Grafana sends them (Connect and gRPC calls are POSTs).
+func readOnlyRPC(path string) bool {
+	return strings.HasPrefix(path, "/querier.v1.QuerierService/") || strings.HasPrefix(path, "/tempopb.StreamingQuerier/")
+}
+
 // who returns the logged-in user as they act in the request's organization (orgs.go), with their groups'
 // permissions added (see account and withGroups); nil if they aren't a member of the one it names.
 func (s *Server) who(r *http.Request) (string, *User) {
@@ -59,7 +65,7 @@ func (s *Server) account(r *http.Request) (name string, u *User, org int) {
 			if tok == nil || tok.Expires != 0 && now >= tok.Expires || st.Users[tok.User] == nil {
 				return
 			}
-			if tok.Scope == "read" && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if tok.Scope == "read" && r.Method != http.MethodGet && r.Method != http.MethodHead && !readOnlyRPC(r.URL.Path) {
 				return
 			}
 			name, u, org = tok.User, st.Users[tok.User], orgID(tok.Org)

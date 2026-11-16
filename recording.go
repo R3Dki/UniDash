@@ -56,11 +56,12 @@ func checkRecording(rules []RecordingRule) error {
 			return fmt.Errorf("rule %s: every is 15 seconds to a day", r.Name)
 		}
 		e, err := parseLogQL(r.Query)
+		tq, err := asTraceQL(r.Query, err) // traceql.go: TraceQL metrics too
 		if err != nil {
 			return fmt.Errorf("rule %s: %w", r.Name, err)
 		}
-		if _, isLog := e.(*lqLogExpr); isLog {
-			return fmt.Errorf("rule %s: give a metric query, like sum by (unit) (rate({module=\"logs\"}[5m]))", r.Name)
+		if _, isLog := e.(*lqLogExpr); isLog || tq != nil && tq.Metrics == nil {
+			return fmt.Errorf("rule %s: give a metric query, like sum by (unit) (rate({module=\"logs\"}[5m])) or { kind = server } | rate() by (resource.service.name)", r.Name)
 		}
 	}
 	return nil
@@ -103,6 +104,7 @@ func (s *Server) recordRule(ctx context.Context, r RecordingRule, now time.Time)
 		return errors.New("the log store isn't open")
 	}
 	expr, err := parseLogQL(r.Query)
+	tq, err := asTraceQL(r.Query, err)
 	if err != nil {
 		return err
 	}
@@ -111,7 +113,13 @@ func (s *Server) recordRule(ctx context.Context, r RecordingRule, now time.Time)
 	org := orgID(r.Org) // it reads its organization's lines and history only (orgs.go)
 	see := func(st *logStream) bool { return orgID(st.org) == org }
 	q := &runQuery{ls: ls, see: see, history: s.historyFor(ctx, func(feed string) bool { return sameOrg(org, s.feedOrg(feed)) }), from: to - step, to: to, step: step}
-	res, err := q.run(ctx, expr)
+	var res *queryResult
+	if tq != nil {
+		q.from = to // a TraceQL metric is counted over its step, the one ending now
+		res, err = q.runTraceQL(ctx, tq)
+	} else {
+		res, err = q.run(ctx, expr)
+	}
 	if err != nil {
 		return err
 	}
@@ -120,7 +128,7 @@ func (s *Server) recordRule(ctx context.Context, r RecordingRule, now time.Time)
 		l := map[string]string{"rule": r.Name}
 		for k, x := range labels {
 			if k != "feed" && k != "module" && k != "agent" && k != "level" { // the recorded feed's own
-				l[k] = x
+				l[labelName(k)] = x // TraceQL's by labels have dots
 			}
 		}
 		return rcvEntry{TS: ts, Line: fmt.Sprint(v), Level: "info", Labels: l, Fields: map[string]any{"value": v}}
@@ -155,7 +163,15 @@ func (s *Server) getRecording(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	})
-	writeJSON(w, map[string]any{"rules": rules})
+	writeJSON(w, map[string]any{"rules": rules, "presets": map[string][]RecordingRule{"span metrics": spanMetricsRules}})
+}
+
+// spanMetricsRules is the Span metrics preset (Settings → Recording rules): each service's requests and errors a
+// second and its duration quantiles (seconds), from the spans it served.
+var spanMetricsRules = []RecordingRule{
+	{Name: "span_requests", Query: `{ kind = server || kind = consumer } | rate() by (resource.service.name)`, Every: 60},
+	{Name: "span_errors", Query: `{ (kind = server || kind = consumer) && status = error } | rate() by (resource.service.name)`, Every: 60},
+	{Name: "span_duration", Query: `{ kind = server || kind = consumer } | quantile_over_time(duration, 0.5, 0.95, 0.99) by (resource.service.name)`, Every: 60},
 }
 
 func (s *Server) putRecording(w http.ResponseWriter, r *http.Request) {

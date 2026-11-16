@@ -276,6 +276,9 @@ A settings file sets some of the server's settings, each by its name in `state.j
 - `cluster`: *Cluster*: `replicas`, `storage` and `folderMax`, and `key`, the secret its instances sign requests
   with, if you'd rather give them one than have the first instance make it.
 - `orgsOn`: whether [organizations](organizations.md) are on.
+- `traces`: *Traces*, [tail sampling](traces.md#tail-sampling): `tailSampling`, `keepErrors`, `slowerThan`
+  (seconds), `share` (percent), `services` (service → percent), `wait` (seconds) and `memory` (bytes). With a
+  `profile` in `rules`, `memory` defaults to that profile's.
 - `editable`: see [Read-only in the UI](#read-only-in-the-ui).
 
 A setting is set as a whole: what it leaves out is as on a new server, not as it was. Settings it doesn't name stay

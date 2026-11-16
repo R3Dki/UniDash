@@ -110,8 +110,9 @@ type hub struct {
 
 	combine atomic.Pointer[func(f *feed, off bool, err string)] // cluster mode: setStatus goes here, as other instances count too (cluster_live.go)
 
-	orgOf  func(id string) int                      // a feed's organization (orgs.go); nil: 1
-	intake func(f *feed, org int, lines, bytes int) // holds log lines to their organization's rates (quota.go); nil: none
+	orgOf   func(id string) int                      // a feed's organization (orgs.go); nil: 1
+	intake  func(f *feed, org int, lines, bytes int) // holds log lines to their organization's rates (quota.go); nil: none
+	signals func(f *feed, msg []byte) (int64, bool)  // saves a message of spans or profiles, if it's one (spanstore.go); nil: none
 
 	mu       sync.RWMutex
 	feeds    map[string]*feed
@@ -180,6 +181,11 @@ func (h *hub) ensureIn(org int, id, module string, off bool) *feed {
 // For a log module's message it returns the seq the log store must commit before its lines are
 // safe (0: nothing to wait for), so agents can be told when to forget them.
 func (h *hub) publish(f *feed, msg []byte) (seq int64) {
+	if h.signals != nil {
+		if seq, ok := h.signals(f, msg); ok {
+			return seq
+		}
+	}
 	if ls := h.logs.Load(); ls != nil {
 		if sp := ls.spec(f.module); sp != nil {
 			return h.publishLogs(ls, sp, f, msg)

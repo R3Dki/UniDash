@@ -1,10 +1,12 @@
 package main
 
-// unidash receive: log receivers (syslog, the Loki push API, OTLP logs) that run as server
-// sources, each on its own port, and print what they get as log module entries on stdout.
+// unidash receive: log and trace receivers (syslog, the Loki push API, OTLP logs and traces over HTTP and
+// gRPC, Zipkin, Jaeger) that run as server sources, each on its own ports, and print what they get as log module
+// entries ({"lines":[...]}) or spans ({"spans":[...]}) on stdout.
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/subtle"
@@ -22,6 +24,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -44,29 +47,45 @@ type rcvEntry struct {
 }
 
 type rcvConfig struct {
-	kind   string          // syslog, loki or otlp
-	key    string          // what HTTP clients must send as a bearer token or basic auth password
+	kind   string          // syslog, loki, otlp, zipkin or jaeger
+	key    string          // what HTTP and gRPC clients must send as a bearer token or basic auth password
 	labels map[string]bool // labels kept as labels; the others become fields
+
+	more      []net.Listener    // more ports the HTTP handler serves, like OTLP's and Jaeger's gRPC ports
+	jaegerUDP [2]net.PacketConn // Jaeger's agent ports: Thrift compact (6831) and binary (6832); either may be nil
 }
 
 var rcvDefaults = map[string][2]string{ // listen address and labels
-	"syslog": {":5514", "host,app,facility"},
-	"loki":   {":3100", "service_name,job,host,container,app,namespace,level"},
-	"otlp":   {":4318", "service_name,job,host,container,app,namespace,level"},
+	"syslog":    {":5514", "host,app,facility"},
+	"loki":      {":3100", "service_name,job,host,container,app,namespace,level"},
+	"otlp":      {":4318", "service_name,job,host,container,app,namespace,level"},
+	"zipkin":    {":9411", ""},
+	"jaeger":    {":14268", ""},
+	"pyroscope": {":4040", ""},
+}
+
+// rcvPorts are a receiver's other ports: flag, default address and what it's for. "off" turns one off.
+var rcvPorts = map[string][][3]string{
+	"otlp":   {{"grpc", ":4317", "address for OTLP over gRPC (logs, traces and profiles)"}},
+	"jaeger": {{"grpc", ":14250", "address for Jaeger's gRPC (api_v2 PostSpans)"}, {"compact", ":6831", "UDP address for the agent's Thrift compact"}, {"binary", ":6832", "UDP address for the agent's Thrift binary"}},
 }
 
 func receiveCmd(args []string) {
 	if len(args) == 0 || rcvDefaults[args[0]][0] == "" {
-		fmt.Fprintln(os.Stderr, "usage: unidash receive syslog|loki|otlp [-listen ADDR] [-key SECRET] [-tls-cert FILE -tls-key FILE] [-labels a,b,c]")
+		fmt.Fprintln(os.Stderr, "usage: unidash receive syslog|loki|otlp|zipkin|jaeger|pyroscope [-listen ADDR] [-grpc ADDR] [-compact ADDR] [-binary ADDR] [-key SECRET] [-tls-cert FILE -tls-key FILE] [-labels a,b,c]")
 		os.Exit(2)
 	}
 	kind, def := args[0], rcvDefaults[args[0]]
 	fs := flag.NewFlagSet("receive "+kind, flag.ExitOnError)
 	listen := fs.String("listen", def[0], "address to listen on (syslog: UDP and TCP)")
-	key := fs.String("key", "", "key HTTP clients must send, as a bearer token or basic auth password (default $SETTING_KEY)")
-	cert := fs.String("tls-cert", "", "TLS certificate file (HTTP, and syslog over TCP)")
+	key := fs.String("key", "", "key HTTP and gRPC clients must send, as a bearer token or basic auth password (default $SETTING_KEY)")
+	cert := fs.String("tls-cert", "", "TLS certificate file (HTTP, gRPC, and syslog over TCP)")
 	certKey := fs.String("tls-key", "", "TLS key file")
 	labels := fs.String("labels", def[1], "labels kept as labels; the others become fields")
+	ports := map[string]*string{}
+	for _, p := range rcvPorts[kind] {
+		ports[p[0]] = fs.String(p[0], p[1], p[2]+`; "off" for none`)
+	}
 	fs.Parse(args[1:])
 	if *key == "" {
 		*key = os.Getenv("SETTING_KEY") // so the key doesn't show in ps
@@ -77,16 +96,19 @@ func receiveCmd(args []string) {
 			c.labels[l] = true
 		}
 	}
+	var tc *tls.Config
+	if *cert != "" || *certKey != "" {
+		var err error
+		if tc, err = rcvTLS(*cert, *certKey); err != nil {
+			log.Fatalf("receive %s: %v", kind, err)
+		}
+	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		log.Fatalf("receive %s: %v", kind, err)
 	}
-	if *cert != "" || *certKey != "" {
-		pair, err := tls.LoadX509KeyPair(*cert, *certKey)
-		if err != nil {
-			log.Fatalf("receive %s: %v", kind, err)
-		}
-		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12})
+	if tc != nil {
+		ln = tls.NewListener(ln, tc)
 	}
 	var pc net.PacketConn
 	if kind == "syslog" {
@@ -94,6 +116,11 @@ func receiveCmd(args []string) {
 			log.Fatalf("receive %s: %v", kind, err)
 		}
 	}
+	addrs := map[string]string{}
+	for p, a := range ports {
+		addrs[p] = *a
+	}
+	c.openMore(addrs, tc)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := receiveServe(ctx, c, ln, pc, os.Stdout); err != nil {
@@ -101,29 +128,91 @@ func receiveCmd(args []string) {
 	}
 }
 
-// receiveServe runs a receiver on ln (TCP or HTTP) and pc (syslog over UDP; may be nil) until ctx
-// ends, printing entries to w. It closes both.
+// openMore opens a receiver's other ports (rcvPorts) at addrs into c. One that can't be opened, like :4317 taken
+// by a collector on the same machine, is left out with a word in the log: only -listen is a must.
+func (c *rcvConfig) openMore(addrs map[string]string, tc *tls.Config) {
+	for _, p := range rcvPorts[c.kind] {
+		name, addr := p[0], addrs[p[0]]
+		if addr == "" || addr == "off" {
+			continue
+		}
+		var err error
+		if name == "grpc" {
+			var ln net.Listener
+			if ln, err = net.Listen("tcp", addr); err == nil {
+				if tc != nil {
+					ln = tls.NewListener(ln, tc)
+				}
+				c.more = append(c.more, ln)
+			}
+		} else { // compact or binary: Jaeger's UDP
+			var pc net.PacketConn
+			if pc, err = net.ListenPacket("udp", addr); err == nil {
+				c.jaegerUDP[map[string]int{"compact": 0, "binary": 1}[name]] = pc
+			}
+		}
+		if err != nil {
+			log.Printf("receive %s: port %s (-%s) can't be used, so it's left out and the rest go on: %v. "+
+				"Set it to off, or to a port that's free.", c.kind, addr, name, err)
+		}
+	}
+}
+
+// rcvTLS loads the certificate for a receiver's TCP ports, offering h2, as gRPC needs it.
+func rcvTLS(cert, key string) (*tls.Config, error) {
+	pair, err := tls.LoadX509KeyPair(cert, key)
+	if err != nil {
+		return nil, err
+	}
+	return &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}}, nil
+}
+
+// receiveServe runs a receiver on ln (TCP or HTTP), pc (syslog over UDP; may be nil) and the sockets in c
+// until ctx ends, printing entries to w. It closes them all.
 func receiveServe(ctx context.Context, c rcvConfig, ln net.Listener, pc net.PacketConn, w io.Writer) error {
 	outer := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	out := &rcvOut{w: bufio.NewWriterSize(w, 64<<10)}
-	errc := make(chan error, 2)
+	errc := make(chan error, 4+len(c.more))
 	var wg sync.WaitGroup
 	if c.kind == "syslog" {
 		if pc != nil {
-			wg.Go(func() { errc <- rcvUDP(ctx, pc, c, out) })
+			wg.Go(func() {
+				errc <- rcvUDP(ctx, pc, func(msg []byte, from net.Addr) {
+					if msg = bytes.TrimRight(msg, "\r\n\x00"); len(msg) > 0 {
+						out.emit([]rcvEntry{c.syslog(string(msg), rcvHost(from), time.Now())})
+					}
+				})
+			})
 		}
 		wg.Go(func() { errc <- rcvTCP(ctx, ln, c, out) })
 	} else {
 		srv := &http.Server{Handler: rcvHandler(c, out), ReadHeaderTimeout: 10 * time.Second,
 			ReadTimeout: 2 * time.Minute, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
+		srv.Protocols = new(http.Protocols) // HTTP/2 without TLS too, for gRPC
+		srv.Protocols.SetHTTP1(true)
+		srv.Protocols.SetHTTP2(true)
+		srv.Protocols.SetUnencryptedHTTP2(true)
 		context.AfterFunc(ctx, func() {
 			sctx, done := context.WithTimeout(context.Background(), 5*time.Second)
 			defer done()
 			srv.Shutdown(sctx)
 		})
-		wg.Go(func() { errc <- srv.Serve(ln) })
+		for _, l := range append([]net.Listener{ln}, c.more...) {
+			wg.Go(func() { errc <- srv.Serve(l) })
+		}
+		for i, u := range c.jaegerUDP {
+			if u != nil {
+				wg.Go(func() {
+					errc <- rcvUDP(ctx, u, func(pkt []byte, _ net.Addr) {
+						if _, err := out.took(jaegerAgentSpans(pkt, i == 0)); err != nil {
+							rcvWarn("bad packet from a Jaeger client: %v", err) // UDP: nobody to tell
+						}
+					})
+				})
+			}
+		}
 	}
 	var err error
 	select {
@@ -146,16 +235,46 @@ type rcvOut struct {
 }
 
 // emit prints one entry as one line, or several as {"lines":[...]} messages, and flushes.
-func (o *rcvOut) emit(es []rcvEntry) {
+func (o *rcvOut) emit(es []rcvEntry) { rcvPrint(o, "lines", es) }
+
+// rcvSpan is a span as modules print it, in {"spans":[...]}: the traceSpan JSON with its start (unix ns) and name.
+type rcvSpan struct {
+	Start int64  `json:"start"`
+	Name  string `json:"name"`
+	traceSpan
+}
+
+// took prints the spans a decoder gave. Spans it refused don't fail the push: they're logged, and returned for
+// OTLP's partial success.
+func (o *rcvOut) took(ss []traceSpan, err error) (*droppedSpans, error) {
+	var d *droppedSpans
+	if errors.As(err, &d) {
+		rcvWarn("%v", d)
+		err = nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	msgs := make([]rcvSpan, len(ss))
+	for i, sp := range ss {
+		msgs[i] = rcvSpan{sp.Start, sp.Name, sp}
+	}
+	rcvPrint(o, "spans", msgs)
+	return d, nil
+}
+
+// rcvPrint prints xs as {"<key>":[...]} messages of about rcvBatch bytes at most, and flushes. A single log line
+// goes out alone.
+func rcvPrint[T any](o *rcvOut, key string, xs []T) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	n := 0 // bytes in the open {"lines":[...]}
-	for _, e := range es {
-		b, err := json.Marshal(e)
+	n := 0 // bytes in the open message
+	for _, x := range xs {
+		b, err := json.Marshal(x)
 		if err != nil {
 			continue
 		}
-		if len(es) == 1 {
+		if len(xs) == 1 && key == "lines" {
 			o.w.Write(b)
 			o.w.WriteByte('\n')
 			break
@@ -165,7 +284,7 @@ func (o *rcvOut) emit(es []rcvEntry) {
 			n = 0
 		}
 		if n == 0 {
-			o.w.WriteString(`{"lines":[`)
+			o.w.WriteString(`{"` + key + `":[`)
 		} else {
 			o.w.WriteByte(',')
 		}
@@ -176,6 +295,16 @@ func (o *rcvOut) emit(es []rcvEntry) {
 		o.w.WriteString("]}\n")
 	}
 	o.w.Flush()
+}
+
+var rcvWarned atomic.Int64 // unix ns of the last warning
+
+// rcvWarn logs what senders can't be told about, like a bad UDP packet or refused spans, at most once a minute.
+func rcvWarn(format string, a ...any) {
+	now, last := time.Now().UnixNano(), rcvWarned.Load()
+	if now-last >= int64(time.Minute) && rcvWarned.CompareAndSwap(last, now) {
+		log.Printf(format, a...)
+	}
 }
 
 // keep leaves the configured labels as labels and moves the others to fields; a level or
@@ -198,12 +327,13 @@ func (c *rcvConfig) keep(e *rcvEntry) {
 	}
 }
 
-// ---- HTTP receivers (loki, otlp)
+// ---- HTTP and gRPC receivers (loki, otlp, zipkin, jaeger)
 
 func rcvHandler(c rcvConfig, out *rcvOut) http.Handler {
 	mux := http.NewServeMux()
 	sem := make(chan struct{}, rcvDecoding)
-	push := func(decode func(body []byte, proto bool) ([]rcvEntry, error), reply func(w http.ResponseWriter, proto bool)) http.HandlerFunc {
+	// push takes a request body; take decodes and prints it and replies, or fails without writing.
+	push := func(take func(w http.ResponseWriter, body []byte, ctype string) error) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if !c.authorized(r) {
 				w.Header().Set("WWW-Authenticate", `Basic realm="unidash"`)
@@ -213,33 +343,73 @@ func rcvHandler(c rcvConfig, out *rcvOut) http.Handler {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			body, status, err := rcvBody(w, r)
-			proto := strings.Contains(r.Header.Get("Content-Type"), "protobuf")
-			var es []rcvEntry
 			if err == nil {
-				if es, err = decode(body, proto); err != nil {
+				if err = take(w, body, r.Header.Get("Content-Type")); err != nil {
 					status = http.StatusBadRequest
 				}
 			}
 			if err != nil {
 				http.Error(w, err.Error(), status)
-				return
+			}
+		}
+	}
+	logs := func(decode func(body []byte, proto bool) ([]rcvEntry, error), reply func(w http.ResponseWriter, proto bool)) http.HandlerFunc {
+		return push(func(w http.ResponseWriter, body []byte, ctype string) error {
+			proto := strings.Contains(ctype, "protobuf")
+			es, err := decode(body, proto)
+			if err != nil {
+				return err
 			}
 			out.emit(es)
 			reply(w, proto)
-		}
+			return nil
+		})
 	}
+	spans := func(decode func(body []byte, ctype string) ([]traceSpan, error), code int) http.HandlerFunc {
+		return push(func(w http.ResponseWriter, body []byte, ctype string) error {
+			if _, err := out.took(decode(body, ctype)); err != nil {
+				return err
+			}
+			w.WriteHeader(code)
+			return nil
+		})
+	}
+	grpc := func(call func(msg []byte) ([]byte, error)) http.HandlerFunc { return c.grpc(sem, call) }
 	switch c.kind {
 	case "loki":
-		mux.HandleFunc("POST /loki/api/v1/push", push(c.loki, func(w http.ResponseWriter, _ bool) { w.WriteHeader(http.StatusNoContent) }))
+		mux.HandleFunc("POST /loki/api/v1/push", logs(c.loki, func(w http.ResponseWriter, _ bool) { w.WriteHeader(http.StatusNoContent) }))
 		mux.HandleFunc("GET /ready", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ready\n") })
 	case "otlp":
-		mux.HandleFunc("POST /v1/logs", push(c.otlp, func(w http.ResponseWriter, proto bool) {
-			if proto { // an empty ExportLogsServiceResponse
-				w.Header().Set("Content-Type", "application/x-protobuf")
-				return
+		mux.HandleFunc("POST /v1/logs", logs(c.otlp, func(w http.ResponseWriter, proto bool) { otlpReply(w, proto, nil) }))
+		mux.HandleFunc("POST /v1/traces", push(func(w http.ResponseWriter, body []byte, ctype string) error {
+			proto := strings.Contains(ctype, "protobuf")
+			d, err := out.took(otlpTraces(body, proto))
+			if err == nil {
+				otlpReply(w, proto, d)
 			}
-			w.Header().Set("Content-Type", "application/json")
-			io.WriteString(w, "{}")
+			return err
+		}))
+		mux.HandleFunc("POST /opentelemetry.proto.collector.logs.v1.LogsService/Export", grpc(func(msg []byte) ([]byte, error) {
+			es, err := c.otlp(msg, true)
+			out.emit(es)
+			return nil, err
+		}))
+		mux.HandleFunc("POST /opentelemetry.proto.collector.trace.v1.TraceService/Export", grpc(func(msg []byte) ([]byte, error) {
+			d, err := out.took(otlpTraces(msg, true))
+			return otlpPartial(d), err
+		}))
+		otlpProfileRoutes(mux, out, push, grpc) // receive_otlp_profiles.go: /v1development/profiles, /v1/profiles and gRPC
+	case "pyroscope": // receive_pyroscope.go
+		mux.HandleFunc("POST /ingest", c.pyroscopeHandler(sem, out, func(r *http.Request) ([]profileMsg, error) { return pyroscopeIngest(r, "") }, false))
+		mux.HandleFunc("POST /push.v1.PusherService/Push", c.pyroscopeHandler(sem, out, pyroscopePush, true))
+	case "zipkin":
+		mux.HandleFunc("POST /api/v2/spans", spans(zipkinSpans, http.StatusAccepted))
+		mux.HandleFunc("POST /api/v1/spans", spans(zipkinSpans, http.StatusAccepted))
+	case "jaeger":
+		mux.HandleFunc("POST /api/traces", spans(func(body []byte, _ string) ([]traceSpan, error) { return jaegerThriftSpans(body) }, http.StatusAccepted))
+		mux.HandleFunc("POST /jaeger.api_v2.CollectorService/PostSpans", grpc(func(msg []byte) ([]byte, error) {
+			_, err := out.took(jaegerProtoSpans(msg))
+			return nil, err
 		}))
 	}
 	return mux

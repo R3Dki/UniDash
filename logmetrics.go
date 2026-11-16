@@ -19,8 +19,18 @@ type metricPoint struct {
 }
 
 type metricSeries struct {
-	Labels map[string]string `json:"labels"`
-	Points []metricPoint     `json:"points"`
+	Labels    map[string]string `json:"labels"`
+	Points    []metricPoint     `json:"points"`
+	Exemplars []exemplar        `json:"exemplars,omitempty"` // TraceQL metrics': spans behind some points
+}
+
+// An exemplar is a span behind a TraceQL metric's point, for a chart to open its trace: its ids, its time, and the
+// value to show it at.
+type exemplar struct {
+	TraceID string  `json:"traceId"`
+	SpanID  string  `json:"spanId"`
+	T       int64   `json:"t"`
+	V       float64 `json:"v"`
 }
 
 // A sample is one value at one moment: 1 or a line's length for counting functions, an

@@ -6,8 +6,8 @@ package main
 // flushes becomes a chunk in logs.sqlite, which is *held* there until it's in the bucket.
 //
 //   - _log_streams: each stream, by organization and a hash of its labels.
-//   - _log_chunks: each chunk's stream, object key, t0, t1, lines, bytes, token filter (none yet, as in logs.sqlite)
-//     and the instance that wrote it.
+//   - _log_chunks: each chunk's stream, object key, t0, t1, lines, bytes, filter (a span chunk's trace ids, as in
+//     logs.sqlite; spanstore.go) and the instance that wrote it.
 //   - _log_covered: for each instance and its stream, the last held chunk an uploaded chunk holds the lines of, and
 //     that chunk's t1, so another store under the same name never takes it for its own.
 //   - _log_deletes: deletes not applied to the chunks yet. Queriers drop their lines meanwhile; the holder of the
@@ -68,7 +68,13 @@ CREATE TABLE IF NOT EXISTS _log_deletes (id INTEGER PRIMARY KEY, org INTEGER NOT
 	t1 INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS _log_gone (key TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS _log_moved (instance TEXT PRIMARY KEY, t INTEGER NOT NULL);
-`)
+CREATE INDEX IF NOT EXISTS _log_chunks_stream_t0 ON _log_chunks (stream, t0);
+ALTER TABLE _log_streams ADD COLUMN IF NOT EXISTS first BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE _log_streams ADD COLUMN IF NOT EXISTS last BIGINT NOT NULL DEFAULT 0;
+`) // first and last: each stream's uploaded lines' times, as logs.sqlite's streams have them
+
+// sharedTimes widens a stream's first and last (?3) to a new chunk's t0 (?1) and t1 (?2).
+const sharedTimes = "UPDATE _log_streams SET first = CASE WHEN first = 0 OR first > ?1 THEN ?1 ELSE first END, last = CASE WHEN last < ?2 THEN ?2 ELSE last END WHERE id = ?3"
 
 // sharedLogs is a logCluster's side of shared storage.
 type sharedLogs struct {
@@ -520,8 +526,11 @@ func (c *logCluster) store(ctx context.Context, ls *logStore, b *bucket, s *logS
 	// shortcut: an object whose row then isn't added stays in the bucket unused; list the bucket against the index
 	// to find such objects if they add up.
 	if key != "" {
-		if _, err := tx.ExecContext(ctx, pgQuery("INSERT INTO _log_chunks (stream, key, t0, t1, lines, bytes, writer) VALUES (?, ?, ?, ?, ?, ?, ?)"),
-			id, key, lines[0].ts, lines[len(lines)-1].ts, len(lines), size, c.s.cluster.name); err != nil {
+		if _, err := tx.ExecContext(ctx, pgQuery("INSERT INTO _log_chunks (stream, key, t0, t1, lines, bytes, filter, writer) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"),
+			id, key, lines[0].ts, lines[len(lines)-1].ts, len(lines), size, chunkFilter(s.labels, lines), c.s.cluster.name); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, pgQuery(sharedTimes), lines[0].ts, lines[len(lines)-1].ts, id); err != nil {
 			return err
 		}
 	}
@@ -632,7 +641,7 @@ func (x sharedSource) streams(ctx context.Context) ([]wireStream, error) {
 	if err := x.c.tables(); err != nil {
 		return nil, err
 	}
-	rows, err := x.c.pgRows(ctx, "SELECT id, org, labels FROM _log_streams")
+	rows, err := x.c.pgRows(ctx, "SELECT id, org, labels, first, last FROM _log_streams")
 	if err != nil {
 		return nil, err
 	}
@@ -641,7 +650,7 @@ func (x sharedSource) streams(ctx context.Context) ([]wireStream, error) {
 	for rows.Next() {
 		var w wireStream
 		var labels string
-		if err := rows.Scan(&w.ID, &w.Org, &labels); err != nil { // each organization's apart (orgs.go)
+		if err := rows.Scan(&w.ID, &w.Org, &labels, &w.Oldest, &w.Newest); err != nil { // each organization's apart (orgs.go)
 			return nil, err
 		}
 		json.Unmarshal([]byte(labels), &w.Labels)
@@ -660,7 +669,7 @@ func (x sharedSource) lines(ctx context.Context, in linesRequest, emit func([]wi
 	if err != nil {
 		return err
 	}
-	rows, err := x.c.pgRows(ctx, "SELECT stream, key, t0, t1 FROM _log_chunks WHERE stream = ANY(?) AND t1 >= ? AND t0 < ?", in.IDs, in.From, in.To)
+	rows, err := x.c.pgRows(ctx, "SELECT stream, key, t0, t1, filter FROM _log_chunks WHERE stream = ANY(?) AND t1 >= ? AND t0 < ?", in.IDs, in.From, in.To)
 	if err != nil {
 		return err
 	}
@@ -670,9 +679,13 @@ func (x sharedSource) lines(ctx context.Context, in linesRequest, emit func([]wi
 	for rows.Next() {
 		var id, t0, t1 int64
 		var key string
-		if err := rows.Scan(&id, &key, &t0, &t1); err != nil {
+		var filter []byte
+		if err := rows.Scan(&id, &key, &t0, &t1, &filter); err != nil {
 			rows.Close()
 			return err
+		}
+		if in.Trace != "" && !filterHas(filter, in.Trace) {
+			continue
 		}
 		if streams[id] == nil {
 			streams[id] = &logStream{id: id}
@@ -950,19 +963,20 @@ func (c *logCluster) copyLogs(ls *logStore) (int, error) {
 	n := 0
 	copyFrom := func() error { // the chunks after after, a hundred at a time
 		for {
-			rows, err := ls.sql.QueryContext(ctx, `SELECT c.id, c.t0, c.t1, c.lines, c.bytes, s.id, s.org, s.feed, s.module, s.labels
+			rows, err := ls.sql.QueryContext(ctx, `SELECT c.id, c.t0, c.t1, c.lines, c.bytes, c.filter, s.id, s.org, s.feed, s.module, s.labels
 				FROM chunks c JOIN streams s ON s.id = c.stream WHERE c.id > ? ORDER BY c.id LIMIT 100`, after)
 			if err != nil {
 				return err
 			}
 			type chunk struct {
 				id, t0, t1, lines, bytes, stream, org int64
+				filter                                []byte
 				feed, module, labels                  string
 			}
 			var list []chunk
 			for rows.Next() {
 				var ch chunk
-				if err := rows.Scan(&ch.id, &ch.t0, &ch.t1, &ch.lines, &ch.bytes, &ch.stream, &ch.org, &ch.feed, &ch.module, &ch.labels); err != nil {
+				if err := rows.Scan(&ch.id, &ch.t0, &ch.t1, &ch.lines, &ch.bytes, &ch.filter, &ch.stream, &ch.org, &ch.feed, &ch.module, &ch.labels); err != nil {
 					rows.Close()
 					return err
 				}
@@ -998,8 +1012,11 @@ func (c *logCluster) copyLogs(ls *logStore) (int, error) {
 				if err := b.store.put(ctx, key, data); err != nil {
 					return fmt.Errorf("uploading a chunk: %w", err)
 				}
-				if _, err := c.pgExec(ctx, "INSERT INTO _log_chunks (stream, key, t0, t1, lines, bytes, writer) VALUES (?, ?, ?, ?, ?, ?, ?)",
-					id, key, ch.t0, ch.t1, ch.lines, ch.bytes, name); err != nil {
+				if _, err := c.pgExec(ctx, "INSERT INTO _log_chunks (stream, key, t0, t1, lines, bytes, filter, writer) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+					id, key, ch.t0, ch.t1, ch.lines, ch.bytes, ch.filter, name); err != nil {
+					return err
+				}
+				if _, err := c.pgExec(ctx, sharedTimes, ch.t0, ch.t1, id); err != nil {
 					return err
 				}
 				n++
@@ -1098,6 +1115,7 @@ func (c *logCluster) deleteChunks(ctx context.Context, ls *logStore, b *bucket, 
 		return err
 	}
 	var streams []int64
+	labelsOf := map[int64]map[string]string{}
 	for rows.Next() {
 		var id int64
 		var raw string
@@ -1109,6 +1127,7 @@ func (c *logCluster) deleteChunks(ctx context.Context, ls *logStore, b *bucket, 
 		json.Unmarshal([]byte(raw), &labels)
 		if match(labels) {
 			streams = append(streams, id)
+			labelsOf[id] = labels
 		}
 	}
 	rows.Close()
@@ -1175,10 +1194,10 @@ func (c *logCluster) deleteChunks(ctx context.Context, ls *logStore, b *bucket, 
 			return fmt.Errorf("uploading a chunk: %w", err)
 		}
 		// The old object goes once the row has the new one; if the row changed meanwhile, the new one goes.
-		_, err = c.pgExec(ctx, `WITH u AS (UPDATE _log_chunks SET key = ?, t0 = ?, t1 = ?, lines = ?, bytes = ?, filter = NULL
+		_, err = c.pgExec(ctx, `WITH u AS (UPDATE _log_chunks SET key = ?, t0 = ?, t1 = ?, lines = ?, bytes = ?, filter = ?
 			WHERE id = ? AND key = ? RETURNING id)
-			INSERT INTO _log_gone (key) SELECT CASE WHEN EXISTS (SELECT 1 FROM u) THEN ?7 ELSE ?1 END ON CONFLICT DO NOTHING`,
-			key, keep[0].ts, keep[len(keep)-1].ts, len(keep), size, ch.id, ch.key)
+			INSERT INTO _log_gone (key) SELECT CASE WHEN EXISTS (SELECT 1 FROM u) THEN ?8 ELSE ?1 END ON CONFLICT DO NOTHING`,
+			key, keep[0].ts, keep[len(keep)-1].ts, len(keep), size, chunkFilter(labelsOf[ch.stream], keep), ch.id, ch.key)
 		if err != nil {
 			return err
 		}
@@ -1186,8 +1205,8 @@ func (c *logCluster) deleteChunks(ctx context.Context, ls *logStore, b *bucket, 
 	return nil
 }
 
-// retainShared deletes the chunks past their feed's time as its organization's settings say (unix seconds now;
-// logsKeepIn, 0 = forever), then the streams left with no chunks that weren't flushed to for an hour.
+// retainShared deletes the chunks past their feed's time for their kind (log lines, spans, profiles) as its
+// organization's settings say (unix seconds now; logsKeepIn, 0 = forever), then the streams left with no chunks that weren't flushed to for an hour.
 // shortcut: the size limit under Rules applies to each instance's own disk, not to the bucket; add one for the
 // bucket if anyone needs it.
 func (c *logCluster) retainShared(now int64) error {
@@ -1215,13 +1234,22 @@ func (c *logCluster) retainShared(now int64) error {
 		return err
 	}
 	for _, f := range feeds {
-		if k := keep(int(f.org), f.feed, f.module); k > 0 {
-			_, err := c.pgExec(ctx, `WITH d AS (DELETE FROM _log_chunks WHERE t1 < ? AND stream IN (SELECT id FROM _log_streams WHERE org = ? AND feed = ?)
-				RETURNING key) INSERT INTO _log_gone (key) SELECT DISTINCT key FROM d ON CONFLICT DO NOTHING`, (now-k)*1e9, f.org, f.feed)
-			if err != nil {
-				return err
+		for _, kind := range streamKinds {
+			if k := keep(int(f.org), f.feed, f.module, kind); k > 0 {
+				cond, like := kindWhere(kind) // spanstore.go
+				_, err := c.pgExec(ctx, `WITH d AS (DELETE FROM _log_chunks WHERE t1 < ? AND stream IN (SELECT id FROM _log_streams WHERE org = ? AND feed = ? AND `+cond+`)
+					RETURNING key) INSERT INTO _log_gone (key) SELECT DISTINCT key FROM d ON CONFLICT DO NOTHING`, (now-k)*1e9, f.org, f.feed, like)
+				if err != nil {
+					return err
+				}
 			}
 		}
+	}
+	// Each stream's first and last as its chunks have them now: retention, deletes and rewrites changed them.
+	_, err = c.pgExec(ctx, `UPDATE _log_streams SET first = coalesce((SELECT min(t0) FROM _log_chunks WHERE stream = _log_streams.id), 0),
+		last = coalesce((SELECT max(t1) FROM _log_chunks WHERE stream = _log_streams.id), 0)`)
+	if err != nil {
+		return err
 	}
 	_, err = c.pgExec(ctx, "DELETE FROM _log_streams WHERE seen < ? AND NOT EXISTS (SELECT 1 FROM _log_chunks WHERE stream = _log_streams.id)", now-3600)
 	if err == nil { // an instance gone that long merges its held chunks again when it's back

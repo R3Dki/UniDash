@@ -70,7 +70,7 @@ type provSetting struct {
 }
 
 // provSettingKeys are the settings a settings file may set, by their names in state.json.
-var provSettingKeys = []string{"rules", "history", "backup", "login", "audit", "objectStore", "cluster", "orgsOn"}
+var provSettingKeys = []string{"rules", "history", "backup", "login", "audit", "objectStore", "cluster", "orgsOn", "traces"}
 
 // provServerItem reads one item of an orgs, groups, users, agents or settings file into f.
 func (s *Server) provServerItem(p *provisioner, kind, rel string, raw []byte, f *provFile) error {
@@ -111,6 +111,7 @@ func (s *Server) provServerItem(p *provisioner, kind, rel string, raw []byte, f 
 			if err = strictDecode(h.History, o.History); err == nil {
 				err = o.History.check()
 			}
+			o.History.noSignals = signalTimesLeftOut(h.History) // history.go: they take the server's, as it's put in
 		}
 		if err != nil {
 			return fmt.Errorf("organization %d: %w", x.ID, err)
@@ -191,6 +192,7 @@ func (s *Server) provServerItem(p *provisioner, kind, rel string, raw []byte, f 
 					def.Rules = lp
 					def.Rules.MaxRate, def.Rules.MaxMessage, def.Rules.MaxKeep, def.Rules.AgentRead, def.Rules.MaxLogDB = d.MaxRate, d.MaxMessage, d.MaxKeep, d.AgentRead, d.MaxLogDB
 				}
+				def.Traces.useProfile(pr.Profile) // traces, after rules, take its memory for waiting spans
 			}
 			v := stateField(def, k)
 			if err := strictDecode(x[k], v.Addr().Interface()); err != nil {
@@ -331,6 +333,8 @@ func checkSetting(st *State, k string) error {
 		return checkForward(st.Audit.Forward)
 	case "objectStore":
 		return st.ObjStore.check()
+	case "traces":
+		return st.Traces.check()
 	case "cluster": // as putClusterSettings
 		if c := st.Cluster; c.Replicas < 1 || c.Replicas > 100 || c.Storage != "local" && c.Storage != "shared" || c.FolderMax < 0 {
 			return errors.New(`keep each log stream on 1 to 100 ingesters (replicas), storage is "local" or "shared", and folderMax can't be negative`)
@@ -549,6 +553,12 @@ func (s *Server) putServer(st *State, p *provisioner, w *provServer, changed map
 			return nil
 		}
 		st.OrgSeq = max(st.OrgSeq, n) // the UI never gives its id to another
+		// history.go: the times for spans and profiles its history settings left out are the server's
+		if x.History != nil && x.History.noSignals {
+			c := *x
+			c.History = x.History.withSignalTimes(&st.History)
+			return &c
+		}
 		return x
 	}, note) {
 		w.changes = append(w.changes, stateChange{"orgs", id})
@@ -911,7 +921,7 @@ func (s *Server) provGuard(next http.Handler) http.Handler {
 	}, "PUT /api/org/history", "DELETE /api/org/history")
 	for pat, k := range map[string]string{"PUT /api/rules": "rules", "PUT /api/history/settings": "history", "PUT /api/backups/settings": "backup",
 		"PUT /api/login-settings": "login", "PUT /api/audit/settings": "audit", "PUT /api/logs/objectstore": "objectStore",
-		"PUT /api/cluster/settings": "cluster", "PUT /api/orgs/settings": "orgsOn"} {
+		"PUT /api/cluster/settings": "cluster", "PUT /api/orgs/settings": "orgsOn", "PUT /api/sampling": "traces"} {
 		lock(2, func(st *State, _ *http.Request, _ string, _ *User) (Prov, int) { return st.ProvSettings[k], 0 }, pat)
 	}
 	return mux

@@ -86,6 +86,7 @@ func newServer(ctx context.Context, st *store, mods map[string]*Module, url stri
 	s.lastErr = map[string]string{}
 	s.keys, s.keyOf = map[string]string{}, map[string]string{}
 	s.hub.orgOf, s.hub.intake = s.feedOrg, s.intake // orgs.go, quota.go
+	s.hub.signals = s.publishSignals                // spanstore.go
 	if st.pg != nil {                               // follow other instances' changes (pgstate.go)
 		s.pg = st.pg.db
 		s.wg.Add(1)
@@ -286,6 +287,7 @@ func (s *Server) handler() http.Handler {
 	s.libraryRoutes(mux)  // library.go: widgets shared by dashboards (/api/library)
 	s.snapshotRoutes(mux) // snapshots.go: frozen dashboards at /s/<key> (/api/snapshots, /api/dashboards/{slug}/snapshots)
 	s.clusterRoutes(mux)  // cluster.go: gossip between instances, Settings → Cluster (/api/cluster)
+	s.tailRoutes(mux)     // tailsample.go: Settings → Traces (/api/sampling), spans to their trace's owner
 	mux.HandleFunc("GET /api/history/settings", s.serverAdmin(s.getHistorySettings))
 	mux.HandleFunc("PUT /api/history/settings", s.serverAdmin(s.putHistorySettings))
 	mux.HandleFunc("GET /api/audit", s.admin(s.getAudit)) // an organization's admin gets its entries
@@ -1812,7 +1814,14 @@ func (s *Server) putRules(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := s.st.update(func(st *State) error { st.Rules = in; return nil }); err != nil {
+	if err := s.st.update(func(st *State) error {
+		if in.Profile != st.Rules.Profile {
+			st.History.useProfile(in.Profile) // history.go: shorter times for spans and profiles on a Pi
+			st.Traces.useProfile(in.Profile)  // and less memory for spans waiting to be sampled
+		}
+		st.Rules = in
+		return nil
+	}); err != nil {
 		httpError(w, err)
 		return
 	}

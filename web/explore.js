@@ -1,14 +1,17 @@
 // The Explore page (/explore): log and metric queries over the log store, like Grafana's Explore. Log queries show a
 // volume histogram by level (drag across it to zoom), the lines (open one for its labels, fields and context), and
 // Patterns and Fields tabs; metric queries show a chart and a table. The query and range live in the URL.
-// app.js imports this file when the page first opens.
+// ?kind=traces and ?kind=profiles switch to traces.js and profiles.js. app.js imports this file when the page first opens.
 import * as ui from './ui.js';
 import { h, icon, addStyle } from './ui.js';
 import { api, toast, bytes, modal, buttons, cancel, attempt, field } from '/static/app.js';
 
 addStyle(`
 .ex { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; padding: 8px 24px 96px; }
-.home-head .ex-tools { display: flex; gap: 8px; margin-left: auto; }
+.home-head .ex-tools { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
+.explore .home-head { flex-wrap: wrap; row-gap: 10px; }
+.ex-card > header { flex-wrap: wrap; }
+.ex-card > header h2 { white-space: nowrap; }
 .ex-q { display: flex; align-items: flex-start; gap: 8px; }
 .ex-qwrap { position: relative; flex: 1; min-width: 0; }
 .ex-qwrap textarea { display: block; width: 100%; min-height: 38px; padding: 8px 10px; font: 13px/1.5 var(--mono); resize: vertical; }
@@ -21,6 +24,7 @@ addStyle(`
 .ex-ac small { margin-left: 8px; color: var(--muted); font-family: var(--font); }
 .ex-time { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .ex-time .seg span { padding: 5px 10px; }
+.ex-time select { width: auto; }
 .ex-span { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
 .ex-custom { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .ex-custom input[type=time] { width: auto; }
@@ -93,6 +97,9 @@ addStyle(`
 .ex-start code { font: 12px var(--mono); }
 @media (max-width: 700px) {
   .ex { padding: 4px 16px 96px; }
+  .explore .home-head h1 { font-size: 20px; }
+  .explore .home-head .ex-tools { margin-left: 0; }
+  .ex-time .seg { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
   .ex-q { flex-wrap: wrap; }
   .ex-qwrap { flex-basis: 100%; order: -1; }
   .ex-browser { position: fixed; z-index: 25; left: 0; right: 0; bottom: 0; max-height: 78vh; overflow: auto;
@@ -111,8 +118,8 @@ const TAG = { critical: 'crit', error: 'error', warn: 'warn', info: 'info', debu
 // the histogram's colors: the theme's tones, as in the [data-lv] rules above
 const TONE = { critical: 'color-mix(in srgb, var(--bad) 65%, var(--text))', error: 'bad', warn: 'warn', info: 'accent', debug: 'neutral',
   trace: 'color-mix(in srgb, var(--muted) 55%, transparent)', unknown: 'off' };
-const RANGES = { '5m': 300, '15m': 900, '1h': 3600, '6h': 21600, '24h': 86400, '7d': 604800 };
-const RANGE_TEXT = { '5m': 'Last 5 minutes', '15m': 'Last 15 minutes', '1h': 'Last hour', '6h': 'Last 6 hours', '24h': 'Last 24 hours', '7d': 'Last 7 days' };
+export const RANGES = { '5m': 300, '15m': 900, '1h': 3600, '6h': 21600, '24h': 86400, '7d': 604800 };
+export const RANGE_TEXT = { '5m': 'Last 5 minutes', '15m': 'Last 15 minutes', '1h': 'Last hour', '6h': 'Last 6 hours', '24h': 'Last 24 hours', '7d': 'Last 7 days' };
 
 const saved = (k, def) => {
   try {
@@ -129,11 +136,11 @@ const save = (k, v) => {
 const qs = o => new URLSearchParams(o).toString();
 const sec = ms => (ms / 1000).toFixed(3);
 const esc = s => s.replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
-const quote = s => '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n') + '"';
+export const quote = s => '"' + String(s).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n') + '"';
 const p2 = n => String(n).padStart(2, '0');
 const labelText = l => Object.entries(l || {}).map(([k, v]) => `${k}=${quote(v)}`).join(', ');
 
-async function copy(text, done) {
+export async function copy(text, done) {
   try {
     if (navigator.clipboard && isSecureContext) await navigator.clipboard.writeText(text);
     else { // plain http has no clipboard API
@@ -150,9 +157,10 @@ async function copy(text, done) {
 }
 
 // addToDashboard puts the query on a dashboard as a query panel, below its widgets: one you may change, or a new one.
-// kind is the shown result's kind ('lines' for a log query), so the panel starts as logs or a time series.
-async function addToDashboard(q, kind) {
-  if (!q) return toast('Write a query first', true);
+// kind is the shown result's kind ('lines' for a log query), so the panel starts as logs or a time series; more are
+// other panel options, like { lang: 'traceql', viz: 'traces' }.
+export async function addToDashboard(q, kind, more = {}) {
+  if (!q && !more.viz) return toast('Write a query first', true);
   const list = await attempt(() => api('/dashboards'));
   if (!list) return;
   const NEW = ' new'; // not a slug
@@ -174,7 +182,7 @@ async function addToDashboard(q, kind) {
         const cols = +d.theme?.cols || 12, w = Math.min(cols, kind === 'lines' ? 12 : 6);
         d.widgets.push({ id: Math.random().toString(36).slice(2, 10), feed: 'query', title: title.value.trim(), x: 0,
           y: Math.max(0, ...d.widgets.map(x => x.y + x.h)), w, h: kind === 'lines' ? 5 : 4,
-          options: { query: q, viz: kind === 'lines' ? 'logs' : 'timeseries' } });
+          options: { query: q, viz: kind === 'lines' ? 'logs' : 'timeseries', ...more } });
         await api('/dashboards/' + slug, { method: 'PUT', body: d });
         return d;
       });
@@ -267,7 +275,70 @@ export function completion(text, pos) {
   return m ? { kind: 'label', prefix: m[1] || '', start: pos - (m[1] || '').length } : null;
 }
 
+// ---- the time range, shared by logs, traces and profiles: { rel: '1h' } (a key of RANGES) or { from, to } in ms
+
+const fmtShort = ms => new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+const when = v => !v ? NaN : /^\d+(\.\d+)?$/.test(v) ? (+v > 1e14 ? +v / 1e6 : +v > 1e11 ? +v : +v * 1000) : Date.parse(v); // ns, ms, s or RFC 3339
+// rangeOf reads the range in the address (?range=1h, or from and to), rangeParams writes it there, spanOf is its
+// { from, to } now
+export function rangeOf(params) {
+  const from = when(params.get('from')), to = when(params.get('to'));
+  return from < to ? { from, to } : { rel: RANGES[params.get('range')] ? params.get('range') : '1h' };
+}
+export const rangeParams = r => r.rel ? { range: r.rel } : { from: new Date(r.from).toISOString(), to: new Date(r.to).toISOString() };
+export const spanOf = r => r.rel ? { to: Date.now(), from: Date.now() - RANGES[r.rel] * 1000 } : { ...r };
+
+// rangePicker picks a range: 5 minutes to 7 days, or Custom for days and times. pick(range) gets the new one. It
+// returns { quick (the buttons), text (what they mean), custom (the days and times row, to put after them), show(range) }.
+export function rangePicker(range, pick) {
+  const text = h('span', { class: 'ex-span' }), custom = h('div', { class: 'ex-custom', hidden: true });
+  const isoDay = d => `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`, hm = d => `${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  const drawCustom = () => {
+    const s = spanOf(range), a = new Date(s.from), b = new Date(s.to);
+    const days = ui.datePicker({ from: isoDay(a), to: isoDay(b) }, null, { range: true, label: 'Days' });
+    const tFrom = h('input', { type: 'time', value: hm(a), 'aria-label': 'From time' }), tTo = h('input', { type: 'time', value: hm(b), 'aria-label': 'To time' });
+    custom.replaceChildren(days, tFrom, h('span', { class: 'ex-span' }, 'to'), tTo, ui.button('Apply', () => {
+      const d = days.value, from = d && Date.parse(`${d.from}T${tFrom.value || '00:00'}`), to = d && Date.parse(`${d.to}T${tTo.value || '23:59'}`);
+      if (!(from < to)) return toast('Pick days, and a start before the end', true);
+      custom.hidden = true;
+      pick({ from, to });
+    }, { kind: 'primary', small: true }));
+  };
+  const quick = ui.segmented([...Object.keys(RANGES), ['custom', 'Custom']], range.rel || 'custom', v => {
+    custom.hidden = v !== 'custom';
+    if (v === 'custom') drawCustom();
+    else pick({ rel: v });
+  }, { label: 'Time range' });
+  const show = r => {
+    range = r;
+    quick.value = r.rel || 'custom';
+    text.textContent = r.rel ? RANGE_TEXT[r.rel] : `${fmtShort(r.from)} – ${fmtShort(r.to)}`;
+  };
+  custom.addEventListener('keydown', e => e.key === 'Escape' && (e.preventDefault(), custom.hidden = true, show(range)));
+  show(range);
+  return { quick, text, custom, show };
+}
+
+// head is the page's title bar, with the switch between logs, traces and profiles and the page's tools
+const KINDS = [['logs', 'Logs'], ['traces', 'Traces'], ['profiles', 'Profiles']];
+export function head(kind, title, ...tools) {
+  const pick = ui.segmented(KINDS, kind, k => {
+    history.pushState(null, '', k === 'logs' ? '/explore' : '/explore?kind=' + k);
+    dispatchEvent(new PopStateEvent('popstate')); // app.js draws the page again
+  }, { label: 'What to explore' });
+  document.title = title;
+  return h('header', { class: 'home-head' }, h('span', { class: 'logo' }, icon('search')), h('h1', {}, title), pick, h('div', { class: 'ex-tools' }, tools));
+}
+
+// traceButton opens the trace of a log line's trace id, when it has one
+const traceButton = id => /^[0-9a-f]{16,32}$/i.test(id || '') && ui.button('Open trace', () => {
+  history.pushState(null, '', '/explore?' + qs({ kind: 'traces', trace: id.toLowerCase() }));
+  dispatchEvent(new PopStateEvent('popstate'));
+}, { small: true, icon: 'activity' });
+
 export async function explore(main) {
+  const kind = new URLSearchParams(location.search).get('kind');
+  if (kind === 'traces' || kind === 'profiles') return (await import(`./${kind}.js`)).default(main);
   const opts = { utc: false, wrap: false, pretty: false, dedupe: 'none', order: 'backward', limit: 1000, ...saved('explore.options', {}) };
   const setOpt = (k, v, rerun) => {
     opts[k] = v;
@@ -276,10 +347,8 @@ export async function explore(main) {
   };
   let recent = saved('explore.recent', []);
   const params = new URLSearchParams(location.search);
-  const when = v => !v ? NaN : /^\d+(\.\d+)?$/.test(v) ? (+v > 1e14 ? +v / 1e6 : +v > 1e11 ? +v : +v * 1000) : Date.parse(v); // ns, ms, s or RFC 3339
-  let range = { rel: RANGES[params.get('range')] ? params.get('range') : '1h' };
-  if (when(params.get('from')) < when(params.get('to'))) range = { from: when(params.get('from')), to: when(params.get('to')) };
-  const span = () => range.rel ? { to: Date.now(), from: Date.now() - RANGES[range.rel] * 1000 } : { ...range };
+  let range = rangeOf(params);
+  const span = () => spanOf(range);
 
   // ---- labels, for completion, the label browser and telling stream labels from parsed ones
   let labelNames = [];
@@ -461,34 +530,10 @@ export async function explore(main) {
   browser.addEventListener('keydown', e => e.key === 'Escape' && (e.stopPropagation(), toggleBrowser(false)));
 
   // ---- the time range, live mode and run
-  const spanText = h('span', { class: 'ex-span' });
-  const fmtShort = ms => new Date(ms).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
-  const isoDay = d => `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`, hm = d => `${p2(d.getHours())}:${p2(d.getMinutes())}`;
-  let days, tFrom, tTo;
-  const custom = h('div', { class: 'ex-custom', hidden: true });
-  const drawCustom = () => {
-    const s = span(), a = new Date(s.from), b = new Date(s.to);
-    days = ui.datePicker({ from: isoDay(a), to: isoDay(b) }, null, { range: true, label: 'Days' });
-    tFrom = h('input', { type: 'time', value: hm(a), 'aria-label': 'From time' });
-    tTo = h('input', { type: 'time', value: hm(b), 'aria-label': 'To time' });
-    custom.replaceChildren(days, tFrom, h('span', { class: 'ex-span' }, 'to'), tTo, ui.button('Apply', () => {
-      const d = days.value, from = d && Date.parse(`${d.from}T${tFrom.value || '00:00'}`), to = d && Date.parse(`${d.to}T${tTo.value || '23:59'}`);
-      if (!(from < to)) return toast('Pick days, and a start before the end', true);
-      range = { from, to };
-      custom.hidden = true;
-      run();
-    }, { kind: 'primary', small: true }));
-  };
-  const quick = ui.segmented([...Object.keys(RANGES), ['custom', 'Custom']], range.rel || 'custom', v => {
-    if (v === 'custom') {
-      drawCustom();
-      custom.hidden = false;
-      return;
-    }
-    range = { rel: v };
-    custom.hidden = true;
+  const rp = rangePicker(range, r => {
+    range = r;
     run();
-  }, { label: 'Time range' });
+  }), custom = rp.custom;
   let es = null, watch = 0;
   const live = ui.toggle('Live', false, on => setLive(on));
   const recentMenu = ui.menu('Recent', () => recent.length ? recent.map(q => ({ label: q.length > 90 ? q.slice(0, 89) + '…' : q, onclick: () => setQuery(q) }))
@@ -499,13 +544,12 @@ export async function explore(main) {
   const root = h('div', { class: 'ex' },
     h('div', { class: 'ex-q' }, browse, h('div', { class: 'ex-qwrap' }, qbox, ac, err), runBtn),
     browser,
-    h('div', { class: 'ex-time' }, quick, spanText, live, recentMenu),
+    h('div', { class: 'ex-time' }, rp.quick, rp.text, live, recentMenu),
     custom, out);
   main.replaceChildren(
-    h('header', { class: 'home-head' }, h('span', { class: 'logo' }, icon('search')), h('h1', {}, 'Explore logs'),
-      h('div', { class: 'ex-tools' },
-        ui.button('Add to dashboard', () => addToDashboard(qbox.value.trim(), last?.q === qbox.value.trim() ? last.r.kind : undefined), { icon: 'plus', small: true, title: 'Put this query on a dashboard as a query panel' }),
-        ui.button('Copy link', () => copy(location.href, 'Link copied'), { icon: 'copy', small: true, title: 'Copy a link to this view' }))),
+    head('logs', 'Explore logs',
+      ui.button('Add to dashboard', () => addToDashboard(qbox.value.trim(), last?.q === qbox.value.trim() ? last.r.kind : undefined), { icon: 'plus', small: true, title: 'Put this query on a dashboard as a query panel' }),
+      ui.button('Copy link', () => copy(location.href, 'Link copied'), { icon: 'copy', small: true, title: 'Copy a link to this view' })),
     root);
 
   try {
@@ -522,15 +566,9 @@ export async function explore(main) {
   async function run() {
     closeAc();
     const q = qbox.value.trim(), s = span(), n = ++seq;
-    const p = new URLSearchParams(q ? { q } : {});
-    if (range.rel) p.set('range', range.rel);
-    else {
-      p.set('from', new Date(range.from).toISOString());
-      p.set('to', new Date(range.to).toISOString());
-    }
+    const p = new URLSearchParams({ ...q && { q }, ...rangeParams(range) });
     if ('/explore?' + p !== location.pathname + location.search) history.pushState(null, '', '/explore?' + p);
-    quick.value = range.rel || 'custom';
-    spanText.textContent = range.rel ? RANGE_TEXT[range.rel] : `${fmtShort(range.from)} – ${fmtShort(range.to)}`;
+    rp.show(range);
     err.textContent = '';
     if (es) setLive(true); // follows the new query
     if (!q) return start();
@@ -810,6 +848,7 @@ export async function explore(main) {
     const rows = (pairs, parser) => h('table', { class: 'ex-kv' }, h('tbody', {}, pairs.map(([k, v]) =>
       h('tr', {}, h('td', { class: 'b' }, filterButtons(k, v, parser)), h('th', { scope: 'row' }, k), h('td', {}, v)))));
     const fields = parsed ? Object.entries(parsed.fields).filter(([k]) => !(k in labels)) : [];
+    const traceId = labels.trace_id ?? fields.find(([k]) => /^trace_?id$/i.test(k))?.[1];
     const ctx = h('div', { class: 'ex-ctx', hidden: true, tabindex: 0, 'aria-label': 'Lines around this one' });
     const context = async () => {
       if (!ctx.hidden) return void (ctx.hidden = true);
@@ -831,7 +870,8 @@ export async function explore(main) {
       h('div', { class: 'ex-acts' },
         ui.button('Show context', context, { small: true, icon: 'chevron-down' }),
         ui.button('Copy line', () => copy(l.line, 'Line copied'), { small: true, icon: 'copy' }),
-        ui.button('Copy as JSON', () => copy(JSON.stringify({ ts: stamp(l.ts).join('T'), line: l.line, labels }, null, 2), 'Copied'), { small: true, icon: 'copy' })),
+        ui.button('Copy as JSON', () => copy(JSON.stringify({ ts: stamp(l.ts).join('T'), line: l.line, labels }, null, 2), 'Copied'), { small: true, icon: 'copy' }),
+        traceButton(traceId)),
       ctx,
       h('h4', {}, 'Labels'), rows(Object.entries(labels).sort(), 'fields'),
       fields.length > 0 && [h('h4', {}, `Fields found in the line (${parsed.parser})`), rows(fields, parsed.parser)]);

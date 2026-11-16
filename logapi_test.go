@@ -317,6 +317,13 @@ func TestPushToServer(t *testing.T) {
 	if code := post("/loki/api/v1/push", "udt_read", "application/json", loki); code != 401 {
 		t.Errorf("a read token pushed: %d", code)
 	}
+	// Pyroscope's queries are POSTs (Connect) that only read, as Grafana's data source sends them with a read token.
+	if code := post("/querier.v1.QuerierService/ProfileTypes", "udt_read", "application/json", "{}"); code != 200 {
+		t.Errorf("a read token's Pyroscope query: %d", code)
+	}
+	if code := post("/push.v1.PusherService/Push", "udt_read", "application/json", "{}"); code != 401 {
+		t.Errorf("a read token pushed a profile: %d", code)
+	}
 	if code := post("/loki/api/v1/push", "udt_push", "application/json", loki); code != 204 {
 		t.Errorf("loki push: %d", code)
 	}

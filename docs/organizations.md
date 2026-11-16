@@ -92,7 +92,9 @@ own. Its administrators give it some under *Organization settings → History* b
 feeds follow them from then on, and the rest the server's. Unticking goes back to the server's. The server's
 administrators find the server's settings under *Server settings → History*, and below them the own settings of the
 organization they're switched into. An exception for a module covers the organization's feeds of that module; one for a feed must name one of its own
-feeds. The longest retention among its [limits](#limits) still caps how long its log lines are kept.
+feeds. The same goes for how long its [spans and profiles](traces.md#storage-and-retention) are kept; settings
+saved before UniDash kept them, or a provisioning file that leaves those times out, take the server's. The longest
+retention among its [limits](#limits) still caps how long its log lines, spans and profiles are kept.
 
 An organization's administrators can also delete its log lines, for a secret logged by mistake (`POST
 /api/query/delete`, see the [README](../README.md)): only its own, the lines pushed with its tokens included. The
@@ -109,9 +111,11 @@ under *Organization settings*. Limits work with organizations off too: organizat
 |---|---|---|---|
 | Log lines a second | ✓ | ✓ (their pushes) | Agents' and sources' lines wait, as for the feed limit under *Rules*; pushes get *429 Too Many Requests* |
 | Log bytes a second | ✓ | ✓ (their pushes) | The same |
+| Spans a second | ✓ | ✓ (their pushes) | The same, for [spans](traces.md) |
+| Profile bytes a second | ✓ | ✓ (their pushes) | The same, for profiles' bytes as they came |
 | Log streams | ✓ | | Lines with new label combinations are saved with their labels as fields; the feed says so |
-| Stored log bytes | ✓ | | The oldest lines go first |
-| Longest retention | ✓ | | Older lines are deleted, whatever the history settings say |
+| Stored log bytes | ✓ | | The oldest lines go first; spans and profiles count, and go too |
+| Longest retention | ✓ | | Older lines, spans and profiles are deleted, whatever the history settings say |
 | Queries at once | ✓ | ✓ | *429* |
 | Queries a minute | ✓ | ✓ | *429* |
 | Longest query range | ✓ | ✓ | *400* |

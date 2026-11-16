@@ -19,9 +19,13 @@ import (
 // Running a parsed LogQL query (logql.go) on the log store: compiling its pipeline into
 // lineSteps (logquery.go) and evaluating metric expressions (logmetrics.go).
 
-// selectorMatch is a stream selector as a test of a stream's labels.
+// selectorMatch is a stream selector as a test of a stream's labels. Span and profile streams (spanstore.go) never
+// match: every selector has an implicit __kind="".
 func selectorMatch(ms []lqMatcher) func(labels map[string]string) bool {
 	return func(labels map[string]string) bool {
+		if labels["__kind"] != "" {
+			return false
+		}
 		for _, m := range ms {
 			if !m.Matches(labels[m.Name]) {
 				return false
