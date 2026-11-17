@@ -1,6 +1,7 @@
 package unidash
 
 import (
+	"bytes"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -286,7 +287,8 @@ type Rules struct {
 	MaxLogStore   int64  `json:"maxLogStore"`   // bytes the log store may use on disk; the oldest lines go first; 0 = no limit
 	MaxLogMemory  int64  `json:"maxLogMemory"`  // bytes of lines held in memory before they're written as chunks
 	LogChunk      int64  `json:"logChunk"`      // bytes of lines per chunk
-	LogDurability string `json:"logDurability"` // "safe": lines on disk within a second; "fast": only when written as chunks
+	LogChunkAge   int64  `json:"logChunkAge"`   // seconds a stream's lines wait in memory at most to become a chunk (a third of it once it's quiet); with "fast" at most 15 minutes
+	LogDurability string `json:"logDurability"` // "safe": lines on disk (the log) before a push is answered; "fast": only when written as chunks
 	MaxLogRate    int64  `json:"maxLogRate"`    // lines a second per feed; faster ones are slowed down; 0 = no limit
 	MaxLogLine    int    `json:"maxLogLine"`    // bytes of a line kept; longer ones are cut
 	MaxStreams    int    `json:"maxStreams"`    // label combinations per feed
@@ -326,15 +328,18 @@ func (r *Rules) usePush() {
 	rcvLimitsNow.Store(&l)
 }
 
-// logProfiles are the presets for the log store's limits: a Raspberry Pi, a server, a cluster node.
+// logProfiles are the presets for the log store's limits: a Raspberry Pi, a server, a cluster node. Chunk ages grow
+// with memory: longer means fewer, bigger chunks for quiet streams (better compressed, fewer rows for queries to look
+// up), and more lines in memory and in the log to read back after a crash. A Pi's 32 MB cuts most heads before 30
+// minutes anyway; a cluster node's 2 hours is Loki's max_chunk_age.
 var logProfiles = map[string]Rules{
-	"small": {MaxLogStore: 2 << 30, MaxLogMemory: 32 << 20, LogChunk: 256 << 10, LogDurability: "safe", MaxLogRate: 2_000, MaxLogLine: 16 << 10, MaxStreams: 1_000, AgentSpool: 64 << 20,
+	"small": {MaxLogStore: 2 << 30, MaxLogMemory: 32 << 20, LogChunk: 256 << 10, LogChunkAge: 1800, LogDurability: "safe", MaxLogRate: 2_000, MaxLogLine: 16 << 10, MaxStreams: 1_000, AgentSpool: 64 << 20,
 		QuerySplit: 6 * 3600, QueryParallel: 2, QueryCache: 16 << 20, MaxSpanRate: 2_000, MaxProfile: 1 << 20, MaxSpansRead: 100_000,
 		PushItems: 20_000, PushOutput: 16 << 20, PushReading: 4, PushDecoding: 2, PushBodyTime: 30},
-	"server": {MaxLogStore: 10 << 30, MaxLogMemory: 256 << 20, LogChunk: 1 << 20, LogDurability: "safe", MaxLogRate: 20_000, MaxLogLine: 64 << 10, MaxStreams: 5_000, AgentSpool: 256 << 20,
+	"server": {MaxLogStore: 10 << 30, MaxLogMemory: 256 << 20, LogChunk: 1 << 20, LogChunkAge: 3600, LogDurability: "safe", MaxLogRate: 20_000, MaxLogLine: 64 << 10, MaxStreams: 5_000, AgentSpool: 256 << 20,
 		QuerySplit: 3600, QueryParallel: 8, QueryCache: 256 << 20, MaxSpanRate: 50_000, MaxProfile: 4 << 20, MaxSpansRead: 5_000_000,
 		PushItems: 100_000, PushOutput: 64 << 20, PushReading: 16, PushDecoding: 4, PushBodyTime: 30}, // rcvDefaultLimits
-	"cluster": {MaxLogStore: 100 << 30, MaxLogMemory: 2 << 30, LogChunk: 2 << 20, LogDurability: "safe", MaxLogRate: 100_000, MaxLogLine: 256 << 10, MaxStreams: 20_000, AgentSpool: 1 << 30,
+	"cluster": {MaxLogStore: 100 << 30, MaxLogMemory: 2 << 30, LogChunk: 2 << 20, LogChunkAge: 7200, LogDurability: "safe", MaxLogRate: 100_000, MaxLogLine: 256 << 10, MaxStreams: 20_000, AgentSpool: 1 << 30,
 		QuerySplit: 3600, QueryParallel: 32, QueryCache: 1 << 30, MaxSpanRate: 200_000, MaxProfile: 4 << 20, MaxSpansRead: 20_000_000,
 		PushItems: 500_000, PushOutput: 256 << 20, PushReading: 64, PushDecoding: 16, PushBodyTime: 60},
 }
@@ -358,6 +363,8 @@ func (r *Rules) check() error {
 		return errors.New("logs need at least 1 MB of memory")
 	case r.LogChunk < 16<<10 || r.LogChunk > 64<<20:
 		return errors.New("chunks must be between 16 KB and 64 MB")
+	case r.LogChunkAge < 60 || r.LogChunkAge > 24*3600:
+		return errors.New("lines wait 1 minute to 24 hours to be written as a chunk")
 	case r.MaxLogLine < 1<<10 || r.MaxLogLine > 4<<20:
 		return errors.New("the longest line must be between 1 KB and 4 MB")
 	case r.MaxStreams < 1 || r.MaxStreams > 1_000_000:
@@ -477,6 +484,9 @@ func parseState(b []byte) (*State, error) {
 	if b != nil {
 		if err := json.Unmarshal(b, s); err != nil {
 			return nil, err
+		}
+		if p := logProfiles[s.Rules.Profile]; !bytes.Contains(b, []byte(`"logChunkAge"`)) && p.LogChunkAge != 0 {
+			s.Rules.LogChunkAge = p.LogChunkAge // rules saved before the chunk age take their profile's
 		}
 	}
 	if s.Users == nil {

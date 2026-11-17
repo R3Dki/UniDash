@@ -1834,7 +1834,8 @@ async function rulesSection() {
   const read = h('input', { type: 'checkbox', checked: r.agentRead });
   // The log store's limits: [rule, input, unit]. A profile fills them in together.
   const logs = [['maxLogStore', num(r.maxLogStore, {}, GB), GB], ['maxLogMemory', num(r.maxLogMemory, { min: 1 }), MB],
-    ['logChunk', num(r.logChunk, { min: 16, max: 65536 }, KB), KB], ['maxLogRate', num(r.maxLogRate, { step: 1 }, 1), 1],
+    ['logChunk', num(r.logChunk, { min: 16, max: 65536 }, KB), KB], ['logChunkAge', num(r.logChunkAge, { min: 1, max: 1440, step: 1 }, 60), 60],
+    ['maxLogRate', num(r.maxLogRate, { step: 1 }, 1), 1],
     ['maxLogLine', num(r.maxLogLine, { min: 1, max: 4096 }, KB), KB], ['maxStreams', num(r.maxStreams, { min: 1, step: 1 }, 1), 1],
     ['agentSpool', num(r.agentSpool), MB], ['querySplit', num(r.querySplit, { step: 1 }, 60), 60],
     ['queryParallel', num(r.queryParallel, { min: 1, max: 256, step: 1 }, 1), 1], ['queryCache', num(r.queryCache), MB],
@@ -1844,7 +1845,7 @@ async function rulesSection() {
     ['pushBodyTime', num(r.pushBodyTime, { min: 1, max: 3600, step: 1 }, 1), 1]];
   const logIn = Object.fromEntries(logs.map(([k, el]) => [k, el]));
   const cacheUrl = h('input', { value: r.queryCacheUrl || '', placeholder: 'redis://user:password@host:6379/0 or memcached://user:password@host:11211' });
-  const durability = h('select', {}, h('option', { value: 'safe', selected: r.logDurability !== 'fast' }, 'Safe: on disk within a second'),
+  const durability = h('select', {}, h('option', { value: 'safe', selected: r.logDurability !== 'fast' }, 'Safe: on disk before a push is answered'),
     h('option', { value: 'fast', selected: r.logDurability === 'fast' }, 'Fast: on disk once compressed'));
   const profile = h('select', {
     onchange: () => {
@@ -1875,8 +1876,9 @@ async function rulesSection() {
       field('Profile', profile),
       field('Log storage limit (GB)', logIn.maxLogStore, 'Disk space for log lines. The oldest go first. 0 means no limit.'),
       field('Memory for recent lines (MB)', logIn.maxLogMemory, 'Lines wait here, and are searched here, until they are compressed and written. More memory means fewer, bigger writes.'),
-      field('Durability', durability, 'Safe also writes new lines to disk every second, so a crash loses nothing. Fast skips that for speed: a crash loses what is still in memory, a normal stop loses nothing.'),
+      field('Durability', durability, 'Safe also writes new lines to a log on disk, and answers a push or confirms an agent\'s lines once they are there (pushes waiting together share one sync), so a crash loses nothing. Fast skips that for speed: a crash loses what is still in memory, a normal stop loses nothing.'),
       field('Chunk size (KB)', logIn.logChunk, 'How many lines are compressed together.'),
+      field('Chunk age (minutes)', logIn.logChunkAge, 'The longest new lines of a stream wait in memory to be compressed together, or a third of it once the stream is quiet. Longer makes fewer, bigger chunks of quiet streams: smaller on disk, quicker to search. With Fast durability at most 15, as a crash loses what is in memory.'),
       field('Lines a second per feed', logIn.maxLogRate, 'Faster sources are slowed down, not cut off. 0 means no limit.'),
       field('Longest line (KB)', logIn.maxLogLine, 'Longer lines are cut.'),
       field('Label combinations per feed', logIn.maxStreams, 'Past this, lines with new combinations keep their labels as fields instead.'),

@@ -51,8 +51,8 @@ type class struct {
 }
 
 var classes = map[string]class{
-	"server": {"server", "4", "4g", "server", 3, []float64{5e3, 10e3, 20e3, 40e3, 60e3, 80e3, 100e3, 130e3, 160e3, 200e3, 250e3, 300e3, 400e3}, 256},
-	"pi":     {"pi", "1", "1g", "small", 1, []float64{1e3, 2e3, 5e3, 10e3, 15e3, 20e3, 30e3, 40e3, 60e3, 80e3, 100e3}, 16},
+	"server": {"server", "4", "4g", "server", 3, []float64{5e3, 10e3, 20e3, 40e3, 60e3, 80e3, 100e3, 130e3, 160e3, 200e3, 250e3, 300e3, 400e3, 500e3, 600e3, 800e3}, 256},
+	"pi":     {"pi", "1", "1g", "small", 1, []float64{1e3, 2e3, 5e3, 10e3, 15e3, 20e3, 30e3, 40e3, 60e3, 80e3, 100e3, 130e3, 160e3, 200e3}, 16},
 }
 
 // The queries, as Grafana sends them: log queries newest first with a limit of 1000, metric queries with a step.

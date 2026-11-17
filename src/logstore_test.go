@@ -133,9 +133,8 @@ func TestLogStore(t *testing.T) {
 	ls.sync()
 	var streams, head int64
 	ls.sql.QueryRow("SELECT count(*) FROM streams").Scan(&streams)
-	ls.sql.QueryRow("SELECT count(*) FROM head").Scan(&head)
-	if streams != 2 || head != 6 {
-		t.Errorf("%d streams and %d head rows, want 2 and 6 (the repeat dropped)", streams, head)
+	if logged := walLines(t, ls.path); streams != 2 || len(logged) != 6 {
+		t.Errorf("%d streams and %d lines in the log, want 2 and 6 (the repeat dropped)", streams, len(logged))
 	}
 	var labels int64
 	ls.sql.QueryRow("SELECT count(*) FROM stream_labels WHERE name = 'agent' AND value = 'desk'").Scan(&labels)
@@ -205,10 +204,8 @@ func TestLogStoreLimits(t *testing.T) {
 	}
 	ls := s.hub.logs.Load()
 	ls.sync()
-	var head int64
-	ls.sql.QueryRow("SELECT count(*) FROM head").Scan(&head)
-	if head != 0 {
-		t.Errorf("fast durability wrote %d head rows", head)
+	if _, err := os.Stat(walDir(ls.path)); !os.IsNotExist(err) {
+		t.Errorf("fast durability wrote a log: %v", err)
 	}
 	lines, _ := ls.recent("desk/logs", 10)
 	if len(lines) != 4 || !slices.ContainsFunc(lines, func(l parsedLine) bool { return string(l.fields) == `{"unit":"u3"}` && len(l.labels) == 1 }) {
@@ -524,16 +521,15 @@ func TestLogTailAndDelete(t *testing.T) {
 	}
 }
 
-// TestLogDeleteWaiting deletes a line still waiting to be written: the writer mustn't write it
-// anyway (it came back after a restart, and flushing then crashed).
+// TestLogDeleteWaiting deletes a line still waiting to be written to the log (nobody waits for
+// it, so it waits up to a second): the committer mustn't write it anyway (it came back after a
+// restart, and flushing then crashed).
 func TestLogDeleteWaiting(t *testing.T) {
 	dir := t.TempDir()
 	s := newLogTestServer(t, dir)
 	ls := s.hub.logs.Load()
 	f := s.hub.ensure("desk/logs", "logs", false)
-	ls.wmu.Lock() // hold the writer so the line is still waiting
 	s.hub.publish(f, journal(time.Now().Unix(), "6", "a", "secret=1"))
-	ls.wmu.Unlock()
 	n, err := ls.deleteLines(t.Context(), ls.streamsWhere(func(map[string]string) bool { return true }), 0, math.MaxInt64, nil)
 	if err != nil || n != 1 {
 		t.Fatalf("deleted %d: %v", n, err)

@@ -36,10 +36,16 @@ import (
 //   - chunks: a stream's lines, oldest first, compressed together (see encodeChunk), about
 //     logChunk bytes each. Lines are only read back by decompressing their chunk. With object
 //     storage, older chunks keep only their row here and their data is in a bucket (objstore.go).
-//   - head: lines not in a chunk yet. They're also in memory, where queries read them, and are
-//     written here within a second so a crash loses nothing (with logDurability "fast" they're
-//     not, and a crash loses what's in memory). A stream's head becomes a chunk once it's big
-//     enough, old enough (15 minutes) or quiet (5 minutes), or when memory runs short.
+//   - chunked: for each stream, the seq of the newest line its chunks hold, saved with them, so a
+//     line read back from the log or a head table that a chunk already holds isn't added twice.
+//   - head: lines not in a chunk yet, from versions before the log (logwal.go), and in snapshots
+//     (snapshot). They're read back on start, then moved into the log.
+//
+// Lines not in a chunk yet are a stream's head, in memory, where queries read them. With
+// logDurability "safe" they're also in the log, logs.wal (logwal.go), before a push of them is
+// answered, so a crash loses nothing; with "fast" they're not, and a crash loses what's in memory.
+// A stream's head becomes a chunk once it's big enough (logChunk), old enough (logChunkAge; with
+// "fast" at most 15 minutes) or quiet for a third of that, or when memory runs short.
 //
 // Every stream carries its organization (org; orgs.go): its feed's agent's or source's, or for the
 // server's own feeds (server/push…) the one that sent its lines.
@@ -57,11 +63,11 @@ CREATE INDEX IF NOT EXISTS chunks_t1 ON chunks (t1);
 CREATE INDEX IF NOT EXISTS chunks_stream_t0 ON chunks (stream, t0);
 CREATE TABLE IF NOT EXISTS head (seq INTEGER PRIMARY KEY, stream INTEGER NOT NULL, t INTEGER NOT NULL, entry BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS head_stream ON head (stream, seq);
+CREATE TABLE IF NOT EXISTS chunked (stream INTEGER PRIMARY KEY, seq INTEGER NOT NULL);
 `
 
 const (
-	chunkAge  = 15 * time.Minute // a head older than this becomes a chunk
-	chunkIdle = 5 * time.Minute  // as does one that got nothing new for this long
+	chunkAge  = 15 * time.Minute // the most a head may wait to become a chunk with "fast" durability (Rules.LogChunkAge)
 	futureLog = 10 * time.Minute // lines dated later than this are dated now: a clock that's off
 )
 
@@ -387,9 +393,14 @@ type logStore struct {
 	rmu   sync.Mutex
 	rates map[string]*rateGate // what and feed → its lines (or spans) a second limit (rateGate)
 
-	// wmu is held by the writer while it writes and flushes, so a reader's look at a stream's
-	// head and its chunks, or a delete, never falls between a head and the chunk it becomes.
+	// fmu is held while heads become chunks (flushStreams), and by what mustn't run meanwhile: deletes,
+	// retention's look for empty streams, refreshTimes. wmu is held by a flush only while it commits
+	// its chunks and takes their lines out of the heads (saveChunks), so a reader's look at a stream's
+	// head and its chunks never falls between a head and the chunk it becomes; compressing and saving
+	// happen without it. What holds fmu and changes heads or chunks holds wmu too. fmu comes first.
+	fmu sync.Mutex
 	wmu sync.RWMutex
+	wal *logWAL // lines not in a chunk yet, on disk, with "safe" durability (logwal.go)
 
 	migrating map[string]bool // modules whose old table is being moved in; under mu
 
@@ -402,13 +413,16 @@ type logStore struct {
 	orgStreams func(org int) int // the most streams an organization may have (quota.go); nil or 0: no limit
 	nextID     int64
 	nextSeq    int64
-	newStreams []*logStream
-	pending    []walRow
+	newStreams []*logStream // streams not in logs.sqlite yet: their heads wait to become chunks until they are
+	pending    []walRow     // lines (and deletes) not in the log yet, in seq order, for the committer
 	pendBytes  int
-	memory     int64        // bytes of lines in heads
-	committed  atomic.Int64 // lines up to this seq are written (or, with "fast", counted): agents may forget them
-	appended   atomic.Int64 // lines added since the server started, for self-monitoring
-	queries    atomic.Int64 // queries run, and the milliseconds they took
+	memory     int64         // bytes of lines in heads
+	committed  atomic.Int64  // lines up to this seq are in the log (or, with "fast", counted): agents may forget them
+	synced     chan struct{} // closed, and made again, when committed moves on; under mu
+	commits    chan struct{} // wakes the committer
+	walDone    chan struct{} // closed once the committer has stopped
+	appended   atomic.Int64  // lines added since the server started, for self-monitoring
+	queries    atomic.Int64  // queries run, and the milliseconds they took
 	queryMs    atomic.Int64
 	qcache     atomic.Pointer[queryCache] // past results of metric queries (logcache.go); nil for none
 	refReads   bool                       // tests: query as before (logquery.go): a time-ordered merge a part, a sample a line, no token filters
@@ -427,8 +441,8 @@ type logStream struct {
 	org          int // its organization (orgs.go), 1 or more
 	feed, module string
 	labels       map[string]string // all of them, built in too
-	head         []logEntry        // lines not in a chunk yet, in the order they came
-	walled       int               // how many of head are written to the head table
+	head         []logEntry        // lines not in a chunk yet, in the order they came (by seq)
+	logged       bool              // its record is in the log this run (logwal.go); the committer's
 	bytes        int               // of head
 	since, last  time.Time         // when head's first and last lines came
 	seen, before map[uint64]bool   // the head's lines and the last chunk's, to drop repeats
@@ -441,20 +455,22 @@ type logStream struct {
 // A logEntry is a line in a stream; the stream holds its labels.
 type logEntry struct {
 	ts     int64
-	seq    int64 // when it came, and its row in the head table
+	seq    int64 // when it came: lines are numbered in order, never again after a restart
 	line   string
 	fields []byte
 }
 
+// A walRow is a line on its way to the log, or with gone, lines deleted (deleteLines) on theirs.
 type walRow struct {
 	s       *logStream
 	e       logEntry
-	noWrite bool // durability "fast": counted in order like the others, but not written
+	noWrite bool    // durability "fast": counted in order like the others, but not written
+	gone    []int64 // the seqs of the lines deleted; e has only this row's own seq
 }
 
 func (e *logEntry) size() int { return len(e.line) + len(e.fields) + 64 }
 
-// maxLogPending is how much may wait to be written to the head table before appends wait.
+// maxLogPending is how much may wait to be written to the log before appends wait.
 const maxLogPending = 32 << 20
 
 var entrySeed = maphash.MakeSeed()
@@ -562,19 +578,27 @@ func newLogStore(path string, rules *atomic.Pointer[Rules]) (*logStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	ls := &logStore{path: path, rules: rules, sql: sdb, specs: map[string]*LogSpec{}, sigs: map[string][2]*SignalSpec{}, migrating: map[string]bool{},
+	wal, err := openWAL(walDir(path))
+	if err != nil {
+		sdb.Close()
+		return nil, err
+	}
+	ls := &logStore{path: path, rules: rules, sql: sdb, wal: wal, specs: map[string]*LogSpec{}, sigs: map[string][2]*SignalSpec{}, migrating: map[string]bool{},
 		rates: map[string]*rateGate{}, streams: map[string]*logStream{}, byID: map[int64]*logStream{}, perFeed: map[string]int{}, perOrg: map[int]int{},
+		synced: make(chan struct{}), commits: make(chan struct{}, 1), walDone: make(chan struct{}),
 		wake: make(chan struct{}, 1), flushes: make(chan chan struct{}), done: make(chan struct{})}
 	ls.cond = sync.NewCond(&ls.mu)
 	if err := ls.load(); err != nil {
 		sdb.Close()
 		return nil, err
 	}
+	go ls.committer()
 	go ls.writer()
 	return ls, nil
 }
 
-// load reads the streams and the lines in the head table.
+// load reads the streams and the lines not in a chunk yet: a head table's (from a version before the log, or a
+// snapshot), which then move into the log, and the log's.
 func (ls *logStore) load() error {
 	rows, err := ls.sql.Query("SELECT id, org, feed, module, labels, first, last FROM streams")
 	if err != nil {
@@ -620,37 +644,113 @@ func (ls *logStore) load() error {
 		}
 	}
 	rows.Close()
+	// Seqs go on from the newest a chunk holds: a line read back at or below its stream's chunked seq is in a chunk.
+	chunked := map[int64]int64{}
+	rows, err = ls.sql.Query("SELECT stream, seq FROM chunked")
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id, seq int64
+		if err := rows.Scan(&id, &seq); err != nil {
+			rows.Close()
+			return err
+		}
+		chunked[id] = seq
+		ls.nextSeq = max(ls.nextSeq, seq)
+	}
+	rows.Close()
+	heads := map[int64][]logEntry{} // by stream, as read: lines may come twice, and carried ones out of order
+	add := func(id int64, e logEntry) {
+		ls.nextSeq = max(ls.nextSeq, e.seq)
+		if e.seq > chunked[id] {
+			heads[id] = append(heads[id], e)
+		}
+	}
 	rows, err = ls.sql.Query("SELECT seq, stream, t, entry FROM head ORDER BY seq")
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	now := time.Now()
+	tabled := false
 	for rows.Next() {
 		var e logEntry
 		var id int64
 		var blob []byte
 		if err := rows.Scan(&e.seq, &id, &e.ts, &blob); err != nil {
+			rows.Close()
 			return err
 		}
-		ls.nextSeq = max(ls.nextSeq, e.seq)
-		ls.committed.Store(ls.nextSeq)
-		s := ls.byID[id]
-		if s == nil || decodeEntry(blob, &e) != nil {
-			continue
+		tabled = true
+		if decodeEntry(blob, &e) == nil {
+			add(id, e)
 		}
-		if len(s.head) == 0 {
-			s.since = now
-		}
-		s.head = append(s.head, e)
-		s.saw(e.ts)
-		s.walled = len(s.head)
-		s.bytes += e.size()
-		s.last = now
-		s.seen[e.hash()] = true
-		ls.memory += int64(e.size())
 	}
-	return rows.Err()
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	unstored, deleted := map[int64]*logStream{}, map[int64]bool{} // unstored: streams only the log has (logs.sqlite lost their rows)
+	ls.wal.replay(func(s *logStream) {
+		if ls.byID[s.id] == nil {
+			unstored[s.id] = s
+		}
+	}, add, func(seq int64) { deleted[seq] = true })
+	now := time.Now()
+	for id, es := range heads {
+		s := ls.byID[id]
+		if s == nil {
+			if s = unstored[id]; s == nil {
+				continue // its stream went (retention): its lines were in chunks
+			}
+			s.org = orgID(s.org)
+			ls.streams[streamKey(s.org, s.labels)] = s
+			ls.byID[s.id] = s
+			ls.perFeed[s.feed]++
+			ls.perOrg[s.org]++
+			ls.nextID = max(ls.nextID, s.id)
+			ls.newStreams = append(ls.newStreams, s)
+		}
+		slices.SortFunc(es, func(a, b logEntry) int { return cmp.Compare(a.seq, b.seq) })
+		for i, e := range es {
+			if deleted[e.seq] || i > 0 && es[i-1].seq == e.seq {
+				continue
+			}
+			if len(s.head) == 0 {
+				s.since = now
+			}
+			s.head = append(s.head, e)
+			s.saw(e.ts)
+			s.bytes += e.size()
+			s.last = now
+			s.seen[e.hash()] = true
+			ls.memory += int64(e.size())
+		}
+	}
+	ls.committed.Store(ls.nextSeq)
+	if tabled { // the head table's lines into the log, then out of the table
+		if err := ls.wal.carry(ls.headLines(math.MaxInt64)); err != nil {
+			log.Printf("log store: the head table's lines stay there: %v", err)
+		} else if _, err := ls.sql.Exec("DELETE FROM head"); err != nil {
+			log.Printf("log store: %v", err)
+		}
+	}
+	return nil
+}
+
+// headLines is a copy of the lines in heads up to seq, stream by stream.
+func (ls *logStore) headLines(seq int64) []walRow {
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	var rows []walRow
+	for _, s := range ls.byID {
+		for _, e := range s.head {
+			if e.seq > seq {
+				break
+			}
+			rows = append(rows, walRow{s: s, e: e})
+		}
+	}
+	return rows
 }
 
 // labelKey is a set of labels as one string, the same for the same labels in any order.
@@ -817,13 +917,17 @@ func (ls *logStore) appendLocal(org int, feed, module string, lines []parsedLine
 		s.last = now
 		ls.memory += int64(e.size())
 		ls.tellTails(s, e)
-		ls.pending = append(ls.pending, walRow{s, e, fast})
+		ls.pending = append(ls.pending, walRow{s: s, e: e, noWrite: fast})
 		if !fast {
 			ls.pendBytes += e.size()
 		}
 	}
 	full := orgMax > 0 && ls.perOrg[org] >= orgMax
+	burst := ls.pendBytes >= maxLogPending/32
 	ls.mu.Unlock()
+	if burst || fast { // to the log now rather than within a second, before appends wait for it; "fast" is only counted
+		ls.commit()
+	}
 	ls.poke()
 	if stripped > 0 && full {
 		return last, partlySaved(fmt.Sprintf("over the organization's limit of %d streams: lines with new label combinations are saved with their labels as fields", orgMax))
@@ -845,8 +949,8 @@ func (s *logStream) saw(ts int64) {
 // refreshTimes sets each stream's first and last (and oldest and newest) to its chunks' and head's, for after
 // retention, deletes or rewrites changed its chunks: two index lookups a stream.
 func (ls *logStore) refreshTimes() error {
-	ls.wmu.Lock() // no flush moves lines from a head to a chunk meanwhile
-	defer ls.wmu.Unlock()
+	ls.fmu.Lock() // no flush moves lines from a head to a chunk meanwhile
+	defer ls.fmu.Unlock()
 	if _, err := ls.sql.Exec(`UPDATE streams SET first = coalesce((SELECT min(t0) FROM chunks WHERE stream = streams.id), 0),
 		last = coalesce((SELECT max(t1) FROM chunks WHERE stream = streams.id), 0)`); err != nil {
 		return err
@@ -936,62 +1040,152 @@ func (ls *logStore) poke() {
 	}
 }
 
-// writer writes new streams and head lines at most a second after they came, and turns heads
-// into chunks when they're due.
-func (ls *logStore) writer() {
-	defer close(ls.done)
-	var replies []chan struct{}
+func (ls *logStore) commit() {
+	select {
+	case ls.commits <- struct{}{}:
+	default:
+	}
+}
+
+// logDeleted notes in the log, after them, that lines were deleted, so they aren't read back. The caller holds mu.
+func (ls *logStore) logDeleted(seqs []int64) {
+	ls.nextSeq++
+	ls.pending = append(ls.pending, walRow{e: logEntry{seq: ls.nextSeq}, gone: seqs})
+	ls.commit()
+}
+
+// committer writes lines to the log a batch at a time: at once when someone waits for them (a push, a cluster's
+// write, sync), and else within a second, which is all agents need (their acks come every second, and they keep
+// their lines until then), so a trickle of lines costs one fsync a second, not one a line. Lines that come while a
+// batch is synced go in the next, so pushes waiting together share one fsync. committed moves on once a batch is on
+// disk. With "fast" durability nothing is written, and lines are only counted, in order.
+func (ls *logStore) committer() {
+	defer close(ls.walDone)
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
 	for {
-		ls.wmu.Lock()
-		ls.mu.Lock()
-		closed := ls.closed
-		streams, rows := ls.newStreams, ls.pending
-		ls.newStreams, ls.pending, ls.pendBytes = nil, nil, 0
-		ls.cond.Broadcast()
-		ls.mu.Unlock()
-		if len(streams)+len(rows) > 0 {
-			err := ls.writeHead(streams, rows)
+		select {
+		case <-ls.commits:
+		case <-tick.C:
+		}
+		for {
 			ls.mu.Lock()
-			if err != nil { // back in front, to try again; memory's limit holds appends meanwhile
-				log.Printf("log store: %d lines not written yet: %v", len(rows), err)
-				ls.newStreams = append(streams, ls.newStreams...)
+			rows, closed := ls.pending, ls.closed
+			ls.pending, ls.pendBytes = nil, 0
+			ls.cond.Broadcast()
+			ls.mu.Unlock()
+			if len(rows) == 0 {
+				if closed {
+					return
+				}
+				break
+			}
+			if err := ls.wal.write(rows); err != nil { // back in front, to try again; pending's limit holds appends meanwhile
+				log.Printf("log store: %d lines not written to the log yet: %v", len(rows), err)
+				ls.mu.Lock()
 				ls.pending = append(rows, ls.pending...)
 				for _, r := range rows {
 					if !r.noWrite {
 						ls.pendBytes += r.e.size()
 					}
 				}
-			} else {
-				for _, r := range rows { // in order, so per stream they're the start of what isn't walled
-					r.s.walled++
+				ls.mu.Unlock()
+				if closed {
+					return
 				}
-				if len(rows) > 0 { // rows are in seq order: everything up to the last is safe
-					ls.committed.Store(rows[len(rows)-1].e.seq)
-				}
+				break // the next tick tries again
 			}
+			ls.mu.Lock()
+			ls.committed.Store(rows[len(rows)-1].e.seq) // rows are in seq order: everything up to the last is safe
+			close(ls.synced)
+			ls.synced = make(chan struct{})
 			ls.mu.Unlock()
 		}
-		if closed { // a clean stop writes every head as chunks, whatever the durability
-			ls.flushDueLocked(true)
-			ls.wmu.Unlock()
-			for _, r := range replies {
-				close(r)
-			}
-			return
+	}
+}
+
+// waitCommitted waits until the lines up to seq are in the log (with "fast", counted), the store has stopped, or
+// ctx is done.
+func (ls *logStore) waitCommitted(ctx context.Context, seq int64) error {
+	if ls.committed.Load() < seq {
+		ls.commit() // someone waits: now, not within a second
+	}
+	for {
+		ls.mu.Lock()
+		synced := ls.synced
+		ls.mu.Unlock()
+		if ls.committed.Load() >= seq {
+			return nil
 		}
-		ls.flushDueLocked(false)
-		ls.wmu.Unlock()
+		select {
+		case <-synced:
+		case <-ls.walDone:
+			if ls.committed.Load() >= seq {
+				return nil
+			}
+			return errors.New("the log store is closed")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// waitSaved waits until the lines of the seq appendLines returned are safe, for a push to be answered only then:
+// with "safe" durability once they're in the log (in a cluster, once enough owners have them in theirs). With
+// "fast" there's nothing to wait for.
+func (ls *logStore) waitSaved(ctx context.Context, seq int64) error {
+	if seq <= 0 || ls.rules.Load().LogDurability == "fast" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, pushTimeout)
+	defer cancel()
+	if ls.cluster == nil {
+		return ls.waitCommitted(ctx, seq)
+	}
+	for {
+		saved, failed := ls.cluster.saved()
+		if failed != nil && failed(seq) {
+			return errors.New("the lines reached too few ingesters")
+		}
+		if saved >= seq {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+}
+
+// writer writes new streams, turns heads into chunks when they're due, and trims the log.
+func (ls *logStore) writer() {
+	defer close(ls.done)
+	var replies []chan struct{}
+	for {
+		ls.mu.Lock()
+		closed := ls.closed
+		ls.mu.Unlock()
+		if closed {
+			<-ls.walDone // every line is in the log (or counted) before the last flush
+		}
+		ls.fmu.Lock()
+		ls.flushDueLocked(closed) // a clean stop writes every head as chunks, whatever the durability
+		ls.trimWAL()
+		ls.fmu.Unlock()
 		for _, r := range replies {
 			close(r)
 		}
 		replies = nil
+		if closed {
+			return
+		}
 		select {
 		case <-ls.wake:
-			ls.mu.Lock()
-			few := len(ls.pending) < 1000
-			ls.mu.Unlock()
-			if few {
-				time.Sleep(200 * time.Millisecond) // let a burst gather into one transaction
+			select { // let a burst gather, unless someone waits
+			case r := <-ls.flushes:
+				replies = append(replies, r)
+			case <-time.After(200 * time.Millisecond):
 			}
 		case r := <-ls.flushes:
 			replies = append(replies, r)
@@ -1000,29 +1194,50 @@ func (ls *logStore) writer() {
 	}
 }
 
-func (ls *logStore) writeHead(streams []*logStream, rows []walRow) error {
-	tx, err := ls.sql.Begin()
-	if err != nil {
-		return err
+// writeStreams writes new streams to logs.sqlite; those that fail stay new, to try again. The caller holds fmu.
+func (ls *logStore) writeStreams() error {
+	ls.mu.Lock()
+	streams := ls.newStreams
+	ls.newStreams = nil
+	ls.mu.Unlock()
+	if len(streams) == 0 {
+		return nil
 	}
-	defer tx.Rollback()
-	for _, s := range streams {
-		labels, _ := json.Marshal(s.labels)
-		if _, err := tx.Exec("INSERT INTO streams (id, org, feed, module, labels) VALUES (?, ?, ?, ?, ?)", s.id, orgID(s.org), s.feed, s.module, string(labels)); err != nil {
+	err := func() error {
+		tx, err := ls.sql.Begin()
+		if err != nil {
 			return err
 		}
-		for k, v := range s.labels {
-			if _, err := tx.Exec("INSERT OR IGNORE INTO stream_labels (org, name, value, stream) VALUES (?, ?, ?, ?)", orgID(s.org), k, v, s.id); err != nil {
+		defer tx.Rollback()
+		for _, s := range streams {
+			labels, _ := json.Marshal(s.labels)
+			if _, err := tx.Exec("INSERT INTO streams (id, org, feed, module, labels) VALUES (?, ?, ?, ?, ?)", s.id, orgID(s.org), s.feed, s.module, string(labels)); err != nil {
 				return err
 			}
+			for k, v := range s.labels {
+				if _, err := tx.Exec("INSERT OR IGNORE INTO stream_labels (org, name, value, stream) VALUES (?, ?, ?, ?)", orgID(s.org), k, v, s.id); err != nil {
+					return err
+				}
+			}
 		}
+		return tx.Commit()
+	}()
+	if err != nil {
+		ls.mu.Lock()
+		ls.newStreams = append(streams, ls.newStreams...)
+		ls.mu.Unlock()
 	}
-	var args []any // headRows rows to a statement: far fewer statements to run than rows
+	return err
+}
+
+// insertHead writes lines to a head table, headRows to a statement: far fewer statements to run than rows.
+func insertHead(tx *sql.Tx, rows []walRow) error {
+	var args []any
 	stmts := map[int]*sql.Stmt{}
 	insert := func() error {
 		n := len(args) / 4
 		if stmts[n] == nil {
-			st, err := tx.Prepare("INSERT INTO head (seq, stream, t, entry) VALUES " + strings.Repeat("(?, ?, ?, ?), ", n-1) + "(?, ?, ?, ?)")
+			st, err := tx.Prepare("INSERT OR IGNORE INTO head (seq, stream, t, entry) VALUES " + strings.Repeat("(?, ?, ?, ?), ", n-1) + "(?, ?, ?, ?)")
 			if err != nil {
 				return err
 			}
@@ -1033,9 +1248,6 @@ func (ls *logStore) writeHead(streams []*logStream, rows []walRow) error {
 		return err
 	}
 	for _, r := range rows {
-		if r.noWrite {
-			continue
-		}
 		if args = append(args, r.e.seq, r.s.id, r.e.ts, appendEntry(nil, &r.e)); len(args) == 4*headRows {
 			if err := insert(); err != nil {
 				return err
@@ -1043,35 +1255,94 @@ func (ls *logStore) writeHead(streams []*logStream, rows []walRow) error {
 		}
 	}
 	if len(args) > 0 {
-		if err := insert(); err != nil {
-			return err
-		}
+		return insert()
 	}
-	return tx.Commit()
+	return nil
 }
 
-// headRows is how many head rows writeHead inserts with one statement.
+// headRows is how many head rows insertHead inserts with one statement.
 const headRows = 64
 
+// trimWAL removes the log's oldest segments whose lines are all in chunks (or deleted), once logs.sqlite has those
+// chunks on disk. Past twice the memory for recent lines (at least 64 MB), it first writes the lines of the oldest
+// segments that are still in heads again at the end, so those segments go too: one quiet stream's line would keep
+// every segment after it. The caller holds fmu.
+func (ls *logStore) trimWAL() {
+	if ls.wal.size() == 0 {
+		return
+	}
+	ls.mu.Lock()
+	oldest := int64(math.MaxInt64) // in a head; heads are in seq order
+	for _, s := range ls.byID {
+		if len(s.head) > 0 {
+			oldest = min(oldest, s.head[0].seq)
+		}
+	}
+	ls.mu.Unlock()
+	n := ls.wal.removable(oldest - 1)
+	if k, cut := ls.wal.over(n, max(walMin, 2*ls.rules.Load().MaxLogMemory)); k > n {
+		if err := ls.wal.carry(ls.headLines(cut)); err != nil {
+			log.Printf("log store: the log's oldest lines not written again: %v", err)
+		} else {
+			n = k
+		}
+	}
+	if n > 0 && ls.chunksOnDisk() {
+		if err := ls.wal.drop(n); err != nil {
+			log.Printf("log store: %v", err)
+		}
+	}
+}
+
+// chunksOnDisk checkpoints logs.sqlite's own WAL, and says whether everything committed there is on disk (with
+// synchronous=NORMAL commits aren't synced, a checkpoint is), so log segments of lines now in chunks may go.
+func (ls *logStore) chunksOnDisk() bool {
+	for _, mode := range []string{"PASSIVE", "FULL"} { // a passive one leaves frames that readers still use
+		var busy, frames, done int
+		if err := ls.sql.QueryRow("PRAGMA wal_checkpoint("+mode+")").Scan(&busy, &frames, &done); err != nil {
+			log.Printf("log store: %v", err)
+			return false
+		}
+		if busy == 0 && frames == done {
+			return true
+		}
+	}
+	return false
+}
+
 // flushDue turns due heads into chunks: big, old or quiet ones, then the biggest while memory
-// is over its limit. all flushes every head with something written.
+// is over its limit. all flushes every head, once the lines so far are in the log.
 func (ls *logStore) flushDue(all bool) {
-	ls.wmu.Lock()
-	defer ls.wmu.Unlock()
+	if all {
+		ls.mu.Lock()
+		seq := ls.nextSeq
+		ls.mu.Unlock()
+		ls.waitCommitted(context.Background(), seq)
+	}
+	ls.fmu.Lock()
+	defer ls.fmu.Unlock()
 	ls.flushDueLocked(all)
 }
 
-// flushDueLocked is flushDue for the writer, which holds wmu.
+// flushDueLocked is flushDue, and writes new streams first, for a caller holding fmu.
 func (ls *logStore) flushDueLocked(all bool) {
+	if err := ls.writeStreams(); err != nil {
+		log.Printf("log store: new streams not written yet: %v", err)
+	}
 	r := ls.rules.Load()
+	age := time.Duration(r.LogChunkAge) * time.Second
+	if r.LogDurability == "fast" { // what's in memory is lost in a crash: as little as before the rule
+		age = min(age, chunkAge)
+	}
 	now := time.Now()
 	ls.mu.Lock()
+	committed := ls.committed.Load()
 	var due, rest []*logStream
 	mem := ls.memory
 	for _, s := range ls.byID {
 		switch {
-		case s.walled == 0:
-		case all || int64(s.bytes) >= r.LogChunk || now.Sub(s.since) >= chunkAge || now.Sub(s.last) >= chunkIdle:
+		case len(s.head) == 0 || s.head[0].seq > committed:
+		case all || int64(s.bytes) >= r.LogChunk || now.Sub(s.since) >= age || now.Sub(s.last) >= age/3:
 			due = append(due, s)
 			mem -= int64(s.bytes)
 		default:
@@ -1094,7 +1365,7 @@ func (ls *logStore) flushDueLocked(all bool) {
 	}
 }
 
-// flush writes the written part of a stream's head as a chunk. The caller holds wmu.
+// flush writes the written part of a stream's head as a chunk. The caller holds fmu.
 func (ls *logStore) flush(s *logStream) error { return ls.flushStreams([]*logStream{s}) }
 
 // flushBatch is how many chunks flushStreams saves in one transaction.
@@ -1103,16 +1374,18 @@ const flushBatch = 256
 // A flushing is the written part of a stream's head on its way to a chunk.
 type flushing struct {
 	s            *logStream
-	entries      []logEntry // oldest first, once compressed
+	n            int        // the lines at the start of its head it holds
+	entries      []logEntry // a copy of them, oldest first once compressed
 	size         int
 	maxSeq       int64
 	data, filter []byte
 	err          error
 }
 
-// flushStreams writes the written part of each stream's head as a chunk: compressed in parallel, then saved
-// flushBatch to a transaction, so a busy store commits (and checkpoints its WAL) once a round, not once a chunk. A
-// chunk that isn't saved goes back into its head, to try again. The caller holds wmu.
+// flushStreams writes the written part of each stream's head (the lines in the log, or with "fast" counted) as a
+// chunk: copied under mu, compressed in parallel and saved without a lock, flushBatch to a transaction, so a busy
+// store commits (and checkpoints its WAL) once a round, not once a chunk. The lines leave their heads only as the
+// chunks are committed (saveChunks): one that isn't saved leaves them there, to try again. The caller holds fmu.
 func (ls *logStore) flushStreams(streams []*logStream) error {
 	var errs []error
 	for len(streams) > 0 {
@@ -1120,8 +1393,12 @@ func (ls *logStore) flushStreams(streams []*logStream) error {
 		streams = streams[len(batch):]
 		var fs []*flushing
 		ls.mu.Lock()
+		committed := ls.committed.Load()
 		for _, s := range batch {
-			if f := ls.takeHead(s); f != nil {
+			if slices.Contains(ls.newStreams, s) {
+				continue // a chunk's stream must be in logs.sqlite first
+			}
+			if f := takeHead(s, committed); f != nil {
 				fs = append(fs, f)
 			}
 		}
@@ -1141,16 +1418,7 @@ func (ls *logStore) flushStreams(streams []*logStream) error {
 		wg.Wait()
 		err := ls.saveChunks(fs)
 		for _, f := range fs {
-			if e := cmp.Or(f.err, err); e != nil { // back into the head, to try again
-				ls.mu.Lock()
-				f.s.head = append(f.entries, f.s.head...)
-				f.s.walled += len(f.entries)
-				f.s.bytes += f.size
-				ls.memory += int64(f.size)
-				for i := range f.entries {
-					f.s.seen[f.entries[i].hash()] = true
-				}
-				ls.mu.Unlock()
+			if e := cmp.Or(f.err, err); e != nil { // still in the head, to try again
 				errs = append(errs, fmt.Errorf("stream %d: %d lines not written as a chunk: %w", f.s.id, len(f.entries), e))
 			}
 		}
@@ -1158,34 +1426,25 @@ func (ls *logStore) flushStreams(streams []*logStream) error {
 	return errors.Join(errs...)
 }
 
-// takeHead takes the written part of a stream's head out of it, nil if there's none. The caller holds mu.
-func (ls *logStore) takeHead(s *logStream) *flushing {
-	n := s.walled
+// takeHead copies the start of a stream's head up to seq committed for a chunk, nil if there's none. The caller
+// holds mu.
+func takeHead(s *logStream, committed int64) *flushing {
+	n, _ := slices.BinarySearchFunc(s.head, committed+1, func(e logEntry, seq int64) int { return cmp.Compare(e.seq, seq) })
 	if n == 0 {
 		return nil
 	}
-	f := &flushing{s: s, entries: slices.Clone(s.head[:n])}
-	s.head = slices.Clone(s.head[n:])
-	s.walled = 0
+	f := &flushing{s: s, n: n, entries: slices.Clone(s.head[:n]), maxSeq: s.head[n-1].seq}
 	for i := range f.entries {
 		f.size += f.entries[i].size()
-		f.maxSeq = max(f.maxSeq, f.entries[i].seq)
-	}
-	s.bytes -= f.size
-	ls.memory -= int64(f.size)
-	ls.cond.Broadcast() // memory went down
-	s.before, s.seen = s.seen, map[uint64]bool{}
-	for i := range s.head {
-		s.seen[s.head[i].hash()] = true
-	}
-	if len(s.head) > 0 {
-		s.since = time.Now()
 	}
 	return f
 }
 
-// saveChunks keeps the chunks compressed without error here, in one transaction, deleting their lines from the head
-// table; in shared storage they're held until their streams' owners upload them (cluster_logs_shared.go).
+// saveChunks keeps the chunks compressed without error here, in one transaction with each stream's chunked seq, and
+// takes their lines out of the heads under wmu as it commits: a reader finds each line in its head or in its chunk,
+// never in neither, nor in both. Inserting happens before, without wmu: fmu keeps the heads' starts as they were
+// taken. In shared storage they're held until their streams' owners upload them (cluster_logs_shared.go). The caller
+// holds fmu.
 func (ls *logStore) saveChunks(fs []*flushing) error {
 	tx, err := ls.sql.Begin()
 	if err != nil {
@@ -1200,14 +1459,39 @@ func (ls *logStore) saveChunks(fs []*flushing) error {
 		if _, err := tx.Exec("INSERT INTO chunks (stream, t0, t1, lines, bytes, filter, data) VALUES (?, ?, ?, ?, ?, ?, ?)", f.s.id, t0, t1, len(f.entries), f.size, f.filter, f.data); err != nil {
 			return err
 		}
-		if _, err := tx.Exec("DELETE FROM head WHERE stream = ? AND seq <= ?", f.s.id, f.maxSeq); err != nil {
+		if _, err := tx.Exec("INSERT INTO chunked (stream, seq) VALUES (?1, ?2) ON CONFLICT (stream) DO UPDATE SET seq = max(seq, ?2)", f.s.id, f.maxSeq); err != nil {
 			return err
 		}
 		if _, err := tx.Exec("UPDATE streams SET first = CASE WHEN first = 0 OR first > ?1 THEN ?1 ELSE first END, last = max(last, ?2) WHERE id = ?3", t0, t1, f.s.id); err != nil {
 			return err
 		}
 	}
-	return tx.Commit()
+	ls.wmu.Lock()
+	defer ls.wmu.Unlock()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	now := time.Now()
+	ls.mu.Lock()
+	defer ls.mu.Unlock()
+	for _, f := range fs {
+		if f.err != nil {
+			continue
+		}
+		s := f.s
+		s.head = slices.Clone(s.head[f.n:])
+		s.bytes -= f.size
+		ls.memory -= int64(f.size)
+		s.before, s.seen = s.seen, make(map[uint64]bool, len(s.head))
+		for i := range s.head {
+			s.seen[s.head[i].hash()] = true
+		}
+		if len(s.head) > 0 {
+			s.since = now
+		}
+	}
+	ls.cond.Broadcast() // memory went down
+	return nil
 }
 
 // appendEntry adds a line and its fields: their lengths as varints, then their bytes.
@@ -1415,7 +1699,9 @@ func (ls *logStore) retain(now int64, keep func(feed, module string) int64) erro
 			}
 		}
 	}
-	ls.wmu.Lock() // no flush is between a stream's head and its chunk while this looks
+	ls.fmu.Lock() // no flush is between a stream's head and its chunk while this looks
+	defer ls.fmu.Unlock()
+	ls.wmu.Lock()
 	rows, err := ls.sql.Query("SELECT id FROM streams WHERE NOT EXISTS (SELECT 1 FROM chunks WHERE stream = streams.id)")
 	if err == nil {
 		var empty []int64
@@ -1468,8 +1754,13 @@ func (ls *logStore) used() int64 {
 	return (pages - free) * size
 }
 
-// sync waits until everything appended so far is written to the head table.
+// sync waits until everything appended so far is in the log (with "fast", counted), and new streams are in
+// logs.sqlite after a round of the writer's.
 func (ls *logStore) sync() {
+	ls.mu.Lock()
+	seq := ls.nextSeq
+	ls.mu.Unlock()
+	ls.waitCommitted(context.Background(), seq)
 	r := make(chan struct{})
 	select {
 	case ls.flushes <- r:
@@ -1478,17 +1769,37 @@ func (ls *logStore) sync() {
 	}
 }
 
-// snapshot writes a consistent copy of the store to the file dst, which must not exist.
+// snapshot writes a consistent copy of the store to the file dst, which must not exist: logs.sqlite, with the lines
+// not in a chunk yet in its head table, which a store opening the copy reads back (load). The heads are copied
+// first: a line a flush moves into a chunk before the copy of logs.sqlite is in both, and the copy's chunked seqs
+// leave it out of the head when it's read back.
 func (ls *logStore) snapshot(dst string) error {
 	ls.sync()
+	heads := ls.headLines(math.MaxInt64)
 	if err := private(dst); err != nil {
 		return err
 	}
-	_, err := ls.sql.Exec("VACUUM INTO ?", dst)
-	return err
+	if _, err := ls.sql.Exec("VACUUM INTO ?", dst); err != nil {
+		return err
+	}
+	db, err := sql.Open("sqlite", "file:"+dst)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := insertHead(tx, heads); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
-// close writes what's waiting (with "fast" durability, every head as chunks) and closes the store.
+// close writes what's waiting (with "fast" durability, every head as chunks) and closes the store. Once every line
+// is in a chunk, the log goes.
 func (ls *logStore) close() {
 	ls.mu.Lock()
 	if ls.closed {
@@ -1498,12 +1809,21 @@ func (ls *logStore) close() {
 	ls.closed = true
 	ls.cond.Broadcast()
 	ls.mu.Unlock()
+	ls.commit()
 	ls.poke()
 	<-ls.done
 	ls.stopBucket()
-	if err := ls.sql.Close(); err != nil {
+	err := ls.sql.Close() // which checkpoints, so the chunks are on disk
+	if err != nil {
 		log.Printf("log store: %v", err)
 	}
+	all := err == nil
+	ls.mu.Lock()
+	for _, s := range ls.byID {
+		all = all && len(s.head) == 0
+	}
+	ls.mu.Unlock()
+	ls.wal.close(all)
 }
 
 func (s *Server) closeLogStore() {
@@ -1528,6 +1848,9 @@ func (s *Server) replaceLogStore(src string) error {
 		os.Remove(old.path + ext)
 	}
 	err := os.Rename(src, old.path)
+	if err == nil { // the old store's log (if a line wasn't in a chunk) is no use to the new file: its streams are another's
+		os.RemoveAll(walDir(old.path))
+	}
 	ls, oerr := newLogStore(old.path, old.rules) // the old file again, if the rename failed
 	if oerr != nil {
 		s.hub.logs.Store(nil)

@@ -332,7 +332,7 @@ func TestProfileCompactionShared(t *testing.T) {
 	u, pg, f := sharedSetup(t)
 	a := sharedLogNode(t, "a", u, f, "shared", nodeOpts{})
 	b := sharedLogNode(t, "b", u, f, "shared", nodeOpts{peers: []string{a.host()}, roles: "web,query,rules,compact"})
-	clusterUp(t, a, b)
+	sharedUp(t, a, b)
 	ls := a.s.hub.logs.Load()
 	now := time.Now()
 	old := now.Add(-48 * time.Hour).Truncate(time.Minute).UnixNano()

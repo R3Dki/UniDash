@@ -56,7 +56,8 @@ own port with an API token of full access whose user may see pushed logs, into t
 `/api/v1/spans` (Zipkin) and `POST /api/traces` (Jaeger's Thrift over HTTP), and profiles at
 `POST /v1development/profiles` and `/v1/profiles` (OpenTelemetry), and Pyroscope's `POST /ingest` and
 `POST /push.v1.PusherService/Push` (Connect, JSON or protobuf, as Grafana Alloy's `pyroscope.write` sends; not gRPC). Pushes over a limit get 429, refused spans are counted in
-OpenTelemetry's answer, and a profile over *Longest profile* gets 400 saying so.
+OpenTelemetry's answer, and a profile over *Longest profile* gets 400 saying so. As with logs, *safe* durability
+(under *Rules*) answers a push once its spans and profiles are in the log store's log on disk.
 
 ## Getting traces in
 

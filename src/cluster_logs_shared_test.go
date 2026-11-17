@@ -71,6 +71,21 @@ func indexCount(t *testing.T, pg *sql.DB, query string) (n int64) {
 	return n
 }
 
+// sharedUp is clusterUp for instances on shared storage, and waits until each one's loop has done its first round, at
+// start: the next is sharedEvery away, so meanwhile only the test's own settle uploads, with every member alive.
+func sharedUp(t *testing.T, nodes ...*node) {
+	t.Helper()
+	clusterUp(t, nodes...)
+	waitForT(t, "the first shared rounds", func() bool {
+		for _, n := range nodes {
+			if n.s.hub.logs.Load().cluster.sh.looped.Load() == 0 {
+				return false
+			}
+		}
+		return true
+	})
+}
+
 // settle runs two upload rounds on each of nodes, as their loops would: owners upload, then every instance drops the
 // held chunks the index covers.
 func settle(t *testing.T, nodes ...*node) {
@@ -235,7 +250,7 @@ func TestClusterLogsShared(t *testing.T) {
 	u, pg, f := sharedSetup(t)
 	a := sharedLogNode(t, "a", u, f, "shared", nodeOpts{})
 	b := sharedLogNode(t, "b", u, f, "shared", nodeOpts{peers: []string{a.host()}, roles: "web,query,rules,compact"})
-	clusterUp(t, a, b)
+	sharedUp(t, a, b)
 	sess := map[string]string{"Cookie": "session=sess"}
 
 	// Tailed on b: lines come from a's heads.
@@ -327,7 +342,7 @@ func TestClusterLogsSharedReplicas(t *testing.T) {
 	a := sharedLogNode(t, "a", u, f, "shared", nodeOpts{})
 	b := sharedLogNode(t, "b", u, f, "shared", nodeOpts{peers: []string{a.host()}})
 	c := sharedLogNode(t, "c", u, f, "shared", nodeOpts{peers: []string{a.host()}})
-	clusterUp(t, a, b, c)
+	sharedUp(t, a, b, c)
 	one := newLogTestServer(t, t.TempDir())
 	t.Cleanup(func() {
 		one.closeLogStore()
@@ -545,7 +560,7 @@ func sharedTrio(t *testing.T) (pg *sql.DB, f *fakeS3, nodes []*node, now int64) 
 	for _, n := range nodes {
 		n.s.st.update(func(st *State) error { st.Cluster.Replicas = 3; return nil })
 	}
-	clusterUp(t, nodes...)
+	sharedUp(t, nodes...)
 	now = time.Now().Unix()
 	var msgs [][]byte
 	for i := range 20 {
@@ -637,7 +652,7 @@ func TestClusterLogsSharedHeld(t *testing.T) {
 	u, pg, f := sharedSetup(t)
 	a := sharedLogNode(t, "a", u, f, "shared", nodeOpts{})
 	b := sharedLogNode(t, "b", u, f, "shared", nodeOpts{peers: []string{a.host()}})
-	clusterUp(t, a, b)
+	sharedUp(t, a, b)
 	now := time.Now().Unix()
 	send := func(from, to int) {
 		t.Helper()

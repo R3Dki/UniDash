@@ -234,8 +234,10 @@ stream's owners on the ring.
 
 - **Copies.** *Copies of each log stream* (`replicas`, 3 by default) is how many ingesters keep each stream, at most
   as many as there are. A line counts as saved once more than half of them wrote it: 2 of 3, both of 2. Only then is
-  an agent told its line is saved; when a line doesn't reach that many, the instance ends the agent's session, and
-  the agent sends the line again from its spool. Pushes and receivers get their answer at once, as with one instance.
+  an agent told its line is saved, and, with *safe* durability, a push to the instance answered (each ingester writes
+  the line to its log, `logs.wal`, before it answers); when a line doesn't reach that many, the instance ends the
+  agent's session, and the agent sends the line again from its spool, and a push gets an error to send again.
+  Receivers get their answer at once, as with one instance.
 - **Queries.** A query, a label list, a live tail or a log widget's recent lines ask every live ingester for its
   streams and their lines, and merge them, each line once. The instance you're using checks what you may see; the
   ingesters answer only the cluster's instances. A long query runs in parts (*Rules → Query split*), which go in
@@ -290,8 +292,8 @@ beside the cluster, set up as in the README), which every instance uses and whos
 storage is shared, and the cluster's PostgreSQL, where UniDash makes the tables `unidash_log_streams`, `unidash_log_chunks`,
 `unidash_log_covered`, `unidash_log_deletes`, `unidash_log_gone`, `unidash_log_moved` and `unidash_log_recompacted`. Lines come in and are
 copied to a stream's owners as in local storage, with the same quorum. When a stream's recent lines become a chunk
-(big enough, 15 minutes old, 5 minutes quiet, or memory short), each ingester keeping it holds that chunk in its
-`logs.sqlite` until the stream is in the bucket.
+(big enough, as old as *Chunk age* under *Rules*, quiet for a third of that, or memory short), each ingester keeping
+it holds that chunk in its `logs.sqlite` until the stream is in the bucket.
 
 **Each line is stored once.** Within 5 seconds, the stream's owner (the first of its owners on the ring that's
 alive) asks every other live instance for the lines they hold of it and it lacks, such as a line that reached 2 of 3
@@ -312,7 +314,8 @@ them still find them. No instance reads the bucket to check.
   using checks what you may see.
 - **An ingester down** leaves its chunks readable by every instance; only its recent and held lines are missing, and
   with 2 copies or more they're on another. **Lost for good**, it loses only lines that no other copy has: with 1
-  copy, up to 15 minutes of its streams. A new instance in its place starts with none.
+  copy, up to *Chunk age* of its streams (an hour with the server profile). A new instance in its place starts with
+  none.
 - **Deletes** are recorded in PostgreSQL, and queries leave their lines out at once. The live ingesters delete from
   their recent and held lines at once, and the holder of the *compact* lease rewrites or deletes the chunks within
   seconds, logging `applied the delete of …`. The number deleted counts only recent and held lines. An ingester
@@ -332,8 +335,9 @@ them still find them. No instance reads the bucket to check.
 - **Costs.** The bucket and the index hold each line once, whatever the copies. Chunks uploaded before UniDash did
   this hold a line once per copy until retention removes them, and count that often in stats meanwhile. PostgreSQL
   has a row for each chunk and stream, a few hundred bytes. A chunk read that isn't in the instance's cache is
-  downloaded. Each ingester's disk holds its recent lines and held chunks, usually a few minutes' worth. Owners
-  upload in the background, a stream at a time, so a slow bucket holds up uploads but not writing.
+  downloaded. Each ingester's disk holds its recent lines (in its log, up to *Chunk age* of them) and held chunks,
+  usually a few minutes' worth. Owners upload in the background, a stream at a time, so a slow bucket holds up
+  uploads but not writing.
 - **Backups** don't hold the chunks or their index: back up the bucket, and the database with `pg_dump`.
 - **Spans and profiles** are stored the same way. The index keeps each span chunk's trace id filter
   (`unidash_log_chunks.filter`), so finding a trace downloads only the chunks that may hold it; for a log chunk it's

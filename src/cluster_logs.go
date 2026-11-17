@@ -474,10 +474,10 @@ func (c *logCluster) storeHere(batch []pushGroup) error {
 		}
 		last = max(last, seq)
 	}
-	for deadline := time.Now().Add(pushTimeout - 2*time.Second); ls.committed.Load() < last; time.Sleep(10 * time.Millisecond) {
-		if time.Now().After(deadline) || c.s.ctx.Err() != nil {
-			return errors.New("the lines weren't written in time")
-		}
+	ctx, cancel := context.WithTimeout(c.s.ctx, pushTimeout-2*time.Second)
+	defer cancel()
+	if ls.waitCommitted(ctx, last) != nil {
+		return errors.New("the lines weren't written in time")
 	}
 	return nil
 }

@@ -82,8 +82,9 @@ const sharedTimes = "UPDATE _log_streams SET first = CASE WHEN first = 0 OR firs
 
 // sharedLogs is a logCluster's side of shared storage.
 type sharedLogs struct {
-	made  atomic.Bool // the index's tables exist
-	tried bool        // this instance's copy was tried since storage became shared; only sharedLoop uses it
+	made   atomic.Bool  // the index's tables exist
+	tried  bool         // this instance's copy was tried since storage became shared; only sharedLoop uses it
+	looped atomic.Int64 // sharedLoop's rounds with storage shared, done
 
 	mu    sync.Mutex          // one upload round at a time
 	since map[int64]time.Time // held chunk → when a round first saw it; under mu
@@ -358,8 +359,8 @@ func chunkEntries(ctx context.Context, ls *logStore, id int64) ([]logEntry, erro
 // about the same moment.
 func holdHeads(ls *logStore, streams []*logStream) {
 	ls.sync()
-	ls.wmu.Lock()
-	defer ls.wmu.Unlock()
+	ls.fmu.Lock()
+	defer ls.fmu.Unlock()
 	for _, s := range streams {
 		if s != nil {
 			if err := ls.flush(s); err != nil {
@@ -915,6 +916,7 @@ func (c *logCluster) sharedLoop() {
 			if err := c.compactShared(ls, now.Unix(), retain); err != nil {
 				c.complain("shared storage: %v", err)
 			}
+			c.sh.looped.Add(1)
 		}
 		select {
 		case <-c.s.ctx.Done():
@@ -1035,8 +1037,10 @@ func (c *logCluster) copyLogs(ls *logStore) (int, error) {
 	if err := copyFrom(); err != nil {
 		return n, err
 	}
-	// The last ones under the writer's lock: a flush that began before storage was shared has written its chunk by
+	// The last ones under the flushes' lock: a flush that began before storage was shared has written its chunk by
 	// then, and later ones go to shared storage.
+	ls.fmu.Lock()
+	defer ls.fmu.Unlock()
 	ls.wmu.Lock()
 	defer ls.wmu.Unlock()
 	err = copyFrom()

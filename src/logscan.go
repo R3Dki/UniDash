@@ -294,15 +294,17 @@ func (ls *logStore) tellTails(s *logStream, e logEntry) {
 // all of them), from chunks (rewritten, or deleted when emptied) and heads. It returns how many
 // went. For a secret logged by mistake, say.
 func (ls *logStore) deleteLines(ctx context.Context, streams []*logStream, from, to int64, drop func(line string) bool) (int, error) {
-	ls.wmu.Lock() // the writer isn't between taking lines and writing them meanwhile
+	ls.fmu.Lock() // no flush is between taking lines and saving their chunk meanwhile
+	defer ls.fmu.Unlock()
+	ls.wmu.Lock()
 	defer ls.wmu.Unlock()
 	gone := 0
 	match := func(e *logEntry) bool { return e.ts >= from && e.ts < to && (drop == nil || drop(e.line)) }
 	for _, s := range streams {
 		ls.mu.Lock()
 		var seqs []int64
-		kept, walled := s.head[:0], s.walled
-		for i, e := range s.head {
+		kept := s.head[:0]
+		for _, e := range s.head {
 			if !match(&e) {
 				kept = append(kept, e)
 				continue
@@ -311,12 +313,9 @@ func (ls *logStore) deleteLines(ctx context.Context, streams []*logStream, from,
 			s.bytes -= e.size()
 			ls.memory -= int64(e.size())
 			delete(s.seen, e.hash())
-			if i < walled { // walled counts written lines from the start of the head, as it was before this loop
-				s.walled--
-			}
 		}
 		s.head = kept
-		if len(seqs) > 0 { // lines still waiting to be written to the head table don't get written
+		if len(seqs) > 0 { // lines still waiting to be written to the log don't get written; those written are deleted there
 			ls.pending = slices.DeleteFunc(ls.pending, func(r walRow) bool {
 				if r.s == s && slices.Contains(seqs, r.e.seq) {
 					if !r.noWrite {
@@ -326,6 +325,7 @@ func (ls *logStore) deleteLines(ctx context.Context, streams []*logStream, from,
 				}
 				return false
 			})
+			ls.logDeleted(seqs)
 		}
 		ls.mu.Unlock()
 		gone += len(seqs)

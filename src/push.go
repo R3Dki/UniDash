@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -54,6 +55,7 @@ func (s *Server) pushHandler(kind string) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusRequestTimeout)
 			return
 		}
+		release = sync.OnceFunc(release) // freed before waiting for the disk, below
 		defer release()
 		body, status, err := rcvBody(w, r)
 		proto := strings.Contains(r.Header.Get("Content-Type"), "protobuf")
@@ -86,23 +88,34 @@ func (s *Server) pushHandler(kind string) http.HandlerFunc {
 		}
 		f := s.hub.ensureIn(u.inOrg(), "server/"+pushModule, pushModule, false) // its organization's own (orgs.go)
 		f.setKeep(pushManifest.Keep)
+		// last is the seq to wait for: with "safe" durability a push is answered once its lines are on disk.
+		var last int64
 		for start := 0; start < len(es); { // messages under the size limit, as the receivers print them
 			n, size := 0, 0
 			for start+n < len(es) && (n == 0 || size < rcvBatch) {
 				size += sizes[start+n]
 				n++
 			}
+			var seq int64
 			if ls := s.hub.logs.Load(); printed && ls != nil && ls.spec(pushModule) != nil {
-				s.hub.saveLines(ls, f, pushedLines(es[start:start+n], time.Now().UnixNano(), s.hub.rules.Load().MaxLogLine))
+				seq = s.hub.saveLines(ls, f, pushedLines(es[start:start+n], time.Now().UnixNano(), s.hub.rules.Load().MaxLogLine))
 			} else { // {"lines":[…]} of the entries printed: what json.Marshal of the map prints
 				js := make([][]byte, n)
 				for i := range js {
 					es[start+i].dated()
 					js[i], _ = json.Marshal(es[start+i])
 				}
-				s.hub.publish(f, append(append([]byte(`{"lines":[`), bytes.Join(js, []byte(","))...), "]}"...))
+				seq = s.hub.publish(f, append(append([]byte(`{"lines":[`), bytes.Join(js, []byte(","))...), "]}"...))
 			}
+			last = max(last, seq)
 			start += n
+		}
+		release() // waiting takes neither CPU nor memory, and pushes waiting together share a sync
+		if ls := s.hub.logs.Load(); ls != nil {
+			if err := ls.waitSaved(r.Context(), last); err != nil {
+				http.Error(w, "the lines weren't saved: "+err.Error(), http.StatusServiceUnavailable)
+				return
+			}
 		}
 		if kind == "loki" {
 			w.WriteHeader(http.StatusNoContent)
@@ -226,6 +239,7 @@ func (s *Server) signalPush(readBody bool, decode func(r *http.Request, body []b
 			fail(w, err.Error(), http.StatusRequestTimeout)
 			return
 		}
+		release = sync.OnceFunc(release) // freed before waiting for the disk, below
 		defer release()
 		var body []byte
 		var status int
@@ -259,9 +273,13 @@ func (s *Server) signalPush(readBody bool, decode func(r *http.Request, body []b
 		f.setKeep(pushManifest.Keep)
 		s.intakeAll(f, org, counts) // counted; not held, as the push was at the door
 		if !s.hub.unsaved(f) {
-			_, err1 := ls.appendSpans(org, f.id, pushModule, spans, nil)
-			_, err2 := ls.appendProfiles(org, f.id, pushModule, profs, pushManifest.Profiles)
+			seq1, err1 := ls.appendSpans(org, f.id, pushModule, spans, nil)
+			seq2, err2 := ls.appendProfiles(org, f.id, pushModule, profs, pushManifest.Profiles)
 			err = errors.Join(err1, err2)
+			release()
+			if werr := ls.waitSaved(r.Context(), max(seq1, seq2)); werr != nil { // with "safe" durability, answered once on disk
+				err = werr
+			}
 			s.hub.saved(f, err)
 		}
 		var part partlySaved
