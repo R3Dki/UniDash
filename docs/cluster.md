@@ -288,7 +288,7 @@ In **shared** storage, chunks are kept in the bucket and their index in PostgreS
 line without the ingesters. It needs object storage set up (under *Logs*; any S3-compatible server, such as Garage
 beside the cluster, set up as in the README), which every instance uses and whose endpoint and bucket stay set while
 storage is shared, and the cluster's PostgreSQL, where UniDash makes the tables `unidash_log_streams`, `unidash_log_chunks`,
-`unidash_log_covered`, `unidash_log_deletes`, `unidash_log_gone` and `unidash_log_moved`. Lines come in and are
+`unidash_log_covered`, `unidash_log_deletes`, `unidash_log_gone`, `unidash_log_moved` and `unidash_log_recompacted`. Lines come in and are
 copied to a stream's owners as in local storage, with the same quorum. When a stream's recent lines become a chunk
 (big enough, 15 minutes old, 5 minutes quiet, or memory short), each ingester keeping it holds that chunk in its
 `logs.sqlite` until the stream is in the bucket.
@@ -325,6 +325,10 @@ them still find them. No instance reads the bucket to check.
   ([limits](organizations.md#limits)) apply there too, every 10 minutes on the same instance. The size limit under
   *Rules* applies to each instance's own disk, not to the bucket. While no instance with the `compact` role is up,
   deletes and retention wait (queries still leave deleted lines out).
+- **Recompaction.** Chunks are uploaded compressed for speed (LZ4) while their newest line is under a day old, as in
+  local storage; every 10 minutes the holder of the compact lease rewrites those over 25 hours old as smaller objects
+  (deflate) and the old objects go. The hour's margin is for instances whose clocks disagree (keep them within an
+  hour of each other); `unidash_log_recompacted` keeps how far it got.
 - **Costs.** The bucket and the index hold each line once, whatever the copies. Chunks uploaded before UniDash did
   this hold a line once per copy until retention removes them, and count that often in stats meanwhile. PostgreSQL
   has a row for each chunk and stream, a few hundred bytes. A chunk read that isn't in the instance's cache is

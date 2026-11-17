@@ -374,13 +374,17 @@ func (ls *logStore) moveChunk(ctx context.Context, b *bucket, id, stream, t0 int
 	} else if err != nil {
 		return err
 	}
-	key := b.chunkKey(stream, id, t0, data)
-	if err := b.store.put(ctx, key, data); err != nil {
+	up := data // the bucket keeps deflate: the recompaction job doesn't look at chunks there (chunkcodec.go)
+	if d, changed, err := deflated(data); err == nil && changed {
+		up = d
+	}
+	key := b.chunkKey(stream, id, t0, up)
+	if err := b.store.put(ctx, key, up); err != nil {
 		ls.obj.failures.Add(1)
 		return fmt.Errorf("uploading a chunk: %w", err)
 	}
 	ls.obj.uploads.Add(1)
-	ls.obj.uploadBytes.Add(int64(len(data)))
+	ls.obj.uploadBytes.Add(int64(len(up)))
 	// Only if the row still holds what was uploaded: a delete may have rewritten it meanwhile.
 	res, err := ls.sql.ExecContext(ctx, "UPDATE chunks SET key = ?, data = x'' WHERE id = ? AND key IS NULL AND data = ?", key, id, data)
 	if err != nil {

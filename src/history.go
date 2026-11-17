@@ -555,6 +555,8 @@ func (s *Server) historyLoop() {
 			s.retainOrgs(ls, now) // quota.go: organizations' retention and stored bytes
 			// profiles.go: profiles past Raw profiles merged per stream and minute
 			s.compactProfiles(ls, now)
+			// chunkcodec.go: LZ4 chunks a day old become deflate
+			s.recompactChunks(ls, time.Now())
 			if err := ls.refreshTimes(); err != nil { // streams' first and last after the deletes and rewrites above
 				log.Printf("log store: %v", err)
 			}

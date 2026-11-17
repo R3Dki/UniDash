@@ -524,7 +524,10 @@ func (s *Server) replayLogs(ls *logStore) {
 func newLogStore(path string, rules *atomic.Pointer[Rules]) (*logStore, error) {
 	sdb, err := openSQLite(path, logSchema)
 	if err == nil {
-		if err = bucketSchema(sdb); err != nil {
+		if err = bucketSchema(sdb); err == nil {
+			err = recompactSchema(sdb) // chunkcodec.go
+		}
+		if err != nil {
 			sdb.Close()
 		}
 	}
@@ -1208,9 +1211,22 @@ func takeBytes(b []byte) (v, rest []byte, ok bool) {
 	return b[k : k+int(n)], b[k+int(n):], true
 }
 
-// encodeChunk compresses lines (oldest first): each one's time as a varint of its distance
-// from the one before (the first's from 0), then the line as appendEntry writes it.
+// encodeChunk compresses lines (oldest first): as LZ4 if the newest is under fastFor old, else as deflate
+// (chunkcodec.go).
 func encodeChunk(entries []logEntry) ([]byte, error) {
+	newest := int64(math.MinInt64)
+	for i := range entries {
+		newest = max(newest, entries[i].ts)
+	}
+	if len(entries) > 0 && newest >= time.Now().Add(-fastFor).UnixNano() {
+		return encodeChunkFast(entries), nil
+	}
+	return encodeChunkDeflate(entries)
+}
+
+// encodeChunkDeflate is encodeChunk's deflate format, the only one before LZ4: each line's time as a varint of its
+// distance from the one before (the first's from 0), then the line as appendEntry writes it, all deflated.
+func encodeChunkDeflate(entries []logEntry) ([]byte, error) {
 	var raw []byte
 	var prev int64
 	for i := range entries {
@@ -1242,6 +1258,9 @@ var (
 
 // decodeChunkIn is decodeChunk keeping only the lines in [from, to): the others aren't copied out.
 func decodeChunkIn(data []byte, from, to int64) ([]logEntry, error) {
+	if len(data) > 0 && data[0] == chunkLZ4 {
+		return decodeChunkFastIn(data, from, to)
+	}
 	zr, _ := inflaters.Get().(io.ReadCloser)
 	if zr == nil {
 		zr = flate.NewReader(bytes.NewReader(data))
@@ -1260,8 +1279,11 @@ func decodeChunkIn(data []byte, from, to int64) ([]logEntry, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw := buf.Bytes()
-	var out []logEntry
+	return chunkLines(nil, buf.Bytes(), from, to)
+}
+
+// chunkLines appends to out the lines in [from, to) of a chunk's uncompressed bytes.
+func chunkLines(out []logEntry, raw []byte, from, to int64) ([]logEntry, error) {
 	var ts int64
 	for len(raw) > 0 {
 		d, k := binary.Varint(raw)
