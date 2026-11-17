@@ -118,6 +118,9 @@ A source has the same fields as in *Server settings → Server sources*:
   reach internal addresses: the server itself, loopback and cloud metadata (see
   [Outbound requests](security.md#outbound-requests)).
 
+A source whose module takes [pushes from devices](modules.md#pushes-from-devices) gets its push key in *Server
+sources* or through the API, never from a file (one with `pushKey` is refused): the key stays when the file changes.
+
 This file adds a Prometheus source, a notify channel set and a scheduler, with no secret in the file:
 
 ```json

@@ -511,6 +511,10 @@ func (s *Server) applyProvisioning(p *provisioner, changed map[string]bool, run 
 			}
 			if old == nil {
 				reborn(st, "server/"+name, x.Org) // orgs.go
+			} else if old.PushKey != "" && orgID(old.Org) == orgID(x.Org) { // push keys are made in the UI, never in files
+				c := *x
+				c.PushKey = old.PushKey
+				x = &c
 			}
 			st.Instances[name] = x
 			if !same {

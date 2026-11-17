@@ -222,6 +222,9 @@ func (s *Server) startRunner(name string, inst *Instance) {
 	r := newRunner(m, m.env(s.sourceEnv(name), s.sourceSettings(name, inst)), func() int { return s.rule().MaxMessage },
 		func(line []byte) { s.hub.publish(f, line) },
 		func(msg string) { s.hub.setStatus(f, false, msg) })
+	if m.Push == "stdin" {
+		r.in = make(chan []byte, 64) // pushes from devices (devpush.go)
+	}
 	ctx, stop := context.WithCancel(s.ctx)
 	sr := &serverRunner{r, stop, make(chan struct{})}
 	s.mu.Lock()
@@ -314,6 +317,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/instances", s.admin(s.listInstances))
 	mux.HandleFunc("PUT /api/instances/{name}", s.admin(s.putInstance))
 	mux.HandleFunc("DELETE /api/instances/{name}", s.admin(s.own(sourceOrg, s.deleteInstance)))
+	s.devicePushRoutes(mux) // devpush.go: pushes from devices to server sources, and their keys
 	mux.HandleFunc("GET /api/agents", s.admin(s.listAgents))
 	mux.HandleFunc("POST /api/agents", s.admin(s.createAgent))
 	mux.HandleFunc("DELETE /api/agents/{name}", s.admin(s.own(agentOrg, s.deleteAgent)))
@@ -1566,6 +1570,7 @@ func (s *Server) listInstances(w http.ResponseWriter, r *http.Request) {
 		RunAs    string            `json:"runAs"`
 		Internal bool              `json:"internal"`
 		Off      string            `json:"off,omitempty"` // why it doesn't run (orgs.go sourceOff)
+		PushKey  bool              `json:"pushKey"`       // it has a push key (devpush.go); never the key
 		Prov
 	}
 	out := []view{}
@@ -1575,7 +1580,7 @@ func (s *Server) listInstances(w http.ResponseWriter, r *http.Request) {
 			if !sameOrg(org, orgID(in.Org)) {
 				continue
 			}
-			v := view{name, in.Module, map[string]string{}, in.RunAs, in.Internal, sourceOff(st, in), in.Prov}
+			v := view{name, in.Module, map[string]string{}, in.RunAs, in.Internal, sourceOff(st, in), in.PushKey != "", in.Prov}
 			for k, val := range in.Settings {
 				if m := s.mod(in.Module); m == nil || !m.secret(k) {
 					v.Settings[k] = val
@@ -1606,6 +1611,7 @@ func (s *Server) putInstance(w http.ResponseWriter, r *http.Request) {
 		old := st.Instances[name]
 		var saved map[string]string
 		var prov Prov
+		var pushKey string
 		if old != nil && orgID(old.Org) != org { // another organization's (orgs.go)
 			return errNameTaken
 		}
@@ -1613,7 +1619,7 @@ func (s *Server) putInstance(w http.ResponseWriter, r *http.Request) {
 			if err := old.locked(); err != nil {
 				return err
 			}
-			saved, prov = old.Settings, old.Prov
+			saved, prov, pushKey = old.Settings, old.Prov, old.PushKey
 		}
 		if old != nil && old.Module != in.Module {
 			return errors.New("a source with that name already exists")
@@ -1634,7 +1640,7 @@ func (s *Server) putInstance(w http.ResponseWriter, r *http.Request) {
 			return errors.New("runs as: no such user")
 		}
 		// Only server admins allow internal addresses: an organization's admin saving it again takes that back.
-		inst = &Instance{Module: in.Module, Settings: set, RunAs: in.RunAs, Prov: prov, Org: orgTag(org), Internal: in.Internal && u.isServerAdmin()}
+		inst = &Instance{Module: in.Module, Settings: set, RunAs: in.RunAs, Prov: prov, Org: orgTag(org), Internal: in.Internal && u.isServerAdmin(), PushKey: pushKey}
 		if err := alertRulesQuota(st, org, name, inst); err != nil { // quota.go
 			return err
 		}

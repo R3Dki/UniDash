@@ -434,7 +434,7 @@ func (s *Server) audited(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		if r.Method == http.MethodGet || r.Method == http.MethodHead || !strings.HasPrefix(p, "/api/") ||
-			strings.HasPrefix(p, "/api/agent/") || p == "/api/login" ||
+			strings.HasPrefix(p, "/api/agent/") || strings.HasPrefix(p, "/api/push/") || p == "/api/login" || // devices' pushes (devpush.go)
 			s.peerAuth(r) != "" && (r.Header.Get("X-Unidash-As") == "" || r.Header.Get("X-Unidash-Forwarded") != "") { // instances of a cluster talking among themselves, or passing on what they audited
 			next.ServeHTTP(w, r)
 			return
@@ -599,6 +599,10 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 		return "Saved source " + v("name"), "feed:server/" + v("name")
 	case "DELETE /api/instances/{name}":
 		return "Removed source " + v("name"), "feed:server/" + v("name")
+	case "POST /api/instances/{name}/push-key": // devpush.go
+		return "Made a new push key for source " + v("name"), "feed:server/" + v("name")
+	case "DELETE /api/instances/{name}/push-key":
+		return "Removed the push key of source " + v("name"), "feed:server/" + v("name")
 	case "POST /api/agents":
 		return "Added agent " + in.Name, "agent:" + in.Name
 	case "DELETE /api/agents/{name}":

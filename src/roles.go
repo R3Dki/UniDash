@@ -43,7 +43,7 @@ func parseRoles(s string) ([]string, error) {
 // roleFor is the role that answers requests for path; "" means every instance does.
 func roleFor(path string) string {
 	switch {
-	case strings.HasPrefix(path, "/api/cluster/"):
+	case strings.HasPrefix(path, "/api/cluster/"), strings.HasPrefix(path, "/api/push/"): // devpush.go: on to the source's instance
 		return ""
 	case strings.HasPrefix(path, "/api/agent/"), path == "/loki/api/v1/push", path == "/v1/logs", path == "/v1/traces", path == "/v1/profiles",
 		path == "/v1development/profiles", path == "/api/v2/spans", path == "/api/v1/spans", path == "/api/traces", path == "/ingest",
@@ -124,7 +124,7 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, m member) {
 		as = "*"
 	}
 	limit, done := int64(maxPeerBody), func() {}
-	if as == "" && agent == "" && r.ContentLength != 0 {
+	if as == "" && agent == "" && r.ContentLength != 0 && r.Context().Value(pushChecked{}) == nil { // a device's push: its key checked, its body read (devpush.go)
 		// Without credentials: a few bodies of up to 1 MB at once, each sent within 10 s, so strangers can't fill the memory.
 		select {
 		case c.strangers <- struct{}{}:

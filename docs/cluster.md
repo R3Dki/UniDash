@@ -204,7 +204,9 @@ comes or goes move. An instance that can't run a module is never a source's firs
 lease as soon as it's free; the others only once it has been free a few seconds. The holder stops a source while 3
 seconds of its lease are left, so it's gone before another instance can take it. When the holder stops cleanly, its
 sources start elsewhere within a few seconds; when it dies, within about 15. So the scheduler's alerts and rules fire
-once per cluster, not once per instance.
+once per cluster, not once per instance. A device's push to a source ([Pushes from
+devices](modules.md#pushes-from-devices)) may reach any instance: the one it reaches checks its key and passes it on
+to the instance running the source, with a body up to *Largest message*.
 
 **Coming back.** When an instance comes back, or joins, the sources it's the first choice for move to it once it has
 been up for 30 seconds, so one that keeps restarting doesn't pull them back and forth: the instance running each one

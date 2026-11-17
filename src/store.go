@@ -218,6 +218,7 @@ type Instance struct {
 	RunAs    string            `json:"runAs,omitempty"`    // its key has this user's permissions; "" = full access
 	Org      int               `json:"org,omitempty"`      // 0 = 1
 	Internal bool              `json:"internal,omitempty"` // a server admin let this organization's source reach internal addresses (docs/security.md)
+	PushKey  string            `json:"pushKey,omitempty"`  // sha256 of the key devices push to it with (devpush.go); "" = none
 	Prov                       // from a provisioning file? See provision.go
 }
 
@@ -309,6 +310,8 @@ type Rules struct {
 	PushReading  int   `json:"pushReading"`  // pushes whose bodies are read at once
 	PushDecoding int   `json:"pushDecoding"` // of them decoded at once
 	PushBodyTime int64 `json:"pushBodyTime"` // seconds to send a push's body in
+
+	SourcePushRate int64 `json:"sourcePushRate"` // pushes from devices a second each server source takes (devpush.go); 0 = no limit
 }
 
 // push are the Rules' limits on pushes.
@@ -335,13 +338,13 @@ func (r *Rules) usePush() {
 var logProfiles = map[string]Rules{
 	"small": {MaxLogStore: 2 << 30, MaxLogMemory: 32 << 20, LogChunk: 256 << 10, LogChunkAge: 1800, LogDurability: "safe", MaxLogRate: 2_000, MaxLogLine: 16 << 10, MaxStreams: 1_000, AgentSpool: 64 << 20,
 		QuerySplit: 6 * 3600, QueryParallel: 2, QueryCache: 16 << 20, MaxSpanRate: 2_000, MaxProfile: 1 << 20, MaxSpansRead: 100_000,
-		PushItems: 20_000, PushOutput: 16 << 20, PushReading: 4, PushDecoding: 2, PushBodyTime: 30},
+		PushItems: 20_000, PushOutput: 16 << 20, PushReading: 4, PushDecoding: 2, PushBodyTime: 30, SourcePushRate: 10},
 	"server": {MaxLogStore: 10 << 30, MaxLogMemory: 256 << 20, LogChunk: 1 << 20, LogChunkAge: 3600, LogDurability: "safe", MaxLogRate: 20_000, MaxLogLine: 64 << 10, MaxStreams: 5_000, AgentSpool: 256 << 20,
 		QuerySplit: 3600, QueryParallel: 8, QueryCache: 256 << 20, MaxSpanRate: 50_000, MaxProfile: 4 << 20, MaxSpansRead: 5_000_000,
-		PushItems: 100_000, PushOutput: 64 << 20, PushReading: 16, PushDecoding: 4, PushBodyTime: 30}, // rcvDefaultLimits
+		PushItems: 100_000, PushOutput: 64 << 20, PushReading: 16, PushDecoding: 4, PushBodyTime: 30, SourcePushRate: 50}, // rcvDefaultLimits
 	"cluster": {MaxLogStore: 100 << 30, MaxLogMemory: 2 << 30, LogChunk: 2 << 20, LogChunkAge: 7200, LogDurability: "safe", MaxLogRate: 100_000, MaxLogLine: 256 << 10, MaxStreams: 20_000, AgentSpool: 1 << 30,
 		QuerySplit: 3600, QueryParallel: 32, QueryCache: 1 << 30, MaxSpanRate: 200_000, MaxProfile: 4 << 20, MaxSpansRead: 20_000_000,
-		PushItems: 500_000, PushOutput: 256 << 20, PushReading: 64, PushDecoding: 16, PushBodyTime: 60},
+		PushItems: 500_000, PushOutput: 256 << 20, PushReading: 64, PushDecoding: 16, PushBodyTime: 60, SourcePushRate: 200},
 }
 
 var defaultRules = func() Rules {
@@ -355,7 +358,7 @@ func (r *Rules) check() error {
 	switch {
 	case r.MaxRate < 0 || r.MaxKeep < 0 || r.MaxLogDB < 0 || r.MaxMessage < 1024 || r.MaxMessage > 64<<20:
 		return errors.New("limits can't be negative, and the largest message must be between 1 KB and 64 MB")
-	case r.MaxLogStore < 0 || r.MaxLogRate < 0:
+	case r.MaxLogStore < 0 || r.MaxLogRate < 0 || r.SourcePushRate < 0:
 		return errors.New("limits can't be negative")
 	case r.AgentSpool < 1<<20:
 		return errors.New("agents need at least 1 MB to keep log lines in")

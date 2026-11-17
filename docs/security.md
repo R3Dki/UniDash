@@ -478,6 +478,27 @@ Off until a server admin sets it up; see [The assistant](assistant.md).
   deleted user", its key reads nothing, never full access) until an admin picks someone; playlists and library
   widgets they made become admins'; and the snapshots they took are no longer listed as theirs.
 
+### 12. Pushes from devices (built)
+
+Devices that can't run an agent push to a server source at `/api/push/<source>` on the main port
+([docs/modules.md](modules.md#pushes-from-devices)), with that source's push key:
+
+- **One key, one source.** A push key pushes to its own source and does nothing else: it isn't an API token, and
+  neither a token nor a source's own key pushes. An organization's source takes only its own key. Keys are made in
+  *Server sources* (or `POST /api/instances/<source>/push-key`) by the source's organization's admins, shown once,
+  kept as their SHA-256 and compared in constant time, like API tokens. Replacing one stops the old one at once;
+  removing the source removes its key. Provisioning files never hold them: a provisioned source keeps the key made
+  in the UI when its file changes.
+- **Guessing costs time.** A wrong key counts as a failed login try for the sender's address: after 5, it waits 1 s,
+  2 s, 4 s … up to 15 minutes, even with the right key, and a right key starts it over.
+- **In a URL** (`?key=`, for devices that can only call one), a key can end up in the logs of proxies and of the
+  device itself; send it as `Authorization: Bearer` or the basic-auth password when the device can. UniDash writes
+  neither keys nor pushes to its own logs or the audit log; making, replacing and removing a key are audited.
+- **Limits.** A body is at most *Largest message*; each source takes *Pushes from devices a second per source*, and
+  a log module's lines count against its organization's lines and bytes a second, past which a push gets *429*. A
+  run script that doesn't read its pushes holds at most 64 of them and 16 MB, then pushes get *503*. Pushes run the
+  source's module as it runs anyway, with its *Runs as*, organization and outbound restrictions.
+
 ## What's next
 
 1. **With the first remote module**:

@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -70,6 +71,9 @@ type Manifest struct {
 	// profile streams (spanstore.go).
 	Traces   *SignalSpec `json:"traces,omitempty"`
 	Profiles *SignalSpec `json:"profiles,omitempty"`
+	// Push says its server sources take pushes from devices (devpush.go): "message" makes each one a message as it
+	// is, "stdin" hands each one to the run script as a JSON line on its standard input.
+	Push string `json:"push,omitempty"`
 }
 
 // HistorySpec is a module's "history": Key names text columns, like a probe's check, whose every value keeps its own
@@ -301,6 +305,12 @@ func (m *Manifest) check(id string) error {
 		if r != "server" && r != "agent" {
 			bad(fmt.Sprintf("runs[%d]", i), "runs lists server and/or agent, not %q", r)
 		}
+	}
+	switch {
+	case m.Push != "" && m.Push != "message" && m.Push != "stdin":
+		bad("push", `must be "message" or "stdin", or left out`)
+	case m.Push != "" && len(m.Runs) > 0 && !slices.Contains(m.Runs, "server"):
+		bad("push", "pushes reach server sources: a module that takes them must run on the server")
 	}
 	for i, p := range m.Requires {
 		if !programRe.MatchString(p) {
@@ -682,7 +692,9 @@ type runner struct {
 	out     func(line []byte)
 	fail    func(msg string) // "" means it works again
 	poke    chan struct{}
-	changed func() // optional: called when the status below changes
+	changed func()       // optional: called when the status below changes
+	in      chan []byte  // optional: lines for the script's standard input, pushes from devices (devpush.go)
+	queued  atomic.Int64 // bytes waiting in in
 
 	mu       sync.Mutex
 	status   string // "active" (the script runs), "idle" (it exited fine) or "crashed" (it failed), until the next run
@@ -727,6 +739,27 @@ func (r *runner) wake() {
 	}
 }
 
+// stdinQueue is how many bytes of pushes may wait for a run script to read them; one push always may.
+const stdinQueue = 16 << 20
+
+// push queues line for the script's standard input, starting the script now if it isn't running. false: the queue
+// is full, as the script doesn't read as fast as pushes come.
+func (r *runner) push(line []byte) bool {
+	n := int64(len(line))
+	if q := r.queued.Add(n); q > n && q > stdinQueue {
+		r.queued.Add(-n)
+		return false
+	}
+	select {
+	case r.in <- line:
+	default:
+		r.queued.Add(-n)
+		return false
+	}
+	r.wake() // also when it runs: if it's exiting, it runs again for the line
+	return true
+}
+
 func (r *runner) run(ctx context.Context) {
 	wait := time.Duration(r.mod.Interval * float64(time.Second))
 	if wait <= 0 {
@@ -765,8 +798,31 @@ func (r *runner) once(ctx context.Context) error {
 	}
 	var stderr tail
 	cmd.Stderr = &stderr
+	var stdin io.WriteCloser
+	if r.in != nil {
+		if stdin, err = cmd.StdinPipe(); err != nil {
+			return err
+		}
+	}
 	if err := cmd.Start(); err != nil {
 		return err
+	}
+	if stdin != nil {
+		done := make(chan struct{})
+		defer close(done)
+		go func() { // Wait closes stdin once the script exits, which ends a write it doesn't read
+			for {
+				select {
+				case line := <-r.in:
+					r.queued.Add(-int64(len(line)))
+					if _, err := stdin.Write(line); err != nil {
+						return
+					}
+				case <-done:
+					return
+				}
+			}
+		}()
 	}
 	limit := r.limit()
 	eachLine(bufio.NewReaderSize(stdout, 64<<10), limit, func(line []byte, tooLong bool) bool {

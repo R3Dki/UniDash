@@ -1616,9 +1616,36 @@ async function sourcesSection(fill) {
           : i.off && h('span', { class: 'badge crashed', title: i.off }, 'stopped'),
         provBadge(i)),
       h('button', { onclick: () => showLogs({ feed: 'server/' + i.name }) }, 'Logs'),
+      mods[i.module]?.push && h('button', { onclick: () => pushDialog(i, mods[i.module], fill) }, 'Push key'),
       h('button', { onclick: () => sourceDialog(i, mods, fill), disabled: provLocked(i) }, 'Edit'),
       h('button', { onclick: () => remove(i), disabled: provLocked(i) }, 'Remove')))),
     h('div', {}, h('button', { onclick: () => sourceDialog(null, mods, fill) }, 'Add source')));
+}
+
+// pushDialog shows where devices push to a source whose module takes pushes (docs/modules.md, Pushes from devices),
+// and makes, replaces or removes its push key. A new key is shown once, like a token's.
+function pushDialog(i, m, fill) {
+  const addr = `${location.origin}/api/push/${i.name}`;
+  const body = h('div');
+  const set = async (method, ok) => {
+    const r = await attempt(() => api(`/instances/${i.name}/push-key`, { method }), ok);
+    if (r === undefined) return;
+    i.pushKey = method === 'POST';
+    draw(r.key);
+    fill();
+  };
+  const draw = key => body.replaceChildren(
+    h('p', { class: 'hint' }, m.push === 'stdin' ? "Each push goes to the module's run script, which turns it into messages." : 'Each push becomes a message of this source.'),
+    field('Push address', h('input', { class: 'cmd', readOnly: true, value: addr, onfocus: ev => ev.target.select() }),
+      'POST JSON or a form, or GET with fields in the URL (?temp=21.5). Send the key as "Authorization: Bearer <key>" or as the password of basic auth; devices that can only call a URL add ?key=<key>, but a URL can end up in logs on the way.'),
+    ...(key ? [h('p', {}, "Copy the key now: it's shown only once."),
+      h('textarea', { class: 'cmd', readOnly: true, rows: 1, value: key, onfocus: ev => ev.target.select() })]
+      : [h('p', { class: 'hint' }, i.pushKey ? 'It has a key. Replacing it stops the old one at once.' : 'It has no key yet, so it takes no pushes.')]),
+    buttons(i.pushKey && h('button', { type: 'button', onclick: () => confirm(`Remove the push key of ${i.name}? Devices using it stop getting through.`) && set('DELETE', 'Push key removed') }, 'Remove key'),
+      h('button', { type: 'button', onclick: () => (!i.pushKey || confirm('Replace the key? Devices using the old one stop getting through.')) && set('POST') }, i.pushKey ? 'Replace key' : 'Make key'),
+      h('button', { type: 'button', class: 'primary', onclick: () => d.close() }, 'Done')));
+  draw();
+  const d = modal(`Pushes to ${i.name}`, body);
 }
 
 // Items from provisioning files (docs/provisioning.md) are read-only unless their file says editable.
@@ -1842,7 +1869,7 @@ async function rulesSection() {
     ['maxSpanRate', num(r.maxSpanRate, { step: 1 }, 1), 1], ['maxProfile', num(r.maxProfile, { max: 64 }), MB], ['maxSpansRead', num(r.maxSpansRead, { step: 1 }, 1), 1],
     ['pushItems', num(r.pushItems, { min: 1, step: 1 }, 1), 1], ['pushOutput', num(r.pushOutput, { min: 1 }), MB],
     ['pushReading', num(r.pushReading, { min: 1, max: 4096, step: 1 }, 1), 1], ['pushDecoding', num(r.pushDecoding, { min: 1, max: 4096, step: 1 }, 1), 1],
-    ['pushBodyTime', num(r.pushBodyTime, { min: 1, max: 3600, step: 1 }, 1), 1]];
+    ['pushBodyTime', num(r.pushBodyTime, { min: 1, max: 3600, step: 1 }, 1), 1], ['sourcePushRate', num(r.sourcePushRate, { step: 1 }, 1), 1]];
   const logIn = Object.fromEntries(logs.map(([k, el]) => [k, el]));
   const cacheUrl = h('input', { value: r.queryCacheUrl || '', placeholder: 'redis://user:password@host:6379/0 or memcached://user:password@host:11211' });
   const durability = h('select', {}, h('option', { value: 'safe', selected: r.logDurability !== 'fast' }, 'Safe: on disk before a push is answered'),
@@ -1898,7 +1925,8 @@ async function rulesSection() {
       field('Largest push, expanded (MB)', logIn.pushOutput, 'What a push becomes as lines or spans, the labels and attributes they share counted for each. Past it, a push (or its remaining spans) is refused.'),
       field('Pushes read at once', logIn.pushReading, 'Their bodies are held in memory, up to 10 MB each.'),
       field('Pushes decoded at once', logIn.pushDecoding, 'At most as many as are read at once. More is faster on a machine with more cores and memory.'),
-      field('Time to send a push (seconds)', logIn.pushBodyTime, 'A body that takes longer is refused, so slow senders can\'t hold up the others.')),
+      field('Time to send a push (seconds)', logIn.pushBodyTime, 'A body that takes longer is refused, so slow senders can\'t hold up the others.'),
+      field('Pushes from devices a second per source', logIn.sourcePushRate, 'For server sources whose module takes pushes from devices. Faster senders get 429 and should try again. 0 means no limit.')),
     buttons(h('button', { class: 'primary' }, 'Save rules'))));
 }
 

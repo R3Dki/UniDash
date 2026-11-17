@@ -21,6 +21,7 @@ new`, `dev`, `check` and `test`), then is the reference.
 - [History tables](#history-tables)
 - [Log modules](#log-modules)
 - [Trace and profile modules](#trace-and-profile-modules)
+- [Pushes from devices](#pushes-from-devices)
 - [Checking and testing](#checking-and-testing)
 - [Installing, approving and publishing](#installing-approving-and-publishing)
 
@@ -255,6 +256,7 @@ built-in `unidash probe` and `unidash load` do (see [docs/security.md](security.
 | `history` | `{"key": ["check"]}`: text columns whose values keep points of their own as history is averaged (see [Keys](#history-tables)) |
 | `logs` | its messages are log lines, kept in the log store (see [Log modules](#log-modules)); not with `table` |
 | `traces`, `profiles` | it may print spans and profiles, kept in the log store too (see [Trace and profile modules](#trace-and-profile-modules)); not with `table` |
+| `push` | its server sources take pushes from devices: `"message"` or `"stdin"` (see [Pushes from devices](#pushes-from-devices)) |
 | `layout` | what its widget shows, on dashboards and in [reports](reports.md) (see [Layouts](#layouts)); also on each of `widgets`. `report` is its old name, still read |
 
 `capabilities` says what the module does, from this list: `read` (only reports data), `network` (contacts other hosts), `power` (wakes, shuts down or restarts machines), `control` (changes the machine: services, files, settings), `shell` (runs any command or opens a terminal) and `remote-desktop` (sees the screen or sends input). People see them before installing. Without the field, a module counts as `read`, or `control` if it has actions. `requires` lists programs it needs on the PATH; if one is missing, the module is blocked and says which. `depends` lists modules it needs on the same machine (see [Installing](#installing-approving-and-publishing)).
@@ -872,6 +874,64 @@ Widgets don't get spans or profiles, only how many came in each message: `{"span
 **Nothing is lost on the way**: agents keep the messages of modules with `traces` or `profiles` on their disk until the
 server says they're saved, as they do log lines. (Agents older than the server's traces and profiles keep only log
 modules' messages that way; update them too.)
+
+## Pushes from devices
+
+Devices that can't run an agent, like an inverter, a smart plug, a sensor or a script on a router, can send their
+readings to UniDash's own address instead, for a server source whose module declares `push`:
+
+```sh
+curl -H "Authorization: Bearer udk_…" -d '{"temp": 21.5}' https://unidash:8080/api/push/garden
+curl "https://unidash:8080/api/push/garden?key=udk_…&temp=21.5"
+```
+
+`POST /api/push/<source>` takes JSON, or a form; `GET /api/push/<source>` is for devices that can only call a URL,
+with the readings as fields of it. *Server settings → Server sources → Push key* shows a source's push address and
+makes its key, shown once. *Replace key* makes a new one, and the old one stops working at once; *Remove key* leaves
+it none, so it takes no pushes. A key pushes to its own source and nothing else. Devices send it as
+`Authorization: Bearer <key>`, as the password of basic auth (any user name), or as `?key=` in the URL, for those
+that can't set a header; a URL can end up in logs on the way, so use the header when the device can.
+
+A module takes pushes one of two ways:
+
+- `"push": "message"`: each push is a message of the source, as if the run script had printed it. A JSON body is
+  the message as it is, whatever its content type says; a form's or a GET's fields become a JSON object, numbers as numbers: `?temp=21.5&zip=007`
+  is `{"temp": 21.5, "zip": "007"}`. `key` is left out. The run script can just exit, with a long `interval`.
+- `"push": "stdin"`: each push reaches the run script as one JSON line on its standard input, so it can turn a
+  vendor's format into messages and print them as usual. The script reads its input line by line for as long as it
+  runs:
+
+```json
+{"method": "POST", "query": {"id": "plug-1"}, "type": "application/json", "body": {"w": 5},
+  "from": "192.168.1.20", "time": 1763373600123}
+```
+
+`query` is the URL's fields (as text, without `key`), `type` the body's content type, `from` the sender's address
+and `time` when it came, in unix milliseconds. A JSON body comes as JSON, a text body as a string, and any other in
+`base64` instead of `body`. A script that exited is started again for a push, at once. If it doesn't read as fast as
+pushes come, up to 64 of them wait for it (16 MB at most), and after that the device gets *503*; lines it hasn't read when it exits
+are lost.
+
+A module that takes pushes as its standard input, for an inverter that posts its own JSON:
+
+```json
+{ "api": 1, "name": "Inverter", "version": "1.0.0", "capabilities": ["read"], "requires": ["jq"],
+  "runs": ["server"], "push": "stdin", "keep": 1, "table": { "watts": "real", "today": "real" } }
+```
+
+```sh
+#!/bin/sh
+exec jq -c --unbuffered '{watts: .body.Data.PAC.Value, today: .body.Data.DAY_ENERGY.Value}'
+```
+
+**Answers** a device gets: *204* when the push is taken (for a log module, once its lines are safe, as other pushes
+are); *400* for a body that isn't JSON or a form; *401* without the source's key (after 5 wrong keys from an address,
+*429* for a while, as for logins); *404* when the source's module doesn't take pushes; *413* over *Largest message*
+(*Server settings → Rules*); *429* with `Retry-After` past *Pushes from devices a second per source* (*Rules →
+Pushes*: 10 on Small, 50 on Server, 200 on Cluster) or, for a log module, past its organization's lines or bytes a
+second; and *503* with `Retry-After` when the source doesn't run (its module blocked, or the source stopped, as
+*Server sources* shows) or its script doesn't keep up. In a [cluster](cluster.md#where-server-sources-run), any instance takes a push and passes
+it on to the one running the source. Pushes aren't written to the audit log; making, replacing and removing keys are.
 
 ## Checking and testing
 

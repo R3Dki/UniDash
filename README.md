@@ -83,6 +83,7 @@ sudo ./uninstall.sh server
 [docs/dashboards.md](docs/dashboards.md) explains dashboards in full. In short: move the mouse (or tap) on a dashboard and a menu button shows at the bottom left. It opens the menu: your dashboards, *Edit this dashboard*, *Dashboard settings*, *Server settings* and your account.
 
 - **Server settings → Server sources**: run a module on the server, such as weather for your city.
+- **Pushes from devices**: an inverter, a smart plug or a script on a router can send readings to `/api/push/<source>` on UniDash's own address, for a server source whose module takes them, with the push key its *Push key* button makes. See [Pushes from devices](docs/modules.md#pushes-from-devices).
 - **Edit this dashboard → Add widget**: drag a module's widget from the list onto the grid, or press its **+** to put it in the first free spot. Modules can offer several widgets, each a tile of its own. `server/<name>` is a server source, `<agent>/<module>` comes from an agent, and *All machines* merges one module from every machine (for logs).
 - Drag widgets to move them and drag their corner to resize; they snap to the grid's cells. With the keyboard, use the arrow keys, or Shift+arrows to resize. **Done** saves, **Cancel** throws the changes away.
 - **Menu → Export this dashboard** saves it as a file (its look, widgets and background, without its sharing), and **Import a dashboard** (in the menu and on the dashboard list) makes a new dashboard from such a file, on this server or another. Widgets keep their sources by name.
