@@ -44,8 +44,9 @@ hello/
 ```
 
 `-kind` picks another start: `data` (the default: readings, with history), `log` (log lines, kept in the log store),
-`action` (a button that runs one of its actions) or `source` (a server source that runs every 10 seconds, added once
-per folder it counts, each with its own history). `-dir PATH` makes it in another folder than the current one. The
+`action` (a button that runs one of its actions), `source` (a server source that runs every 10 seconds, added once
+per folder it counts, each with its own history) or `push` (a server source devices push readings to; see
+[Pushes from devices](#pushes-from-devices)). `-dir PATH` makes it in another folder than the current one. The
 folder's name is the module's id: lowercase letters, digits and dashes.
 
 `hello/run`:
@@ -902,11 +903,13 @@ A module takes pushes one of two ways:
   runs:
 
 ```json
-{"method": "POST", "query": {"id": "plug-1"}, "type": "application/json", "body": {"w": 5},
-  "from": "192.168.1.20", "time": 1763373600123}
+{"method": "POST", "query": {"id": "plug-1"}, "type": "application/json", "headers": {"X-Device": "plug-1"},
+  "body": {"w": 5}, "from": "192.168.1.20", "time": 1763373600123}
 ```
 
-`query` is the URL's fields (as text, without `key`), `type` the body's content type, `from` the sender's address
+`query` is the URL's fields (as text, without `key`), `type` the body's content type, `headers` the request's other
+headers (the first value of each; never `Authorization`, cookies, or what UniDash's instances add when they pass a
+push on), `from` the sender's address
 and `time` when it came, in unix milliseconds. A JSON body comes as JSON, a text body as a string, and any other in
 `base64` instead of `body`. A script that exited is started again for a push, at once. If it doesn't read as fast as
 pushes come, up to 64 of them wait for it (16 MB at most), and after that the device gets *503*; lines it hasn't read when it exits
@@ -932,6 +935,15 @@ Pushes*: 10 on Small, 50 on Server, 200 on Cluster) or, for a log module, past i
 second; and *503* with `Retry-After` when the source doesn't run (its module blocked, or the source stopped, as
 *Server sources* shows) or its script doesn't keep up. In a [cluster](cluster.md#where-server-sources-run), any instance takes a push and passes
 it on to the one running the source. Pushes aren't written to the audit log; making, replacing and removing keys are.
+
+`unidash module new NAME -kind push` starts such a module. `unidash module dev` gives a push module's source a key
+of its own and prints the `curl` line that pushes to it, so you can push as a device would while you change it. In
+`test.json`, a case's `pushes` are sent as it starts: each a `body` (JSON), or the `query` fields of a GET, which a
+`"message"` module takes as messages and a `"stdin"` module's script reads, as the server would hand them over:
+
+```json
+{ "name": "converts a reading", "pushes": [{ "body": { "w": 5 } }, { "query": { "w": "6" } }], "expect": { "values": { "w": 6 } } }
+```
 
 ## Checking and testing
 
@@ -974,7 +986,7 @@ the cases in `test.json`.
 ```
 
 Each case runs the module afresh with its own `settings` (the flags' don't apply), `role` and `action`, pressed with
-`args` after its first message. It passes once its expectations hold, and fails if they don't within `for` (default
+`args` after its first message, and `pushes` sent to it as devices would ([Pushes from devices](#pushes-from-devices)). It passes once its expectations hold, and fails if they don't within `for` (default
 10s): `fields` are paths some message has, `values` paths some message has with that value, `match` paths whose value,
 as text, matches a regular expression; with an action that returns json, they look at its answer instead. `output` is
 a regular expression the action's output matches, and `error` one its error matches: the action's, or in a case

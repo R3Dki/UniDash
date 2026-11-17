@@ -185,17 +185,19 @@ func fieldValue(v string) any {
 
 // pushIn is a push as a run script reads it on its standard input, one JSON line each.
 type pushIn struct {
-	Method string            `json:"method"`
-	Query  map[string]string `json:"query"` // the URL's fields, but key
-	Type   string            `json:"type,omitempty"`
-	Body   json.RawMessage   `json:"body,omitempty"`   // a JSON body as JSON, text as a string
-	Base64 []byte            `json:"base64,omitempty"` // any other body
-	From   string            `json:"from"`             // the sender's address
-	Time   int64             `json:"time"`             // unix milliseconds
+	Method  string            `json:"method"`
+	Query   map[string]string `json:"query"` // the URL's fields, but key
+	Type    string            `json:"type,omitempty"`
+	Headers map[string]string `json:"headers,omitempty"` // the request's, but credentials and UniDash's own
+	Body    json.RawMessage   `json:"body,omitempty"`    // a JSON body as JSON, text as a string
+	Base64  []byte            `json:"base64,omitempty"`  // any other body
+	From    string            `json:"from"`              // the sender's address
+	Time    int64             `json:"time"`              // unix milliseconds
 }
 
 func stdinLine(r *http.Request, body []byte, from string, now time.Time) pushIn {
-	p := pushIn{Method: r.Method, Query: map[string]string{}, Type: r.Header.Get("Content-Type"), From: from, Time: now.UnixMilli()}
+	p := pushIn{Method: r.Method, Query: map[string]string{}, Type: r.Header.Get("Content-Type"), Headers: pushHeaders(r.Header),
+		From: from, Time: now.UnixMilli()}
 	for k, vs := range r.URL.Query() {
 		if k != "key" && len(vs) > 0 {
 			p.Query[k] = vs[0]
@@ -211,6 +213,21 @@ func stdinLine(r *http.Request, body []byte, from string, now time.Time) pushIn 
 		p.Base64 = body
 	}
 	return p
+}
+
+// pushHeaders are a push's headers for its run script, a vendor's signature or device id say: the first value of
+// each, without the key (Authorization), cookies, or what instances of a cluster add when they pass it on.
+func pushHeaders(h http.Header) map[string]string {
+	m := map[string]string{}
+	for k, vs := range h {
+		switch {
+		case len(vs) == 0, k == "Authorization", k == "Proxy-Authorization", k == "Cookie", k == "Content-Type",
+			strings.HasPrefix(k, "X-Unidash-"):
+		default:
+			m[k] = vs[0]
+		}
+	}
+	return m
 }
 
 // makePushKey gives a source a new push key, shown once; the old one stops working at once.

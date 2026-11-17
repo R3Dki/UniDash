@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -456,4 +457,63 @@ func TestDevicePushCluster(t *testing.T) {
 	holder, through = other("conv")
 	push(through, "conv", `{"w":5}`)
 	waitForT(t, "the push through the holder's script", func() bool { return strings.Contains(last(holder, "server/conv"), `"body":{"w":5}`) })
+}
+
+// TestPushHeaders: a stdin script sees a push's headers, but not its key, cookies or what instances add.
+func TestPushHeaders(t *testing.T) {
+	r := httptest.NewRequest("POST", "/api/push/x", nil)
+	r.Header.Set("Authorization", "Bearer udk_secret")
+	r.Header.Set("Cookie", "s=1")
+	r.Header.Set("X-Unidash-As", "*")
+	r.Header.Set("X-Device", "plug-1")
+	r.Header.Set("Content-Type", "application/json")
+	h := stdinLine(r, nil, "127.0.0.1", time.Now()).Headers
+	if !reflect.DeepEqual(h, map[string]string{"X-Device": "plug-1"}) {
+		t.Errorf("headers: %v", h)
+	}
+}
+
+// TestModuleTestPushes: test.json's pushes reach a "stdin" module's script, and are a "message" module's messages.
+func TestModuleTestPushes(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "conv")
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "module.json"), []byte(`{"api": 1, "name": "Conv", "version": "0.1.0", "capabilities": ["read"],
+  "runs": ["server"], "push": "stdin", "table": {"w": "real"}, "layout": [{"element": "stat", "label": "Watts", "value": "w"}]}`), 0o644)
+	os.WriteFile(filepath.Join(dir, "run"), []byte("#!/bin/sh\nwhile read -r line; do\n\tw=${line#*\\\"w\\\":}\n\tprintf '{\"w\":%s}\\n' \"${w%%\\}*}\"\ndone\n"), 0o755)
+	os.WriteFile(filepath.Join(dir, "test.json"), []byte(`{"cases": [{"name": "converts", "for": "3s", "pushes": [{"body": {"w": 5}}],
+  "expect": {"values": {"w": 5}}}]}`), 0o644)
+	var report strings.Builder
+	if !testModule(&report, dir, testOpts{dur: time.Second, preview: ""}) {
+		t.Fatalf("module test:\n%s", report.String())
+	}
+	if !strings.Contains(report.String(), "converts") {
+		t.Errorf("the case didn't run:\n%s", report.String())
+	}
+}
+
+// TestModuleDevPush: unidash module dev gives a push module a key and prints how to push with it.
+func TestModuleDevPush(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "sensor")
+	if err := newModule(dir, "push"); err != nil {
+		t.Fatal(err)
+	}
+	out := &lockedBuf{}
+	d, err := startDev(dir, 0, nil, "", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.stop()
+	if d.pushKey == "" || !strings.Contains(out.String(), "Bearer "+d.pushKey) {
+		t.Fatalf("printed %q", out.String())
+	}
+	req, _ := http.NewRequest("POST", d.URL+"/api/push/sensor", strings.NewReader(`{"temp": 21.5, "hum": 40}`))
+	req.Header.Set("Authorization", "Bearer "+d.pushKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("push: %s", resp.Status)
+	}
 }

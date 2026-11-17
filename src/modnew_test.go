@@ -42,30 +42,32 @@ func TestModuleNewKinds(t *testing.T) {
 				t.Fatal("test.json has no cases")
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-			defer cancel()
 			env := m.env(baseEnv("http://127.0.0.1:1", "x", "server"), map[string]string{"every": "1", "path": dir})
 			env = append(env, "UNIDASH_STATE="+t.TempDir())
-			out, _ := m.command(ctx, env).Output() // the looping kinds run until the timeout
-			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-			if len(lines) == 0 || lines[0] == "" {
-				t.Fatal("printed nothing")
-			}
-			want := []string{}
-			for col := range m.Table {
-				want = append(want, col)
-			}
-			if m.Logs != nil {
-				want = []string{"line", "level"}
-			}
-			for _, l := range lines {
-				var msg map[string]any
-				if err := json.Unmarshal([]byte(l), &msg); err != nil {
-					t.Fatalf("%q isn't JSON: %v", l, err)
+			if m.Push == "" { // a push module's messages come from devices: its test.json pushes some
+				ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+				defer cancel()
+				out, _ := m.command(ctx, env).Output() // the looping kinds run until the timeout
+				lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+				if len(lines) == 0 || lines[0] == "" {
+					t.Fatal("printed nothing")
 				}
-				for _, k := range want {
-					if _, ok := msg[k]; !ok {
-						t.Fatalf("%q lacks %s", l, k)
+				want := []string{}
+				for col := range m.Table {
+					want = append(want, col)
+				}
+				if m.Logs != nil {
+					want = []string{"line", "level"}
+				}
+				for _, l := range lines {
+					var msg map[string]any
+					if err := json.Unmarshal([]byte(l), &msg); err != nil {
+						t.Fatalf("%q isn't JSON: %v", l, err)
+					}
+					for _, k := range want {
+						if _, ok := msg[k]; !ok {
+							t.Fatalf("%q lacks %s", l, k)
+						}
 					}
 				}
 			}

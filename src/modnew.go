@@ -15,11 +15,11 @@ import (
 
 func moduleNewCmd(args []string) {
 	fl := flag.NewFlagSet("module new", flag.ExitOnError)
-	kind := fl.String("kind", "data", "data (prints readings), log (log lines), action (a button) or source (a server source)")
+	kind := fl.String("kind", "data", "data (prints readings), log (log lines), action (a button), source (a server source) or push (readings devices push)")
 	parent := fl.String("dir", ".", "the folder to make the module's folder in")
 	names := flagsAnywhere(fl, args)
 	if len(names) != 1 {
-		log.Fatal("usage: unidash module new NAME [-kind data|log|action|source] [-dir PATH]")
+		log.Fatal("usage: unidash module new NAME [-kind data|log|action|source|push] [-dir PATH]")
 	}
 	dir := filepath.Join(*parent, names[0])
 	if err := newModule(dir, *kind); err != nil {
@@ -49,7 +49,7 @@ func newModule(dir, kind string) error {
 	}
 	files := scaffolds[kind]
 	if files == nil {
-		return fmt.Errorf("-kind is data, log, action or source, not %q", kind)
+		return fmt.Errorf("-kind is data, log, action, source or push, not %q", kind)
 	}
 	if _, err := os.Stat(dir); err == nil {
 		return fmt.Errorf("%s already exists", dir)
@@ -217,6 +217,40 @@ esac
   "cases": [
     { "name": "prints a greeting", "for": "2s", "expect": { "fields": ["greeting", "time"] } },
     { "name": "says hello", "action": "hello", "args": { "name": "test" }, "expect": { "output": "Hello, test!" } }
+  ]
+}
+`,
+	},
+	"push": {
+		"README.md": readme("A server source that devices push readings to, a temperature and humidity sensor say: each push is a message. Add it under Server settings, Server sources, and make its key with Push key."),
+		"module.json": `{
+  "api": 1,
+  "name": "{{title}}",
+  "version": "0.1.0",
+  "description": "Readings a device pushes: temperature and humidity.",
+  "runs": ["server"],
+  "capabilities": ["read"],
+  "push": "message",
+  "interval": 3600,
+  "table": { "temp": "real", "hum": "real" },
+  "layout": [
+    { "element": "stat", "label": "Temperature", "value": "temp", "digits": 1, "unit": "°C", "sub": "Humidity {hum|0} %" },
+    { "element": "chart", "series": [{ "key": "temp", "label": "°C" }] }
+  ]
+}
+`,
+		"run": `#!/bin/sh
+# With "push": "message" each push is a message as it is (a JSON body, or a GET's fields, numbers as numbers):
+#   curl -H "Authorization: Bearer <key>" -d '{"temp": 21.5, "hum": 40}' <address>/api/push/<source>
+#   curl "<address>/api/push/<source>?key=<key>&temp=21.5&hum=40"
+# so the script has nothing to do. For a device with its own format, say "push": "stdin" instead and read the
+# pushes here, one JSON line each, printing messages (see "Pushes from devices" in docs/modules.md).
+exit 0
+`,
+		"test.json": `{
+  "cases": [
+    { "name": "takes a reading", "pushes": [{ "query": { "temp": "21.5", "hum": "40" } }],
+      "expect": { "values": { "temp": 21.5, "hum": 40 } } }
   ]
 }
 `,

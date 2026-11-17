@@ -87,6 +87,7 @@ type devInstance struct {
 	dir, id  string
 	role     string // "server" or "agent"
 	feed     string // the module's feed: server/<id> or dev/<id>
+	pushKey  string // a push module's key, printed for curl: the instance is on loopback and goes when it stops
 	data     string // the temporary data folder
 	URL      string // http://127.0.0.1:<port>
 	Link     string // the one-time login link
@@ -147,6 +148,10 @@ func startDev(dir string, port int, settings map[string]string, role string, out
 		s.Users["dev"] = &User{Admin: true, Edit: true, Modules: []string{"*"}, Actions: []string{"*"}} // no password: the link logs in
 		if role == "server" {
 			s.Instances[m.ID] = &Instance{Module: m.ID, Settings: settings}
+			if m.Push != "" {
+				d.pushKey = "udk_" + rand.Text()
+				s.Instances[m.ID].PushKey = hashToken(d.pushKey)
+			}
 		} else {
 			s.Agents[devAgent] = &AgentInfo{Token: hashToken(d.agentKey), Modules: []string{m.ID},
 				Config: map[string]*AgentModule{m.ID: {Settings: settings}}}
@@ -185,6 +190,9 @@ func startDev(dir string, port int, settings map[string]string, role string, out
 	}
 	fmt.Fprintf(out, "UniDash module dev: %s (%s) from %s, %s\n", m.Name, m.ID, dir, where)
 	fmt.Fprintf(out, "Open %s to log in (once; the link then stops working)\n", d.Link)
+	if d.pushKey != "" {
+		fmt.Fprintf(out, "Push to it like a device: curl -H 'Authorization: Bearer %s' -d '{...}' %s/api/push/%s\n", d.pushKey, d.URL, m.ID)
+	}
 	fmt.Fprintf(out, "Watching %s: saving a file reloads the module and the page. Ctrl-C stops and removes everything.\n", dir)
 	go d.watch(ctx)
 	return d, nil

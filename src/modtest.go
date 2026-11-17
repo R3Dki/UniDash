@@ -165,6 +165,13 @@ type runSpec struct {
 	dur      time.Duration
 	action   string
 	args     map[string]string
+	pushes   []testPush
+}
+
+// testPush is a push from a device in a test case: a body, or a GET's fields (devpush.go).
+type testPush struct {
+	Body  json.RawMessage   `json:"body,omitempty"`
+	Query map[string]string `json:"query,omitempty"`
 }
 
 func (t *tester) describe(sp runSpec) string {
@@ -227,6 +234,9 @@ func (t *tester) run(sp runSpec, done func(*runResult) bool) (*runResult, error)
 	if err := checkArgs(sp.args); err != nil {
 		return nil, err
 	}
+	if len(sp.pushes) > 0 && (m.Push == "" || sp.role != "server") {
+		return nil, errors.New("pushes: only a server source whose module.json says push takes pushes")
+	}
 	feed := "server/" + m.ID
 	if sp.role == "agent" {
 		feed = testAgent + "/" + m.ID
@@ -261,10 +271,26 @@ func (t *tester) run(sp runSpec, done func(*runResult) bool) (*runResult, error)
 	}
 	var stderr tail
 	cmd.Stderr = &stderr
+	var stdin io.WriteCloser
+	if m.Push == "stdin" && sp.role == "server" { // open while it runs, as the server keeps it
+		if stdin, err = cmd.StdinPipe(); err != nil {
+			return nil, err
+		}
+	}
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
 		res.runErr, res.exited = err, true
 		return res, nil
+	}
+	if stdin != nil {
+		go func() {
+			for _, p := range sp.pushes {
+				line, _ := json.Marshal(p.in(time.Now()))
+				if _, err := stdin.Write(append(line, '\n')); err != nil {
+					return
+				}
+			}
+		}()
 	}
 	got, exited := make(chan struct{}, 1), make(chan error, 1)
 	go func() {
@@ -289,6 +315,21 @@ func (t *tester) run(sp runSpec, done func(*runResult) bool) (*runResult, error)
 		exited <- cmd.Wait()
 	}()
 
+	if m.Push == "message" {
+		for _, p := range sp.pushes {
+			msg := p.message()
+			var v any
+			json.Unmarshal(msg, &v)
+			res.mu.Lock()
+			res.msgs, res.data, res.at = append(res.msgs, msg), append(res.data, v), append(res.at, time.Now())
+			api.add(msg)
+			res.mu.Unlock()
+			select {
+			case got <- struct{}{}:
+			default:
+			}
+		}
+	}
 	deadline := time.After(sp.dur)
 	var press <-chan time.Time
 	if sp.action != "" {
@@ -354,6 +395,33 @@ loop:
 	return res, nil
 }
 
+// in is the push as a "stdin" module's script reads it.
+func (p testPush) in(now time.Time) pushIn {
+	in := pushIn{Method: "GET", Query: p.Query, From: "127.0.0.1", Time: now.UnixMilli()}
+	if in.Query == nil {
+		in.Query = map[string]string{}
+	}
+	if len(p.Body) > 0 {
+		in.Method, in.Type, in.Body = "POST", "application/json", p.Body
+	}
+	return in
+}
+
+// message is the push as a "message" module's message: the body, else the fields, numbers as numbers.
+func (p testPush) message() []byte {
+	if len(p.Body) > 0 {
+		var b bytes.Buffer
+		json.Compact(&b, p.Body)
+		return b.Bytes()
+	}
+	m := map[string]any{}
+	for k, v := range p.Query {
+		m[k] = fieldValue(v)
+	}
+	b, _ := json.Marshal(m)
+	return b
+}
+
 // report prints what a run did and what's wrong with it.
 func (t *tester) report(res *runResult, sp runSpec) {
 	m := t.m
@@ -372,7 +440,7 @@ func (t *tester) report(res *runResult, sp runSpec) {
 		t.fail("the script failed: %v", res.runErr)
 	case res.stopped > 3*time.Second:
 		t.warn("it took %.1fs to stop after SIGTERM: stop within 3 seconds, or in a cluster it may still run when another instance starts it", res.stopped.Seconds())
-	case len(res.msgs) == 0:
+	case len(res.msgs) == 0 && m.Push == "": // a push module's come from devices: test.json's pushes check them
 		t.warn("it printed no messages in %s (give it longer with -for)", sp.dur)
 	}
 	if res.long > 0 {
@@ -762,6 +830,7 @@ type testCase struct {
 	For      string            `json:"for,omitempty"`    // how long it may run, like "10s" (the default); it ends once the expectations hold
 	Action   string            `json:"action,omitempty"` // pressed after its first message, or a second
 	Args     map[string]string `json:"args,omitempty"`
+	Pushes   []testPush        `json:"pushes,omitempty"` // sent as it starts, as devices would (devpush.go)
 	Expect   testExpect        `json:"expect"`
 }
 
@@ -851,7 +920,7 @@ func (t *tester) runCase(c *testCase) (time.Duration, []string) {
 	if c.Expect.Output != "" && c.Action == "" {
 		return 0, []string{"expect.output is the answer of an action: name one in action"}
 	}
-	res, err := t.run(runSpec{settings: c.Settings, role: role, dur: dur, action: c.Action, args: c.Args},
+	res, err := t.run(runSpec{settings: c.Settings, role: role, dur: dur, action: c.Action, args: c.Args, pushes: c.Pushes},
 		func(r *runResult) bool { return len(c.unmet(t.m, r, re)) == 0 })
 	if err != nil {
 		return 0, []string{err.Error()}
