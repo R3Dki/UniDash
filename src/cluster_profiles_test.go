@@ -32,7 +32,6 @@ func TestProfileBasesByOrg(t *testing.T) {
 // In a cluster, a series' pushes coming in on any instance (behind a load balancer) have their base on one, its
 // owner, so each profile kept is the difference from the one before, whichever instance had that one.
 func TestProfileBasesCluster(t *testing.T) {
-	t.Parallel()
 	fastGossip(t)
 	noStreamCache(t)
 	a := logNode(t, "a", nodeOpts{})

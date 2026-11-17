@@ -70,7 +70,6 @@ func historyOf(t *testing.T, n *node, session, query string) (int, historyAnswer
 }
 
 func TestClusterHistoryLocal(t *testing.T) {
-	t.Parallel()
 	fastGossip(t)
 	a := newNode(t, "a", nodeOpts{})
 	b := newNode(t, "b", nodeOpts{peers: []string{a.host()}})

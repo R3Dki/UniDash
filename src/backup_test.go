@@ -138,8 +138,7 @@ func TestNextDue(t *testing.T) {
 	}
 }
 
-func TestBackupLoop(t *testing.T) {
-	t.Parallel()
+func TestBackupLoop(t *testing.T) { // not parallel: it waits a set time for the loop's first backup
 	s := newTestServer(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	s.ctx = ctx

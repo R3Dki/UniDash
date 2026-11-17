@@ -293,7 +293,6 @@ func TestSamplingSettings(t *testing.T) {
 // TestSamplingCluster: spans of a trace come in on different instances, go to its owner, and it's decided there once;
 // with the owner down, the next owner decides.
 func TestSamplingCluster(t *testing.T) {
-	t.Parallel()
 	fastGossip(t)
 	noStreamCache(t)
 	a := logNode(t, "a", nodeOpts{})

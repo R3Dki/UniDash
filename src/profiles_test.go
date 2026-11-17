@@ -268,7 +268,6 @@ func TestProfileAPI(t *testing.T) {
 // In a cluster with local storage each holder merges its own copy: one that missed a profile merges into another
 // entry, and a query counts the fuller copy only, not both.
 func TestProfileReplicas(t *testing.T) {
-	t.Parallel()
 	fastGossip(t)
 	noStreamCache(t)
 	a := logNode(t, "a", nodeOpts{})

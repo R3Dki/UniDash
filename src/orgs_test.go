@@ -577,7 +577,6 @@ func deleteAs(t *testing.T, n *node, session string) (int, string) {
 // TestClusterOrgLogs: log lines keep their organization on the ingesters they go to, in shared storage too, and
 // queriers keep organizations apart.
 func TestClusterOrgLogs(t *testing.T) {
-	t.Parallel()
 	check := func(t *testing.T, n *node) {
 		t.Helper()
 		for _, c := range []struct{ session, has, hasnt string }{

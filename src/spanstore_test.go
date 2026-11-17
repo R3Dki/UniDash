@@ -13,18 +13,22 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 var testRand = rand.New(rand.NewPCG(7, 11)) // ids the same each run, so a filter's false positive can't come and go
+var testRandMu sync.Mutex                   // parallel tests share it
 
 func randHex(n int) string {
 	const digits = "0123456789abcdef"
 	b := make([]byte, n)
+	testRandMu.Lock()
 	for i := range b {
 		b[i] = digits[testRand.IntN(16)]
 	}
+	testRandMu.Unlock()
 	return string(b)
 }
 
@@ -360,7 +364,6 @@ func TestSpanPush(t *testing.T) {
 }
 
 func TestSpanStoreCluster(t *testing.T) {
-	t.Parallel()
 	fastGossip(t)
 	noStreamCache(t)
 	a := logNode(t, "a", nodeOpts{})

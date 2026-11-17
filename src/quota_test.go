@@ -422,7 +422,6 @@ func nodesKept(t *testing.T, nodes ...*node) (streams int, bytes int64) {
 // TestClusterQuotaStorage: in local storage, an organization's streams and stored bytes are the cluster's, each line
 // counted once though two instances keep it, and its stored bytes limit holds for the cluster.
 func TestClusterQuotaStorage(t *testing.T) {
-	t.Parallel()
 	fastGossip(t)
 	noStreamCache(t)
 	a := logNode(t, "a", nodeOpts{})
@@ -465,7 +464,6 @@ func TestClusterQuotaStorage(t *testing.T) {
 // TestClusterQuotaStreams: an organization's streams limit counts the streams made through other instances; near it,
 // lines of a stream that exists keep their labels on any instance, and a new stream's are kept as fields.
 func TestClusterQuotaStreams(t *testing.T) {
-	t.Parallel()
 	fastGossip(t)
 	noStreamCache(t)
 	a := logNode(t, "a", nodeOpts{})

@@ -17,7 +17,6 @@ import (
 )
 
 func TestTempoAPI(t *testing.T) {
-	t.Parallel()
 	_, do, starts, _ := spanRig(t)
 	rng := fmt.Sprintf("&start=%d&end=%d", time.Now().Unix()-600, time.Now().Unix()+1)
 	if code, body := do("/api/echo", ""); code != 200 || body != "echo" {
@@ -165,7 +164,6 @@ func TestTempoAPI(t *testing.T) {
 // TestTempoStreaming calls Tempo's streaming gRPC methods as Grafana's Tempo data source does: HTTP/2 (here without
 // TLS), framed protobuf, the status in the trailers.
 func TestTempoStreaming(t *testing.T) {
-	t.Parallel()
 	s, _, starts, _ := spanRig(t)
 	ts := httptest.NewUnstartedServer(s.handler())
 	ts.Config.Protocols = new(http.Protocols)

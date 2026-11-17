@@ -97,6 +97,7 @@ func newRigWith(t *testing.T, fill func(*State), useTLS bool) *rig {
 		g.wg.Wait()
 		ts.Close()
 		g.s.wg.Wait()
+		g.s.closeLogStore() // its writer would otherwise outlive the test, into the next one
 	})
 	return g
 }

@@ -240,14 +240,17 @@ func (c *cluster) key() (k string) {
 
 // After a new cluster key, an instance signs with the old one for keySwitch, and takes either for keyGrace: every
 // instance has the new one within keySwitch (the shared state's catch-up), so none refuses a request meanwhile.
-var keySwitch, keyGrace = 15 * time.Second, time.Minute
+// In nanoseconds, atomic so a test may shorten them while instances run.
+var keySwitch, keyGrace atomic.Int64
+
+func init() { keySwitch.Store(int64(15 * time.Second)); keyGrace.Store(int64(time.Minute)) }
 
 // signKey is the key requests are signed with: the previous one for keySwitch after a change.
 func (c *cluster) signKey() string {
 	k := c.key()
 	c.kmu.Lock()
 	defer c.kmu.Unlock()
-	if c.prevKey != "" && time.Since(c.keyAt) < keySwitch {
+	if c.prevKey != "" && time.Since(c.keyAt) < time.Duration(keySwitch.Load()) {
 		return c.prevKey
 	}
 	return k
@@ -258,7 +261,7 @@ func (c *cluster) verifyKeys() []string {
 	k := c.key()
 	c.kmu.Lock()
 	defer c.kmu.Unlock()
-	if c.prevKey != "" && time.Since(c.keyAt) < keyGrace {
+	if c.prevKey != "" && time.Since(c.keyAt) < time.Duration(keyGrace.Load()) {
 		return []string{k, c.prevKey}
 	}
 	return []string{k}

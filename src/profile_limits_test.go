@@ -20,6 +20,9 @@ import (
 // boundedT runs fn, failing t if it allocates more than maxAlloc bytes or takes longer than maxTime.
 func boundedT(t testing.TB, what string, maxAlloc uint64, maxTime time.Duration, fn func()) {
 	t.Helper()
+	if raceOn { // the race detector slows everything, and sync.Pool drops what it's given, so only time counts
+		maxAlloc, maxTime = math.MaxUint64, maxTime*10
+	}
 	var m0, m1 runtime.MemStats
 	runtime.ReadMemStats(&m0)
 	t0 := time.Now()

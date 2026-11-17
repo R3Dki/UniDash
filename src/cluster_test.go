@@ -171,9 +171,10 @@ func TestClusterGossip(t *testing.T) {
 
 	// c dies: it stops answering, and what it sends isn't signed with the cluster's key any more (at once: no handover
 	// to the new key, which is for a key made on purpose).
-	oldSwitch, oldGrace := keySwitch, keyGrace
-	keySwitch, keyGrace = 0, 0
-	t.Cleanup(func() { keySwitch, keyGrace = oldSwitch, oldGrace })
+	oldSwitch, oldGrace := keySwitch.Load(), keyGrace.Load()
+	keySwitch.Store(0)
+	keyGrace.Store(0)
+	t.Cleanup(func() { keySwitch.Store(oldSwitch); keyGrace.Store(oldGrace) })
 	c.s.st.update(func(st *State) error { st.Cluster.Key = "another-key"; return nil })
 	c.ts.Close()
 	waitForT(t, "a to suspect c", func() bool { return a.state("c") == "suspect" })
@@ -359,7 +360,6 @@ func TestClusterSettings(t *testing.T) {
 }
 
 func TestClusterForward(t *testing.T) {
-	t.Parallel()
 	fastGossip(t)
 	web := newNode(t, "web", nodeOpts{roles: "web"})
 	back := logNode(t, "back", nodeOpts{roles: "ingest,query", peers: []string{web.host()}})
@@ -594,7 +594,6 @@ func (f readFunc) Read(p []byte) (int, error) { return f(p) }
 // strangers' bodies passed on for a role are small (cluster M3, ingest M5). An older instance's signature is named
 // on the cluster page.
 func TestClusterVerifyBeforeBody(t *testing.T) {
-	t.Parallel()
 	fastGossip(t)
 	a := newNode(t, "a", nodeOpts{roles: "web"})
 	var read atomic.Bool
@@ -711,9 +710,10 @@ func TestClusterNewKey(t *testing.T) {
 	if code := oldSigned(); code == http.StatusUnauthorized {
 		t.Errorf("signed with the old key during the grace: %d", code)
 	}
-	oldSwitch, oldGrace := keySwitch, keyGrace
-	keySwitch, keyGrace = 0, 0
-	t.Cleanup(func() { keySwitch, keyGrace = oldSwitch, oldGrace })
+	oldSwitch, oldGrace := keySwitch.Load(), keyGrace.Load()
+	keySwitch.Store(0)
+	keyGrace.Store(0)
+	t.Cleanup(func() { keySwitch.Store(oldSwitch); keyGrace.Store(oldGrace) })
 	if k := a.s.cluster.signKey(); k == "test-key" || k != a.s.cluster.key() {
 		t.Errorf("signs with %q after the switch, not the new key", k)
 	}

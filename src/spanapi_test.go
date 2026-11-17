@@ -53,7 +53,6 @@ func spanRig(t *testing.T) (s *Server, do func(path, session string, hdr ...stri
 func traceIDOf(start int64) string { return fmt.Sprintf("%032x", start) }
 
 func TestSpanSearch(t *testing.T) {
-	t.Parallel()
 	_, do, starts, rng := spanRig(t)
 	type found struct {
 		Traces []struct {
@@ -146,7 +145,6 @@ func TestSpanSearch(t *testing.T) {
 }
 
 func TestSpanMetricsAndTags(t *testing.T) {
-	t.Parallel()
 	s, do, starts, rng := spanRig(t)
 	query := func(q string) (int, queryResult, string) {
 		code, body := do("/api/spans/query?q="+urlq(q)+rng+"&step=600", "sess")
@@ -278,7 +276,6 @@ func TestSpanMetricsAndTags(t *testing.T) {
 }
 
 func TestServiceGraphAndSpansRead(t *testing.T) {
-	t.Parallel()
 	s, do, _, rng := spanRig(t)
 	var g serviceGraph
 	code, body := do("/api/spans/servicegraph?"+rng, "sess")
