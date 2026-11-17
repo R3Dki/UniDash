@@ -7,29 +7,28 @@ from the same client through Loki's push API, and answer the same LogQL through 
 
 ## Results
 
-Measured on 2026-11-17. The tables under each class are the first full run, before the [changes made from the
-profiles](#changes-made-from-the-profiles); [Before and after](#before-and-after) has UniDash's numbers after them.
-Loki's numbers are the same in both.
+Measured on 2026-11-17, in three runs: the first (the tables under each class, with Loki), one after the [first round
+of changes](#changes-made-from-the-profiles), and one after the [second](#second-round-the-ranked-changes-built), whose
+tables follow the first run's. Loki ran once; its numbers are the same throughout.
 
-In short, after the changes:
+In short, after both rounds:
 
 | | UniDash | Loki |
 |---|---|---|
-| lines a second taken, server class | 400,000 *fast*, 160,000 *safe*, at 1.7 GB | 160,000 at 4 GB; killed for memory at 200,000 |
-| lines a second taken, Pi-class | 80,000 *safe* | 30,000 at 1 GB; fails at 40,000 |
-| disk for the same lines, server class | 888 MB | 955 MB |
-| live tails, 50 viewers | every line, p99 9 ms | about half the lines, p99 500 ms (Pi-class: none) |
-| text and regex searches over a day | 1.1 to 2.5 s (Pi-class 0.6 to 1.1 s) | 0.5 to 4.9 s (Pi-class 1.1 to 9.3 s) |
-| one rare id over a day (reads everything) | 7 s | 2 to 5 s |
-| metric queries over a day, first run / again | 4 to 6.5 s / 0.5 to 1 s | 5 to 9 s / 1 to 10 ms (its results cache) |
+| lines a second taken, server class | 600,000 *fast*; 300,000 *safe*, each push on disk before it's answered; at 2 to 2.8 GB | 160,000 at 4 GB; killed for memory at 200,000 |
+| lines a second taken, Pi-class | 160,000 *fast*, 130,000 *safe*, at 420 to 460 MB | 30,000 at 1 GB; fails at 40,000 |
+| an hour's lines pushed at once (the fill), server / Pi-class | 1.3 million / 470,000 *fast*, 860,000 / 370,000 *safe* | 930,000 / 360,000 |
+| disk for the same lines, server / Pi-class | 1,245 / 467 MB while all of it is under a day old (LZ4); about 950 / 360 MB estimated once it's rewritten | 955 / 354 MB |
+| live tails, 50 viewers | every line, p99 6 ms (Pi-class 14 ms) | about half the lines, p99 500 ms (Pi-class: none) |
+| text and regex searches over a day | 0.2 to 0.65 s (Pi-class 0.2 to 0.9 s) | 0.5 to 4.9 s (Pi-class 1.1 to 9.3 s) |
+| one rare id over a day (reads everything) | 0.17 to 0.23 s (Pi-class too): the token filters skip the chunks without it | 2 to 5 s (Pi-class 3 to 8 s) |
+| metric queries over a day, first run / again | 0.8 to 1.9 s / 0.13 to 0.29 s (Pi-class 1 to 2.5 s / 0.4 to 0.85 s) | 5 to 9 s / 1 to 10 ms (Pi-class 6 to 12 s / 1 to 10 ms) |
 | idle, empty | 11 MB, 0.001 cores | 48 MB, 0.005 cores |
-| clean stop after the fill | 1 to 5 s | 80 to 120 s |
+| clean stop after the fill | 1 s | 80 to 120 s |
 
-Where Loki is ahead: searches that read the whole day (it reads 32 parts at once), queries asked again (its results
-cache answers the same query in a millisecond), and CPU per pushed line (it uses less, but memory stops it first).
-`sum(count_over_time({job="bench"} |= "error" [5m]))`, a `sum` with no `by`, was refused in these runs (over 1000
-series); it's counted the same way as `sum by` since, but not measured. Other aggregations over more than 1000 streams
-still are refused.
+Where Loki is still ahead: a query asked again (its results cache answers the same query in a millisecond, UniDash
+counts it again), CPU per pushed line (it uses less, but memory stops it first), and disk for lines under a day old,
+which UniDash keeps in a faster, bigger format until it rewrites them (see [what's next](#where-loki-is-still-ahead-and-whats-next)).
 
 ### Server class: 4 CPUs, 4 GB, 3 GB of lines
 
@@ -165,6 +164,124 @@ Anonymous memory is the process's own (≈ RSS less shared files); memory is as 
 
 - *fast*'s query profile: the server was killed for its memory during the 24-hour search (fixed by change 9).
 
+### Server class after both rounds
+
+UniDash alone (Loki's numbers are in the first run's tables above). The fill's *memory MB max* reads 0 where the once-a-second sampler missed the fill, which now takes a few seconds.
+
+#### Ingest
+
+| | sustained lines/s | MB/s | push p50 / p99 ms | CPU cores | memory MB, max (anonymous) | first step that fell behind |
+|---|---|---|---|---|---|---|
+| unidash-fast | 593,083 | 150.1 | 40 / 530 | 3.36 | 2831 (2044) | asked 800,000, got 606,274, p99 677 ms, 0 errors, drain 0 s |
+| unidash-safe | 301,451 | 76.3 | 63 / 543 | 1.87 | 2057 (1399) | asked 400,000, got 366,925, p99 744 ms, 0 errors, drain 1 s |
+
+#### Storage
+
+| | raw GB pushed | lines | burst push, an hour's lines at a time (lines/s, MB/s) | memory MB max | flush and stop s | on disk MB | raw ÷ disk | on disk by part (MB) |
+|---|---|---|---|---|---|---|---|---|
+| unidash-fast | 3.01 | 11,873,264 | 1,331,342, 337.0 | 0 | 1 | 1245 | 2.4 | logs.sqlite 1245, logs.sqlite used 1245 |
+| unidash-safe | 3.01 | 11,873,264 | 855,629, 216.6 | 468 | 1 | 1245 | 2.4 | logs.sqlite 1245, logs.sqlite used 1245 |
+
+#### Queries
+
+ms, cold (first run after a restart) / warm (median of the next three). For queries that read over 100 MB, MB/s is the lines in the query's range (the smallest count the servers give: Loki counts lines it reads twice where a chunk spans two parts) divided by the cold time.
+
+| query | unidash-fast | unidash-safe | results |
+|---|---|---|---|
+| `selector 1h` | 15 / 12 | 15 / 10 | 1000 / 1000 |
+| `selector 24h` | 26 / 14 | 16 / 15 | 1000 / 1000 |
+| `|= "error" 1h` | 181 / 145 | 180 / 138 | 1000 / 1000 |
+| `|= "error" 24h` | 266 / 206 | 235 / 207 | 1000 / 1000 |
+| `regex 1h` | 591 / 551 | 610 / 540 | 1000 / 1000 |
+| `regex 24h` | 656 / 615 | 648 / 599 | 1000 / 1000 |
+| `json status>=500 1h` | 30 / 18 | 39 / 19 | 103 / 103 |
+| `json status>=500 24h` | 158 / 119 | 170 / 125 | 1000 / 1000 |
+| `needle 1h` | 106 / 74 | 106 / 74 | 0 / 0 |
+| `needle 24h (full scan)` | 170 / 140 | 175 / 133 | 9 / 9 |
+| `count by level 24h` | 1,623 / 264 (1711 MB/s) | 1,602 / 256 (1733 MB/s) | 4 / 4 |
+| `topk rate 24h` | 1,598 / 275 (1741 MB/s) | 1,524 / 263 (1826 MB/s) | 13 / 13 |
+| `count |= "error" 24h` | 1,859 / 276 (1498 MB/s) | 1,858 / 286 (1498 MB/s) | 1 / 1 |
+| `count by service, info 24h` | 863 / 156 (2311 MB/s) | 877 / 155 (2275 MB/s) | 50 / 50 |
+| `topk rate, info 24h` | 835 / 135 (2397 MB/s) | 834 / 134 (2398 MB/s) | 12 / 12 |
+
+#### Live tails
+
+| | tails | delivered / expected (said dropped) | latency p50 / p99 / max ms | CPU cores |
+|---|---|---|---|---|
+| unidash-fast | 1 | 5,689 / 5,689 (0) | 1 / 2 / 4 | 0.04 |
+| unidash-fast | 10 | 56,890 / 56,890 (0) | 1 / 2 / 4 | 0.06 |
+| unidash-fast | 50 | 284,450 / 284,450 (0) | 3 / 6 / 9 | 0.19 |
+| unidash-safe | 1 | 5,674 / 5,674 (0) | 1 / 2 / 4 | 0.05 |
+| unidash-safe | 10 | 56,740 / 56,740 (0) | 1 / 3 / 5 | 0.07 |
+| unidash-safe | 50 | 283,700 / 283,700 (0) | 3 / 6 / 9 | 0.19 |
+
+#### Idle
+
+Anonymous memory is the process's own (≈ RSS less shared files); memory is as `docker stats` shows it, with the file cache it uses.
+
+| | empty: CPU cores, anonymous MB, memory MB | with the data: CPU cores, anonymous MB, memory MB |
+|---|---|---|
+| unidash-fast | 0.001, 11, 28 | 0.001, 223, 238 |
+| unidash-safe | 0.001, 11, 29 | 0.001, 224, 241 |
+
+### Pi-class after both rounds
+
+#### Ingest
+
+| | sustained lines/s | MB/s | push p50 / p99 ms | CPU cores | memory MB, max (anonymous) | first step that fell behind |
+|---|---|---|---|---|---|---|
+| unidash-fast | 161,026 | 40.7 | 24 / 258 | 0.80 | 419 (277) | asked 200,000, got 172,076, p99 1262 ms, 0 errors, drain 0 s |
+| unidash-safe | 130,388 | 33.0 | 66 / 195 | 0.72 | 462 (335) | asked 160,000, got 134,464, p99 1014 ms, 0 errors, drain 0 s |
+
+#### Storage
+
+| | raw GB pushed | lines | burst push, an hour's lines at a time (lines/s, MB/s) | memory MB max | flush and stop s | on disk MB | raw ÷ disk | on disk by part (MB) |
+|---|---|---|---|---|---|---|---|---|
+| unidash-fast | 1.00 | 3,957,616 | 472,639, 119.6 | 0 | 1 | 466 | 2.1 | logs.sqlite 466, logs.sqlite used 466 |
+| unidash-safe | 1.00 | 3,957,616 | 367,638, 93.1 | 0 | 1 | 468 | 2.1 | logs.sqlite 468, logs.sqlite used 468 |
+
+#### Queries
+
+ms, cold (first run after a restart) / warm (median of the next three). For queries that read over 100 MB, MB/s is the lines in the query's range (the smallest count the servers give: Loki counts lines it reads twice where a chunk spans two parts) divided by the cold time.
+
+| query | unidash-fast | unidash-safe | results |
+|---|---|---|---|
+| `selector 1h` | 15 / 9 | 14 / 12 | 1000 / 1000 |
+| `selector 24h` | 17 / 14 | 22 / 12 | 1000 / 1000 |
+| `|= "error" 1h` | 178 / 186 | 229 / 185 | 1000 / 1000 |
+| `|= "error" 24h` | 225 / 268 | 266 / 228 | 1000 / 1000 |
+| `regex 1h` | 834 / 794 | 703 / 696 | 1000 / 1000 |
+| `regex 24h` | 872 / 816 | 827 / 784 | 1000 / 1000 |
+| `json status>=500 1h` | 22 / 19 | 25 / 17 | 43 / 43 |
+| `json status>=500 24h` | 422 / 382 | 415 / 387 | 791 / 791 |
+| `needle 1h` | 103 / 88 | 115 / 89 | 0 / 0 |
+| `needle 24h (full scan)` | 230 / 145 | 176 / 139 | 9 / 9 |
+| `count by level 24h` | 1,983 / 722 (467 MB/s) | 2,019 / 736 (458 MB/s) | 4 / 4 |
+| `topk rate 24h` | 2,017 / 781 (460 MB/s) | 1,945 / 771 (477 MB/s) | 13 / 13 |
+| `count |= "error" 24h` | 2,353 / 846 (394 MB/s) | 2,461 / 828 (377 MB/s) | 1 / 1 |
+| `count by service, info 24h` | 1,124 / 400 (592 MB/s) | 1,079 / 401 (617 MB/s) | 50 / 50 |
+| `topk rate, info 24h` | 1,034 / 390 (645 MB/s) | 1,136 / 393 (588 MB/s) | 15 / 15 |
+
+#### Live tails
+
+| | tails | delivered / expected (said dropped) | latency p50 / p99 / max ms | CPU cores |
+|---|---|---|---|---|
+| unidash-fast | 1 | 5,689 / 5,689 (0) | 1 / 3 / 5 | 0.03 |
+| unidash-fast | 10 | 56,890 / 56,890 (0) | 2 / 4 / 11 | 0.06 |
+| unidash-fast | 50 | 284,450 / 284,450 (0) | 4 / 12 / 23 | 0.16 |
+| unidash-safe | 1 | 5,679 / 5,679 (0) | 1 / 3 / 4 | 0.04 |
+| unidash-safe | 10 | 56,740 / 56,740 (0) | 2 / 4 / 6 | 0.07 |
+| unidash-safe | 50 | 283,700 / 283,700 (0) | 5 / 14 / 46 | 0.17 |
+
+#### Idle
+
+Anonymous memory is the process's own (≈ RSS less shared files); memory is as `docker stats` shows it, with the file cache it uses.
+
+| | empty: CPU cores, anonymous MB, memory MB | with the data: CPU cores, anonymous MB, memory MB |
+|---|---|---|
+| unidash-fast | 0.001, 11, 29 | 0.001, 171, 186 |
+| unidash-safe | 0.001, 11, 30 | 0.001, 150, 209 |
+
 ## What the profiles showed
 
 CPU profiles of UniDash (the `profile` phase: 30 s under the heaviest pushes, 60 s under the heaviest queries, server
@@ -221,9 +338,160 @@ the old), and each is measured below.
    what's live. That fixed the Pi-class search that was killed: it now answers in 6 s at 700 MB.
 10. **`-pprof ADDR`** on `serve` (left out of `-h`) serves Go's profiles, for this.
 
+## Second round: the ranked changes, built
+
+The eight bigger changes the first round ranked were built on 2026-11-17, each on its own and then merged, under the
+same rule: what's stored and what queries answer stay the same. Go benchmarks (`go test -bench`, numbers below each)
+measured each one alone, on the same desktop with other work running; the Docker runs in [Before and
+after](#before-and-after) measure them together.
+
+11. **Token filters per chunk.** Each log chunk's filter column holds a Bloom filter of its lines' tokens
+    (`tokenFilter` in `logtokens.go`): runs of letters and digits, compared without case as `(?i)` folds them. Short
+    tokens are kept whole; long ones (ids) as the 8-grams winnowing picks, so a search for an id, which may be a piece of
+    a longer token, still finds it. Searches skip chunks whose filter can't hold their leading `|=`, `|~` or `|>`
+    literals, here, in shared storage and on other ingesters; a filter only ever says "maybe" (`TestTokenFilterNoMisses`
+    and `FuzzTokenFilter` cut literals at every byte). It's 10 bits a key, at most 2% of the lines' bytes, and costs
+    about 6 ms a MB when a chunk is made. A 6-hour search for one id over 400 streams went from 133 to 9 ms.
+12. **Each chunk read once, with bounded memory.** Outside a cluster, a log query isn't split into parts any more: it
+    reads chunks newest first, as many at once as a query's parts, into a heap of the best lines, and stops when no
+    remaining chunk can beat them (`queryLinesLocal`). A metric query reads chunk by chunk in any order, and the parts of
+    a split query that aren't cached share one read (`rangeMemo`), so chunks across part boundaries and lookback windows
+    aren't decompressed twice. Peak heap per query went from about 130 MB to 4 to 22 MB on 400 streams; 1000 lines of
+    `{job="bench"}` from 85 to 20 ms. `TestQueryReadsLikeBefore` holds answers to the old path byte for byte over random
+    stores and queries.
+13. **Counts by bin.** `count_over_time`, `rate`, `bytes_over_time`, `bytes_rate`, `present_over_time` and
+    `absent_over_time` without `unwrap` add each line to its series' bin between window ends (`rangeRun`) instead of
+    keeping 16 bytes a line: memory goes from lines to series × steps, with the same numbers to the bit.
+14. **LZ4 for the newest day.** A chunk whose newest line is under a day old is written as LZ4 blocks of 128 KB, each
+    with its oldest and newest time (`encodeChunkFast` in `chunkcodec.go`, encoder and decoder written here, no new
+    dependency). Every 10 minutes a job rewrites those over 25 hours old as deflate (`recompact`; with shared storage the
+    compact holder does it). On these lines LZ4 reads at about 3 GB/s a core against deflate's 420 MB/s, writes about as
+    fast (150 MB/s), and takes 1.35 times deflate's space; `decodeChunkIn` decompresses only the blocks in its range.
+    Old chunks read as before: an LZ4 chunk starts with a byte deflate reserves (block type 3).
+15. **A write-ahead log for *safe*.** Lines go to `logs.wal` (checksummed records in 8 MB segments) instead of a row of
+    the head table each, a batch at a time with one `fsync`: at once when a push waits, within a second otherwise. A
+    push is answered once its batch is on disk, and pushes waiting together share the sync. Segments go once their lines
+    are in chunks; a start reads the log back, dropping a torn last record and skipping a damaged older one loudly, and a
+    seq per stream saved with its chunks keeps lines a chunk holds from coming back. An older store's head table is
+    moved into the log once. In the Go push benchmark on 4 CPUs *safe* takes 640,000 lines a second, syncing, where it
+    took 314,000 without; *fast* 786,000.
+16. **Chunk age is a rule.** *Chunk age* (30 minutes with the Small profile, an hour on a server, two on a cluster node)
+    replaces the fixed 15 minutes; a stream counts as quiet after a third of it. With *fast* it stays at most 15
+    minutes, since a crash loses what's in memory.
+17. **Flushes don't hold queries back.** Heads are copied for a chunk, compressed and saved without the store's write
+    lock; lines leave their heads only as their chunks commit, under it, so a query sees each line once
+    (`TestLogFlushWindow`). The longest query during a flush of 256 heads went from 350 to 20 ms.
+18. **The rest of the push path.** A push counts each entry's bytes for the quota from its fields' lengths instead of
+    printing it as JSON (`rcvEntry.jsonLen`, with the escape widths asked of `json.Marshal` at start), decoders keep
+    times as numbers, a stream's lines share one labels map, Loki's protobuf is decompressed into a reused buffer, a
+    body is read once, and frames of lines without fields are printed directly. A 1 MiB push of the benchmark's lines
+    takes 1,250 ns a line instead of 2,770 with Loki's protobuf, with 2.5 allocations a line instead of 24
+    (`BenchmarkPush`). `TestRcvEntryLen` and `FuzzRcvEntryLen` hold the count to `json.Marshal`.
+
+Also: label rules for keeping log lines (*Keep log lines by label*, README), which aren't about speed.
+
 ## Before and after
 
-The same runs after the changes, for the classes and modes that were rerun (*fast* on the Pi-class wasn't).
+UniDash's numbers before any change, after both rounds, and after the first round alone (for the classes and modes that
+were rerun then; *fast* on the Pi-class wasn't).
+
+### unidash-fast/server, before and after both rounds
+
+| | before | after both rounds |
+|---|---|---|
+| sustained ingest, lines/s | 250,000 | 600,000 |
+| most taken in a step, lines/s | 258,150 (3.71 cores) | 606,274 (3.42 cores) |
+| burst push, lines/s | 344,814 | 1,331,342 |
+| on disk MB | 888 | 1245 |
+| `selector 1h`, cold / warm ms | 30 / 16 | 15 / 12 |
+| `selector 24h`, cold / warm ms | 108 / 90 | 26 / 14 |
+| `|= "error" 1h`, cold / warm ms | 585 / 527 | 181 / 145 |
+| `|= "error" 24h`, cold / warm ms | 2,393 / 2,352 | 266 / 206 |
+| `regex 1h`, cold / warm ms | 836 / 789 | 591 / 551 |
+| `regex 24h`, cold / warm ms | 2,997 / 2,983 | 656 / 615 |
+| `json status>=500 1h`, cold / warm ms | 71 / 46 | 30 / 18 |
+| `json status>=500 24h`, cold / warm ms | 356 / 341 | 158 / 119 |
+| `needle 1h`, cold / warm ms | 806 / 763 | 106 / 74 |
+| `needle 24h (full scan)`, cold / warm ms | 10,046 / 10,167 | 170 / 140 |
+| `count by level 24h`, cold / warm ms | refused: 1499 series / refused: 1499 series | 1,623 / 264 |
+| `topk rate 24h`, cold / warm ms | refused: 1569 series / refused: 1569 series | 1,598 / 275 |
+| `count |= "error" 24h`, cold / warm ms | refused: 1102 series / refused: 1080 series | 1,859 / 276 |
+| `count by service, info 24h`, cold / warm ms | 6,806 / 639 | 863 / 156 |
+| `topk rate, info 24h`, cold / warm ms | 5,454 / 610 | 835 / 135 |
+
+### unidash-safe/server, before and after both rounds
+
+| | before | after both rounds |
+|---|---|---|
+| sustained ingest, lines/s | 60,000 | 300,000 |
+| most taken in a step, lines/s | 75,917 (1.38 cores) | 366,925 (2.28 cores) |
+| burst push, lines/s | 267,835 | 855,629 |
+| on disk MB | 989 | 1245 |
+| `selector 1h`, cold / warm ms | 32 / 18 | 15 / 10 |
+| `selector 24h`, cold / warm ms | 78 / 56 | 16 / 15 |
+| `|= "error" 1h`, cold / warm ms | 572 / 535 | 180 / 138 |
+| `|= "error" 24h`, cold / warm ms | 1,411 / 1,430 | 235 / 207 |
+| `regex 1h`, cold / warm ms | 819 / 792 | 610 / 540 |
+| `regex 24h`, cold / warm ms | 2,004 / 2,293 | 648 / 599 |
+| `json status>=500 1h`, cold / warm ms | 73 / 42 | 39 / 19 |
+| `json status>=500 24h`, cold / warm ms | 346 / 328 | 170 / 125 |
+| `needle 1h`, cold / warm ms | 811 / 769 | 106 / 74 |
+| `needle 24h (full scan)`, cold / warm ms | 10,892 / 10,535 | 175 / 133 |
+| `count by level 24h`, cold / warm ms | refused: 1600 series / refused: 1600 series | 1,602 / 256 |
+| `topk rate 24h`, cold / warm ms | refused: 1600 series / refused: 1600 series | 1,524 / 263 |
+| `count |= "error" 24h`, cold / warm ms | refused: 1075 series / refused: 1075 series | 1,858 / 286 |
+| `count by service, info 24h`, cold / warm ms | 6,950 / 713 | 877 / 155 |
+| `topk rate, info 24h`, cold / warm ms | 6,750 / 703 | 834 / 134 |
+
+### unidash-fast/pi, before and after both rounds
+
+| | before | after both rounds |
+|---|---|---|
+| sustained ingest, lines/s | 60,000 | 160,000 |
+| most taken in a step, lines/s | 73,516 (1.00 cores) | 172,076 (0.86 cores) |
+| burst push, lines/s | 94,914 | 472,639 |
+| on disk MB | 342 | 466 |
+| `selector 1h`, cold / warm ms | 20 / 15 | 15 / 9 |
+| `selector 24h`, cold / warm ms | 20 / 18 | 17 / 14 |
+| `|= "error" 1h`, cold / warm ms | 387 / 377 | 178 / 186 |
+| `|= "error" 24h`, cold / warm ms | 665 / 689 | 225 / 268 |
+| `regex 1h`, cold / warm ms | 685 / 681 | 834 / 794 |
+| `regex 24h`, cold / warm ms | 1,217 / 1,194 | 872 / 816 |
+| `json status>=500 1h`, cold / warm ms | 37 / 32 | 22 / 19 |
+| `json status>=500 24h`, cold / warm ms | 529 / 562 | 422 / 382 |
+| `needle 1h`, cold / warm ms | 430 / 431 | 103 / 88 |
+| `needle 24h (full scan)`, cold / warm ms | server killed / server killed | 230 / 145 |
+| `count by level 24h`, cold / warm ms | refused: 1600 series / refused: 1600 series | 1,983 / 722 |
+| `topk rate 24h`, cold / warm ms | refused: 1600 series / refused: 1600 series | 2,017 / 781 |
+| `count |= "error" 24h`, cold / warm ms | refused: 1058 series / refused: 1058 series | 2,353 / 846 |
+| `count by service, info 24h`, cold / warm ms | 6,594 / 1,789 | 1,124 / 400 |
+| `topk rate, info 24h`, cold / warm ms | 6,602 / 1,779 | 1,034 / 390 |
+
+### unidash-safe/pi, before and after both rounds
+
+| | before | after both rounds |
+|---|---|---|
+| sustained ingest, lines/s | 40,000 | 130,000 |
+| most taken in a step, lines/s | 49,241 (0.87 cores) | 134,464 (0.75 cores) |
+| burst push, lines/s | 81,319 | 367,638 |
+| on disk MB | 369 | 468 |
+| `selector 1h`, cold / warm ms | 20 / 15 | 14 / 12 |
+| `selector 24h`, cold / warm ms | 38 / 17 | 22 / 12 |
+| `|= "error" 1h`, cold / warm ms | 383 / 375 | 229 / 185 |
+| `|= "error" 24h`, cold / warm ms | 892 / 848 | 266 / 228 |
+| `regex 1h`, cold / warm ms | 679 / 657 | 703 / 696 |
+| `regex 24h`, cold / warm ms | 1,448 / 1,418 | 827 / 784 |
+| `json status>=500 1h`, cold / warm ms | 39 / 25 | 25 / 17 |
+| `json status>=500 24h`, cold / warm ms | 553 / 526 | 415 / 387 |
+| `needle 1h`, cold / warm ms | 460 / 432 | 115 / 89 |
+| `needle 24h (full scan)`, cold / warm ms | server killed / server killed | 176 / 139 |
+| `count by level 24h`, cold / warm ms | refused: 1600 series / refused: 1600 series | 2,019 / 736 |
+| `topk rate 24h`, cold / warm ms | refused: 1600 series / refused: 1600 series | 1,945 / 771 |
+| `count |= "error" 24h`, cold / warm ms | refused: 1082 series / refused: 1082 series | 2,461 / 828 |
+| `count by service, info 24h`, cold / warm ms | 6,745 / 1,829 | 1,079 / 401 |
+| `topk rate, info 24h`, cold / warm ms | 6,373 / 1,651 | 1,136 / 393 |
+
+The first round alone:
 
 ### unidash-fast/server, before and after
 
@@ -297,59 +565,23 @@ The same runs after the changes, for the classes and modes that were rerun (*fas
 | `count by service, info 24h`, cold / warm ms | 6,950 / 713 | 4,000 / 520 |
 | `topk rate, info 24h`, cold / warm ms | 6,750 / 703 | 4,045 / 506 |
 
-## Bigger changes, ranked
+## Where Loki is still ahead, and what's next
 
-Not built; each with what the measurements say it would bring, what it costs and what could go wrong. Ranked by
-gain for the cost.
+The eight changes the first round ranked are built (above). What the last run still shows:
 
-1. **Token filters per chunk for searches.** The 24-hour needle search reads every line of the day (2.8 GB on the
-   server class) to find 9. A small filter per chunk of the tokens in its lines (split on what isn't a letter or digit,
-   hashed into a bloom filter of 1 to 2% of the chunk), checked before a chunk is read, lets `|= "<id>"` skip the chunks
-   that can't hold it. The store already does this for spans: a trace id filter per chunk (`chunkFilter`, `filterHas`).
-   *Gain*: searches for ids, request ids, IPs and rare words 10 to 100 times faster; nothing for common words. *Cost*:
-   building the filter at flush (now in parallel), 1 to 3% more disk, deciding which literals are tokens. *Risk*: low;
-   a false positive only costs a read.
-2. **A real write-ahead log instead of the head table.** *Safe* writes every line as a row of the head table and
-   deletes it when its chunk is written: two SQLite writes a line, by one goroutine, which caps *safe* at 60,000 lines
-   a second on 4 cores while *fast* takes 250,000. And a push is answered before its lines are written: under load
-   they can wait in memory for more than the promised second. An append-only log (checksummed records, a segment file
-   per few MB, one `fsync` per batch of pushes, answered once their batch is synced, truncated by segment once its
-   lines are in chunks) makes *safe* nearly as fast as *fast*, with "answered" meaning "on disk". *Cost*: a file
-   format, replay on start, truncation, tests for every crash point (about 500 lines). *Risk*: recovery bugs lose
-   lines; checksums and the existing durability tests limit that.
-3. **Read each chunk once a query, with bounded memory.** A query runs in one-hour parts and every part decompresses
-   the chunks it overlaps, so a chunk across a boundary is decompressed twice (more where chunks are longer than an
-   hour), and each part's time-ordered merge holds one decompressed chunk per stream (110 MB for 6 hours of 1600
-   streams on the Pi data). Metric queries don't need lines in order across streams (each series' samples are sorted
-   afterwards anyway): they can read stream by stream, several at once, giving each chunk to the part its first line is
-   in. Log queries with a limit can read newest chunks first with a heap of only the best lines so far. *Gain*: up to
-   half the decompression on this data, memory per part from streams × chunk to workers × chunk, metric queries that
-   use every core within a part. *Cost*: moderate, in `logscan.go` and `logquery.go`. *Risk*: ordering mistakes; the
-   tests that hold split queries to whole ones catch most.
-4. **A faster chunk codec for recent data.** Decompression is half of query CPU. Go's deflate reads these lines at 330
-   to 430 MB/s per core (measured on chunks of 16 KB to 1 MB); snappy or LZ4 read several times faster, for about 30%
-   more disk on this data (snappy 2.0 to 2.3 times against deflate's 3.3 to 3.9 in the same test). Keep deflate for
-   chunks older than a day (rewritten by the compactor) and use the fast one for the newest, which most queries read;
-   a version byte at the front of each chunk tells them apart. LZ4 and zstd aren't in Go's library: write the decoder
-   (LZ4's is about 100 lines) or take a dependency. Splitting chunks into blocks of about 64 KB with their own times
-   would also let a query decompress only the blocks in its range. *Risk*: format migration, two codecs to keep.
-5. **Fewer, bigger chunks for quiet streams.** A live stream's chunk is cut after 15 minutes (or 5 quiet ones); Loki
-   cuts after 2 hours or 1.5 MB. At this benchmark's volume (3 GB a day over 1600 streams) live chunks would hold
-   about 20 KB, deflated 3.0 to 3.3 times instead of 3.6 to 3.9 for 64 KB and up, and 96 chunk rows a stream a day for
-   queries to look up. Making the age a rule (an hour or two on servers), still bounded by *memory for recent lines*,
-   saves about 10 to 15% of disk on this data and some per-chunk work in queries. *Risk*: with *fast*, a crash loses
-   more; tie it to *safe* or the log above.
-6. **The rest of the push path.** After the changes above a push still prints each line as JSON once, to count its
-   bytes for the quota, and decodes into a map per stream and a string per line. Loki takes a line with about a third
-   of UniDash's CPU. Counting the bytes from the fields' lengths (the same number, without printing) and decoding
-   protobuf into reused buffers would take 20 to 30% more off. *Risk*: the quota count must stay exactly what it is.
-7. **Metric queries without a sample per line.** `queryRange` keeps 16 bytes per matching line until the end, then
-   walks them per step; counts, rates and byte counts can add into per-step buckets as lines come. *Gain*: memory from
-   lines to series × steps, some CPU. *Cost*: small, in `logquery.go`/`logmetrics.go`.
-8. **Don't hold queries back while chunks are written.** The writer holds the store's write lock while it compresses
-   and saves a round of chunks, and queries wait for it. Compressing outside the lock (taking the lines under it,
-   swapping the chunk in under it again) keeps query latency steady during heavy pushes. *Risk*: the lock is what keeps
-   a reader from seeing a line in neither the head nor a chunk; it needs care and a test for that window.
+1. **Queries asked again.** Loki answers a repeated metric query from its results cache in 1 to 10 ms; UniDash's cache
+   keeps only the parts wholly in the past, more than 10 minutes ago, so the last part is counted again each time (0.13
+   to 0.29 s on the server class). Caching the newest part for a few seconds, or keeping each series' bins and adding
+   only the lines since, would close it.
+2. **Disk for the newest day.** LZ4 and the token filters make lines under a day old take 1.3 times Loki's space until
+   they're rewritten as deflate. *How long chunks stay fast* could be a rule (a Pi with a small disk might keep them an
+   hour), and the filters could shrink to 1% of the lines (more chunks read for a rare id: 4 to 9% instead of under 1%).
+3. **CPU per pushed line.** Loki takes a line with about a third of UniDash's CPU. What's left in a push: SQLite's own
+   checkpoint while the write lock is held (most of the 20 ms a query may still wait during a flush), comparing a
+   line's labels with `maps.Equal` where the stream's map could be compared by pointer, and the live feed copying each
+   frame again.
+4. **Clusters.** In a cluster, queries keep the time-ordered merge of all instances (with the filters and bins, not
+   reading each chunk once); merging per instance first would bring the single-server gains there.
 
 ## What this doesn't measure
 
@@ -357,12 +589,13 @@ gain for the cost.
   core, and the VM's virtual disk on NVMe is not an SD card, so the Pi-class shows what one core and 1 GB do, not a Pi.
   `fsync` in the VM may be cheaper than on real disks.
 - **Long-running behaviour.** The day of data was pushed in about a minute, in hourly slices with chunks cut between
-  them; live, chunks are cut by time (UniDash every 15 minutes, Loki every 2 hours), which changes chunk sizes, disk
-  and query cost (see idea 5). Retention, compaction (Loki's compactor never ran over the data) and object storage
-  weren't exercised.
-- **Durability under failure.** No crashes or power cuts were tested. *Safe* answers a push before writing it, and
-  SQLite runs with `synchronous=NORMAL`, so a power cut can lose the last moments; Loki answers after its WAL write,
-  which it doesn't `fsync` either.
+  them; live, chunks are cut by time (UniDash after its *Chunk age*, an hour on a server; Loki after 2 hours), which
+  changes chunk sizes, disk and query cost. Retention, compaction (Loki's compactor never ran over the data), UniDash's
+  rewriting of day-old chunks as deflate (so disk after both rounds is measured with every chunk still LZ4) and object
+  storage weren't exercised.
+- **Durability under failure.** No crashes or power cuts were tested here (the store's tests cut its log at every kind
+  of record). In the first run *safe* answered a push before writing it; after the second round it answers once the
+  push's lines are synced to its log. Loki answers after its WAL write, which it doesn't `fsync`.
 - **Clusters**: UniDash's cluster mode and Loki's microservices weren't measured, only one process each.
 - **Grafana and Alloy**: their memory is taken idle, not under load.
 - **Data**: one kind of data. Lines with fewer random ids compress better (real logs often 5 to 10 times), which favours
@@ -398,7 +631,7 @@ drive, not an SD card. Read it as "one core and 1 GB", not as a Pi.
 **UniDash**: the static binary in `alpine:3.22`, data on a Docker volume, `unidash serve -tls=false` (plain HTTP on
 the Docker network), an admin and a full API token made through the API. Rules: the class's profile, with three limits
 lifted so the benchmark measures capacity, not limits: *lines a second per feed* off (0), *label combinations per feed*
-100,000, *disk space* unlimited. *Durability* is *safe* (lines written to the head table within a second) or *fast*
+100,000, *disk space* unlimited. *Durability* is *safe* (lines in a log on disk before a push of them is answered; in the first run, written to a table within a second) or *fast*
 (written only as chunks); both are measured. Everything else is the profile's: memory for recent lines (256 MB /
 32 MB), chunk size (1 MB / 256 KB), query split (1 h / 6 h) and parts at once (8 / 2), results cache (256 MB / 16 MB).
 Lines arrive through `POST /loki/api/v1/push` into the feed `server/push`; `service_name`, `job`, `host` stay labels
@@ -437,6 +670,8 @@ each line): deflate gets 3.3 to 3.9 times on them.
   2 s, and the server's CPU fell back under a quarter of a core within 10 s of the step (nothing left over). The ramp
   stops at the first step that doesn't. CPU and memory come from the Docker API every second: cores used over the step,
   and memory as `docker stats` shows it (usage less inactive file cache) and as anonymous memory (≈ RSS).
+  The last run's steps went on to 500,000, 600,000 and 800,000 lines a second on the server class and
+  130,000, 160,000 and 200,000 on the Pi-class, which *fast* had outgrown.
 - **Storage**: 3 GB (1 GB) of lines dated over 26 hours, pushed as fast as the server takes them, in 26 slices of
   one hour each. After each slice the server cuts its chunks, as it would running live: UniDash by a clean restart (a
   clean stop writes every head as a chunk), Loki by `POST /flush`. Without that, a day pushed in a minute makes
