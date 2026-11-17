@@ -193,7 +193,7 @@ func (c *rcvConfig) otlp(body []byte, proto bool) ([]rcvEntry, error) {
 		for _, kv := range rl.Resource.Attributes {
 			c.otlpAttr(&res, kv.Key, kv.Value.v)
 		}
-		resSize := rcvJSONLen(res)
+		resSize, _ := res.jsonLen()
 		for _, sl := range rl.ScopeLogs {
 			// The resource's and scope's labels and fields are made once and shared by the scope's records; a record
 			// with attributes of its own gets a copy. Every copy and record counts their size.
@@ -204,7 +204,7 @@ func (c *rcvConfig) otlp(body []byte, proto bool) ([]rcvEntry, error) {
 				}
 				base = rcvEntry{Labels: maps.Clone(res.Labels), Fields: maps.Clone(res.Fields), Level: res.Level}
 				attrs(&base, sl.Scope.Attributes, &sl)
-				size = rcvJSONLen(base)
+				size, _ = base.jsonLen()
 			}
 			for _, r := range sl.LogRecords {
 				e := base
@@ -216,7 +216,7 @@ func (c *rcvConfig) otlp(body []byte, proto bool) ([]rcvEntry, error) {
 				if ts == 0 {
 					ts = r.ObservedTimeUnixNano
 				}
-				e.TS = rcvNanos(int64(ts))
+				e.ns = int64(ts)
 				switch b := r.Body.v.(type) {
 				case nil:
 				case string:

@@ -18,15 +18,18 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -106,6 +109,14 @@ type rcvEntry struct {
 	Level  string            `json:"level,omitempty"`
 	Labels map[string]string `json:"labels,omitempty"`
 	Fields map[string]any    `json:"fields,omitempty"`
+	ns     int64             // the time in unix nanoseconds while TS is "": decoders leave TS to the entries printed (dated)
+}
+
+// dated sets TS from ns, for printing.
+func (e *rcvEntry) dated() {
+	if e.TS == "" {
+		e.TS = rcvNanos(e.ns)
+	}
 }
 
 type rcvConfig struct {
@@ -321,7 +332,12 @@ type rcvOut struct {
 }
 
 // emit prints one entry as one line, or several as {"lines":[...]} messages, and flushes.
-func (o *rcvOut) emit(es []rcvEntry) { rcvPrint(o, "lines", es) }
+func (o *rcvOut) emit(es []rcvEntry) {
+	for i := range es {
+		es[i].dated()
+	}
+	rcvPrint(o, "lines", es)
+}
 
 // rcvSpan is a span as modules print it, in {"spans":[...]}: the traceSpan JSON with its start (unix ns) and name.
 type rcvSpan struct {
@@ -459,10 +475,18 @@ func (s *rcvSlots) take(w http.ResponseWriter, r *http.Request) (release func(),
 		s.free(&s.reading)
 		return nil, fmt.Errorf("reading the body: %w", err)
 	}
-	r.Body = io.NopCloser(bytes.NewReader(b))
+	r.Body = rcvTaken{bytes.NewReader(b), b}
 	s.wait(&s.decoding, func(l *rcvLimits) int { return l.Decoding })
 	return func() { s.free(&s.decoding, &s.reading) }, nil
 }
+
+// rcvTaken is a request body take read in, which rcvBody needn't read again.
+type rcvTaken struct {
+	*bytes.Reader
+	b []byte
+}
+
+func (rcvTaken) Close() error { return nil }
 
 func rcvHandler(c rcvConfig, out *rcvOut) http.Handler {
 	mux := http.NewServeMux()
@@ -585,7 +609,13 @@ func rcvBody(w http.ResponseWriter, r *http.Request) ([]byte, int, error) {
 	default:
 		return nil, http.StatusUnsupportedMediaType, errors.New("unsupported Content-Encoding")
 	}
-	b, err := io.ReadAll(io.LimitReader(rd, rcvMaxBody+1))
+	var b []byte
+	var err error
+	if t, ok := r.Body.(rcvTaken); ok && enc != "gzip" && len(t.b) <= rcvMaxBody {
+		b = t.b // what reading it again would give, without the copy
+	} else {
+		b, err = io.ReadAll(io.LimitReader(rd, rcvMaxBody+1))
+	}
 	var tooBig *http.MaxBytesError
 	if errors.As(err, &tooBig) || len(b) > rcvMaxBody {
 		return nil, http.StatusRequestEntityTooLarge, fmt.Errorf("body over %d bytes", rcvMaxBody)
@@ -604,14 +634,26 @@ func rcvBody(w http.ResponseWriter, r *http.Request) ([]byte, int, error) {
 // rcvUnmarshal decodes a JSON body into v, refusing one of too many objects and arrays first (rcvLimits): decoded, tiny
 // ones like [{},{},…] take a hundred times their bytes.
 func rcvUnmarshal(b []byte, v any) error {
-	n, quoted := 0, false
+	n := 0
 	for i := 0; i < len(b); i++ {
-		switch c := b[i]; {
-		case quoted && c == '\\':
-			i++
-		case c == '"':
-			quoted = !quoted
-		case !quoted && (c == '{' || c == '['):
+		switch b[i] {
+		case '"': // on to the string's end: the next quote after an even number of backslashes
+			for {
+				j := bytes.IndexByte(b[i+1:], '"')
+				if j < 0 {
+					i = len(b)
+					break
+				}
+				i += 1 + j
+				k := i
+				for b[k-1] == '\\' { // the string's own quote stops it
+					k--
+				}
+				if (i-k)%2 == 0 {
+					break
+				}
+			}
+		case '{', '[':
 			if n++; n > rcvLim().values() {
 				return fmt.Errorf("over %d JSON objects and arrays in one request: send smaller batches", rcvLim().values())
 			}
@@ -620,10 +662,189 @@ func rcvUnmarshal(b []byte, v any) error {
 	return json.Unmarshal(b, v)
 }
 
-// rcvJSONLen is how many bytes v prints as.
-func rcvJSONLen(v any) int {
-	b, _ := json.Marshal(v)
-	return len(b)
+// jsonLen is how many bytes json.Marshal prints e as, dated, counted without printing it: a push counts every entry
+// for the bytes quota and the most it may print as. Where json.Marshal fails, n is 0 and ok false.
+// TestRcvEntryLen and FuzzRcvEntryLen hold it to json.Marshal.
+func (e *rcvEntry) jsonLen() (n int, ok bool) {
+	n = len(`{"line":}`) + jsonStrLen(e.Line)
+	if e.TS != "" {
+		n += len(`"ts":,`) + jsonStrLen(e.TS)
+	} else if e.ns > 0 {
+		n += len(`"ts":"",`) + rcvNanosLen(e.ns)
+	}
+	if e.Level != "" {
+		n += len(`,"level":`) + jsonStrLen(e.Level)
+	}
+	if len(e.Labels) > 0 {
+		n += len(`,"labels":{}`) + len(e.Labels) - 1 // and a comma between each two
+		for k, v := range e.Labels {
+			n += jsonStrLen(k) + len(":") + jsonStrLen(v)
+		}
+	}
+	if len(e.Fields) > 0 {
+		f, ok := jsonAnyLen(e.Fields, 0)
+		if !ok { // a value of another kind, or one json.Marshal refuses: printed, as the count must be its
+			d := *e
+			d.dated()
+			b, err := json.Marshal(d)
+			return len(b), err == nil
+		}
+		n += len(`,"fields":`) + f
+	}
+	return n, true
+}
+
+// jsonEscaped is what json.Marshal prints each ASCII byte as in a string when not as itself (\", \n, \u0001, <
+// and the like), jsonBadByte an invalid UTF-8 byte (U+FFFD; � before Go 1.25's JSON) and jsonSeparators U+2028
+// and U+2029 (\u2028): asked of json.Marshal, so what's counted and printed without it follows the Go it's built with.
+var jsonEscaped, jsonBadByte, jsonSeparators = func() (t [utf8.RuneSelf]string, bad string, seps [2]string) {
+	inner := func(s string) string {
+		b, _ := json.Marshal(s)
+		return string(b[1 : len(b)-1])
+	}
+	for c := range t {
+		if s := string(rune(c)); inner(s) != s {
+			t[c] = inner(s)
+		}
+	}
+	return t, inner("\xff"), [2]string{inner("\u2028"), inner("\u2029")}
+}()
+
+// jsonExtra is how many more bytes than itself each ASCII byte is printed as in a string, jsonMulti for the bytes of
+// characters past ASCII (looked at as characters).
+var jsonExtra = func() (t [256]uint8) {
+	for c := range t {
+		if c >= utf8.RuneSelf {
+			t[c] = jsonMulti
+		} else if e := jsonEscaped[c]; e != "" {
+			t[c] = uint8(len(e) - 1)
+		}
+	}
+	return t
+}()
+
+const jsonMulti = 0xff
+
+// jsonPlain says how many of s's first bytes json.Marshal prints as they are, at least: by 8 at a time, mostly.
+func jsonPlain(s string) int {
+	i := 0
+	for ; i+8 <= len(s); i += 8 {
+		if jsonExtra[s[i]]|jsonExtra[s[i+1]]|jsonExtra[s[i+2]]|jsonExtra[s[i+3]]|jsonExtra[s[i+4]]|jsonExtra[s[i+5]]|jsonExtra[s[i+6]]|jsonExtra[s[i+7]] != 0 {
+			break
+		}
+	}
+	return i
+}
+
+// jsonStrLen is how many bytes json.Marshal prints s as, quotes included.
+func jsonStrLen(s string) int {
+	n := 2 + len(s)
+	for i := 0; i < len(s); {
+		if i += jsonPlain(s[i:]); i == len(s) {
+			break
+		}
+		if x := jsonExtra[s[i]]; x != jsonMulti {
+			n += int(x)
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			n += len(jsonBadByte) - 1
+		} else if r == '\u2028' || r == '\u2029' {
+			n += len(jsonSeparators[0]) - size
+		}
+		i += size
+	}
+	return n
+}
+
+// appendJSONString appends s as json.Marshal prints it.
+func appendJSONString(b []byte, s string) []byte {
+	b = append(b, '"')
+	from := 0 // of what goes as it is
+	for i := jsonPlain(s); i < len(s); {
+		var e string
+		size := 1
+		if c := s[i]; c < utf8.RuneSelf {
+			e = jsonEscaped[c]
+		} else {
+			var r rune
+			r, size = utf8.DecodeRuneInString(s[i:])
+			if r == utf8.RuneError && size == 1 {
+				e = jsonBadByte
+			} else if r == '\u2028' || r == '\u2029' {
+				e = jsonSeparators[r-'\u2028']
+			}
+		}
+		if e != "" {
+			b = append(append(b, s[from:i]...), e...)
+			from = i + size
+		}
+		i += size
+	}
+	return append(append(b, s[from:]...), '"')
+}
+
+// jsonAnyLen is how many bytes json.Marshal prints v as, for what decoders make: nil, strings, bools, ints, finite
+// float64s, and []any and map[string]any of them nested at most 64 deep. ok is false for anything else.
+func jsonAnyLen(v any, depth int) (n int, ok bool) {
+	var num [32]byte
+	switch x := v.(type) {
+	case nil:
+		return len("null"), true
+	case string:
+		return jsonStrLen(x), true
+	case bool:
+		if x {
+			return len("true"), true
+		}
+		return len("false"), true
+	case int:
+		return len(strconv.AppendInt(num[:0], int64(x), 10)), true
+	case int64:
+		return len(strconv.AppendInt(num[:0], x, 10)), true
+	case float64: // as encoding/json prints it: exponents for the very small and large, without a leading 0 (e-7)
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return 0, false
+		}
+		f := byte('f')
+		if a := math.Abs(x); a != 0 && (a < 1e-6 || a >= 1e21) {
+			f = 'e'
+		}
+		b := strconv.AppendFloat(num[:0], x, f, -1, 64)
+		if n := len(b); f == 'e' && n >= 4 && b[n-4] == 'e' && b[n-3] == '-' && b[n-2] == '0' {
+			return n - 1, true
+		}
+		return len(b), true
+	case []any:
+		if x == nil || depth >= 64 {
+			return len("null"), x == nil
+		}
+		n = len("[]") + max(len(x)-1, 0)
+		for _, y := range x {
+			m, ok := jsonAnyLen(y, depth+1)
+			if !ok {
+				return 0, false
+			}
+			n += m
+		}
+		return n, true
+	case map[string]any:
+		if x == nil || depth >= 64 {
+			return len("null"), x == nil
+		}
+		n = len("{}") + max(len(x)-1, 0)
+		for k, y := range x {
+			m, ok := jsonAnyLen(y, depth+1)
+			if !ok {
+				return 0, false
+			}
+			n += jsonStrLen(k) + len(":") + m
+		}
+		return n, true
+	}
+	return 0, false
 }
 
 func rcvNanos(ns int64) string {
@@ -631,6 +852,23 @@ func rcvNanos(ns int64) string {
 		return ""
 	}
 	return time.Unix(0, ns).UTC().Format(time.RFC3339Nano)
+}
+
+// rcvNanosLen is len(rcvNanos(ns)): 2006-01-02T15:04:05Z, with the fraction of a second it has, its zeros cut. Years
+// are 1970 to 2262.
+func rcvNanosLen(ns int64) int {
+	if ns <= 0 {
+		return 0
+	}
+	frac := ns % 1e9
+	if frac == 0 {
+		return len("2006-01-02T15:04:05Z")
+	}
+	n := len("2006-01-02T15:04:05.999999999Z")
+	for ; frac%10 == 0; frac /= 10 {
+		n--
+	}
+	return n
 }
 
 // rcvCut cuts a line to rcvMaxLine bytes (a rune cut in half is replaced when printed).

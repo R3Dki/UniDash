@@ -8,6 +8,8 @@ import (
 	"maps"
 	"strconv"
 	"strings"
+	"sync"
+	"unicode/utf8"
 )
 
 // loki decodes a push request: JSON, or protobuf (logproto.PushRequest) compressed with snappy.
@@ -31,7 +33,7 @@ func (c *rcvConfig) loki(body []byte, proto bool) ([]rcvEntry, error) {
 		for _, v := range st.Values {
 			var ns, line string
 			var meta map[string]string
-			if len(v) < 2 || json.Unmarshal(v[0], &ns) != nil || json.Unmarshal(v[1], &line) != nil ||
+			if len(v) < 2 || rcvJSONString(v[0], &ns) != nil || rcvJSONString(v[1], &line) != nil ||
 				len(v) > 2 && json.Unmarshal(v[2], &meta) != nil {
 				return nil, errors.New(`values must be ["<unix nanoseconds>", "line"] or ["<unix nanoseconds>", "line", {metadata}]`)
 			}
@@ -48,11 +50,52 @@ func (c *rcvConfig) loki(body []byte, proto bool) ([]rcvEntry, error) {
 	return es, nil
 }
 
+// rcvJSONString is json.Unmarshal of raw into s, without its machinery for the strings most values are: valid UTF-8
+// without control characters, escapes of one character (\", \\, \/, \b, \f, \n, \r, \t) at most.
+func rcvJSONString(raw []byte, s *string) error {
+	n := len(raw)
+	if n < 2 || raw[0] != '"' || raw[n-1] != '"' || !utf8.Valid(raw) {
+		return json.Unmarshal(raw, s)
+	}
+	in, escapes := raw[1:n-1], 0
+	for i := 0; i < len(in); i++ {
+		if c := in[i]; c < 0x20 || c == '"' {
+			return json.Unmarshal(raw, s)
+		} else if c == '\\' {
+			if i++; i == len(in) || rcvUnescape[in[i]] == 0 { // \u, or not JSON
+				return json.Unmarshal(raw, s)
+			}
+			escapes++
+		}
+	}
+	if escapes == 0 {
+		*s = string(in)
+		return nil
+	}
+	var b strings.Builder
+	b.Grow(len(in) - escapes)
+	for i := 0; i < len(in); i++ {
+		if c := in[i]; c != '\\' {
+			b.WriteByte(c)
+		} else {
+			i++
+			b.WriteByte(rcvUnescape[in[i]])
+		}
+	}
+	*s = b.String()
+	return nil
+}
+
+// rcvUnescape is what each JSON escape of one character stands for (0: it isn't one).
+var rcvUnescape = [256]byte{'"': '"', '\\': '\\', '/': '/', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t'}
+
 // lokiStream is the part of each line a stream's labels give, which its lines share, and how many bytes it prints as.
+// It takes labels, the decoder's own.
 func (c *rcvConfig) lokiStream(labels map[string]string) (rcvEntry, int) {
-	e := rcvEntry{Labels: maps.Clone(labels)}
+	e := rcvEntry{Labels: labels}
 	c.keep(&e)
-	return e, rcvJSONLen(e)
+	n, _ := e.jsonLen()
+	return e, n
 }
 
 // rcvSpend counts an entry of n bytes (with what it shares) against what a request may print as, and the entries
@@ -69,7 +112,7 @@ func rcvSpend(spent *int, n, before int) error {
 
 func rcvLokiEntry(base rcvEntry, ns int64, line string, meta map[string]string) rcvEntry {
 	e := base
-	e.TS, e.Line = rcvNanos(ns), rcvCut(line)
+	e.ns, e.Line = ns, rcvCut(line)
 	if len(meta) > 0 {
 		e.Fields = maps.Clone(base.Fields)
 		if e.Fields == nil {
@@ -82,21 +125,44 @@ func rcvLokiEntry(base rcvEntry, ns int64, line string, meta map[string]string) 
 	return e
 }
 
+// rcvRaws are buffers for decompressed Loki pushes, reused: the entries made of one copy what they keep.
+var rcvRaws = sync.Pool{New: func() any { return new([]byte) }}
+
 // lokiProto decodes PushRequest{streams=1: StreamAdapter{labels=1, entries=2: EntryAdapter{
 // timestamp=1: Timestamp{seconds=1, nanos=2}, line=2, structuredMetadata=3: {name=1, value=2}}}}.
 func (c *rcvConfig) lokiProto(body []byte) ([]rcvEntry, error) {
-	raw, err := rcvSnappy(body, rcvMaxBody)
+	buf := rcvRaws.Get().(*[]byte)
+	raw, err := rcvSnappyTo(*buf, body, rcvMaxBody)
+	defer func() {
+		if cap(raw) > cap(*buf) && cap(raw) <= 4<<20 { // the usual pushes' (1 MB batches); bigger ones aren't held
+			*buf = raw
+		}
+		rcvRaws.Put(buf)
+	}()
 	if err != nil {
 		return nil, err
 	}
-	var es []rcvEntry
+	n := 0 // entries, counted first so es is made once; the walk below finds what's wrong, in its order
+	rcvPB(raw, func(num int, _ uint64, stream []byte) error {
+		if num == 1 {
+			rcvPB(stream, func(num int, _ uint64, _ []byte) error {
+				if num == 2 {
+					n++
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	es := make([]rcvEntry, 0, min(n, rcvLim().Items))
 	spent, entries := 0, 0
+	var ens [][]byte // a stream's entries
 	err = rcvPB(raw, func(num int, _ uint64, stream []byte) error {
 		if num != 1 {
 			return nil
 		}
 		var labels string
-		var ens [][]byte
+		ens = ens[:0]
 		if err := rcvPB(stream, func(num int, _ uint64, b []byte) error {
 			switch num {
 			case 1:
@@ -202,13 +268,19 @@ func rcvParseLabels(s string) (map[string]string, error) {
 }
 
 // rcvSnappy decodes a snappy block (not the framed format), refusing more than max bytes.
-func rcvSnappy(src []byte, max int) ([]byte, error) {
+func rcvSnappy(src []byte, max int) ([]byte, error) { return rcvSnappyTo(nil, src, max) }
+
+// rcvSnappyTo is rcvSnappy into buf's memory, when it's big enough.
+func rcvSnappyTo(buf, src []byte, max int) ([]byte, error) {
 	bad := errors.New("bad snappy data")
 	n, k := binary.Uvarint(src)
 	if k <= 0 || n > uint64(max) {
 		return nil, bad
 	}
-	src, dst := src[k:], make([]byte, 0, n)
+	src, dst := src[k:], buf[:0]
+	if cap(dst) < int(n) {
+		dst = make([]byte, 0, n)
+	}
 	for len(src) > 0 {
 		tag := src[0]
 		var length, offset int
@@ -251,8 +323,10 @@ func rcvSnappy(src []byte, max int) ([]byte, error) {
 		if offset <= 0 || offset > len(dst) || len(dst)+length > int(n) {
 			return nil, bad
 		}
-		for range length { // byte by byte: a copy may overlap what it writes
-			dst = append(dst, dst[len(dst)-offset])
+		for length > 0 { // at most offset bytes at a time: a copy may overlap what it writes
+			from := len(dst) - offset
+			k := min(length, offset)
+			dst, length = append(dst, dst[from:from+k]...), length-k
 		}
 	}
 	if len(dst) != int(n) {

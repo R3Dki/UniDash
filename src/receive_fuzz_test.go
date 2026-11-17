@@ -27,11 +27,36 @@ func FuzzOTLPLogs(f *testing.F) {
 	f.Add(otlpLogsT(3, "v", 4, 2), true)
 	f.Add([]byte(`{"resourceLogs":[{"scopeLogs":[{"logRecords":[{"body":{"arrayValue":{"values":[{"kvlistValue":{"values":[{"key":"a","value":{"intValue":1}}]}}]}}}]}]}]}`), false)
 	f.Fuzz(func(t *testing.T, b []byte, proto bool) {
+		var es []rcvEntry
 		boundedT(t, "otlp logs", rcvFuzzMost(len(b)), rcvFuzzTime, func() {
-			if es, err := otlpCfgT.otlp(b, proto); err == nil {
+			var err error
+			if es, err = otlpCfgT.otlp(b, proto); err == nil {
 				rcvFuzzOut().emit(es)
 			}
 		})
+		countedT(t, es)
+	})
+}
+
+// countedT fails unless each entry's bytes counted for the quota (jsonLen) are those it prints as.
+func countedT(t *testing.T, es []rcvEntry) {
+	t.Helper()
+	for _, e := range es {
+		b, err := printedT(e)
+		if n, ok := e.jsonLen(); n != len(b) || ok != (err == nil) {
+			t.Fatalf("%+v: counted %d %v, printed %d %v: %s", e, n, ok, len(b), err, b)
+		}
+	}
+}
+
+func FuzzRcvEntryLen(f *testing.F) {
+	f.Add("GET / 200", "", "warn", "host", "web1", 0.5, int64(-3), int64(1700000000000000005))
+	f.Add("bad \xff\xfe \u2028 <&> \x00\x1f\"\\ 日本", "2026-11-17T10:00:00Z", "\xff", "<k>", "a\x00b", 1e21, int64(1)<<60, int64(-1))
+	f.Add("", "x", "", "", "", 1e-7, int64(0), int64(0))
+	f.Fuzz(func(t *testing.T, line, ts, level, k, v string, x float64, i, ns int64) {
+		countedT(t, []rcvEntry{{TS: ts, Line: line, Level: level, Labels: map[string]string{k: v, "job": line}, ns: ns,
+			Fields: map[string]any{k: line, "x": x, "i": i, "a": []any{v, x, nil, true, i, []any{}}, "m": map[string]any{v: k, "e": map[string]any{}}}},
+			{Line: line, Level: level, ns: ns}, {TS: ts, Labels: map[string]string{v: k}}})
 	})
 }
 
@@ -86,15 +111,18 @@ func FuzzLoki(f *testing.F) {
 	f.Add(raw, uint8(1))          // protobuf, snappied here: the fuzzer works on the protobuf
 	f.Add(lokiProtoT(), uint8(2)) // snappy as it comes
 	f.Fuzz(func(t *testing.T, b []byte, mode uint8) {
+		var es []rcvEntry
 		boundedT(t, "loki", rcvFuzzMost(len(b)), rcvFuzzTime, func() {
 			body := b
 			if mode%3 == 1 {
 				body = snappyLiteralT(b)
 			}
-			if es, err := lokiCfgT.loki(body, mode%3 != 0); err == nil {
+			var err error
+			if es, err = lokiCfgT.loki(body, mode%3 != 0); err == nil {
 				rcvFuzzOut().emit(es)
 			}
 		})
+		countedT(t, es)
 	})
 }
 

@@ -332,18 +332,45 @@ func detectLevel(line string) string {
 	return "unknown"
 }
 
-// frame is the line as widgets get it.
+// frame is the line as widgets get it. Without fields, as most lines are, it's printed here as json.Marshal prints it
+// (a busy push's last lines get one each); TestFrame holds it to that.
 func (l *parsedLine) frame() []byte {
-	labels := maps.Clone(l.labels)
-	delete(labels, "level")
-	b, _ := json.Marshal(struct {
-		TS     string            `json:"ts"`
-		Line   string            `json:"line"`
-		Level  string            `json:"level"`
-		Labels map[string]string `json:"labels,omitempty"`
-		Fields json.RawMessage   `json:"fields,omitempty"`
-	}{time.Unix(0, l.ts).UTC().Format(time.RFC3339Nano), l.line, l.labels["level"], labels, l.fields})
-	return b
+	if len(l.fields) > 0 { // json.Marshal checks and compacts them
+		labels := maps.Clone(l.labels)
+		delete(labels, "level")
+		b, _ := json.Marshal(struct {
+			TS     string            `json:"ts"`
+			Line   string            `json:"line"`
+			Level  string            `json:"level"`
+			Labels map[string]string `json:"labels,omitempty"`
+			Fields json.RawMessage   `json:"fields,omitempty"`
+		}{time.Unix(0, l.ts).UTC().Format(time.RFC3339Nano), l.line, l.labels["level"], labels, l.fields})
+		return b
+	}
+	var some [8]string
+	keys := some[:0]
+	for k := range l.labels {
+		if k != "level" {
+			keys = append(keys, k)
+		}
+	}
+	slices.Sort(keys)
+	b := append(make([]byte, 0, 80+len(l.line)*9/8+48*len(keys)), `{"ts":"`...)
+	b = time.Unix(0, l.ts).UTC().AppendFormat(b, time.RFC3339Nano)
+	b = appendJSONString(append(b, `","line":`...), l.line)
+	b = appendJSONString(append(b, `,"level":`...), l.labels["level"])
+	for i, k := range keys {
+		if i == 0 {
+			b = append(b, `,"labels":{`...)
+		} else {
+			b = append(b, ',')
+		}
+		b = appendJSONString(append(appendJSONString(b, k), ':'), l.labels[k])
+	}
+	if len(keys) > 0 {
+		b = append(b, '}')
+	}
+	return append(b, '}')
 }
 
 // ---- the store

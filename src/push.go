@@ -8,6 +8,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -70,13 +71,14 @@ func (s *Server) pushHandler(kind string) http.HandlerFunc {
 			http.Error(w, err.Error(), status)
 			return
 		}
-		js, size, printed := make([][]byte, len(es)), 0, true // each entry as stored, labels and fields too, for the bytes quota
+		// Each entry's bytes as printed, labels and fields too, for the bytes quota: counted, not printed. The decoders
+		// kept the configured labels already (keep), with this c.
+		sizes, size, printed := make([]int, len(es)), 0, true
 		for i := range es {
-			c.keep(&es[i])
-			var err error
-			js[i], err = json.Marshal(es[i])
-			printed = printed && err == nil
-			size += len(js[i])
+			var ok bool
+			sizes[i], ok = es[i].jsonLen()
+			printed = printed && ok
+			size += sizes[i]
 		}
 		if err := s.pushQuota(u.inOrg(), name, u, len(es), size); err != nil { // quota.go
 			http.Error(w, err.Error(), http.StatusTooManyRequests)
@@ -87,13 +89,18 @@ func (s *Server) pushHandler(kind string) http.HandlerFunc {
 		for start := 0; start < len(es); { // messages under the size limit, as the receivers print them
 			n, size := 0, 0
 			for start+n < len(es) && (n == 0 || size < rcvBatch) {
-				size += len(js[start+n])
+				size += sizes[start+n]
 				n++
 			}
 			if ls := s.hub.logs.Load(); printed && ls != nil && ls.spec(pushModule) != nil {
 				s.hub.saveLines(ls, f, pushedLines(es[start:start+n], time.Now().UnixNano(), s.hub.rules.Load().MaxLogLine))
-			} else { // {"lines":[…]} from the entries printed above: what json.Marshal of the map prints
-				s.hub.publish(f, append(append([]byte(`{"lines":[`), bytes.Join(js[start:start+n], []byte(","))...), "]}"...))
+			} else { // {"lines":[…]} of the entries printed: what json.Marshal of the map prints
+				js := make([][]byte, n)
+				for i := range js {
+					es[start+i].dated()
+					js[i], _ = json.Marshal(es[start+i])
+				}
+				s.hub.publish(f, append(append([]byte(`{"lines":[`), bytes.Join(js, []byte(","))...), "]}"...))
 			}
 			start += n
 		}
@@ -112,37 +119,60 @@ func (s *Server) pushHandler(kind string) http.HandlerFunc {
 
 // pushedLines is what pushManifest.Logs.parse makes of {"lines": es} printed as JSON, pushHandler's message, without
 // printing and reading that JSON (a third of a busy push's work). Strings come out valid UTF-8, an invalid byte
-// becoming U+FFFD, as json.Marshal makes them. TestPushedLines holds it to parse.
+// becoming U+FFFD, as json.Marshal makes them. A time the decoder left as a number (ns) is the time printing it and
+// reading it back gives. TestPushedLines holds it to parse.
 func pushedLines(es []rcvEntry, now int64, maxLine int) []parsedLine {
 	sp := pushManifest.Logs // its labels' paths are "": each one is in the entry's labels
 	out := make([]parsedLine, len(es))
+	var same *rcvEntry // the entry whose labels made the line before's, when they made no fields
 	for i := range es {
 		e := &es[i]
-		l := parsedLine{labels: map[string]string{}, ts: now, line: jsonValid(e.Line)}
-		if ts, ok := parseLogTime(e.TS); ok {
+		l := parsedLine{ts: now, line: jsonValid(e.Line)}
+		ts, ok := e.ns, e.ns > 0
+		if e.TS != "" {
+			ts, ok = parseLogTime(e.TS)
+		}
+		if ok {
 			l.ts = min(ts, now+int64(futureLog))
 		}
-		fields := map[string]any{}
-		for name := range sp.Labels {
-			if v, ok := e.Labels[name]; ok {
-				if v = jsonValid(v); v != "" && len(v) <= 128 && !strings.ContainsRune(v, 0) {
-					l.labels[name] = v
-				} else if v != "" {
-					fields[name] = v // too long for a label, or with a character labels can't hold
+		level := normLevel(jsonValid(e.Level))
+		if level == "" {
+			level = detectLevel(l.line)
+		}
+		var fields map[string]any // made when there are some
+		field := func(k string, v any) {
+			if fields == nil {
+				fields = map[string]any{}
+			}
+			fields[k] = v
+		}
+		if same != nil && out[i-1].labels["level"] == level && (sameMap(e.Labels, same.Labels) || maps.Equal(e.Labels, same.Labels)) {
+			l.labels = out[i-1].labels // a stream's lines share one map: what takes lines only reads their labels
+		} else {
+			l.labels, same = map[string]string{"level": level}, nil
+			for name := range sp.Labels {
+				if v, ok := e.Labels[name]; ok {
+					if v = jsonValid(v); v != "" && len(v) <= 128 && !strings.ContainsRune(v, 0) {
+						l.labels[name] = v
+					} else if v != "" {
+						field(name, v) // too long for a label, or with a character labels can't hold
+					}
 				}
 			}
-		}
-		for k, v := range e.Labels {
-			if _, ok := sp.Labels[k]; !ok {
-				fields[k] = jsonValid(v)
+			for k, v := range e.Labels {
+				if _, ok := sp.Labels[k]; !ok {
+					field(k, jsonValid(v))
+				}
+			}
+			if fields == nil {
+				same = e
 			}
 		}
-		maps.Copy(fields, e.Fields)
+		for k, v := range e.Fields {
+			field(k, v)
+		}
 		if len(fields) > 0 {
 			l.fields, _ = json.Marshal(fields)
-		}
-		if l.labels["level"] = normLevel(jsonValid(e.Level)); l.labels["level"] == "" {
-			l.labels["level"] = detectLevel(l.line)
 		}
 		if maxLine > 0 && len(l.line) > maxLine {
 			l.line = cutUTF8(l.line, maxLine) + "…"
@@ -150,6 +180,11 @@ func pushedLines(es []rcvEntry, now int64, maxLine int) []parsedLine {
 		out[i] = l
 	}
 	return out
+}
+
+// sameMap says whether a and b are one map, not only equal ones: the decoders give a stream's entries one.
+func sameMap(a, b map[string]string) bool {
+	return reflect.ValueOf(a).UnsafePointer() == reflect.ValueOf(b).UnsafePointer()
 }
 
 // jsonValid is s as json.Marshal prints it and json.Unmarshal reads it back: each invalid UTF-8 byte is U+FFFD.

@@ -207,6 +207,14 @@ var lokiWantT = []rcvEntry{
 		Fields: map[string]any{"filename": "/var/log/x.log"}},
 }
 
+// datedT is es as receivers print them: their times made from ns.
+func datedT(es []rcvEntry) []rcvEntry {
+	for i := range es {
+		es[i].dated()
+	}
+	return es
+}
+
 func lokiProtoT() []byte {
 	e1 := catT(pbLenT(1, catT(pbVarT(1, 1700000000), pbVarT(2, 5))), pbStrT(2, "hello"), pbLenT(3, catT(pbStrT(1, "trace_id"), pbStrT(2, "abc"))))
 	e2 := catT(pbLenT(1, pbVarT(1, 1700000001)), pbStrT(2, "world"))
@@ -224,7 +232,7 @@ func TestReceiveLoki(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", tt.name, err)
 		}
-		if g, w := jsonT(t, got), jsonT(t, lokiWantT); g != w {
+		if g, w := jsonT(t, datedT(got)), jsonT(t, lokiWantT); g != w {
 			t.Errorf("%s:\n got %s\nwant %s", tt.name, g, w)
 		}
 	}
@@ -323,7 +331,7 @@ func TestReceiveOTLP(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", tt.name, err)
 		}
-		if g, w := jsonT(t, got), jsonT(t, otlpWantT); g != w {
+		if g, w := jsonT(t, datedT(got)), jsonT(t, otlpWantT); g != w {
 			t.Errorf("%s:\n got %s\nwant %s", tt.name, g, w)
 		}
 	}

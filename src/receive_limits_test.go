@@ -129,8 +129,8 @@ func TestSpanSharedResource(t *testing.T) {
 	if !errors.As(err, &d) || d.n != 0 || d.cut != 400 || len(got) != 400 {
 		t.Fatalf("%d spans: %v", len(got), err)
 	}
-	if mapPtrT(got[0].Resource) != mapPtrT(got[399].Resource) || rcvJSONLen(got[0].Resource) > spanMaxBytes/4+1<<10 {
-		t.Errorf("resource of %d bytes, shared %v", rcvJSONLen(got[0].Resource), mapPtrT(got[0].Resource) == mapPtrT(got[399].Resource))
+	if size := len(jsonT(t, got[0].Resource)); mapPtrT(got[0].Resource) != mapPtrT(got[399].Resource) || size > spanMaxBytes/4+1<<10 {
+		t.Errorf("resource of %d bytes, shared %v", size, mapPtrT(got[0].Resource) == mapPtrT(got[399].Resource))
 	}
 	// One within them, printed with too many spans, refuses those past 64 MB.
 	got, err = otlpTraces(traces(3, 32<<10, 1000), true)
