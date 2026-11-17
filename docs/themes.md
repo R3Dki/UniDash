@@ -30,7 +30,7 @@ A dashboard's export (*Menu → Export this dashboard*) carries its theme along.
 ## Making a theme
 
 1. In *Dashboard settings → Style*, press **Template**. You get `unidash-theme.css`, UniDash's own look. It's the
-   same file as `web/theme.css` in the source.
+   same file as `src/web/theme.css` in the source.
 2. Rename it, open it in any text editor and set the name in the comment at the top:
 
    ```css
@@ -123,7 +123,7 @@ The grid's own variables, `--cols`, `--row` and `--gap`, belong to each dashboar
 
 From the bottom up, each layer winning over the ones below it:
 
-1. **UniDash's own look**, `web/theme.css` (the template) for the variables and `web/style.css` for everything else.
+1. **UniDash's own look**, `src/web/theme.css` (the template) for the variables and `src/web/style.css` for everything else.
 2. **The imported theme**, if the dashboard has one.
 3. **The style settings** in *Dashboard settings*: the preset, accent, card opacity, corners, blur, font, background,
    and the text and card colors. Each only applies once you set it, and is set on the page itself, so it wins over a
@@ -133,6 +133,10 @@ From the bottom up, each layer winning over the ones below it:
 
 So a theme sets the look, the style settings adjust it, and custom CSS has the last word on everything except the
 style settings' variables.
+
+The imported theme and custom CSS are switched off while *Server settings* (or *Organization settings*) or the
+assistant's panel is open: whoever may edit a dashboard mustn't be able to restyle what an admin reads and presses
+there. The style settings stay, so those keep the dashboard's colors.
 
 ## Tips
 

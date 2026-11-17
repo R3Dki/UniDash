@@ -40,6 +40,24 @@ program was) and a value (CPU time, bytes, objects, waits). UniDash keeps them i
   holder of the *compact* lease merges the bucket's chunks.
 - **Limits**: a profile over *Longest profile* (4 MB uncompressed; 1 MB on Small, under *Server settings → Rules →
   Traces and profiles*) is refused with that reason, and organizations and users may have *Profile bytes a second*.
+  Profiles come from anyone who can reach a receiver without a push key, so their size is checked by what they would
+  turn into, not only by the bytes that came:
+  - A gzipped profile is unzipped no further than *Longest profile* on UniDash's own port (before it's decoded), and
+    16 MB on a receiver, which has no rules; a JFR recording no further than 16 MB either way.
+  - One push's profiles together may come to 256 times the push's own size and 1 MB more, unzipped (and in the store,
+    split by sample type), but no more than 32 × *Longest profile* or 128 MB. Past that the rest are refused: send
+    fewer at a time. Real profiles zip about 5 to 1, so this only stops ones made to blow up.
+  - A pprof has at most 16 sample types, a million samples, 4096 locations in a sample and 64 lines (functions
+    inlined into each other) in a location, and at most 8 frames per byte past the first 64K: a frame is a line of a
+    sample's location, as a flame graph draws it. A profile past one of these is refused with the reason. Stored
+    profiles are held to the same when read, so one that's past them is left out of flame graphs and merges.
+  - OTLP profiles: a stack has at most 4096 locations, and what a request's samples make as pprofs counts against
+    the push (a stack shared by many samples is one copy per sample in a pprof).
+  - JFR recordings: a chunk decodes to at most twice as many values as it has bytes, and a constant pool entry is
+    followed at most 8 deep, so one that refers to itself is only text that's empty.
+  - Flame graphs (and Pyroscope's trees) are built with at most a million nodes, and draw a stack at most 4096 frames
+    deep: past either, the rest of a stack goes into an `other` node. `max_nodes` then holds even when many nodes are
+    the same size, keeping callers first.
 
 ## Getting profiles in
 

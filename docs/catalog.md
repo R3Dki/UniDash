@@ -122,10 +122,14 @@ sudo unidash policy untrust amuDr1pmv9mO…=
 {
   "enforce": true,
   "modules": { "system": { "version": "1.1.0", "capabilities": ["read"], "sha256": "…" } },
-  "trust": [{ "publisher": "Tony", "key": "amuDr1pmv9mO…=" }],
-  "updates": "server"
+  "trust": [{ "publisher": "Tony", "key": "amuDr1pmv9mO…=" },
+            { "publisher": "UniDash", "key": "RiPxr/y1ucWi…=", "releases": true }],
+  "updates": "signed"
 }
 ```
+
+`-releases` (`"releases": true`) trusts a key for [agent versions](#agent-updates) instead of modules; a key can hold
+both roles only as two entries. `untrust` drops a key in both.
 
 A module runs on that machine when its signature by a trusted key holds, **or** root approved its files as they are
 (`unidash module install`, as before). Everything else is blocked with the reason: not approved, signed by a key the
@@ -154,14 +158,18 @@ The page refreshes every 5 seconds.
 ones; the list is fixed when it starts) and the **first stage**: a number of agents, or a percentage of them (0: all at
 once). The first stage's agents get it; the rest only once every one of those is **healthy**, that is, connected again
 with the module at the new version and not blocked. If any agent refuses or fails, in either stage, the roll-out
-**pauses**: *Resume* goes on (with the rest, if it was the first stage), *Roll back* undoes it.
+**pauses**: *Resume* goes on (with the rest, if it was the first stage), *Roll back* undoes it. Once every agent is
+through it is **done**, or **failed** if no agent installed it.
 
 On each agent:
 
 1. The server sends `{"install": "<module>", "version": "<v>"}` over the agent's connection.
-2. The agent fetches the module's files from the server, as a tar, over the same (pinned) connection.
+2. The agent fetches the module's files from the server, as a tar, over the same (pinned) connection, which must be
+   **HTTPS**: an agent on plain HTTP refuses, since anyone on the way could send it a module.
 3. It checks them against **its own** local policy: a trusted publisher's valid signature, or root's approval of
-   exactly those files. It also refuses modules that don't run on agents or need modules it doesn't have.
+   exactly those files. It also refuses modules that don't run on agents or need modules it doesn't have, and a
+   version older than the one it runs, even a signed one, unless root allows that (`sudo unidash policy downgrades
+   allow`): an old version may have a bug fixed since. *Roll back* is the way back.
 4. It puts the module in its state folder, `/var/lib/unidash-agent/installed/<module>`, keeping the copy it replaces
    in `installed/.prev`, and restarts to load it. It checks the policy again when loading, every time it starts.
 
@@ -176,31 +184,54 @@ forgets one that's over. Only one roll-out of a module runs at a time.
 An agent that doesn't run as the systemd service (no state folder) can't install modules this way: use
 `unidash module install` there.
 
+**An agent whose local policy is off (`unidash policy off`) or missing checks nothing in step 3**: it installs and runs
+any module the server sends, signed or not, as its own user. That trusts the server, and every server admin, with code
+execution on the machine; keep the policy on wherever roll-outs reach. A rolled-out module that needs the shutdown rule
+(the `power` capability) or the journal (`requires: journalctl`) gets them once root runs `sudo unidash policy
+privileges` on the agent.
+
+The server's widget for a module counts as high risk whatever its capabilities: `widget.js` runs in the browser of
+everyone who views it, with their permissions. The install question on *Server settings → Modules* says so.
+
 ## Agent updates
 
 The server keeps the release bundle's binaries for every CPU: `install.sh server` copies `bin/unidash-amd64`,
 `unidash-arm64`, `unidash-arm` and the bundle's `VERSION` into `/usr/local/lib/unidash/bin` (`serve -release DIR`
 points elsewhere). *Roll out agent 2026.12.01* offers that version to agents, in stages like a module.
 
-An agent takes it only if root said so on that machine:
+An agent takes it only if root said so on that machine. The recommended way takes only **signed** versions:
 
 ```bash
-sudo unidash policy updates server   # or: off, the default
+sudo unidash policy trust -releases -publisher UniDash KEY   # the release signer's public key
+sudo unidash policy updates signed                            # or: server (any version the server offers), off (the default)
 ```
+
+**Signing a release**: make a release key once with `unidash catalog keygen -out release.key` (keep it off the server),
+and build with `UNIDASH_RELEASE_KEY=release.key ./build.sh` (`UNIDASH_RELEASE_PUBLISHER` names the signer, default
+`UniDash`). It writes `bin/unidash-<arch>.sig` next to each binary: an ed25519 signature over the CPU, the version and
+the binary's sha256 (`unidash catalog sign-release -key FILE -version V BINARY...` does the same by hand). Without the
+variable it builds unsigned and says so. `install.sh server` copies the signatures with the binaries; the server checks
+each one, puts the valid ones in the roll-out and hands them to agents with the offer. The fleet page says whether the
+server's version is signed and by whom, and marks each agent roll-out *signed* or *unsigned*.
 
 Then:
 
 1. The server sends `{"update": "<version>"}`.
-2. The binary for the agent's CPU is fetched from the server over the **pinned HTTPS** connection; the server says its
+2. With `"updates": "signed"`, the agent (or the root updater) checks the offer's signature before fetching anything:
+   it must hold for this CPU, the offered version and sha256, by a key the policy trusts with `-releases` (a module
+   publisher's key doesn't count), and the version mustn't be older than the running one unless the policy allows
+   downgrades. Otherwise it refuses, and the roll-out shows why.
+3. The binary for the agent's CPU is fetched from the server over the **pinned HTTPS** connection; the server says its
    size and sha256 over that same connection, and the download must match both. An agent on plain HTTP refuses.
-3. The new binary must run on the machine and say it's the offered version (`unidash version`).
-4. It replaces `/usr/local/bin/unidash` in one step, keeping the old one as `unidash.old`, and the agent restarts.
-5. If the new version hasn't connected to the server within a minute, the old binary goes back and the agent restarts
+4. The new binary must run on the machine and say it's the offered version (`unidash version`).
+5. It replaces `/usr/local/bin/unidash` in one step, keeping the old one as `unidash.old`, and the agent restarts.
+6. If the new version hasn't connected to the server within a minute, the old binary goes back and the agent restarts
    on it; the roll-out shows the agent as failed, with why, and pauses.
 
 On connecting, each agent tells the server its binary's sha256; the roll-out records it, with the version, for each
 agent it updates (*from* on the fleet page). **Roll back** then sends `{"revert": "<that version>", "sha256": "<that
-sha256>"}`: the agent (or the root updater) checks the policy again, checks that the kept `unidash.old` has that
+sha256>"}`: the agent (or the root updater) checks the policy again (`signed` or `server`; the kept binary needs no
+signature, it passed the checks when it came), checks that the kept `unidash.old` has that
 sha256 and runs as that version, swaps the two binaries (so the new one is kept in turn), restarts, and goes forward
 again if the old version doesn't connect within a minute. Agents that already had the version before the roll-out
 are left as they are. Each shows *reverting*, then *rolled back* or *rollback failed* with why.
@@ -209,11 +240,11 @@ The agent's own user can't replace `/usr/local/bin/unidash`, so `install.sh agen
 `unidash-agent-update.path` watches a file in the agent's state folder, and when the agent touches it,
 `unidash-agent-update.service` runs `unidash update` as root. The updater trusts nothing the agent wrote: it reads the
 server's address, the token and the pin from root's `/etc/unidash/agent.env`, checks the policy, asks the server
-itself what it offers, and does steps 2 to 5. Its log: `journalctl -u unidash-agent-update`. So:
+itself what it offers, and does steps 2 to 6. Its log: `journalctl -u unidash-agent-update`. So:
 
 - The agent's `agent.env` needs the server's `https://` address and pin. An agent installed with a plain `http://`
   address that later moved to HTTPS by itself keeps that move in its own state folder, which root doesn't trust: run
-  `install.sh agent https://SERVER:8080 TOKEN PIN` again on it.
+  `install.sh agent https://SERVER:8080 PIN` again on it (it asks for the token).
 - On a machine that runs the server too (they share the binary), the updater refuses: update both with the bundle's
   `install.sh`.
 - An agent that runs as root, or from a binary its user may write, updates itself without the updater (and restarts by

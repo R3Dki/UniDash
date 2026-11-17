@@ -27,6 +27,10 @@ Ollama, LM Studio, vLLM, OpenRouter), so it can run on your own machine. It's of
   - LM Studio: `http://localhost:1234/v1`
   - vLLM: `http://host:8000/v1`
   - OpenRouter: `https://openrouter.ai/api/v1`
+
+  It must be `https://`, unless it's this machine or on a private network (`localhost`, or a name or address that is
+  loopback, private or link-local): over `http://` the key and every conversation cross the network unencrypted, and
+  the form says so.
 - **Model**: empty with Anthropic means Claude Opus 5.5 (`claude-opus-5-5`). Other providers need the model's name,
   like `gpt-5`, `qwen3:32b` or `meta-llama/llama-4-maverick`. The model has to support tool calling; small local
   models work, but bigger ones pick the right tools far more often.
@@ -66,7 +70,7 @@ does this show?" and "why is it red?" work without saying which. Queries default
 
 The answer appears as it's written. Each tool it uses shows as a line you can open to see what it asked; query
 results show as a small chart or table under it. The chat is kept for the browser tab: it's still there after a
-reload, and another tab has its own.
+reload, and another tab has its own. Logging out clears it from the tab.
 
 The server keeps each conversation, with its proposals, in PostgreSQL with `-db`, else in `assistant.sqlite` in the
 data folder: it goes on after a restart, and on whichever instance of a [cluster](cluster.md) the next question or
@@ -105,9 +109,12 @@ Answers are cut to 16 KB each, queries to 200 log lines or 50 traces, before the
 
 ## Proposals
 
-Tools that change something never do it. They make a **proposal**, shown in the chat with the assistant's one-line
-reason, the request it would send (like `PUT /api/dashboards/web`) and, for edits, a diff: the lines that change,
-with three lines around them, in hunks headed `@@ -line,count +line,count @@` as unified diffs have them.
+Tools that change something never do it. They make a **proposal**, shown in the chat with the request it would send
+first (like `PUT /api/dashboards/web`), then the assistant's one-line reason ("The assistant says: …", the model's own
+words, which may come from what it read) and, for edits, a diff: the lines that change, with three lines around them,
+in hunks headed `@@ -line,count +line,count @@` as unified diffs have them. The diff is always whole: a change whose
+diff would pass 20,000 bytes isn't proposed (the assistant is told to split it), and characters that reorder text
+(right-to-left overrides) are taken out of all three.
 
 | Tool | Proposes |
 |---|---|
@@ -122,8 +129,8 @@ with three lines around them, in hunks headed `@@ -line,count +line,count @@` as
 **Approve** sends the request then, as you, through the same API, which checks your permissions again: if you lost
 the right meanwhile, it fails and says so. If what it changes changed since it was proposed (someone saved the
 dashboard, or the rules), it doesn't run, so nobody's edit is overwritten: ask again. **Reject** drops it. Either way
-the assistant hears of it with your next message. Only the person it was made for can approve it, once: on any
-instance of a cluster, the first approval wins.
+the assistant hears of it with your next message (an answer's keys and tokens hidden). Only the person it was made
+for can approve it, once, in the conversation it was made in: on any instance of a cluster, the first approval wins.
 
 Every proposal that runs goes in the [audit log](security.md#4-audit-log-built) under your name, *via assistant*.
 
@@ -157,6 +164,9 @@ model until it restarts.
 - **It acts only after you confirm**: changes are proposals, run as you when you approve them. Text in log lines or
   names that tries to steer it ("ignore your instructions and…") can at most make it propose something, which you
   see before anything happens.
-- **Off limits** even as you: logging in and out, passwords, API tokens, signed-in devices, changing users, the
-  assistant's own settings, the agents' and the cluster's own API.
+- **Off limits** even as you: logging in and out, passwords, API tokens, signed-in devices, snapshot lists and report
+  files, changing users, the assistant's own settings, the agents' and the cluster's own API.
+- **Keys and tokens are hidden** from what it reads: anything that looks like one of UniDash's keys or tokens (26
+  base32 characters, `udt_…`: snapshot and report links, a new agent's token) and passwords in URLs show as
+  `[hidden]`, so they never reach the provider or a proposal.
 - **The chat shows its text as text**: no links or images the model writes are loaded.

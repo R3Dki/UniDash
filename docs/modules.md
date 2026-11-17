@@ -1,20 +1,135 @@
 # Making modules
 
-Everything a dashboard shows comes from a module: a small program that prints JSON, with an optional widget that
-draws it. This guide covers how modules work, how to write one, and how to give it widgets.
+Everything a dashboard shows comes from a module: a small program that prints JSON, and a `module.json` that says
+what it is, what to keep and how its widget looks. This page starts with a guide to making one (`unidash module
+new`, `dev`, `check` and `test`), then is the reference.
+
+**Guide**
+
+- [A first module](#a-first-module): make it, try it, check and test it, install it
+
+**Reference**
 
 - [How a module works](#how-a-module-works)
-- [A first module](#a-first-module)
 - [The run script](#the-run-script)
 - [module.json](#modulejson)
 - [Widgets](#widgets)
 - [Sizes and scaling](#sizes-and-scaling)
 - [Standard UI elements](#standard-ui-elements)
-- [Report layouts](#report-layouts)
+- [Layouts](#layouts)
 - [Talking to UniDash](#talking-to-unidash)
 - [History tables](#history-tables)
 - [Log modules](#log-modules)
+- [Trace and profile modules](#trace-and-profile-modules)
+- [Checking and testing](#checking-and-testing)
 - [Installing, approving and publishing](#installing-approving-and-publishing)
+
+## A first module
+
+### 1. Make it
+
+```bash
+unidash module new hello
+```
+
+writes a module that works as it is, in `./hello`:
+
+```
+hello/
+  module.json   what it is: name, a setting, the history it keeps, its widget's layout
+  run           a shell script that prints the load average every few seconds, a line of JSON each time
+  README.md     what it does, for whoever installs it
+  test.json     what unidash module test checks
+```
+
+`-kind` picks another start: `data` (the default: readings, with history), `log` (log lines, kept in the log store),
+`action` (a button that runs one of its actions) or `source` (a server source that runs every 10 seconds, added once
+per folder it counts, each with its own history). `-dir PATH` makes it in another folder than the current one. The
+folder's name is the module's id: lowercase letters, digits and dashes.
+
+`hello/run`:
+
+```sh
+#!/bin/sh
+every=${SETTING_EVERY:-5}
+while :; do
+	read -r one five _ </proc/loadavg
+	printf '{"load":%s,"load5":%s}\n' "$one" "$five"
+	sleep "$every"
+done
+```
+
+`hello/module.json`:
+
+```json
+{
+  "api": 1,
+  "name": "Hello",
+  "version": "0.1.0",
+  "description": "This machine's load average.",
+  "capabilities": ["read"],
+  "size": [4, 3],
+  "settings": [
+    { "key": "every", "label": "Seconds between readings", "hint": "Default 5" }
+  ],
+  "table": { "load": "real", "load5": "real" },
+  "layout": [
+    { "element": "stat", "label": "Load", "value": "load", "digits": 2, "sub": "5 minutes: {load5|2}" },
+    { "element": "chart", "series": [{ "key": "load", "label": "1 minute" }, { "key": "load5", "label": "5 minutes" }], "min": 0 }
+  ]
+}
+```
+
+Every line `run` prints is a message; `table` keeps `load` and `load5` as history, and `layout` draws the widget, on
+dashboards and in reports alike, with no JavaScript (see [Layouts](#layouts); a `widget.js` is for
+widgets that need more, see [Widgets](#widgets)).
+
+### 2. Try it
+
+```bash
+unidash module dev ./hello
+```
+
+starts a throwaway UniDash just for this module:
+
+```
+UniDash module dev: Hello (hello) from /home/me/hello, as the server source server/hello
+Open http://127.0.0.1:38211/dev/login/K7QX… to log in (once; the link then stops working)
+Watching /home/me/hello: saving a file reloads the module and the page. Ctrl-C stops and removes everything.
+```
+
+The link logs its browser in, with no password, and opens a dashboard with each of the module's widgets. Then
+change the files: each save loads the module again, as the server would, restarts its script and reloads the page
+(not while the dashboard is being edited). A change that doesn't load, like a typo in `module.json` or a `run` that
+isn't executable, is shown in the terminal and at the bottom of the page, and the module as it was keeps running
+until it's fixed. When the script fails, the terminal shows what it wrote on standard error, as its widget does.
+
+- `-settings every=2,mode=fast` gives the module settings, as *Server sources* or an agent's *Configure* would.
+- `-role agent` runs it on an agent instead of as a server source: a local agent in the same process, connected to
+  the dev instance and started again on every change; its feed is `dev/hello`. It's the default for modules with
+  `"runs": ["agent"]`.
+- `-port 8090` picks the port; by default it's a free one. It only listens on 127.0.0.1.
+
+The dev instance has nothing to do with a UniDash running on the machine: its data is in a temporary folder that
+Ctrl-C removes, it never reads or changes the local policy (`/etc/unidash/policy.json`), and the module runs without
+being approved, there only. Changing a history column's type needs a fresh start (Ctrl-C, then again).
+
+### 3. Check and test it
+
+```bash
+unidash module check ./hello
+unidash module test ./hello
+```
+
+`check` reads the module as the server would, plus an author's checks, without running it; `test` runs it, checks what
+it prints against its own `module.json` and the cases in `test.json`, and draws its widget to `preview.png`. Both exit
+with an error when something's wrong, for CI. A module just made with `new` passes both. See
+[Checking and testing](#checking-and-testing) for what they check, their flags and `test.json`.
+
+### 4. Install it
+
+On each machine that should run it, install it as root with `unidash module install ./hello`; or publish it in a
+catalog and install it from the web interface. See [Installing, approving and publishing](#installing-approving-and-publishing).
 
 ## How a module works
 
@@ -52,65 +167,7 @@ Buttons go the other way: a widget calls `this.act('shutdown')`, the server chec
 
 Each machine only runs modules that root approved there (see
 [Installing](#installing-approving-and-publishing)), so nothing in the web interface can add or change a script.
-
-## A first module
-
-A module that reports the load average every few seconds, with a widget that shows it as a gauge.
-
-`modules/load/run` (make it executable with `chmod +x run`):
-
-```sh
-#!/bin/sh
-while :; do
-	echo "{\"load\": $(cut -d' ' -f1 /proc/loadavg)}"
-	sleep "${SETTING_EVERY:-5}"
-done
-```
-
-`modules/load/module.json`:
-
-```json
-{
-  "name": "Load",
-  "version": "1.0.0",
-  "capabilities": ["read"],
-  "size": [3, 2],
-  "min": [2, 2],
-  "scale": "zoom",
-  "settings": [{ "key": "every", "label": "Seconds between updates", "hint": "Default 5" }],
-  "table": { "load": "real" }
-}
-```
-
-`modules/load/widget.js`:
-
-```js
-import * as ui from '/static/ui.js';
-
-export default class extends HTMLElement {
-  connectedCallback() {
-    this.gauge ||= ui.gauge(null, { label: 'Load', max: 8, warn: 4, bad: 6 });
-    this.replaceChildren(this.gauge);
-  }
-  push(data) {
-    this.gauge.set(data.load);
-  }
-}
-```
-
-To try it, point a local server at the folder that holds it. Without a policy file, modules aren't checked:
-
-```bash
-echo 'a-password' | unidash passwd -data ./data
-```
-
-```bash
-unidash serve -data ./data -modules ./modules -policy ./no-policy.json -tls=false
-```
-
-Open it, log in as `admin`, add a server source with the Load module, then put its widget on a dashboard. Changes to
-`widget.js` show when you reload the page; changes to `run` or `module.json` need the server restarted (or the agent,
-for an agent's modules).
+(`unidash module dev` runs a module without approval, but only in its own throwaway instance.)
 
 ## The run script
 
@@ -146,10 +203,18 @@ to keep things in (see [Keeping things](#keeping-things)). `$UNIDASH_URL` is the
 often a local one; for links people open (in a notification, say), a server source also gets `$UNIDASH_PUBLIC_URL`
 when the server has a public address (*Server settings → Login*).
 
+A server source of an organization other than the main one gets `UNIDASH_OUTBOUND=restricted`, unless a server admin
+ticked *May reach internal addresses* for it: the organization's admin chose where it connects, so it must not reach
+the server itself (its own addresses, loopback) or link-local addresses, where clouds answer with their metadata
+and credentials (`169.254.169.254`, `fd00:ec2::254`). A module that connects to addresses from its settings must
+honour it: check every address it connects to after resolving the name (and after redirects), not the name. The
+built-in `unidash probe` and `unidash load` do (see [docs/security.md](security.md#outbound-requests)).
+
 ## module.json
 
 ```json
 {
+  "api": 1,
   "name": "Load",
   "version": "1.0.0",
   "capabilities": ["read"],
@@ -174,7 +239,8 @@ when the server has a public address (*Server settings → Login*).
 
 | Field | |
 |---|---|
-| `name`, `version`, `description` | shown when installing and in the widget list |
+| `api` | the format of `module.json`: `1` is this one. Without it, a module is read as before formats had numbers (`check` says to add it); one written for a newer format than this UniDash reads is refused, saying it needs a newer UniDash |
+| `name`, `version`, `description` | shown when installing and in the widget list (two modules of the same name show their folder and version in *Add source*) |
 | `capabilities` | what it does, shown before installing (below) |
 | `requires` | programs it needs on the PATH; missing ones block it, saying which |
 | `depends` | modules it needs on the same machine |
@@ -189,7 +255,7 @@ when the server has a public address (*Server settings → Login*).
 | `history` | `{"key": ["check"]}`: text columns whose values keep points of their own as history is averaged (see [Keys](#history-tables)) |
 | `logs` | its messages are log lines, kept in the log store (see [Log modules](#log-modules)); not with `table` |
 | `traces`, `profiles` | it may print spans and profiles, kept in the log store too (see [Trace and profile modules](#trace-and-profile-modules)); not with `table` |
-| `report` | what its widget shows in [reports](reports.md), drawn without a browser (see [Report layouts](#report-layouts)); also on each of `widgets` |
+| `layout` | what its widget shows, on dashboards and in [reports](reports.md) (see [Layouts](#layouts)); also on each of `widgets`. `report` is its old name, still read |
 
 `capabilities` says what the module does, from this list: `read` (only reports data), `network` (contacts other hosts), `power` (wakes, shuts down or restarts machines), `control` (changes the machine: services, files, settings), `shell` (runs any command or opens a terminal) and `remote-desktop` (sees the screen or sends input). People see them before installing. Without the field, a module counts as `read`, or `control` if it has actions. `requires` lists programs it needs on the PATH; if one is missing, the module is blocked and says which. `depends` lists modules it needs on the same machine (see [Installing](#installing-approving-and-publishing)).
 
@@ -198,20 +264,28 @@ are missing until the next message.
 
 **Settings**: `key` (lowercase letters, digits and `_`), `label`, `hint`, `required`, and `secret` (never sent back
 to the browser), `options` (a list to choose from; empty means the first), `role` (`server` or `agent`: only shown,
-and only passed to the script, in that place) and `lines` (a box for several lines).
+and only passed to the script, in that place), `lines` (a box for several lines) and `independent` (for a secret:
+see below).
+
+A secret left blank when the source is saved keeps its saved value, but only while the other settings stay as they
+were: one may be where the secret goes (a URL next to a token), and whoever may edit the source could otherwise send
+the saved token to an address of their own. When another setting changes, the secret must be given again. Mark a
+secret `"independent": true` when it never goes where the other settings say, to keep it then too.
 
 **Actions**: `name`, `label`, `confirm` (asks first), `hidden` (no button; for other modules to call through the
 API) and `returns: "json"` (its output is data for the widget, checked to be JSON, not a message to show: all of
 standard output, up to 2 MB, with standard error kept apart for errors; printing `{"error": "…"}` and exiting non-zero
 makes that text the error). `cache` (seconds, up to 3600) is for data actions that only read, like a data source's
 `query`: an answer is reused that long for the same arguments, so a dashboard on many screens asks once per refresh,
-and pressing it isn't written to the audit log, since panels run it on every refresh. Users can be allowed or denied each action one by one under *Server settings → Users*.
+and pressing it isn't written to the audit log, since panels run it on every refresh. Users can be allowed or denied each action one by one under *Server settings → Users*. Visitors of a public dashboard with its buttons on press only actions that aren't `hidden`, and without arguments ([Dashboards](dashboards.md#sharing)): a button that needs `ARG_…` to do its job works for logged-in users only.
 
 ## Widgets
 
 `widget.js` exports a [custom element](https://developer.mozilla.org/docs/Web/API/Web_components/Using_custom_elements)
 class. UniDash defines it as a tag (`w-<module>`) and puts one in each card that shows the module. Without a
-`widget.js`, the card shows the latest message as a table.
+`widget.js`, the card draws the module's [layout](#layouts), or, without one, shows the latest message as a table. A
+module with both uses `widget.js` on dashboards and its layout in reports; `ui.layout(spec, this)` draws a layout inside
+a widget (see [Layouts](#layouts)).
 
 ### What a widget gets
 
@@ -470,16 +544,17 @@ ui.worldMap(traffic, { links, flow: 'comet', linkColor: '#22d3ee', flowColor: '#
 
 ### World map borders
 
-`web/world.json` is `countries-110m.json` from the [world-atlas](https://github.com/topojson/world-atlas) package, made from [Natural Earth](https://www.naturalearthdata.com)'s public domain data. Replace it with any TopoJSON or GeoJSON of countries with ISO ids for more detail. Without it, `worldMap` falls back to a simplified hand-drawn world where regions are continents.
+`src/web/world.json` is `countries-110m.json` from the [world-atlas](https://github.com/topojson/world-atlas) package, made from [Natural Earth](https://www.naturalearthdata.com)'s public domain data. Replace it with any TopoJSON or GeoJSON of countries with ISO ids for more detail. Without it, `worldMap` falls back to a simplified hand-drawn world where regions are continents.
 
-## Report layouts
+## Layouts
 
-[Reports](reports.md) are drawn by UniDash itself, without a browser, so a `widget.js` can't draw them. Instead,
-`module.json` says what the widget shows with `"report"`: a list of elements, top to bottom in its card, named and
-set like the [standard UI elements](#standard-ui-elements) (the same names and options, as JSON):
+`module.json` says what a widget shows with `"layout"`: a list of elements, top to bottom in its card, named and set
+like the [standard UI elements](#standard-ui-elements) (the same names and options, as JSON). The same layout draws
+the widget on dashboards, live, with no JavaScript, and in [reports](reports.md), which UniDash draws itself without a
+browser:
 
 ```json
-"report": [
+"layout": [
   { "element": "bar", "label": "CPU", "value": "cpu", "detail": "{cpu|0}% · load {load.0}", "warn": 70, "bad": 90 },
   { "element": "bar", "label": "Memory", "value": "mem", "detail": "{memUsed|kb} / {memTotal|kb}" },
   { "element": "keyValue", "items": [["CPU", "{temps.cpu|0}°C"], ["GPU", "{temps.gpu|0}°C"]], "when": "temps" },
@@ -488,30 +563,40 @@ set like the [standard UI elements](#standard-ui-elements) (the same names and o
 ]
 ```
 
-With several widgets, each in `widgets` can have its own `"report"`; one without uses the module's. A module without
-any shows its latest message as a table, and a log module its kept lines.
+With several widgets, each in `widgets` can have its own `"layout"`; one without uses the module's. A module without
+any shows its latest message as a table, and a log module its kept lines. `"report"` is the old name of `"layout"`,
+still read.
 
-**Data** comes from the feed as the report's dashboard has it, for the report's time range:
+**Data** comes from the feed: on a dashboard as it arrives, for the dashboard's time range; in a report as the
+report's dashboard has it, for the report's range.
 
-- `"value"` is a path into the feed's latest message: `"cpu"`, `"temps.cpu"`, `"load.0"` (an array's first item).
-- Text options (`text`, `label`, `detail`, `sub`, `unit` and the values in `items`) fill in `{path}` from the latest
-  message, with an optional format after `|`: a number of decimals (`{cpu|0}`), `bytes` or `kb` (a size in bytes or
-  kibibytes, written as `1.5 GB`), `duration` (seconds, as `3d 4h`), `time` (Unix seconds or milliseconds, or ISO
-  text, as a date and time), `day` (the same, as a weekday: `Mon`), `upper`, `series` (a series' labels as data
-  sources name it: `name{host="desk"}`). A missing value is `—`.
+- `"value"` is a path into the feed's latest message: `"cpu"`, `"temps.cpu"`, `"load.0"` (an array's first item). On a
+  dashboard each message updates the values in place.
+- Text options (`text`, `label`, `detail`, `sub`, `unit`, `empty`, `title`, the values in `items` and a button's
+  `args`) fill in `{path}` from the latest message, with an optional format after `|`: a number of decimals
+  (`{cpu|0}`), `bytes` or `kb` (a size in bytes or kibibytes, written as `1.5 GB`), `duration` (seconds, as `3d 4h`),
+  `time` (Unix seconds or milliseconds, or ISO text, as a date and time: `Nov 16 09:00`), `day` (the same, as a
+  weekday: `Mon`), `upper`, `series` (a series' labels as data sources name it: `name{host="desk"}`). A missing value
+  is `—`. Numbers are written as in English (`1,234.5`), with one decimal below 100 unless they're whole; values
+  without a format as JavaScript writes them (`1e+21`, `1.5e-7`), objects and lists as JSON with their keys in order.
 - `chart`, `sparkline`, `statusHistory` and `histogram` read their keys from the feed's **history** over the range
-  (the fields its `table` saves, like `cpu` or `temps.cpu`), or, without history, from the kept messages;
-  `stateTimeline` reads the kept messages, a state as long as it lasts.
+  (the fields its `table` saves, like `cpu` or `temps.cpu`, as `/api/history` gives them in 300 points), or, without
+  history, from the kept messages, at their `ts`, `time` or `t` (spread over the range when they have none);
+  `stateTimeline` reads the kept messages, a state as long as it lasts. On a dashboard they follow its time range,
+  and new messages join the history until it's loaded again (every minute for a range like *Last 6 hours*). Time
+  charts show the dashboard's annotations, as query panels do; `"annotations": false` leaves them out.
 - `"map"` turns a value into text and `"tones"` into a tone: `{ "true": "On", "false": "Off", "*": "Unknown" }`,
   a range of numbers as `"45-48"`, `*` for any other value (indicator, badge, stat, text, a table's column, a list
   item's `tones`).
-- `"when": "path"` draws the element only when that value is there (not missing, empty or `false`).
+- `"when": "path"` draws the element only when that value is there (not missing, `null`, empty text, an empty object
+  or `false`; `0` and an empty list count as there). On a dashboard elements come and go as it changes.
 - Lists: `table` and `list` take `"rows": "containers"`, a path to an array of objects, or `"rows": "*"`: the kept
   messages, newest first (with `"unique": "labels"`, only the newest of each value there: each series); table
-  columns are `{ "key", "label", "unit", "format", "type", "map" }` (`format` as after `|` above; `type: "check"` or `"badge"`), a list's
+  columns are `{ "key", "label", "unit", "format", "type", "map" }` (`format` as after `|` above; `type: "check"`,
+  `"badge"`, or `"time"`, which is the `time` format), a list's
   `"item"` is `{ "label", "sub", "value", "tone" }` with `{key}` placeholders from each object. A table can instead
   take a path to an array for each column, `{ "label": "High", "value": "daily.max", "unit": "°" }`: row *i* has item
-  *i* of each.
+  *i* of each. On a dashboard, lists of kept messages grow as they come.
 - `logs` shows the kept log lines (`{ ts, line, level, labels }`), with `"source"` naming the label shown before each
   line, like `"container"`.
 
@@ -525,6 +610,50 @@ alphabetical order; or `value`: a path to an object in the message, its keys in 
 drawn simplified), `flame` (`value`: a path to a flame graph's JSON), `alertList` (`rows`), `divider`, `empty`, and
 `row`, `col` and `grid` (`n` columns) holding more in `"items"`.
 
+**Buttons and inputs** are drawn only on dashboards; reports leave them out.
+
+```json
+{ "element": "row", "items": [
+  { "element": "select", "arg": "mode", "options": ["fast", "quiet"], "value": "mode", "label": "Mode" },
+  { "element": "input", "arg": "minutes", "type": "number", "value": "minutes" },
+  { "element": "button", "label": "Apply to {host}", "action": "apply", "args": { "host": "{host}" }, "confirm": true, "tone": "bad" }
+] }
+```
+
+- `button` presses one of the module's `actions` (`action`, by its name) with `args`, whose values may hold `{path}`
+  like text options, as `ARG_<KEY>`. `confirm: true` asks first (or a text to ask; an action with `confirm` of its own
+  asks once), `tone: "bad"` (or `kind: "danger"`) marks it dangerous, `tone: "accent"` (or `kind: "primary"`) the main
+  one, `icon` and `small` as for `ui.button`. It shows only to viewers who may press that action, and never for a
+  `hidden` one; pressing it is the same as the widget's other buttons, with the same permissions and audit log.
+- `select` (`options`, as for `ui.select`) and `input` (`type`, `placeholder`, `unit`, `min`, `max`, `step`) each have
+  an `arg`: their value goes with the buttons in the same `row`, `col` or `grid` (or anywhere in the layout, when
+  they're at its top), under that name; a button's own `args` win. `"value"` is a path they start from and follow
+  until the viewer changes them, like the current mode; `label` shows above them. They show only to viewers who may
+  press buttons.
+
+**In widget.js**: `ui.layout(spec, this)` draws a layout (a list of elements, or one) inside a widget, with the
+widget's feed, manifest, permissions and range. Pass it the widget's messages and range:
+
+```js
+connectedCallback() { this.view ||= this.appendChild(ui.layout(this.manifest.layout, this)); }
+push(data, feed) { this.view.push(data, feed); }
+range(r) { this.view.range(r); }
+```
+
+`view.set({ msgs, history, from, to })` shows data of your own instead: messages oldest first, `history` as
+`/api/history` answers.
+
+**One meaning, two renderers**: reports read layouts in Go (`src/report_module.go`), dashboards in JavaScript
+(`src/web/layout-data.js`, drawn by `src/web/ui-layout.js`). The cases in `src/testdata/layouts` (a layout, a feed's
+messages and history, and the elements they must make: names, texts, values, tones, rows and series) run against
+both, in `go test -run TestLayoutConformance ./src/` (which runs `node --test src/layout_conformance_test.mjs` too,
+when node is installed). A change to what a layout means changes both renderers and adds a case there.
+
+Where they still differ: times without a zone are the viewer's on a dashboard and the report's time zone in a report;
+`upper` may change letters beyond A–Z differently; a value in two overlapping ranges of a `map` may take either; object
+keys that are numbers (`{"10": …, "9": …}`) are in another order as text; impossible dates (`2026-02-31`) are read
+as the next ones on a dashboard and not at all in a report.
+
 **Sizes**: text, values, bars and gauges take the height they need; charts, tables, lists, logs, timelines,
 histograms, maps and flame graphs share what's left of the card, unless `"height"` says how many pixels (at the
 dashboard's scale). An element that doesn't fit is cut at the card's edge; a table or list says how many rows it left
@@ -532,19 +661,27 @@ out.
 
 ## Talking to UniDash
 
-A module can fetch any feed's latest data, or trigger a fresh reading, through the API. It gets `$UNIDASH_URL` and `$UNIDASH_TOKEN` for this:
+A module can fetch any feed's latest data, or trigger a fresh reading, through the API. It gets `$UNIDASH_URL` and
+`$UNIDASH_TOKEN` for this, and `"$UNIDASH_BIN" api METHOD PATH [BODY]` sends one request with them:
 
 ```sh
-curl -H "Authorization: Bearer $UNIDASH_TOKEN" "$UNIDASH_URL/api/feeds/gaming-pc/system"
-curl -X POST -H "Authorization: Bearer $UNIDASH_TOKEN" "$UNIDASH_URL/api/feeds/server/weather/refresh"
+"$UNIDASH_BIN" api GET /api/feeds/gaming-pc/system
+"$UNIDASH_BIN" api POST /api/feeds/server/weather/refresh
 ```
 
-`GET $UNIDASH_URL/api/feeds` lists every feed. To run another module's action with data, send it as JSON; it arrives as `ARG_MAC` and so on:
+`GET /api/feeds` lists every feed. To run another module's action with data, send it as JSON (a body of `-` is read
+from stdin); it arrives as `ARG_MAC` and so on:
 
 ```sh
-curl -X POST -H "Authorization: Bearer $UNIDASH_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"args":{"mac":"aa:bb:cc:dd:ee:ff"}}' "$UNIDASH_URL/api/feeds/desk/power/actions/check"
+"$UNIDASH_BIN" api POST /api/feeds/desk/power/actions/check '{"args":{"mac":"aa:bb:cc:dd:ee:ff"}}'
 ```
+
+It prints the answer and exits 0 for a 2xx; otherwise it prints the status and answer on stderr and exits 3, 4 or 5
+for a 3xx, 4xx or 5xx, and 1 when there's no answer. The path must start with `/`: the token goes only to
+`$UNIDASH_URL`. **Don't put the token on a command line**, as `curl -H "Authorization: Bearer $UNIDASH_TOKEN"` does:
+any user on the machine can read another's command lines (`ps`, `/proc/<pid>/cmdline`), and a server source's token
+without *Runs as* has full access, an agent's module's is the agent's own. From another language, read the variables
+from the environment and set the header in its HTTP client.
 
 ### Searching logs
 
@@ -574,7 +711,7 @@ A module gets `$UNIDASH_STATE`, a private folder of its own, for whatever it kee
 
 ### What a module may do
 
-each server source gets its own `$UNIDASH_TOKEN`. With *Runs as* set to a user in the source's settings, it may read and press only what that user may; without it, it has full access. Either way, what it presses is recorded in the audit log. With [organizations](organizations.md) on, a source and its token belong to the organization it was made in: it reads, queries, follows and presses only that organization's feeds, and *Runs as* must be one of its members. Its queries count against the organization's [limits](organizations.md#limits); a query over one answers *429* (or *400* for its range) saying which. Agents' modules can read and refresh feeds as long as the *Rules* allow it, but not press buttons, and never read the audit feed `server/audit`. A module named `audit` is admin-only for the same reason.
+each server source gets its own `$UNIDASH_TOKEN`. With *Runs as* set to a user in the source's settings, it may read and press only what that user may; without it, it has full access. If that user is deleted, the source stops ("runs as a deleted user", which *Server sources* shows on its *stopped* badge) and its key reads nothing until an admin picks who it runs as; it never falls back to full access, nor passes to a new user of that name. Either way, what it presses is recorded in the audit log. With [organizations](organizations.md) on, a source and its token belong to the organization it was made in: it reads, queries, follows and presses only that organization's feeds, and *Runs as* must be one of its members (a server admin only when a server admin sets it). In an organization other than 1, a server source runs only if a server admin allowed its module for organizations (*Server settings → Organizations*), since it runs as the server's own user. Its queries count against the organization's [limits](organizations.md#limits); a query over one answers *429* (or *400* for its range) saying which. Agents' modules can read and refresh feeds as long as the *Rules* allow it, but not press buttons, and never read the audit feed `server/audit`. A module named `audit` is admin-only for the same reason.
 
 ## History tables
 
@@ -671,7 +808,7 @@ arrive; lines a module prints with their own time keep that.
 
 **Ready-made readers**: `$UNIDASH_BIN tail [-state DIR] [-multiline REGEX] [-from end|start] GLOB...` follows log files for a module: globs with `**`, new files within 5 seconds, rotation by rename or copy-truncate, and multi-line entries (a line matching REGEX starts one; it's sent on the next start or after 2 seconds with nothing new). It prints `{"ts", "line", "labels": {"file": …}}` per entry and keeps each file's position in DIR/positions.json (default `$UNIDASH_STATE`). `$UNIDASH_BIN docker-logs [-socket PATH] [-state DIR] [-since 1h]` follows every running Docker or Podman container through the API socket (default `$DOCKER_HOST`, else the first that exists of `/var/run/docker.sock`, `$XDG_RUNTIME_DIR/docker.sock`, `~/.docker/run/docker.sock`, `~/.docker/desktop/docker.sock`, `$XDG_RUNTIME_DIR/podman/podman.sock` and `/run/podman/podman.sock`), picking up ones that start, even ones already gone by then, and prints `{"ts", "line", "labels": {"container", "image", "compose_project", "compose_service", "stream"}}` with Docker's own times, keeping each container's last time in DIR/containers.json until it's removed, so restarts neither repeat lines nor miss ones written meanwhile, even by containers that stopped meanwhile. The `files` and `docker` modules wrap them.
 
-**Receivers**: `$UNIDASH_BIN receive syslog|loki|otlp|zipkin|jaeger|pyroscope` listens on its own ports and prints what it gets as log lines, spans as `{"spans": […]}` or profiles as `{"profiles": […]}`, for server sources that take logs, traces and profiles pushed from elsewhere (the `syslog`, `loki`, `otlp`, `zipkin`, `jaeger` and `pyroscope` modules). `syslog` takes RFC 5424 and BSD syslog over UDP and TCP (`:5514`); `loki` takes Loki pushes, JSON or protobuf (`POST /loki/api/v1/push`, `:3100`), so Promtail, Alloy, Fluent Bit, Vector and Docker's Loki driver can send to it; `otlp` takes OpenTelemetry logs and traces over HTTP, protobuf or JSON (`POST /v1/logs`, `POST /v1/traces`, `:4318`), and over gRPC (`-grpc :4317`), and profiles (`POST /v1development/profiles` and `/v1/profiles`, and gRPC; see [docs/profiles.md](profiles.md#getting-profiles-in)); `zipkin` takes Zipkin spans (`POST /api/v2/spans`, JSON or protobuf, and `/api/v1/spans`, JSON, `:9411`); `jaeger` takes Jaeger's Thrift over HTTP (`POST /api/traces`, `:14268`) and from clients over UDP (`-compact :6831`, `-binary :6832`), and agents' gRPC (`-grpc :14250`); `pyroscope` takes Pyroscope's pushes (`POST /ingest`, pprof, Java Flight Recorder recordings or folded stacks, and Connect's `push.v1.PusherService/Push` from Alloy, `:4040`). `off` turns one of those extra ports off. Bodies may be gzipped, and OTLP ones snappy too; gRPC messages gzipped. Flags: `-listen ADDR`, `-labels a,b,c` (log labels kept; the rest become fields), `-key KEY` (or `$SETTING_KEY`: HTTP and gRPC clients must send it as a bearer token or basic-auth password) and `-tls-cert`/`-tls-key` (HTTP and gRPC alike). Syslog and Jaeger's UDP ports have no key: limit who can send with a firewall or the listen address. The default addresses are all the machine's: senders in containers on Docker Engine come from the bridge (`host.docker.internal` with `--add-host=host.docker.internal:host-gateway`), so `-listen 127.0.0.1:…` shuts them out.
+**Receivers**: `$UNIDASH_BIN receive syslog|loki|otlp|zipkin|jaeger|pyroscope` listens on its own ports and prints what it gets as log lines, spans as `{"spans": […]}` or profiles as `{"profiles": […]}`, for server sources that take logs, traces and profiles pushed from elsewhere (the `syslog`, `loki`, `otlp`, `zipkin`, `jaeger` and `pyroscope` modules). `syslog` takes RFC 5424 and BSD syslog over UDP and TCP (`:5514`); `loki` takes Loki pushes, JSON or protobuf (`POST /loki/api/v1/push`, `:3100`), so Promtail, Alloy, Fluent Bit, Vector and Docker's Loki driver can send to it; `otlp` takes OpenTelemetry logs and traces over HTTP, protobuf or JSON (`POST /v1/logs`, `POST /v1/traces`, `:4318`), and over gRPC (`-grpc :4317`), and profiles (`POST /v1development/profiles` and `/v1/profiles`, and gRPC; see [docs/profiles.md](profiles.md#getting-profiles-in)); `zipkin` takes Zipkin spans (`POST /api/v2/spans`, JSON or protobuf, and `/api/v1/spans`, JSON, `:9411`); `jaeger` takes Jaeger's Thrift over HTTP (`POST /api/traces`, `:14268`) and from clients over UDP (`-compact :6831`, `-binary :6832`), and agents' gRPC (`-grpc :14250`); `pyroscope` takes Pyroscope's pushes (`POST /ingest`, pprof, Java Flight Recorder recordings or folded stacks, and Connect's `push.v1.PusherService/Push` from Alloy, `:4040`). `off` turns one of those extra ports off. Bodies may be gzipped, and OTLP ones snappy too; gRPC messages gzipped. Flags: `-listen ADDR`, `-labels a,b,c` (log labels kept; the rest become fields), `-key KEY` (or `$SETTING_KEY`: HTTP and gRPC clients must send it as a bearer token or basic-auth password) and `-tls-cert`/`-tls-key` (HTTP and gRPC alike). Syslog and Jaeger's UDP ports have no key: limit who can send with a firewall or the listen address. **What one push may cost** is bounded, as anyone who can reach a port without a key may push, by flags a module's settings can pass (the defaults are the server profile's [rules for pushes](../README.md#searching-logs) to UniDash's own port): a body is 10 MB at most once unpacked and must arrive within `-body-time` (30s) of its headers, `-reading` (16) bodies read at once and `-decoding` (4) of them decoded; one request holds at most `-max-items` (100,000) lines, spans or profiles, and 5 times as many attributes, JSON objects and arrays, or Thrift structs and list elements; and what it prints is `-max-output` MB (64) at most, the labels, fields and resource attributes its lines or spans share counted for each (they're made once and shared, not copied). Past those a push is refused (spans: the ones past the output, as a partial success), saying to send smaller batches. Syslog over TCP takes 256 senders at once, `-host-conns` (32) from one address, and lets one go that sends nothing for `-idle` (5m), or takes longer for a message or its TLS handshake. The default addresses are all the machine's: senders in containers on Docker Engine come from the bridge (`host.docker.internal` with `--add-host=host.docker.internal:host-gateway`), so `-listen 127.0.0.1:…` shuts them out.
 
 **Shaping lines on the machine**: `$UNIDASH_BIN pipe [-config FILE | -stages JSON]` (default `$SETTING_PIPELINE`; empty passes lines through) reads entries, `{"lines": […]}` batches or text on stdin, runs them through a list of stages in order and prints what's left at once; unchanged entries go out as they came. Parse into fields with `{"json": {}}` (or `{"fields": ["a", "b.c"]}`; nested keys joined with `_`), `{"logfmt": {}}` or `{"regex": "(?P<status>\\d{3})"}`; set the level and time from a field with `{"level": "lvl"}` and `{"time": {"field": "t", "format": "rfc3339|unix|unixms|2006-01-02 15:04:05"}}`; `{"labels": ["service"]}` moves fields to labels (declare them in `logs.labels` too, or they're stored as fields). `{"drop": M}`, `{"keep": M}` and `{"sample": {"rate": 0.1, "match": M}}` filter, with M as `{"line": "regex", "field": {"level": "debug|trace"}}`. `{"redact": {"builtin": true, "patterns": […], "replace": "***", "emails": true}}` hides passwords, tokens, API and AWS keys, Authorization headers, private keys and card numbers. `{"limit": {"rate": 1000, "burst": 2000, "by": "labels.service"}}` drops lines over the rate and warns `pipe: dropped N lines over the limit` once a minute. `{"template": "{{.fields.method}} {{.fields.path}}"}` rewrites the line, and `{"multiline": {"start": "^\\d{4}-", "wait": "2s"}}` joins continuation lines. A bad config stops it at start, naming the stage:
 
@@ -736,6 +873,54 @@ Widgets don't get spans or profiles, only how many came in each message: `{"span
 server says they're saved, as they do log lines. (Agents older than the server's traces and profiles keep only log
 modules' messages that way; update them too.)
 
+## Checking and testing
+
+`unidash module check [-strict] DIR...` reads each module without running it, by the rules the server loads modules
+with (a module with an error there doesn't load) and an author's: keys `module.json` doesn't have (errors from
+`"api": 1` on, warnings before), texts and sizes the server would cut, layout options and paths (what a chart draws
+should be a number column of its tables, a button's action one of its actions), `run`'s `#!` line (no carriage
+return, an interpreter that's there and listed in `requires`) and the scripts it names, what `widget.js` exports and
+imports (only `widget.js` itself is served), and `module.sig` when there is one. Each line names the file and the key;
+it exits with 1 on an error, and with `-strict` on a warning too.
+
+`unidash module test DIR` runs the module as the server or an agent would: its settings as `SETTING_*`,
+`UNIDASH_ROLE`, a fresh `UNIDASH_STATE`, and `UNIDASH_URL` and `UNIDASH_TOKEN` pointing at a small stand-in for the
+API with its own feed (what it printed so far), its own actions, empty history and query answers, and a stream with
+nothing new; other feeds answer 404. It checks what it printed: messages fit its tables, or are log lines with a time
+and level UniDash reads, or spans and profiles the log store takes; its layouts' paths are in them; it stops within 3
+seconds of SIGTERM. It lists the API calls it made, draws its widgets into `preview.png` as a report would, and runs
+the cases in `test.json`.
+
+| Flag | |
+|---|---|
+| `-settings k=v,...` | its settings; a comma not followed by `key=` stays in the value |
+| `-for 5s` | how long it runs; a script that exits ends sooner |
+| `-action NAME -args k=v,...` | presses an action after its first message, and shows its answer |
+| `-role server` or `agent` | where it runs; by default the server, unless it runs on agents only |
+| `-preview FILE`, `-pdf` | where the preview goes (default `preview.png` in the current folder, `''` for none), and a PDF beside it |
+| `-v`, `-strict` | print every message; fail on warnings too |
+
+`test.json` holds cases:
+
+```json
+{
+  "cases": [
+    { "name": "prints the load", "settings": { "every": "1" }, "for": "5s",
+      "expect": { "fields": ["load5"], "values": { "state": "ok" }, "match": { "load": "^[0-9.]+$" } } },
+    { "name": "says hello", "action": "hello", "args": { "name": "test" }, "expect": { "output": "^Hello, test!$" } },
+    { "name": "refuses a bad address", "role": "agent", "action": "check", "args": { "mac": "nope" }, "expect": { "error": "bad MAC" } }
+  ]
+}
+```
+
+Each case runs the module afresh with its own `settings` (the flags' don't apply), `role` and `action`, pressed with
+`args` after its first message. It passes once its expectations hold, and fails if they don't within `for` (default
+10s): `fields` are paths some message has, `values` paths some message has with that value, `match` paths whose value,
+as text, matches a regular expression; with an action that returns json, they look at its answer instead. `output` is
+a regular expression the action's output matches, and `error` one its error matches: the action's, or in a case
+without one the run's, which must then fail. A failed run or action, or a message the server wouldn't save, fails the
+case unless `error` expects it. Unknown keys are errors, so a misspelled expectation can't pass unnoticed.
+
 ## Installing, approving and publishing
 
 On each machine that should run it, as root:
@@ -744,15 +929,24 @@ On each machine that should run it, as root:
 sudo unidash module install ./load
 ```
 
-It shows what the module can do and needs, asks, copies it into `/usr/local/lib/unidash/modules`, approves it and
-restarts UniDash there. The approval records a hash of the module's files: a module whose files change afterwards is
-blocked until it's installed again (or approved again with `sudo unidash policy update`). The README's
+It copies the module first, then shows what it can do and needs, asks, moves the copy into
+`/usr/local/lib/unidash/modules`, approves it and restarts UniDash there. The approval records a hash of the copy's
+files: a module whose files change afterwards is blocked until it's installed again (or approved again with
+`sudo unidash policy update`). A module may hold only folders and plain files: **a symlink is refused**, since an
+approval couldn't pin the file it points to. A `widget.js` shows as `can: widget.js high`: it runs in every viewer's
+browser with their permissions, whatever the capabilities say. The README's
 [Installing modules](../README.md#installing-modules) has the details.
+
+If the module has the `power` capability and runs on agents, installing it adds the agent's sudo rule for shutting down
+and restarting; if it requires `journalctl`, the service's user joins the `systemd-journal` group. Neither exists
+otherwise. A module a catalog or a roll-out installs gets them once root runs `sudo unidash policy privileges` there.
 
 Or, without logging in to each machine: publish modules in a **catalog** (a git repository with a `catalog.json`),
 sign them with `unidash catalog sign`, install them on the server from *Server settings → Modules*, and roll them
 out to agents from the *Fleet* page. Each machine still decides: it runs a module only if root approved its files
-there or trusts the key it's signed with (`unidash policy trust`). See [catalog.md](catalog.md).
+there or trusts the key it's signed with (`unidash policy trust`). Agents take roll-outs only over HTTPS, and not a
+version older than the one they run (unless `sudo unidash policy downgrades allow`). On a machine whose policy is off,
+nothing is checked: it runs what the server sends. See [catalog.md](catalog.md).
 
 `widget.js` and report layouts are served by the server, from its own copy of the module. So a module that only runs
 on agents still needs installing on the server (by root, or from a catalog) for its widget to show; the server doesn't
@@ -761,6 +955,7 @@ run it. Without it, its cards show the latest message as a table.
 Before publishing a module:
 
 - Declare honest `capabilities`: people decide whether to install it from them.
+- Call the API with `"$UNIDASH_BIN" api`, never with the token on a command line.
 - List every program it needs in `requires`.
 - Give each setting a hint that says what an empty value means.
 - Give buttons that are hard to undo `"confirm": true`.

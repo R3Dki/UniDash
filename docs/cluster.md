@@ -12,18 +12,26 @@ versions, snapshots, annotations and incidents. Any instance may use it, and a c
 share all of it, and each sees the others' changes within a moment: a dashboard saved on one reloads for its viewers
 on all of them.
 
-Start the server with `-db`, or set `UNIDASH_DB`:
+Start the server with `-db URL` (or `UNIDASH_DB`), or with `-db-file FILE` (or `UNIDASH_DB_FILE`), a file holding the
+URL. For the systemd service, keep the URL in a file only the service's user can read:
 
 ```bash
-unidash serve -data /var/lib/unidash -db 'postgres://unidash:secret@db.example.com:5432/unidash?sslmode=require'
+sudo install -m 600 -o unidash -g root /dev/null /etc/unidash/db.url
+sudoedit /etc/unidash/db.url   # one line: postgres://unidash:secret@db.example.com:5432/unidash?sslmode=require
+sudo systemctl edit unidash
 ```
 
-For the systemd service, run `sudo systemctl edit unidash` and add:
+and add:
 
 ```ini
 [Service]
-Environment=UNIDASH_DB=postgres://unidash:secret@db.example.com:5432/unidash?sslmode=require
+Environment=UNIDASH_DB_FILE=/etc/unidash/db.url
 ```
+
+Don't put the URL with its password in `Environment=UNIDASH_DB=…` or on a command line: unit files and drop-ins can
+be read by every user of the machine (`systemctl show unidash` prints them), and so can a command line (`ps`). Whoever
+has the URL can read and change everything in the database, the cluster key included, and with that act as any user
+on every instance. UniDash warns at start when the file can be read by everyone.
 
 UniDash makes its tables on first start, all named `unidash_…` or `unidash/…`, so the user needs permission to create tables. Add
 `search_path=NAME` to the URL to keep them in a schema of their own. Each instance still needs a data folder of its
@@ -39,7 +47,8 @@ from `logdb.sqlite`, and logs `moved … into PostgreSQL`. `state.json` stays wh
 any more: starting without `-db` goes back to it, without the changes made since. More instances then start with
 `-db` and an empty data folder. A database that already has settings is never overwritten by a `state.json`.
 
-**Passwords.** `unidash passwd -db URL -data DIR -user admin` sets a password in the database. The data folder must
+**Passwords.** `sudo -u unidash unidash passwd -db-file /etc/unidash/db.url -data DIR -user admin` sets a password in
+the database (`-db URL` works too, but shows the URL to `ps`). The data folder must
 not be in use by a running instance, but with `-db` any folder will do, such as a new empty one, so instances can
 keep running: they all get the new password at once, and the user is logged out everywhere.
 
@@ -70,12 +79,30 @@ there are peers asks one of them, and DNS names are looked up again every 30 sec
 behind one name.
 
 **Talking to each other.** Instances talk over the main port, under `/api/cluster/`. Every request is signed with the
-cluster key, which the first instance makes and keeps in the database; it's never shown or sent to browsers. A
-request signed more than 30 seconds off the receiver's clock is refused, so keep the clocks right (NTP). Each
+cluster key, which the first instance makes and keeps in the database; it's never shown or sent to browsers, and
+backups don't hold it. The signature covers the method and path, the time, a one-time nonce, the body's SHA-256, the
+instance the request is for, and the headers saying which user and organization it's for and where the user's
+request came from. The receiver checks it before reading the body (which must then match it), takes each signature
+only once, and refuses one meant for another instance, so a request seen on the wire can't be changed or sent again.
+A request signed more than 30 seconds off the receiver's clock is refused, so keep the clocks right (NTP). Each
 instance passes round the pin of its HTTPS key, and a connection to another instance must show that key. The first
 contact with a peer checks the certificate it got against the pin in the peer's signed answer, which shows up anyone
-in between. With `-tls=false`, instances use the `-advertise` address as it is: keep them on a private network, or
-give `https://` addresses with certificates that check.
+in between; that first request, with this instance's list of members (their addresses, pins, roles and usage
+counts), goes out before the check, so someone in between learns that list, but nothing more. With `-tls=false`,
+instances use the `-advertise` address as it is: keep them on a private network, or give `https://` addresses with
+certificates that check.
+
+**A new cluster key.** If a copy of the database may have got out, *Make a new cluster key* under *Server settings →
+Cluster* (`POST /api/cluster/key`, server admins) replaces the key. The instances take the new one from the database
+within a second (10 at most). So that none is refused meanwhile, each instance goes on signing with the old key for
+15 seconds after it sees the new one, and takes both for a minute; after that the old key is worthless. A key set in a
+[provisioning](provisioning.md) file is changed in the file instead.
+
+**Upgrading.** All instances of a cluster must sign the same way. UniDash 2026.11.17 changed it (the signature now
+covers who a request is for, and the body is checked after the signature): instances from before refuse the newer
+ones' requests and the other way round, so a cluster upgraded one instance at a time is split until the last one is
+done, each side seeing the other as dead. Upgrade them all together: stop every instance, upgrade, start them again.
+*Server settings → Cluster* names instances whose requests come signed the old way.
 
 **Work done once.** Recording rules run on one instance at a time, the holder of the *rules* lease in the database.
 When it dies, another instance with the `rules` role takes the lease over within 15 seconds, the moment it runs out;
@@ -85,11 +112,12 @@ cluster: see [Where server sources run](#where-server-sources-run).
 ### Three Raspberry Pis
 
 Three Pis, `pi-1`, `pi-2` and `pi-3`, and a PostgreSQL server on `db.lan` with an empty database. Install UniDash on
-each as usual. On `pi-1` first, run `sudo systemctl edit unidash`, add:
+each as usual. On `pi-1` first, put `postgres://unidash:secret@db.lan/unidash` in `/etc/unidash/db.url` as
+[above](#postgresql), run `sudo systemctl edit unidash`, add:
 
 ```ini
 [Service]
-Environment=UNIDASH_DB=postgres://unidash:secret@db.lan/unidash
+Environment=UNIDASH_DB_FILE=/etc/unidash/db.url
 Environment=UNIDASH_PEERS=pi-1.lan:8080,pi-2.lan:8080,pi-3.lan:8080
 ```
 
@@ -103,8 +131,10 @@ Browsers can open any of the three. Agents get all three addresses, with each Pi
 `key pin for agents` on start):
 
 ```bash
-sudo ./install.sh agent https://pi-1:8080,https://pi-2:8080,https://pi-3:8080 TOKEN sha256/PIN1,sha256/PIN2,sha256/PIN3
+sudo ./install.sh agent https://pi-1:8080,https://pi-2:8080,https://pi-3:8080 sha256/PIN1,sha256/PIN2,sha256/PIN3
 ```
+
+(It asks for the agent's token.)
 
 When `pi-2` is unplugged, the others mark it suspect, then dead; its agents move to the next address, and if it held
 the rules lease another Pi takes it.
@@ -123,7 +153,10 @@ Each instance does the work of its roles; by default, all of them.
 
 Any instance takes any request. One asked for something it has no role for passes it on to a live instance that has
 the role, signed and as the same user in the same [organization](organizations.md), and sends the answer back, so a load balancer or one DNS name in front of all
-of them works. An agent that connects to an instance without `ingest` gets the list of ingesters instead, adds them
+of them works. The instance the request reached decides who the user is, proxy login included, from the address the
+request came from; the one it's passed on to takes only that user, never the proxy's headers, and records the user's
+address, not the passing instance's, in the audit log and the list of logins. A request without a login is passed
+on with a body of at most 1 MB, sixteen at a time. An agent that connects to an instance without `ingest` gets the list of ingesters instead, adds them
 to its server addresses and moves on to them (it asks again after it restarts). If no live instance has a role, its
 requests get *503 no UniDash instance with the … role is up*: keep each role on at least two instances to ride out
 one going down.
@@ -345,7 +378,10 @@ module and availability logs, and restore them.
 In cluster mode, admins find *Server settings → Cluster*. It shows:
 
 - **Instances**: each one's name, address, roles, state (*alive*, *suspect*, *dead* or *left*), when it was last heard
-  from, and its UniDash version. *(this one)* marks the instance the browser is talking to.
+  from, and its UniDash version. *(this one)* marks the instance the browser is talking to. Above them, a warning
+  names any instance whose requests came signed the way UniDash before 2026.11.17 signed them in the last 10 minutes:
+  upgrade it (see *Upgrading* under [A cluster](#a-cluster)). Anyone can send a request claiming a name, so it's a
+  reason to look, not proof.
 - **Ring**: the part of the log streams each live ingester is the first to keep. Each ingester has 128 points on a
   ring, and a stream belongs to the ingesters at the first points after its hash, so the parts are about even and
   only the streams of an ingester that comes or goes move.
@@ -356,4 +392,5 @@ In cluster mode, admins find *Server settings → Cluster*. It shows:
 - **Largest source folder copied**: how big a server source's folder may be and still go with it to another
   instance; see [Where server sources run](#where-server-sources-run).
 
-The cluster key isn't shown here or anywhere else, and a backup restore keeps the running cluster's key.
+The cluster key isn't shown here or anywhere else; *Make a new cluster key* replaces it (see *A new cluster key*
+under [A cluster](#a-cluster)). Backups don't hold it, and a restore keeps the running cluster's key.

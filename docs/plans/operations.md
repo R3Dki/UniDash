@@ -164,6 +164,6 @@ Decided without asking:
    install what one installs and serve each other's files, and the server serves agent-only modules' widgets.
 7. **Real programs**: probes and load tests against real servers, reports opened by PDF readers, the assistant with
    a local model, a catalog from a real git repository, an agent updating itself. *Done (2026-11-16)*:
-   `UNIDASH_TEST_OPS=1` (ops_real_test.go) runs all of it but the local model (left out by the user's choice) and
+   `UNIDASH_TEST_OPS=1` (test/ops_real_test.go) runs all of it but the local model (left out by the user's choice) and
    the root updater under systemd (no systemd here); agents updating themselves by re-executing are covered, a
    crashing new version included.

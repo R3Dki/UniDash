@@ -67,7 +67,8 @@ you a file to start from. Provisioning adds a few keys:
 - `slug`: the dashboard's address, `/d/<slug>`. Without it the slug comes from the name, so set it to keep links
   working when you rename the dashboard.
 - `public` and `openControls`: viewable without logging in, and whether those viewers may use its buttons (see
-  [Sharing](dashboards.md#sharing)).
+  [Sharing](dashboards.md#sharing)). Visitors get a server admin's view of a provisioned dashboard until someone
+  saves it in the UI (an `editable` one), whose view it is from then on.
 - `editable`: see [Read-only in the UI](#read-only-in-the-ui).
 
 ```json
@@ -113,6 +114,9 @@ A source has the same fields as in *Server settings → Server sources*:
   environment or from files: see [Secrets](#secrets).
 - `runAs`: the user whose permissions its key has; empty means full access.
 - `editable`: see [Read-only in the UI](#read-only-in-the-ui).
+- `org` and `internal`: its organization (1 when left out), and for another organization's source whether it may
+  reach internal addresses: the server itself, loopback and cloud metadata (see
+  [Outbound requests](security.md#outbound-requests)).
 
 This file adds a Prometheus source, a notify channel set and a scheduler, with no secret in the file:
 
@@ -144,7 +148,7 @@ This file adds a Prometheus source, a notify channel set and a scheduler, with n
 ]
 ```
 
-The scheduler's `rules` setting is its rules as JSON (the format is at the top of `schedule.go`); keeping them in a
+The scheduler's `rules` setting is its rules as JSON (the format is at the top of `src/schedule.go`); keeping them in a
 file of their own, as here, keeps the sources file readable. A `runAs` user must already exist.
 
 ## Recording rules
@@ -237,7 +241,7 @@ An agent has what *Settings → Agents* sets for it:
 
 - `name`: lowercase letters, digits and dashes, not `server`.
 - `org`: its organization (none is 1).
-- `token`, from a [secret](#secrets), at least 16 characters: what `install.sh agent … TOKEN` is given on the machine.
+- `token`, from a [secret](#secrets), at least 16 characters: what `install.sh agent` is given on the machine (it asks for it).
   Or `tokenHash`, the token's sha256 in hex, as `state.json` keeps it. A new token disconnects the agent, which
   then needs the new one.
 - `modules`: what *Configure* sets per module, by its id: `disabled`, `settings` and `fields` (the top-level keys its
@@ -338,7 +342,8 @@ A provisioned report's schedule starts when the file is first read.
 
 A settings file sets some of the server's settings, each by its name in `state.json`:
 
-- `rules`: *Server settings → Rules*. A `profile` (`small`, `server` or `cluster`) fills in its log store limits, as
+- `rules`: *Server settings → Rules*. A `profile` (`small`, `server` or `cluster`) fills in its log store, trace and
+  push limits (`pushItems`, `pushOutput` in bytes, `pushReading`, `pushDecoding`, `pushBodyTime` in seconds), as
   picking it in the UI does; keys after it change single limits.
 - `history`: *History*: `raw`, `stages`, `delete`, `logs` (seconds) and `rules`, the exceptions by module or feed.
 - `backup`: *Backups*: `enabled`, `every` (`daily`, `weekly`, `monthly` or `custom`), `interval`, `maxAge` and
@@ -354,6 +359,9 @@ A settings file sets some of the server's settings, each by its name in `state.j
 - `cluster`: *Cluster*: `replicas`, `storage` and `folderMax`, and `key`, the secret its instances sign requests
   with, if you'd rather give them one than have the first instance make it.
 - `orgsOn`: whether [organizations](organizations.md) are on.
+- `orgModules`: the modules organizations' server sources may use, like `["probe", "weather"]` (*Server settings →
+  Organizations*; none by default). Sources of other modules in an organization other than 1 don't run, unless a
+  provisioning file locks them.
 - `traces`: *Traces*, [tail sampling](traces.md#tail-sampling): `tailSampling`, `keepErrors`, `slowerThan`
   (seconds), `share` (percent), `services` (service → percent), `wait` (seconds) and `memory` (bytes). With a
   `profile` in `rules`, `memory` defaults to that profile's.

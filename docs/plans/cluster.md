@@ -264,9 +264,9 @@ The page shows:
   then `UNIDASH_TEST_PG=postgres://postgres@127.0.0.1:55432/unidash`. Each test makes its own schema and drops it.
 - **Several instances.** Tests start several `Server`s in one process on `httptest` servers, which gossip with
   each other.
-- **Processes.** `TestClusterE2E` (`cluster_e2e_test.go`, Linux) runs the cluster as people do: it builds `unidash`,
+- **Processes.** `TestClusterE2E` (`test/cluster_e2e_test.go`, Linux) runs the cluster as people do: it builds `unidash`,
   starts three `serve` processes with built-in HTTPS and two `agent` processes with every address and pin, checks
   live feeds, logs, a server source and actions across them over the HTTPS API, kills the busiest instance with
   SIGKILL, checks the failover, starts it again, and checks organizations. It runs with `UNIDASH_TEST_E2E=1` and
-  `UNIDASH_TEST_PG`, needs UniDash-Modules (`UNIDASH_TEST_MODULES`, default `../UniDash-Modules/modules`), and
+  `UNIDASH_TEST_PG`, needs UniDash-Modules (`UNIDASH_TEST_MODULES`, default the checkout beside this one), and
   takes about 50 seconds.

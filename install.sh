@@ -1,12 +1,19 @@
 #!/bin/sh
 # Installs or upgrades the UniDash server or agent as a systemd service with its own system user.
 #   sudo ./install.sh server        (PORT=9000 for another port than 8080, TLS=off behind an HTTPS reverse proxy)
-#   sudo ./install.sh agent https://SERVER:8080 [TOKEN [PIN]]   (asks for the token if you leave it out)
+#   sudo ./install.sh agent https://SERVER:8080 [PIN]   (asks for the agent's token; or pipe it in, or give a file
+#   holding it as UNIDASH_TOKEN_FILE, or UNIDASH_TOKEN in a root shell. Never on the command line: ps, the shell's
+#   history and sudo's log would keep it)
 set -eu
 
 role=${1:-}
 if [ "$role" != server ] && [ "$role" != agent ]; then
-	echo "usage: $0 server | agent SERVER_URL [TOKEN [PIN]]" >&2
+	echo "usage: $0 server | agent SERVER_URL [PIN]" >&2
+	exit 2
+fi
+if [ "$role" = agent ] && { [ $# -gt 3 ] || { [ -n "${3:-}" ] && [ "${3#sha256/}" = "$3" ]; }; }; then
+	echo "the agent's token doesn't go on the command line, where ps, the shell's history and sudo's log keep it:" >&2
+	echo "  $0 agent SERVER_URL [PIN], then paste the token when it asks (or pipe it in)" >&2
 	exit 2
 fi
 [ "$(id -u)" = 0 ] || { echo "run this as root" >&2; exit 1; }
@@ -23,10 +30,10 @@ esac
 lib=/usr/local/lib/unidash
 nologin=$(command -v nologin || echo /bin/false)
 
-# make_user NAME HOME creates a system user that can't log in, in the journal group for the logs module.
+# make_user NAME HOME creates a system user that can't log in. The journal group and the agent's shutdown rule come
+# from "unidash policy privileges", only while an installed module needs them.
 make_user() {
 	id -u "$1" > /dev/null 2>&1 || useradd --system --home-dir "$2" --no-create-home --shell "$nologin" "$1"
-	if getent group systemd-journal > /dev/null; then usermod -aG systemd-journal "$1"; fi
 }
 
 # The binary and the modules folder are shared by server and agent. Installed modules are kept.
@@ -53,12 +60,14 @@ chmod -R go-w "$lib"
 if [ "$role" = server ]; then
 	# Every CPU's binary and the bundle's version, for agents that take updates from the server (docs/catalog.md).
 	install -d -m 755 "$lib/bin"
+	rm -f "$lib"/bin/unidash-*.sig # an older release's signatures; this bundle's, if it has any, come next
 	install -m 644 "$here"/bin/unidash-* "$lib/bin/"
 	if [ -e "$here/bin/VERSION" ]; then install -m 644 "$here/bin/VERSION" "$lib/bin/VERSION"; fi
 	port=${PORT:-8080}
 	scheme=https tls=
 	if [ "${TLS:-on}" = off ]; then scheme=http tls=" -tls=false"; fi
 	make_user unidash /var/lib/unidash
+	/usr/local/bin/unidash policy privileges -modules "$lib/modules"
 	install -d -m 750 /var/lib/unidash
 	if [ ! -e /var/lib/unidash/state.json ]; then
 		password=$(head -c 15 /dev/urandom | base64 | tr '+/' 'xy')
@@ -101,35 +110,32 @@ EOF
 fi
 
 server=${2:-}
-[ -n "$server" ] || { echo "usage: $0 agent SERVER_URL [TOKEN [PIN]]" >&2; exit 2; }
-token=${3:-}
-pin=${4:-}
-if [ -z "$token" ]; then
-	printf 'Agent token: '
-	stty -echo 2> /dev/null || true
-	read -r token
-	stty echo 2> /dev/null || true
-	echo
+[ -n "$server" ] || { echo "usage: $0 agent SERVER_URL [PIN]" >&2; exit 2; }
+pin=${3:-}
+# The token: UNIDASH_TOKEN (a root shell's variable isn't on any command line), a file named by UNIDASH_TOKEN_FILE,
+# a line piped in, or typed at the prompt without echo.
+token=${UNIDASH_TOKEN:-}
+if [ -z "$token" ] && [ -n "${UNIDASH_TOKEN_FILE:-}" ]; then
+	token=$(head -n 1 "$UNIDASH_TOKEN_FILE" | tr -d '\r')
 fi
+if [ -z "$token" ]; then
+	if [ -t 0 ]; then
+		printf 'Agent token: '
+		stty -echo 2> /dev/null || true
+		read -r token || true
+		stty echo 2> /dev/null || true
+		echo
+	else
+		read -r token || true
+	fi
+fi
+[ -n "$token" ] || { echo "no agent token: paste it when asked, or pipe it in" >&2; exit 2; }
 make_user unidash-agent /var/lib/unidash-agent
+/usr/local/bin/unidash policy privileges -modules "$lib/modules"
 
 # systemd reads this file as root before starting the agent, so only root needs to read it.
 mkdir -p /etc/unidash
 (umask 077 && printf 'UNIDASH_SERVER=%s\nUNIDASH_TOKEN=%s\nUNIDASH_PIN=%s\n' "$server" "$token" "$pin" > /etc/unidash/agent.env)
-
-# Lets the power module shut down and restart this machine, and nothing else.
-if [ -d /etc/sudoers.d ]; then
-	sc=$(command -v systemctl)
-	rule=/etc/sudoers.d/unidash-agent
-	printf 'unidash-agent ALL=(root) NOPASSWD: %s poweroff, %s reboot\n' "$sc" "$sc" > "$rule"
-	chmod 440 "$rule"
-	if command -v visudo > /dev/null && ! visudo -cf "$rule" > /dev/null; then
-		rm -f "$rule"
-		echo "warning: couldn't add the shutdown rule, so the power module can't shut this machine down" >&2
-	fi
-else
-	echo "note: sudo isn't installed, so the power module can't shut this machine down" >&2
-fi
 
 cat > /etc/systemd/system/unidash-agent.service << EOF
 [Unit]

@@ -1,0 +1,126 @@
+[
+  {
+    "name": "a chart from history",
+    "layout": [
+      { "element": "chart", "series": [{ "key": "cpu", "label": "CPU", "tone": "accent" }, "mem", { "key": "temp", "unit": "°C", "axis": "right" }], "unit": "%" },
+      { "element": "chart", "type": "area" }
+    ],
+    "data": {
+      "from": 1763280000000, "to": 1763283600000,
+      "history": { "fields": ["cpu", "mem"], "points": [
+        { "t": 1763280000, "v": { "cpu": [10, 5, 15, 3], "mem": [50, 50, 50, 3] } },
+        { "t": 1763281800, "v": { "cpu": [20, 10, 30, 3] } }
+      ] },
+      "msgs": [{ "cpu": 25, "mem": 55, "temp": 40 }]
+    },
+    "expect": [
+      { "element": "chart", "type": "line", "series": [
+        { "label": "CPU", "tone": "accent", "points": [[1763280000000, 10], [1763281800000, 20]] },
+        { "label": "mem", "points": [[1763280000000, 50]] },
+        { "label": "temp", "unit": "°C", "axis": "right", "points": [[1763283600000, 40]] }
+      ] },
+      { "element": "chart", "type": "area", "series": [
+        { "label": "cpu", "points": [[1763280000000, 10], [1763281800000, 20]] },
+        { "label": "mem", "points": [[1763280000000, 50]] }
+      ] }
+    ]
+  },
+  {
+    "name": "a chart from kept messages: their own times, else spread to the end of the range",
+    "layout": [{ "element": "chart", "series": ["v"] }],
+    "data": { "from": 1000000, "to": 1600000, "msgs": [{ "v": 1 }, { "v": "2" }, { "v": "x" }, { "v": 3, "ts": 1763283000 }] },
+    "expect": [
+      { "element": "chart", "series": [{ "label": "v", "points": [[1150000, 1], [1300000, 2], [1763283000000, 3]] }] }
+    ]
+  },
+  {
+    "name": "a chart from rows in the message",
+    "layout": [
+      { "element": "chart", "rows": "forecast", "x": "day", "xFormat": "day", "type": "bar",
+        "series": [{ "key": "hi", "label": "High" }, { "key": "lo", "label": "Low", "unit": "°" }] }
+    ],
+    "data": { "msgs": [{ "forecast": [{ "day": "2026-11-16", "hi": 12, "lo": 4 }, { "day": "2026-11-17", "hi": 9 }] }] },
+    "expect": [
+      { "element": "chart", "type": "bar", "labels": ["Mon", "Tue"], "series": [
+        { "label": "High", "points": [[0, 12], [1, 9]] },
+        { "label": "Low", "unit": "°", "points": [[0, 4], [1, null]] }
+      ] }
+    ]
+  },
+  {
+    "name": "sparklines, status history and histograms",
+    "layout": [
+      { "element": "sparkline", "value": "lat" },
+      { "element": "statusHistory", "value": "lat", "label": "Latency" },
+      { "element": "statusHistory", "value": "lat" },
+      { "element": "histogram", "value": "lat" },
+      { "element": "histogram", "value": "samples" },
+      { "element": "sparkline", "value": "nothing" }
+    ],
+    "data": {
+      "from": 0, "to": 300000,
+      "history": { "points": [{ "t": 100, "v": { "lat": [5, 4, 6, 2] } }, { "t": 200, "v": { "lat": [7] } }] },
+      "msgs": [{ "samples": [1, "2", null, "x", 4] }]
+    },
+    "expect": [
+      { "element": "sparkline", "points": [[100000, 5], [200000, 7]] },
+      { "element": "statusHistory", "label": "Latency", "buckets": [100000, 200000], "rows": [{ "label": "Latency", "values": [5, 7] }] },
+      { "element": "statusHistory", "rows": [{ "label": "lat", "values": [5, 7] }] },
+      { "element": "histogram", "values": [5, 7] },
+      { "element": "histogram", "values": [1, 2, 4] },
+      { "element": "sparkline", "points": [] }
+    ]
+  },
+  {
+    "name": "columns",
+    "layout": [{ "element": "columns", "value": "hours", "labels": "names", "labelFormat": "day" }],
+    "data": { "msgs": [{ "hours": [3, "4", null], "names": [1763283600, "x"] }] },
+    "expect": [{ "element": "columns", "values": [3, 4, null], "labels": ["Sun", "x"] }]
+  },
+  {
+    "name": "a state timeline from kept messages",
+    "layout": [{ "element": "stateTimeline", "value": "s", "label": "Link" }, { "element": "stateTimeline", "value": "missing" }],
+    "data": { "msgs": [
+      { "s": "up", "ts": 1000000000 },
+      { "s": "up", "ts": 1000000060 },
+      { "s": "down", "ts": "2001-09-09T01:48:40Z" },
+      { "s": "up" },
+      { "s": true, "time": 1000000180000 }
+    ] },
+    "expect": [
+      { "element": "stateTimeline", "rows": [{ "label": "Link", "points": [
+        { "t": 1000000000000, "state": "up" }, { "t": 1000000120000, "state": "down" }, { "t": 1000000180000, "state": "true" }
+      ] }] },
+      { "element": "stateTimeline", "rows": [] }
+    ]
+  },
+  {
+    "name": "log lines",
+    "layout": [{ "element": "logs", "source": "container" }],
+    "data": { "logs": true, "msgs": [
+      { "line": "b", "ts": 2000, "level": "WARNING", "labels": { "container": "web" } },
+      { "line": "a", "ts": 1000, "level": "info" },
+      "plain",
+      "<b> & co",
+      { "line": "c", "ts": 3000, "level": "weird", "labels": { "container": "db" } }
+    ] },
+    "expect": [
+      { "element": "logs", "lines": [
+        { "t": 0, "text": "\"plain\"", "level": "", "source": "" },
+        { "t": 0, "text": "\"<b> & co\"", "level": "", "source": "" },
+        { "t": 1000000, "text": "a", "level": "info", "source": "" },
+        { "t": 2000000, "text": "b", "level": "warn", "source": "web" },
+        { "t": 3000000, "text": "c", "level": "", "source": "db" }
+      ] }
+    ]
+  },
+  {
+    "name": "world maps",
+    "layout": [{ "element": "worldMap", "value": "by" }, { "element": "worldMap", "value": "pts" }],
+    "data": { "msgs": [{ "by": { "IT": 12, "DE": "3", "x": "y" }, "pts": [{ "lat": 41.9, "lon": 12.5, "value": 5, "label": "Rome" }, { "lat": "x" }] }] },
+    "expect": [
+      { "element": "worldMap", "regions": { "IT": 12, "DE": 3 } },
+      { "element": "worldMap", "points": [{ "lat": 41.9, "lon": 12.5, "value": 5, "label": "Rome" }] }
+    ]
+  }
+]

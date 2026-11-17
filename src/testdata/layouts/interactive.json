@@ -1,0 +1,25 @@
+[
+  {
+    "name": "buttons, selects and inputs: on screens only",
+    "layout": [
+      { "element": "text", "text": "Mode {mode}" },
+      { "element": "row", "items": [
+        { "element": "select", "arg": "mode", "options": ["fast", "quiet"], "value": "mode", "label": "Mode" },
+        { "element": "input", "arg": "count", "type": "number", "value": "n" },
+        { "element": "button", "label": "Wake {mac}", "action": "wake", "args": { "mac": "{mac}", "times": 2, "at": "{when|time}" }, "confirm": true, "tone": "bad" }
+      ] },
+      { "element": "button", "label": "Reset", "action": "reset", "when": "nope" },
+      { "element": "button", "label": "Probe", "action": "probe" }
+    ],
+    "data": { "msgs": [{ "mac": "aa:bb", "mode": "quiet", "n": 3, "when": 1763283600 }] },
+    "expect": [
+      { "element": "text", "text": "Mode quiet" },
+      { "element": "row", "items": [
+        { "element": "select", "arg": "mode", "value": "quiet", "label": "Mode" },
+        { "element": "input", "arg": "count", "value": 3 },
+        { "element": "button", "label": "Wake aa:bb", "action": "wake", "args": { "mac": "aa:bb", "times": "2", "at": "Nov 16 09:00" }, "confirm": true, "tone": "bad" }
+      ] },
+      { "element": "button", "label": "Probe", "action": "probe", "args": {} }
+    ]
+  }
+]

@@ -25,6 +25,13 @@ Some things stay the server's, for its administrators: users and how they log in
 logging-in proxy), signed-in devices, the server's rules and log store limits, the server's history settings,
 backups, object storage, audit settings, the cluster, and organizations themselves.
 
+Server sources run on the server, as its own user, with the settings an organization's administrator picks. So an
+organization other than 1 may only have sources of the modules a server admin allowed under *Server settings →
+Organizations → Modules organizations may use for server sources* (none at first). A source of another module there
+doesn't run: its widget and status say why, and turning the module on starts it. Organization 1's administrators
+who aren't the server's may set up and change only those modules' sources too. Allow only modules that can't read
+the server's files or reach what they shouldn't ([Security](security.md#9-organizations-and-limits-built)).
+
 Names stay unique across the server: an agent, source, group or dashboard name used in one organization can't be
 used in another. Making one with a name that's in use says *that name is taken*, without saying where.
 
@@ -40,23 +47,35 @@ so turning them on changes nothing until a second organization is made. *Add org
 it and sets its [limits](#limits); *Delete* deletes it with everything in it, after saying what goes. Organization 1
 can't be deleted, and organizations can only be turned off again once it's the only one.
 
-A deleted organization's number is never given again, so nothing of it can turn up in a new one.
+A deleted organization's number is never given again, also after restoring an older backup, so nothing of it can
+turn up in a new one. The history of a deleted agent or server source (or of one whose organization was deleted)
+stays until its retention is up, but belongs to no organization: nobody sees it. The server remembers which
+organization it was deleted from. Made again under the same name in that organization (as when an agent is deleted
+and added again for a new token), it has its history back. Made again in another organization, it shows nothing from
+before: not in charts, the history API or LogQL over history, and the messages its feed kept are dropped. Its log
+lines stay the old organization's, as they always were.
 
 ## Members and roles
 
 Users are the server's. Each user is a **member** of some organizations, with a role and permissions in each:
 
 - **Administrator of the server** (*Server settings → Users*): everything, everywhere. They act as administrators in
-  every organization, member or not, and switch to any.
+  every organization, member or not, and switch to any. An organization's members list shows them only where
+  they're members, and only a server admin can make a token, a source's *Runs as* or a report's owner one of them.
 - **Administrator of an organization**: in that organization, what an admin did before: its sources, agents, groups,
   tokens, recording rules, every dashboard, its history settings, its log lines, and its members. Their settings are
   *Organization settings* in the menu.
 - **Members**: what their permissions there say: creating dashboards, which dashboards, modules and buttons, and
   their groups. Stars and the home dashboard are per organization too.
 
-An organization's administrators manage its members under *Organization settings → Members*: *Add member* adds an
-existing user (only the server's administrators make users), *Edit* sets their role and permissions, *Remove* takes
-them out (their tokens there stop working; they stay a user). A user can be in no organization 1 at all: remove them
+An organization's administrators manage its members under *Organization settings → Members*: *Invite* invites a
+user by name (an email address, for accounts single sign-on names by email), with the role and permissions they'll
+have; *Edit* sets a member's role and permissions, *Remove* takes them out (their tokens there stop working; they
+stay a user). An invited user becomes a member only once they accept: a bar says so after they log in, and *Your
+account* lists their invitations to accept or decline. The answer to inviting is the same whether or not the name
+exists (an invitation for a name nobody has yet waits for a user of that name), and *Invited* lists the open ones,
+to take back. Invitations last 30 days; the users limit is checked when one is accepted. The server's
+administrators make users, and can also *Add member* directly. A user can be in no organization 1 at all: remove them
 from its members. A user in no organization at all can log in but sees nothing.
 
 A user's permissions in organization 1 are also what *Server settings → Users* edits, as before organizations.
@@ -72,7 +91,8 @@ The account at the bottom of the menu shows the organization and the role in it.
 ## Programs and Grafana
 
 A token belongs to the organization it was made in (*Settings → Tokens*), and acts there only, as its user is there.
-A server source's key acts in the source's organization.
+A server source's key acts in the source's organization. Both are for members of it: a server admin who isn't a
+member acts there through a token or source as the organization's administrator, not as the server's.
 
 A request may also name an organization:
 
@@ -110,7 +130,7 @@ under *Organization settings*. Limits work with organizations off too: organizat
 | Limit | Organization | User | When it's reached |
 |---|---|---|---|
 | Log lines a second | ✓ | ✓ (their pushes) | Agents' and sources' lines wait, as for the feed limit under *Rules*; pushes get *429 Too Many Requests* |
-| Log bytes a second | ✓ | ✓ (their pushes) | The same |
+| Log bytes a second | ✓ | ✓ (their pushes) | The same; a pushed line counts all it's stored as: its text, labels and fields |
 | Spans a second | ✓ | ✓ (their pushes) | The same, for [spans](traces.md) |
 | Profile bytes a second | ✓ | ✓ (their pushes) | The same, for profiles' bytes as they came |
 | Log streams | ✓ | | Lines with new label combinations are saved with their labels as fields; the feed says so |

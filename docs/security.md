@@ -12,7 +12,7 @@ machine remotely (SSH, terminal, remote desktop) exists.
 | A key per server source, limited to a user's permissions (Runs as) | built |
 | Groups, single sign-on (OpenID Connect) and login through a trusted proxy | built |
 | An assistant that reads as the viewer and changes things only once they approve | built |
-| Signed modules, publishers trusted in the local policy, roll-outs and agent updates checked on each machine | built |
+| Signed modules and agent binaries, publishers and release signers trusted in the local policy, roll-outs and agent updates checked on each machine | built |
 | Second key for remote sessions (password choice) | decided, built with the first remote module |
 | Remote session protections, each one optional | decided, built with the first remote module |
 | Network limits, per-machine grants, panic button, token rotation | planned |
@@ -77,6 +77,10 @@ Modules declare what they can do, from a fixed list, and the programs they need:
   which, instead of crashing over and over.
 - The installer shows both before installing, and the settings show them next to every module, colored by
   risk.
+- **A `widget.js` counts as a high-risk capability**, whatever the module declares: it runs in the page, in every
+  viewer's browser, with that viewer's permissions, so a `read` module's widget opened by an admin can do anything
+  the admin can. The installer (`can: widget.js high`, flagged `NEW` when an update adds one), the catalog's install
+  question and the settings show it. Install widgets only from publishers you'd let use your admins' sessions.
 
 ### 2. Local policy (built)
 
@@ -88,10 +92,18 @@ or both.
   needs, flagging new capabilities on an update, asks, installs it and rebuilds its entry. `install.sh`
   does the same for module folders put next to it, and turns the policy on on a fresh install.
   `sudo unidash policy update` approves everything installed as it is now.
+- **What's approved is what runs.** The install copies each folder first, into a folder only root may enter, and
+  loads, shows, approves and moves into place that copy, so whoever can write the source can't swap files after the
+  question. Only folders and plain files are copied: a symlink is refused, and a module that has one anyway (put
+  there by hand) fails its check, since the hash would pin only the link, not the file someone else may change.
 - **A module that isn't approved, or whose files changed since, is blocked**: it doesn't run, its actions
   fail, and its widgets and the agent's settings say why. "blocked" is a module status alongside active,
-  idle, crashed and disabled.
-- **Off switch:** `sudo unidash policy off` (and `on`). Off, every installed module runs, as before.
+  idle, crashed and disabled. Browsers don't get its `widget.js` either.
+- **Off switch:** `sudo unidash policy off` (and `on`). Off, nothing is checked: every installed module runs, and
+  that includes what the server sends. **An agent whose policy is off installs and runs any module a roll-out
+  sends it**, signed or not (over HTTPS only), and a server whose policy is off runs whatever a server admin
+  installs from a catalog. So off means trusting the server, and everyone who can log in to it as an admin, with
+  code execution as the service's user on that machine. Use it to debug, then turn it on again.
 - No policy file at all (running from a source folder, say) means no checks. An unreadable one blocks every
   module.
 
@@ -101,8 +113,23 @@ root installing a malicious module, which is what signing (7) is for.
 
 - **Trusted publishers** (`"trust"`, `sudo unidash policy trust -publisher NAME KEY`): a module whose signature by one
   of those keys holds runs without its own approval. See 7.
-- **Agent updates** (`"updates": "server"`, `sudo unidash policy updates server`; off by default): whether the agent
-  takes new versions of itself that the server offers. See 7.
+- **Agent updates** (`"updates"`, off by default): whether the agent takes new versions of itself that the server
+  offers. **`signed` is the recommended setting** (`sudo unidash policy updates signed`): only a binary with a valid
+  signature by a release key root trusts (`sudo unidash policy trust -releases -publisher NAME KEY`) over its CPU,
+  version and sha256, checked before the binary is fetched or run, and not older than the running one unless root
+  allows downgrades. `server` takes whatever the server offers, so a compromised server, or one of its admins, is
+  root on the agent. Release keys and module keys are separate trust entries: a module publisher can't sign agent
+  versions, nor a release signer modules, unless root trusts the key for both. See 7.
+- **Downgrades** (`"downgrades": true`, `sudo unidash policy downgrades allow`; off by default): whether a roll-out may
+  replace a module with an older version than the one running. Off, an older version is refused even when it's
+  signed by a trusted publisher or was approved once, since it may have a bug fixed since; going back is the
+  fleet's roll-back, which restores the copy the agent kept.
+- **Privileges follow modules.** The agent's sudo rule (`systemctl poweroff` and `reboot`, nothing else) exists only
+  while a module with the `power` capability that runs on agents is installed and allowed, and the service users are
+  in the `systemd-journal` group only while a module that requires `journalctl` runs on that side.
+  `unidash module install`, every `unidash policy` change and `install.sh` set them (`sudo unidash policy
+  privileges` on its own); a module that a roll-out or a catalog installs later, as the service's user, can't
+  give itself either, so root runs `sudo unidash policy privileges` after one that needs them.
 
 ### 3. Server security settings (planned)
 
@@ -131,7 +158,7 @@ folder, outside the log database, so restoring a backup never rolls it back. Bot
 only by the server's own user. Each entry is also a line of the log feed `server/audit`, which only admins can
 read (not users allowed every module, and not agents), and can be forwarded to a SIEM as RFC 5424 syslog (UDP,
 TCP or TLS, checked against the system's authorities) or as JSON to a webhook, whose `Authorization` header is
-never sent to browsers. Planned on top: entries in each agent's own journal, and remote session starts and ends.
+never sent to browsers (nor a password in its address), and has to be given again when the address changes. Planned on top: entries in each agent's own journal, and remote session starts and ends.
 
 Each server source's module gets its own API key. With *Runs as* set to a user, the key has exactly that
 user's permissions, so a scheduler can be limited to "Power: Shut down"; without it, it has full access, as
@@ -171,6 +198,24 @@ also writes its own entries to the local journal, where the server can't erase t
   (469 vs 465 MB/s); the server uses about 40% more of one core at full speed (it encrypts the agent's
   stream and the browser's); at a 20 MB/s limit (1.2 GB per minute), 8% of a core instead of 7%, and 4 MB
   more memory. ARM boards without crypto instructions, like the Pi Zero 2 W, pay more; that's not measured.
+- **Tokens stay off command lines.** `install.sh agent` asks for the agent's token (or reads it piped in, from
+  `UNIDASH_TOKEN_FILE`, or from `UNIDASH_TOKEN` in a root shell) instead of taking it as an argument, which `ps`,
+  the shell's history and sudo's log (shipped by the logs module) would keep. Modules call the API with
+  `"$UNIDASH_BIN" api METHOD PATH`, which reads `$UNIDASH_TOKEN` from the environment: any local user can read
+  another's command line, so `curl -H "Authorization: Bearer $UNIDASH_TOKEN"` gives the key away.
+- **Never back to plain HTTP.** In a cluster, an agent on HTTPS takes only `https://` ingesters from the list an
+  instance sends it, and one that checks a pin only ingesters with a pin.
+- **Requests between a cluster's instances** are signed (HMAC-SHA256, the cluster key) over the method, path, time,
+  a nonce, the body's SHA-256, the instance they're for, and the headers that say which user and organization
+  they're for (`X-Unidash-As`, `X-Unidash-Org`), that the sender audited them (`X-Unidash-Forwarded`) and where the
+  user's request came from (`X-Unidash-Client`). The signature is checked before the body is read, sixteen signed
+  bodies are read at once at most, each signature is taken once within its 30-second window, and a body other than
+  the signed one is refused: seeing a request on the wire (with `-tls=false`) doesn't let anyone change it or send it
+  again. Requests without a login that an instance passes on for a role carry at most 1 MB, sixteen at a time, read
+  within 10 seconds. Backups leave the cluster key out, and *Make a new cluster key* replaces it.
+- **The PostgreSQL URL stays out of sight.** It holds the database password, and the database holds the cluster key:
+  `-db-file` (`UNIDASH_DB_FILE`) reads it from a file only the service's user can read, instead of a command line or
+  a systemd `Environment=` line, which every local user can read ([docs/cluster.md](cluster.md#postgresql)).
 - **Planned:** critical capabilities refused over plain HTTP; agent tokens rotated from the server.
 
 ### 6. Remote sessions (decided, built with the first remote module)
@@ -193,7 +238,13 @@ Each protection is a setting the admin can turn on or off, all on by default:
 - **Signatures**: each module version can carry `module.sig`, its publisher's ed25519 signature over the module's id,
   version and every file's sha256 ([catalog.md](catalog.md#signatures)). Publishers make keys and sign with
   `unidash catalog keygen` and `sign`; the private key never goes near a server.
-- **Later:** a per-module sandbox. For example, a `read` module gets no network and a read-only filesystem.
+- **Later:** a per-module sandbox. For example, a `read` module gets no network and a read-only filesystem. Until
+  then a module runs as the service's user, with whatever that user has: an agent's modules share its token, the
+  journal (when one of them needs it) and the sudo rule (when one has `power`).
+- **Signed agent binaries**: `build.sh` with `UNIDASH_RELEASE_KEY` (a key from `unidash catalog keygen`) writes
+  `unidash-<arch>.sig` next to each binary, an ed25519 signature over its CPU, version and sha256
+  (`unidash catalog sign-release`). The server passes it on with the roll-out; the fleet page shows who signed a
+  version. Machines with `"updates": "signed"` take only versions signed by a release key they trust.
 
 **What each machine trusts, and why:**
 
@@ -201,14 +252,15 @@ Each protection is a setting the admin can turn on or off, all on by default:
 |---|---|---|
 | Any machine running modules | its own local policy, which only root writes: root's approval of exact files, and the publishers' keys root chose | where a module came from (a catalog's URL, the server), and a catalog's own `catalog.json` |
 | The server, for catalogs | git, to fetch; nothing about the result. A pinned key only decides what the catalog page calls *valid* | the repository: it runs nothing from it but what its own policy allows |
-| An agent, for a roll-out | the server, to say which module or version to get and to serve the files over the pinned connection | the server, to decide whether it runs: the agent checks the files against its own policy before installing, and again at every start |
-| An agent, for its own update | the server's word, over the pinned HTTPS connection, on the binary's size and sha256; root's `"updates": "server"` | plain HTTP (refused), a binary that doesn't run or isn't the offered version, and anything its own user wrote: the root updater reads only root's `agent.env` and policy and asks the server itself |
-| An agent, rolling back | the server's word on the version and sha256 it had before (what it said on connecting), and root's `"updates": "server"` | a kept binary with another sha256, or that doesn't run as that version: it stays where it is |
+| An agent, for a roll-out | the server, to say which module or version to get and to serve the files over the pinned HTTPS connection | the server, to decide whether it runs: the agent checks the files against its own policy before installing, and again at every start; plain HTTP (refused); a version older than the one running, unless root allows downgrades |
+| An agent, for its own update | with `"updates": "signed"`, a release key root trusts, whose signature names the binary's version and sha256; with `"server"`, the server's word on them, over the pinned HTTPS connection (a compromised server is then root on the agent) | plain HTTP (refused), a binary that doesn't run or isn't the offered version, and anything its own user wrote: the root updater reads only root's `agent.env` and policy and asks the server itself |
+| An agent, rolling back | the server's word on the version and sha256 it had before (what it said on connecting), and root's `"updates"` (`signed` or `server`; the kept binary passed its checks when it was installed) | a kept binary with another sha256, or that doesn't run as that version: it stays where it is |
 | A cluster's instances | each other's signed requests, for a module or binary whose sum the shared state or roll-out names | a copy whose files don't match that sum; and each instance's own local policy still decides what runs there |
 
 So a compromised server can offer agents a module, but they run it only if a publisher they trust signed it or root
-approved it there. It can't make an agent take a version of itself unless root allowed updates on that machine, and
-then only a binary the server has; which is why updates are off by default and need the pinned connection. The
+approved it there. It can't make an agent take a version of itself unless root allowed updates on that machine; with
+`"signed"`, only a version a release signer root trusts signed, and with `"server"`, any binary the server has; which
+is why updates are off by default, need the pinned connection, and should be `signed`. The
 fleet's installed copies live in the service's own state folder (`/var/lib/unidash-agent/installed`, the server's
 `data/installed`), which the service may write, so every load checks them again: a module that changed there stops
 matching its signature and is blocked. A module running as the agent's user could still change files there, but
@@ -232,8 +284,12 @@ Set up under *Server settings → Users* (groups) and *Server settings → Login
   (RS256/384/512, ES256/384, EdDSA; `none`, HMAC and a key of another type are refused; an unknown key id reads
   the JWKS again at most once a minute, for key rotation), then `iss`, `aud`, `azp`, `exp`, `iat` (a minute of
   clock difference) and `nonce`; state and nonce compare in constant time. Nothing from the token but the
-  user name and groups is kept. The session it ends in is an ordinary login: in the logins list with
-  "single sign-on (provider)", in the audit, with failures and their reason.
+  user name, groups and the provider's identity (`iss` and `sub`, below) is kept. The session it ends in is an
+  ordinary login: in the logins list with "single sign-on (provider)", in the audit, with failures and their
+  reason (the browser gets a page saying why, with a link back to logging in, or to *Your account* when linking;
+  a link that worked ends on a page saying so). Where it goes afterwards (`?next=`) must be a path on this server: one starting `//`, or with a
+  backslash or a control character (browsers drop tabs and newlines, so `/<tab>/evil.example` would leave), goes
+  to `/` instead.
 - **The client secret** is kept in `state.json` like the server's other secrets: plain, in a file only the
   server's user can read (mode 600). It's never sent to a browser (the settings say only that one is saved),
   and changing the issuer drops it, so it can't be sent to another provider. Object storage's access and secret
@@ -241,12 +297,28 @@ Set up under *Server settings → Users* (groups) and *Server settings → Login
   Signature Version 4): the secret itself is never sent, not even to the bucket.
 - **User names** come from the claim set (default `preferred_username`, else `email`), in lowercase, and must
   be a valid UniDash name (letters, digits, `.`, `_`, `-`, `@`); nothing is rewritten, so two provider names can't
-  become one account. An email is refused when the provider says `email_verified: false`. A provider name that
-  matches an existing account logs in as that account, admins included: **the provider decides who is who**, so
-  use a claim users can't choose themselves, and turn off *Make an account on first login* with providers
-  anyone can sign up at (Google, a multi-tenant Entra app); then only accounts made beforehand can log in.
+  become one account. An email counts only when the provider says `email_verified` is true (a boolean, or the
+  string some providers send); left out or anything else, the login is refused, so pick another claim with a
+  provider that doesn't send it (Entra: `preferred_username`). A provider name that matches an existing account
+  logs in as that account, admins included: **the provider decides who is who**, so use a claim users can't
+  choose themselves, and turn off *Make an account on first login* with providers anyone can sign up at (Google,
+  a multi-tenant Entra app); then only accounts made beforehand can log in.
+- **An account is tied to one identity at the provider**: its first single sign-on keeps the provider's `iss` and
+  `sub`, and from then on a login with that name but another `sub` is refused ("belongs to another identity"), so
+  someone who later takes the name at the provider (a renamed or recreated user, a name freed and claimed again)
+  doesn't get the account. Another issuer (a server admin changed the provider) ties it again at its next login.
+- **An account with a password takes single sign-on only once linked**, so a name chosen at the provider can't
+  claim a local account (`admin` included): until then the login is refused ("has a password and isn't linked").
+  Its user links it under *Your account → Link single sign-on*, logged in with the password: the flow carries
+  their name, signed with the server's key for that login's `state` (a flow cookie set by anyone else is refused),
+  and the provider must name the same account. Or a server admin lets the account's next single sign-on link it
+  (*Users → Edit*; `PUT /api/users/{name}/sso {"link": true}`), and can unlink it. Accounts without a password
+  (made by single sign-on, or made for it) are tied at their first login, as before; so is a password account
+  again after the provider changes, once relinked.
 - **Accounts made on first login** have no permissions of their own, only their groups'. When the provider
-  sends a groups claim, the user's groups become those (mapped, unknown ones dropped) at every login.
+  sends a groups claim, the user's groups become those (mapped, unknown ones dropped) at every login. New
+  accounts count against organization 1's *Users* limit, and a membership a group would give in a full
+  organization isn't made; the same goes for the proxy.
 - **Proxy login** believes the user header only from the trusted addresses (CIDRs), straight from the TCP
   connection, never from `X-Forwarded-For`; other requests are treated as if the header weren't there. The same
   list decides whose `X-Forwarded-Host` and `X-Forwarded-Proto` count for the redirect address. A header with
@@ -255,9 +327,28 @@ Set up under *Server settings → Users* (groups) and *Server settings → Login
   `forward_auth` with `copy_headers`, Traefik's `authResponseHeaders` and oauth2-proxy do), and UniDash's own
   port must not be reachable around it, or the trusted list must not include the addresses that could. Header
   logins carry the proxy's own cookie, so cross-site requests are stopped by the cross-origin protection every
-  change already goes through.
+  change already goes through. In a cluster, the instance the client reached judges the header by the client's
+  address and passes on only the user, signed; the proxy's headers are taken off what it passes on, and an instance
+  never logs anyone in by the header on a request another instance signed, so an instance without the `web` role
+  can't be used to make the header come from a trusted address.
 - **Passwords for admins only** keeps a way in when the provider is down, while everyone else must use single
   sign-on or the proxy.
+- **Password guessing is slowed**, never for everyone, by three counts that each have 5 tries free and then wait
+  1, 2, 4 … seconds after their last try before the next, answered *429* with `Retry-After`: a name from one
+  address (up to 15 minutes; the main brake), an address (up to 15 minutes, for one guessing many names), and a
+  name from anywhere (only up to 30 seconds, for guesses from many addresses), so a stranger guessing at an
+  account keeps its owner, logging in from elsewhere, waiting half a minute at most. A try counts as failed until
+  the password turns out right; then that name starts over, and an hour without a try forgets the rest. Changing
+  one's own password counts the same way. At most 4 passwords are checked at once (hashing is slow on purpose);
+  more wait their turn instead of being refused. The address is the connection's, or behind a proxy listed under
+  *Trusted proxy addresses* the last one it adds to `X-Forwarded-For`; behind a proxy that isn't listed,
+  everyone shares the proxy's address, so list it. Every failed login is in the audit (`kind="login",
+  ok="false"`) to alert on.
+- **Login turned off** (only while `admin` is the only account) makes every request the admin only when it names
+  the server as only its own network can: an IP address, a name without dots or under `.local`, `.lan`, `.home`,
+  `.internal`, `.localhost` or `.home.arpa`, the machine's own name, or the *Public address*. A web page elsewhere
+  that points a name of its own at the server (DNS rebinding) gets the login form instead; so does anyone using
+  another name, who can log in with the password.
 - **Not logged:** codes, tokens and the secret never reach the audit or the server log; errors name the step
   that failed and the provider's error code.
 
@@ -279,9 +370,56 @@ Off by default; see [Organizations and limits](organizations.md).
   across the server and a taken one says so without saying where. Feeds, live streams, `*/<module>` widgets, log
   streams (their organization is saved with them, also on other ingesters and in shared storage), query results
   and their cache, history, annotations and audit entries are each organization's own. Another instance passing a
-  request on says its organization, signed with the user it acts for.
+  request on says its organization, signed with the user it acts for. The history of a deleted agent or server
+  source belongs to no organization until retention removes it, so no user reads it; one made again under its name
+  gets it back only in the organization it was deleted from (a tombstone in the state remembers which), and in
+  another sees nothing from before it was made. A provisioned dashboard removed from its file takes its snapshots
+  with it, so neither turns up in another organization that later uses the name. A restore never gives an organization id out again.
 - **Limits** hold each organization, and each user, to its share of what comes in, what's kept and how hard it
   queries, and answer with the limit that was hit.
+- **A server admin isn't a member of every organization** when something is tied to a user: a token, a server
+  source's *Runs as* and a report's owner must be real members of the organization, and only a server admin may
+  tie one to a server admin. So an organization's admin (organization 1's too, who isn't the server's) can't
+  make a credential that acts as the server's admin. A token, source or report made in an organization the server
+  admin isn't a member of acts there as that organization's admin, never as the server's (one made before this
+  rule included). Members lists and an organization admin's user list show only members, so they don't name the
+  server's admins either.
+- **Invitations, not adding by name**: an organization's admin invites a user name (an email address, for
+  accounts single sign-on names by email), and the user becomes a member only by accepting it (a bar after
+  logging in, and *Your account*); they can decline. Inviting answers the same whether or not the name exists, and
+  so does trying to change someone who isn't a member, so neither tells which accounts the server has. An
+  invitation lasts 30 days, an organization has up to 1,000 open, the users limit is checked when it's accepted,
+  and a deleted user's go with them. Server admins still add members directly.
+- **Server sources of organizations** run on the server as its own user, and an organization's admins choose their
+  settings, so they run only modules a server admin allowed for organizations under *Settings → Organizations*
+  (`orgModules` in provisioning; none by default). A source of another module in an organization other than 1 is
+  stopped, saying why on its widget and in its status, and its buttons answer the same. Organization 1's admins
+  who aren't the server's may set up and change only those modules' sources too; the server's admins set up any
+  in organization 1. A provisioning file's locked source is the server admin's own and runs anyway. Allow only
+  modules that can't read the server's files or reach what they shouldn't: a files, SQLite or journal reader in an
+  organization's hands reads `state.json` (every secret) and the other organizations' data.
+
+#### Outbound requests
+
+An organization's admin sets up its server sources, which run on the server's own host and network. So that they
+can't use it to reach inside, a server source of an organization other than the main one runs with
+`UNIDASH_OUTBOUND=restricted`: the built-in probe (`unidash probe`: http, steps, tcp, cert, dns servers and ping) and
+load tests (`unidash load`) then refuse to connect to this server's own addresses, loopback, unspecified and
+link-local addresses (`169.254.0.0/16`, `fe80::/10`, which includes the clouds' metadata service at
+`169.254.169.254`) and the metadata addresses outside those (`fd00:ec2::254`, `100.100.100.200`). The address is
+checked after DNS, as each connection is made, so a name or a redirect can't lead there. Private networks aren't
+refused: a server admin who hosts organizations that shouldn't reach the server's network blocks it there (a
+firewall). With `HTTP(S)_PROXY` set for the server, requests go through the proxy, which decides.
+
+A server admin allows internal addresses for one source with *May reach internal addresses* in its form; the
+organization's admin saving the source again takes that back. Third-party modules get the same variable and must
+honour it the same way ([Modules](modules.md)); one that doesn't can reach whatever the server can.
+
+A load test's *Secrets* go only to the *Scenario* setting, which only admins write: a scenario given with the press
+(anyone allowed *Start*) runs without them. Saved secrets of any module don't follow changed settings: when another
+setting of the source changes (it may be the address the secret goes to), a blank secret no longer keeps the saved
+one and must be given again, unless the module marks it `independent`. Passwords in the results cache's,
+catalogs' and the audit webhook's URLs are shown as `xxxxx`, and kept when the same URL comes back.
 
 ### 10. The assistant (built)
 
@@ -295,15 +433,50 @@ Off until a server admin sets it up; see [The assistant](assistant.md).
   request and what it changes. Approving sends that request as the approver, who must be the one it was made for,
   through the same handler, so their permissions are checked again then; it doesn't run if what it changes changed
   meanwhile. The audit log has it under the approver's name, *via assistant*. Text in data that tries to steer the
-  model can at most make it propose something the viewer sees first.
+  model can at most make it propose something the viewer sees first: the card leads with the request as the server
+  will send it, and the model's title follows as "The assistant says". A proposal answers only for the conversation
+  it was made in (ids are unique across conversations), its diff is shown whole (a change too big to show, over
+  20,000 bytes of diff, is refused, never cut), and characters that reorder text are taken out.
 - **Off limits** even as the viewer: logging in and out, passwords, API tokens (which it would see), signed-in
-  devices, changing users, its own settings, and the agents' and cluster's own API.
+  devices, snapshot lists and report files (keys that open without a login), changing users, its own settings, and
+  the agents' and cluster's own API. Whatever else it reads, and an approved proposal's answer it's told about, has
+  anything that looks like a key or a token (26 base32 characters, `udt_…`) and URL passwords replaced by
+  `[hidden]`, so a snapshot's link or a new agent's token never goes to the provider or into another proposal.
 - **The key** is a secret like the others: never sent to browsers (the form says only whether one is saved), from
-  `${ENV}` or a file in provisioning, and kept only for the provider and address it was given with.
+  `${ENV}` or a file in provisioning, and kept only for the provider and address it was given with. The address is
+  `https://`, or `http://` only for this machine or a private network (the form warns that it's unencrypted).
+- **In the browser**, conversations are kept in the tab's session storage; logging out clears them.
 - **Conversations** (with what the tools answered) are kept in PostgreSQL or in `assistant.sqlite`, readable only by
   the server's user, for as long as the settings say; each is its owner's alone, and they can delete it.
 - **Limits**: tokens per question, and a day per user and per organization, counted across a cluster.
 - The chat shows the model's text as text, so it can't make the browser load a link or an image.
+
+### 11. Public dashboards and the browser (built)
+
+- **Visitors** of a public dashboard (anyone with its link, without access of their own) see and press no more than
+  whoever saved it last: they see the widgets of the modules that person may see (never the audit log), and with
+  *Viewers can use its buttons too* press the buttons that person may press. So turning a dashboard public, with
+  or without its buttons, gives away only what the editor has; someone else saving it later makes it theirs, and
+  if that person may no longer see or press something (or is gone), neither may visitors. A provisioning file's
+  dashboard is the server admin's. Visitors press only the buttons a module shows, never its hidden actions (data
+  queries, sending a message), and without arguments of their own: a widget that passes choices to its buttons
+  works for logged-in users only. An *agent* variable still lets visitors pick any of the organization's agents.
+- **Editors** can't put a widget of a feed they may not see on a dashboard, by saving, importing or a library
+  widget; widgets they aren't shown stay as they were.
+- **Names**: visitors, snapshot links and public playlists don't say who owns or saved a dashboard or took a
+  snapshot (those who may see the dashboard still find the taker in its snapshot list), and an export holds only
+  the widgets its viewer is shown.
+- **Custom CSS and theme sheets** are the dashboard's editors': they're switched off while *Server settings* or the
+  assistant's panel is open, so they can't relabel or hide what an admin reads and presses there.
+- **API answers** are sent `Cache-Control: no-store`, so the next person at a shared screen doesn't find them in
+  the browser's cache; pages and static files are `no-cache`.
+- **The audit** skips only refreshes (`…/widgets/{id}/refresh`, `/api/feeds/{src}/{name}/refresh`), by their route,
+  so a user, dashboard or action named `refresh` is recorded like any other.
+- **Deleting a user** passes nothing of theirs to a new user of that name: their API tokens, own dashboards (with
+  versions and snapshots), invitations and assistant conversations are deleted; a server source's *Runs as* and a
+  report's owner become `deleted:<name>`, which no user can be called, so the source and report stop ("runs as a
+  deleted user", its key reads nothing, never full access) until an admin picks someone; playlists and library
+  widgets they made become admins'; and the snapshots they took are no longer listed as theirs.
 
 ## What's next
 

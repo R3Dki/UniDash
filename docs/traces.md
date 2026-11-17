@@ -77,7 +77,12 @@ client at it. Each runs `unidash receive` (see [Receivers](modules.md#log-module
 - **gRPC** is HTTP/2 without TLS (what exporters call `insecure`), or TLS with `-tls-cert` and `-tls-key` when the
   receiver is run by hand. Messages may be gzipped; zstd isn't taken. Either OpenTelemetry port takes either
   protocol.
-- **Bodies** may be gzipped, up to 10 MB each once unpacked.
+- **Bodies** may be gzipped, up to 10 MB each once unpacked. By default one request holds at most 100,000 spans
+  (and the `otlp` module's logs: 100,000 records), 500,000 attributes, and a JSON body at most 500,000 objects and
+  arrays (a Thrift one 500,000 structs and list elements); past those it's refused, saying to send smaller batches.
+  A body must arrive within 30 seconds of its headers: 16 are read at once and 4 decoded, so slow senders can't
+  hold up the others. The receivers' flags change these (see [Receivers](modules.md#log-modules)), and *Rules →
+  Pushes* for UniDash's own port, with the profile.
 - **What a span keeps**: its ids (lower-case hex; Zipkin's 64-bit trace ids get zeros in front), parent, trace state
   and flags, name, start, duration, kind, status and message, the instrumentation scope (name, version and
   attributes), its attributes, the resource's (`service.name` among them, which names its stream), events and links.
@@ -90,7 +95,10 @@ client at it. Each runs `unidash receive` (see [Receivers](modules.md#log-module
 - **Huge spans are cut** so one always fits: a name, status message, attribute name or text value over 32 KB is cut
   there and ends in `…`; past 128 attributes in a set (the span's, the resource's, the scope's, an event's or a
   link's), 128 values in a list, 128 events or 128 links, the rest go; and past 512 KB of text in the whole span, so
-  do its remaining attributes, events and links. Such a span is still kept, and counted as cut.
+  do its remaining attributes, events and links. Such a span is still kept, and counted as cut. The resource's and
+  the scope's attributes, which a batch's spans share, are cut once, each to 128 KB of text, and stay shared. A
+  request's spans may print as 64 MB at most by default, what they share counted for each: the spans past that are
+  refused.
 - **Refused spans**: a span with a bad trace or span id, or without a start time, is left out and the rest are kept.
   OpenTelemetry senders are told how many were refused or cut in the reply (OTLP's partial success); the others'
   are noted in the module's log, at most once a minute.
@@ -173,9 +181,11 @@ record them.
   trace, so structural operators and `rootName`, `rootServiceName` and `traceDuration` see every span. It stops at
   the number of traces asked for.
 - **Limits**: a search that reaches *Spans read per search* (under *Rules*) gives the traces it found so far, marked
-  `"partial": true`; a metrics query over it fails, saying so. Each stops after a minute. Searches and metrics
-  queries count as queries for an organization's or user's *Queries at once*, *Queries a minute* and *Longest query
-  range*, as log searches do.
+  `"partial": true`, as does one with a trace of more spans (it holds that many of them); a metrics query over
+  either fails, saying so. Each stops after a minute, even in the middle of a
+  huge trace: structural operators take time in proportion to a trace's spans, not its spans squared. Searches and
+  metrics queries count as queries for an organization's or user's *Queries at once*, *Queries a minute* and
+  *Longest query range*, as log searches do.
 - **What each sees**: only the spans of feeds the caller may read, in their organization, as log searches.
 
 The API (sessions or API tokens, as `/api/query`):
@@ -186,7 +196,8 @@ The API (sessions or API tokens, as `/api/query`):
 - `GET /api/spans/trace/<id>`: every span of a trace, oldest first; `from` and `to` default to as far back as spans
   are kept. 404 when there's none.
 - `GET /api/spans/query?q=…&from=…&to=…&step=…`: a TraceQL metrics query, answered as `/api/query` answers, each
-  series with its `exemplars` (`[{"traceId", "spanId", "t", "v"}]`).
+  series with its `exemplars` (`[{"traceId", "spanId", "t", "v"}]`). `step` is seconds or a duration, a millisecond
+  at least, and 11,000 steps at most.
 - `GET /api/spans/tags`: the attribute names spans have in the range, by scope (`span`, `resource`, `event`, `link`,
   `instrumentation`), and the intrinsics. `GET /api/spans/tags/<field>/values` (`resource.service.name`, `span.http.method`, `name`, `status`,
   …): the values it has, with their types (string, int, float, bool, duration, keyword). Both take `q` to look only at

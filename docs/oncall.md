@@ -95,7 +95,7 @@ A schedule a chain uses can't be deleted. A chain deleted while it pages ends it
   resolves the page. Quiet hours don't hold pages, since the schedule already says who's awake. Grouping only
   delays pages; each alert is still its own. See the scheduler module's README.
 - **By hand**: *Page* on the on-call page, for whoever may page.
-- **From incidents** and other parts of the server, through the function documented at the top of `oncall.go`.
+- **From incidents** and other parts of the server, through the function documented at the top of `src/oncall.go`.
 
 A page opens **triggered** and runs its chain's first step at once. Its log on the on-call page says each step, who
 was notified through which route and how it went.
@@ -107,7 +107,8 @@ how, and in the page's log.
 
 Every notification has a **link** (in the text, or what tapping it opens). It opens UniDash, logs you in if needed,
 and shows the page with *Acknowledge* and *Resolve*: one click. The link is signed and works for 7 days; it says
-who it was sent to, and acts as whoever is logged in.
+who it was sent to, and acts as whoever is logged in to the page's organization; someone logged in to another
+organization acts by the link's own right, as the person it was sent to.
 
 For links that work from a phone, set the server's public address (*Server settings → Login → Public address*),
 like `https://dash.example.com`; without it links use the address the server's modules reach it on, which

@@ -29,6 +29,11 @@ time, a sparkline of recent runs, the days its certificate has left and why it f
 | *Secrets* | `name=value` lines, used as `${name}` in the checks, for tokens and passwords; secret, so never shown again, and hidden as `***` in errors and notes (values of 4 characters or more) |
 | *Seconds between runs* | for checks that don't set their own `every`; default 60 |
 
+As a server source of an organization other than the main one, probes and load tests may not reach the server
+itself, loopback or link-local addresses (cloud metadata): such a check fails with "… is internal to the server",
+unless a server admin ticks *May reach internal addresses* for the source ([security](security.md#outbound-requests)).
+Changing a setting of the source (a URL, the checks) means giving its *Secrets* again.
+
 ### Checks
 
 The quick way is one check per line, `name: target`:
@@ -170,7 +175,7 @@ Only test servers you run, or have permission to test: a load test is, to its ta
 | Setting | |
 |---|---|
 | *Scenario* | what *Start* runs, as JSON (below) |
-| *Secrets* | `name=value` lines, used as `${name}` in the scenario; hidden as `***` in `last_error` |
+| *Secrets* | `name=value` lines, used as `${name}` in the scenario; hidden as `***` in `last_error`. Only the *Scenario* setting gets them: a scenario given with the press (below) runs without them |
 | *Most users* | the most virtual users a run may have on this machine: 50 by default |
 | *Longest run* | seconds a run may last: 600 by default |
 
@@ -232,7 +237,8 @@ one of seconds.
   per user under *Server settings → Users*, like any button.
 - **A rule**: a scheduler step pressing a load source's button, `{"press": "server/load", "button": "start"}`, with
   `"args": {"scenario": "…"}` to run another scenario than the setting's (up to 4 KB), like a nightly test before
-  the office opens.
+  the office opens. Anyone who may press *Start* can give one, so it runs without the *Secrets* setting's values
+  (its `${name}` stay as written); put a scenario that needs them in the setting.
 - **The API**:
 
 ```sh

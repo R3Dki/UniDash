@@ -44,9 +44,9 @@ widget never splits between two pages (one taller than a page is cut at its bott
 - **Built-in widgets**: text, the dashboard list, an SLO (its SLI, the error budget left and how it went), incidents
   (a table), as the report's snapshot recorded them, and who's on call (a list) as the report is made; the assistant
   isn't in reports.
-- **Module widgets** are drawn from their module's report layout (see [Making modules](modules.md#report-layouts)):
-  the same elements as the widgets use (bars, gauges, stats, charts, tables, lists, logs, maps…), filled with the
-  feed's latest message, kept messages and history for the range. A module without one shows its latest message as a
+- **Module widgets** are drawn from their module's layout (see [Making modules](modules.md#layouts)), as on
+  dashboards but without its buttons and inputs: the same elements as the widgets use (bars, gauges, stats, charts,
+  tables, lists, logs, maps…), filled with the feed's latest message, kept messages and history for the range. A module without one shows its latest message as a
   table, a log module its lines.
 
 The data is the same a snapshot takes: each feed's kept messages, its history for the range, each query panel's
@@ -112,7 +112,14 @@ A report runs as its **owner**, the user who made it (an admin can hand it to so
 it shows only what they may see, as a snapshot they took would, and sends only through a notify source they may
 press *Send* on. Both are checked when it's saved and every time it runs: an owner who loses the dashboard or the
 action makes the next run fail, saying why. Makers see and change their own reports; the organization's admins all
-of them. Reports can be [provisioned](provisioning.md#reports) too.
+of them, and hand one over under *Owner* in its editor (to a member; only a server admin to a server admin). When
+its owner is deleted, a report runs as nobody ("runs as a deleted user"): its schedule stops, and the list shows no
+next run, until an admin picks a new owner; a new user with the old name doesn't get it. Reports can be [provisioned](provisioning.md#reports) too.
+
+As it runs with the owner's rights, someone else who may edit the dashboard could otherwise add a panel of what only
+the owner may see and have the report carry it to its channels. So when someone other than the owner saves the
+dashboard after the report was last saved, runs fail ("… changed the dashboard since the report was saved") until
+the report is saved again, which confirms the dashboard as it is then.
 
 ## The API
 

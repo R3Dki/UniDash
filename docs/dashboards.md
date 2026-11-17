@@ -221,8 +221,16 @@ Who sees a dashboard depends on the user and the dashboard (the README's
   *Who can see it*, with users or with **groups** (listed after the users, marked *(group)*). A group's members get
   its access; a user with access of their own and through groups gets the best of them.
 - **Public** dashboards can be viewed by anyone without logging in, read-only, unless *Viewers can use its buttons
-  too* is on.
+  too* is on. Visitors get no more than **whoever saved it last**: the widgets of the modules that person may see,
+  and the buttons they may press. So making your dashboard public never shows or presses more than you may; after
+  someone else saves it, it's what they may, and if the last to save it loses a permission (or is removed), so do
+  visitors, until someone saves it again. A dashboard from a provisioning file counts as a server admin's. Visitors
+  press only the buttons a widget shows, as the module made them, never a hidden action and without choices of
+  their own: a widget that passes something to its button (like the scheduler's rule) works only for people logged
+  in. An *agent* variable lets visitors pick any of the organization's agents. Visitors aren't told who owns or
+  saved it.
 - Within a dashboard, each user only sees the widgets of modules they're allowed, and only the buttons they may press.
+  Nobody can add a widget of a feed they may not see, by editing, importing or a library widget.
 
 Only its owner or an admin can delete a dashboard; changing it doesn't allow that.
 
@@ -290,7 +298,8 @@ the time range and variables shown, and lists the dashboard's snapshots, for who
   its charts may show: this dashboard's and those for every dashboard, about none of its feeds or one of them,
   without who added them. It's taken as its maker, so it never holds more than they may see: widgets of modules they
   may not see aren't in it at all, and nor are annotations they may not see.
-- **Opening it** shows the dashboard read-only, with a note of its time range, when it was taken and by whom. The page
+- **Opening it** shows the dashboard read-only, with a note of its time range and when it was taken; who took it is
+  shown only in the dashboard's snapshot list, since the link needs no login. The page
   asks the server for nothing but the snapshot: no live updates, buttons or editing, and widgets show what was taken.
 - **Expiry**: never, 1 hour, 1 day, 7 days (the default) or 30 days. An expired snapshot's link stops working and it
   goes from the list.
@@ -306,7 +315,8 @@ takes one (`from` and `to` in unix milliseconds, `vars` like `{"host": ["desk"]}
 
 To send a dashboard to people as a PDF or PNG, now or every day, week or month, make a [report](reports.md)
 (*Menu → Reports*): it takes the same data as a snapshot, draws it, and sends it with a snapshot's link. Query panels
-draw in reports as they do here; module widgets as their module's [report layout](modules.md#report-layouts) says.
+draw in reports as they do here; module widgets as their module's [layout](modules.md#layouts) says (a module with a `widget.js` draws
+itself here, and from its layout in reports).
 
 ## Playlists and wall screens
 
@@ -331,8 +341,8 @@ screens), shows the menu button and bars for 10 seconds. Add `?kiosk` to any das
 ## Export and import
 
 *Menu → Export this dashboard* saves it as a `.unidash.json` file: its name, look (theme, custom CSS and an uploaded
-background), time range, variables, folder, tags and widgets, with their options. Its sharing, owner, versions and
-snapshots stay behind, and library widgets are copies in it.
+background), time range, variables, folder, tags and the widgets you're shown, with their options. Its sharing, owner,
+versions and snapshots stay behind, widgets of modules you may not see too, and library widgets are copies in it.
 
 *Import a dashboard* (in the menu and on the dashboard list) makes a new dashboard from such a file, on this server or
 another. It belongs to whoever imports it, or is shared if an admin does. Widgets keep their feeds by name: a widget for `desk/system` shows nothing
