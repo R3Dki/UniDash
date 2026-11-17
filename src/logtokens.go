@@ -19,10 +19,10 @@ package unidash
 
 import (
 	"math"
-	"math/bits"
 	"regexp"
 	"regexp/syntax"
 	"slices"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
@@ -106,11 +106,50 @@ func (tz *tokenizer) keys(t []rune, fn func(h uint64)) {
 	for i := 0; i+gramRunes <= len(t); i++ {
 		tz.grams = append(tz.grams, runesHash(gramHashStart, t[i:i+gramRunes]))
 	}
+	tz.winnow(fn)
+}
+
+// asciiKeys is keys for a token of ASCII bytes, as most are, without making runes of them first: the same hashes.
+func (tz *tokenizer) asciiKeys(t string, fn func(h uint64)) {
+	const prime = 1099511628211
+	if len(t) < longToken {
+		h := uint64(tokenHashStart)
+		for i := 0; i < len(t); i++ {
+			h = (h ^ uint64(asciiFold[t[i]&0x7f])) * prime
+		}
+		fn(h)
+		return
+	}
+	tz.grams = tz.grams[:0]
+	for i := 0; i+gramRunes <= len(t); i++ {
+		g, h := t[i:i+gramRunes], uint64(gramHashStart)
+		for j := range gramRunes {
+			h = (h ^ uint64(asciiFold[g[j]&0x7f])) * prime
+		}
+		tz.grams = append(tz.grams, h)
+	}
+	tz.winnow(fn)
+}
+
+// winnow calls fn with the smallest of each run of gramWindow of the grams, unless it's the one before's (it may get
+// one twice). The smallest is looked for again only when it leaves the run.
+func (tz *tokenizer) winnow(fn func(h uint64)) {
+	g, at := tz.grams, -1 // at: where the run's smallest is
 	var last uint64
-	for i := 0; i+gramWindow <= len(tz.grams); i++ {
-		if m := slices.Min(tz.grams[i : i+gramWindow]); i == 0 || m != last {
-			fn(m)
-			last = m
+	for i := 0; i+gramWindow <= len(g); i++ {
+		if end := i + gramWindow - 1; at < i {
+			at = i
+			for j := i + 1; j <= end; j++ {
+				if g[j] <= g[at] {
+					at = j
+				}
+			}
+		} else if g[end] <= g[at] {
+			at = end
+		}
+		if i == 0 || g[at] != last {
+			fn(g[at])
+			last = g[at]
 		}
 	}
 }
@@ -119,6 +158,17 @@ func (tz *tokenizer) keys(t []rune, fn func(h uint64)) {
 func (tz *tokenizer) line(s string, fn func(h uint64)) {
 	tz.runes = tz.runes[:0]
 	for i := 0; i < len(s); {
+		if len(tz.runes) == 0 && s[i] < utf8.RuneSelf && asciiFold[s[i]] != 0 { // a token starts: of ASCII alone, mostly
+			j := i + 1
+			for j < len(s) && s[j] < utf8.RuneSelf && asciiFold[s[j]] != 0 {
+				j++
+			}
+			if r, _ := utf8.DecodeRuneInString(s[j:]); j == len(s) || !tokenRune(r) {
+				tz.asciiKeys(s[i:j], fn)
+				i = j
+				continue
+			}
+		}
 		r, w := rune(asciiFold[s[i]&0x7f]), 1
 		if s[i] >= utf8.RuneSelf {
 			if r, w = utf8.DecodeRuneInString(s[i:]); tokenRune(r) {
@@ -144,34 +194,73 @@ func (tz *tokenizer) line(s string, fn func(h uint64)) {
 func tokenProbe(h uint64) (uint64, uint64) { return mix64(h), mix64(h^0x9e3779b97f4a7c15) | 1 }
 
 // tokenFilter is a Bloom filter of the keys of the lines' tokens: its number of hashes with tokenFilterMark, then 10
-// bits a key (about 1% false positives), but at most 2% of the lines' bytes, which lines full of random ids reach.
+// bits a key (about 1% false positives), but at most 1% of the lines' bytes, which lines full of random ids reach:
+// a search for a 32-digit id there still reads only about 1 in 100 of the chunks without it (docs/benchmarks.md).
 func tokenFilter(entries []logEntry) []byte {
 	var tz tokenizer
-	var hs []uint64
-	add := func(h uint64) { hs = append(hs, h) }
+	ks := keySets.Get().(*keySet)
+	defer keySets.Put(ks)
+	ks.reset()
 	size := 0
 	for i := range entries {
 		size += len(entries[i].line)
-		tz.line(entries[i].line, add)
+		tz.line(entries[i].line, ks.add)
 	}
-	// How many keys differ, without sorting them (half the work): from the bits one hash a key sets in a filter of
-	// the largest size, m ln(m / bits not set).
-	most := max(64, size*8/50)
-	f := bloomFilter(hs, most, 1)
-	m, unset := float64(len(f)-1)*8, 0.0
-	for _, c := range f[1:] {
-		unset += float64(8 - bits.OnesCount8(c))
+	n := max(1, len(ks.list))
+	size = min(max(64, size*8/100), 10*n)
+	k := min(7, max(1, int(math.Round(math.Ln2*float64(size)/float64(n))))) // the fewest false positives
+	return bloomFilter(ks.list, size, k)
+}
+
+// A keySet keeps each key once, in list: most of a chunk's keys are words it holds many times.
+type keySet struct {
+	table []uint64 // open addressing on the keys, which are hashes already; 0 is a free slot
+	list  []uint64
+	zero  bool // 0 is in list
+}
+
+var keySets = sync.Pool{New: func() any { return new(keySet) }}
+
+func (ks *keySet) reset() {
+	if cap(ks.list) > 1<<20 { // not kept for the odd huge chunk
+		ks.table, ks.list = nil, nil
 	}
-	if unset == 0 {
-		return f // full: as good as it gets
+	clear(ks.table)
+	ks.list, ks.zero = ks.list[:0], false
+}
+
+func (ks *keySet) add(h uint64) {
+	if h == 0 {
+		if !ks.zero {
+			ks.zero, ks.list = true, append(ks.list, 0)
+		}
+		return
 	}
-	n := max(1, m*math.Log(m/unset))
-	size = min(most, int(10*n))
-	k := min(7, max(1, int(math.Round(math.Ln2*float64(size)/n)))) // the fewest false positives
-	if size == most && k == 1 {
-		return f
+	if 4*len(ks.list) >= 3*len(ks.table) {
+		ks.table = make([]uint64, max(1<<12, 2*len(ks.table)))
+		for _, k := range ks.list {
+			if k != 0 {
+				ks.insert(k)
+			}
+		}
 	}
-	return bloomFilter(hs, size, k)
+	if ks.insert(h) {
+		ks.list = append(ks.list, h)
+	}
+}
+
+// insert puts h in the table, and says whether it wasn't there.
+func (ks *keySet) insert(h uint64) bool {
+	mask := uint64(len(ks.table) - 1)
+	for i := (h * 0x9e3779b97f4a7c15) >> 32 & mask; ; i = (i + 1) & mask { // FNV's low bits are its weakest
+		switch ks.table[i] {
+		case h:
+			return false
+		case 0:
+			ks.table[i] = h
+			return true
+		}
+	}
 }
 
 // bloomFilter is a token filter of at least size bits (and 64) with k hashes a key.

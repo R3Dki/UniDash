@@ -378,7 +378,7 @@ func (ls *logStore) deleteLines(ctx context.Context, streams []*logStream, from,
 				}
 				continue
 			}
-			data, err := encodeChunk(c.keep)
+			data, err := ls.encodeChunk(c.keep)
 			if err != nil {
 				return gone, err
 			}

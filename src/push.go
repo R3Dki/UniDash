@@ -98,7 +98,7 @@ func (s *Server) pushHandler(kind string) http.HandlerFunc {
 			}
 			var seq int64
 			if ls := s.hub.logs.Load(); printed && ls != nil && ls.spec(pushModule) != nil {
-				seq = s.hub.saveLines(ls, f, pushedLines(es[start:start+n], time.Now().UnixNano(), s.hub.rules.Load().MaxLogLine))
+				seq = s.hub.saveLines(ls, f, pushedLines(es[start:start+n], time.Now().UnixNano(), s.hub.rules.Load().MaxLogLine), len(es)-start-n)
 			} else { // {"lines":[…]} of the entries printed: what json.Marshal of the map prints
 				js := make([][]byte, n)
 				for i := range js {

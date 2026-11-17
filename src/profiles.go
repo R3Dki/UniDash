@@ -90,7 +90,7 @@ func compactLocalProfiles(ctx context.Context, ls *logStore, now int64, raw func
 			if !changed {
 				continue
 			}
-			data, err = encodeChunk(out)
+			data, err = ls.encodeChunk(out)
 			if err != nil {
 				return err
 			}
@@ -183,7 +183,7 @@ func (c *logCluster) compactSharedProfiles(ls *logStore, now int64, raw func(org
 			if !changed {
 				continue
 			}
-			if data, err = encodeChunk(out); err != nil {
+			if data, err = ls.encodeChunk(out); err != nil {
 				return err
 			}
 			key := c.sharedKey(b, st.org, st.id, out[0].ts, data)

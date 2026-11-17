@@ -133,7 +133,7 @@ func BenchmarkChunkFilter(b *testing.B) {
 	b.Run("deflate", func(b *testing.B) {
 		b.SetBytes(1 << 20)
 		for range b.N {
-			encodeChunk(es)
+			encodeChunkDeflate(es)
 		}
 	})
 }
@@ -143,9 +143,9 @@ func BenchmarkChunkFilter(b *testing.B) {
 func BenchmarkQueries(b *testing.B) {
 	now := time.Now().Truncate(time.Hour).UnixNano()
 	ls := genStore(b, b.TempDir(), 50, 2, 6, 1000, now, false)
-	var chunks, lines, bytes int64
-	ls.sql.QueryRow("SELECT count(*), sum(lines), sum(bytes) FROM chunks").Scan(&chunks, &lines, &bytes)
-	b.Logf("%d chunks, %d lines, %d MB", chunks, lines, bytes>>20)
+	var chunks, lines, bytes, disk int64
+	ls.sql.QueryRow("SELECT count(*), sum(lines), sum(bytes), sum(length(data) + length(filter)) FROM chunks").Scan(&chunks, &lines, &bytes, &disk)
+	b.Logf("%d chunks, %d lines, %d MB, %.1f bytes a line on disk", chunks, lines, bytes>>20, float64(disk)/float64(lines))
 	for _, c := range []struct {
 		name, q string
 		step    int64

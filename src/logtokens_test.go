@@ -180,6 +180,44 @@ func randText(r *rand.Rand) string {
 	return b.String()
 }
 
+// A line's keys are what its runs of token runes give rune by rune (seqKeys, bounded by the line's ends), whether the
+// tokenizer took them as ASCII or as runes; Kelvin, ſ and straße mix ASCII with other runes in one token.
+func TestTokenizerASCII(t *testing.T) {
+	r := rand.New(rand.NewPCG(9, 10))
+	for i := range 20000 {
+		line := randText(r)
+		if i%4 == 0 {
+			line = genLine(r, "svc", "info")
+		}
+		want := seqKeys(append(append([]rune{runeBegin}, []rune(line)...), runeEnd))
+		if got := lineKeys(line); !slices.Equal(got, want) {
+			t.Fatalf("%q: keys %x, want %x", line, got, want)
+		}
+	}
+}
+
+// winnow picks what the smallest of each run picked, ties and repeats too.
+func TestWinnow(t *testing.T) {
+	r := rand.New(rand.NewPCG(11, 12))
+	var tz tokenizer
+	for range 5000 {
+		tz.grams = tz.grams[:0]
+		for range r.IntN(40) {
+			tz.grams = append(tz.grams, uint64(r.IntN(6)))
+		}
+		var got, want []uint64
+		tz.winnow(func(h uint64) { got = append(got, h) })
+		for i := 0; i+gramWindow <= len(tz.grams); i++ {
+			if m := slices.Min(tz.grams[i : i+gramWindow]); i == 0 || m != want[len(want)-1] {
+				want = append(want, m)
+			}
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("%v: picked %v, want %v", tz.grams, got, want)
+		}
+	}
+}
+
 // TestTokenFilterNoMisses holds the filter to every line filter a line passes, for pieces of random lines cut at any
 // byte, as literals and as regexps.
 func TestTokenFilterNoMisses(t *testing.T) {

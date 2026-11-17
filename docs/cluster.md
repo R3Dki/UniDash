@@ -332,10 +332,11 @@ it's there; newer lines need no look.
   ([limits](organizations.md#limits)) apply there too, every 10 minutes on the same instance. The size limit under
   *Rules* applies to each instance's own disk, not to the bucket. While no instance with the `compact` role is up,
   deletes and retention wait (queries still leave deleted lines out).
-- **Recompaction.** Chunks are uploaded compressed for speed (LZ4) while their newest line is under a day old, as in
-  local storage; every 10 minutes the holder of the compact lease rewrites those over 25 hours old as smaller objects
-  (deflate) and the old objects go. The hour's margin is for instances whose clocks disagree (keep them within an
-  hour of each other); `unidash_log_recompacted` keeps how far it got.
+- **Recompaction.** Chunks are uploaded compressed for speed (LZ4) while their newest line is younger than *Fast
+  chunks for* under *Rules* (six hours on a cluster node), as in local storage; every 10 minutes the holder of the
+  compact lease rewrites those an hour older than that as smaller objects (deflate) and the old objects go. The hour's
+  margin is for instances whose clocks disagree (keep them within an hour of each other); `unidash_log_recompacted`
+  keeps how far it got.
 - **Costs.** The bucket and the index hold each line once, whatever the copies. Chunks uploaded before UniDash did
   this hold a line once per copy until retention removes them, and count that often in stats meanwhile. PostgreSQL
   has a row for each chunk and stream, a few hundred bytes. A chunk read that isn't in the instance's cache is

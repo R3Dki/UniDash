@@ -527,6 +527,31 @@ func TestLogFlushWindow(t *testing.T) {
 	}
 }
 
+// Flushes checkpoint logs.sqlite's WAL themselves, after their commits instead of in them (under wmu), so it stays
+// short however many chunks they write. With "fast" nothing else checkpoints it here.
+func TestLogCheckpoint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "logs.sqlite")
+	ls := openTestLogStore(t, path, "fast")
+	most, want := int64(0), 0
+	for round := range 24 {
+		var lines []parsedLine
+		for i := range 4000 { // 1 MB of hex, which LZ4 can't make much smaller
+			lines = append(lines, parsedLine{labels: map[string]string{"unit": "u"}, ts: time.Now().UnixNano() + int64(i), line: fmt.Sprint(round, " ", randHex(250))})
+		}
+		appendTest(t, ls, lines)
+		want += len(lines)
+		ls.flushDue(true)
+		if fi, err := os.Stat(path + "-wal"); err == nil {
+			most = max(most, fi.Size())
+		}
+	}
+	var written, n int64
+	ls.sql.QueryRow("SELECT sum(length(data)), sum(lines) FROM chunks").Scan(&written, &n)
+	if n != int64(want) || written < 12<<20 || most > 8<<20 {
+		t.Errorf("%d of %d lines in %d MB of chunks; the WAL reached %d MB", n, want, written>>20, most>>20)
+	}
+}
+
 // TestLogChunkAge cuts a head by the age rule with "safe", at 15 minutes at most with "fast", and a quiet one after
 // a third of it.
 func TestLogChunkAge(t *testing.T) {
@@ -583,6 +608,27 @@ func TestLogChunkAge(t *testing.T) {
 	}
 	if st, _ := parseState([]byte(`{"rules":{"profile":"small","logChunkAge":600}}`)); st.Rules.LogChunkAge != 600 {
 		t.Errorf("a saved chunk age: %d", st.Rules.LogChunkAge)
+	}
+}
+
+// How long chunks stay fast is a rule: 0 to 7 days, a profile's, and rules saved before it take their profile's.
+func TestLogFastForRule(t *testing.T) {
+	for v, ok := range map[int64]bool{-1: false, 0: true, 3600: true, 7 * 86400: true, 7*86400 + 1: false} {
+		r := defaultRules
+		r.LogFastFor = v
+		if err := r.check(); (err == nil) != ok {
+			t.Errorf("fast for %d s: %v", v, err)
+		}
+	}
+	for state, want := range map[string]int64{
+		`{"rules":{"profile":"small","logChunkAge":600}}`: 3600, // saved before the rule
+		`{"rules":{"profile":"cluster"}}`:                 6 * 3600,
+		`{"rules":{"profile":"server","logFastFor":0}}`:   0,
+		`{}`: 7200,
+	} {
+		if st, err := parseState([]byte(state)); err != nil || st.Rules.LogFastFor != want {
+			t.Errorf("%s: fast for %d s, want %d (%v)", state, st.Rules.LogFastFor, want, err)
+		}
 	}
 }
 

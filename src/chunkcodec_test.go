@@ -9,9 +9,19 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+// rulesStoreT is a store with only rules: the server profile's, LogFastFor seconds fast.
+func rulesStoreT(fastFor int64) *logStore {
+	rules := new(atomic.Pointer[Rules])
+	r := defaultRules
+	r.LogFastFor = fastFor
+	rules.Store(&r)
+	return &logStore{rules: rules}
+}
 
 // codecLinesT makes about size bytes of one stream's lines, like scripts/bench's: access, JSON and application lines
 // with random ids, words drawn from a Zipf distribution, a line every 200 ms or so from ts on.
@@ -118,7 +128,7 @@ func TestChunkCodecs(t *testing.T) {
 	codecs := map[string]func([]logEntry) ([]byte, error){
 		"lz4":     func(es []logEntry) ([]byte, error) { return encodeChunkFast(es), nil },
 		"deflate": encodeChunkDeflate,
-		"chosen":  encodeChunk,
+		"chosen":  rulesStoreT(3600).encodeChunk,
 	}
 	for name, entries := range cases {
 		for cname, enc := range codecs {
@@ -150,14 +160,15 @@ func TestChunkCodecs(t *testing.T) {
 	if data := encodeChunkFast(cases["many blocks"]); len(data) > 1<<20/2 {
 		t.Errorf("1 MB of lines took %d bytes as LZ4", len(data))
 	}
-	// encodeChunk takes LZ4 for lines under a day old, else deflate.
+	// encodeChunk takes LZ4 for lines younger than the rule's time in the fast format, else deflate; with 0, never.
 	for _, c := range []struct {
-		ts   int64
-		fast bool
-	}{{now, true}, {now - int64(fastFor) + int64(time.Minute), true}, {now - int64(fastFor) - int64(time.Minute), false}, {1, false}} {
-		data, _ := encodeChunk([]logEntry{{ts: c.ts - 5, line: "x"}, {ts: c.ts, line: "y"}})
+		fastFor, ts int64
+		fast        bool
+	}{{3600, now, true}, {3600, now - int64(59*time.Minute), true}, {3600, now - int64(61*time.Minute), false}, {3600, 1, false},
+		{86400, now - int64(23*time.Hour), true}, {0, now, false}, {0, now + int64(time.Hour), false}} {
+		data, _ := rulesStoreT(c.fastFor).encodeChunk([]logEntry{{ts: c.ts - 5, line: "x"}, {ts: c.ts, line: "y"}})
 		if (data[0] == chunkLZ4) != c.fast {
-			t.Errorf("lines %v old: LZ4 %v", time.Duration(now-c.ts), data[0] == chunkLZ4)
+			t.Errorf("fast for %ds, lines %v old: LZ4 %v", c.fastFor, time.Duration(now-c.ts), data[0] == chunkLZ4)
 		}
 	}
 }
@@ -250,8 +261,9 @@ func TestChunkFormats(t *testing.T) {
 	}
 }
 
-// The job rewrites LZ4 chunks as deflate once they're a day old, and only those; queries read the same lines before
-// and after, and an old store opens and reads as it did.
+// The job rewrites LZ4 chunks as deflate once they're older than the rule's time (the server profile's 2 hours) and a
+// margin, and only those; queries read the same lines before and after, the mark follows the rule when it grows, and
+// an old store opens and reads as it did.
 func TestChunkRecompact(t *testing.T) {
 	dir := t.TempDir()
 	s := newLogTestServer(t, dir)
@@ -297,26 +309,53 @@ func TestChunkRecompact(t *testing.T) {
 	if l, d := formats(); l != 1 || d != 1 || strings.Count(want, ";") != 12 {
 		t.Fatalf("%d LZ4 and %d deflate chunks, lines %s", l, d, want)
 	}
-	if m := time.Unix(0, mark()); now.Add(-recompactAfter).Sub(m).Abs() > time.Minute {
+	if m := time.Unix(0, mark()); now.Add(-markStart).Sub(m).Abs() > time.Minute {
 		t.Errorf("a new store's mark is %v", m)
 	}
+	after := 2*time.Hour + fastMargin
 
-	// Under a day old, nothing changes; the mark moves on.
+	// Under 2 hours old, nothing changes; the mark moves on.
 	if err := ls.recompact(t.Context(), now); err != nil {
 		t.Fatal(err)
 	}
-	if l, _ := formats(); l != 1 || mark() != now.Add(-recompactAfter).UnixNano() {
+	if l, _ := formats(); l != 1 || mark() != now.Add(-after).UnixNano() {
 		t.Errorf("%d LZ4 chunks, mark %d", l, mark())
 	}
 
-	// A day later the LZ4 chunk is deflate, the lines read the same, and the mark is the cutoff.
-	later := now.Add(recompactAfter + time.Minute)
+	// Later the LZ4 chunk is deflate, the lines read the same, and the mark is the cutoff.
+	later := now.Add(after + time.Minute)
 	if err := ls.recompact(t.Context(), later); err != nil {
 		t.Fatal(err)
 	}
-	if l, d := formats(); l != 0 || d != 2 || lines() != want || mark() != later.Add(-recompactAfter).UnixNano() {
+	if l, d := formats(); l != 0 || d != 2 || lines() != want || mark() != later.Add(-after).UnixNano() {
 		t.Errorf("after recompacting: %d LZ4, %d deflate, mark %d, lines %s", l, d, mark(), lines())
 	}
+
+	// The rule grows to a day: a chunk 5 hours old is LZ4 again, behind the mark. The mark moves back, so the chunk is
+	// rewritten once it's a day old, not left as LZ4.
+	r := *ls.rules.Load()
+	r.LogFastFor = 86400
+	ls.rules.Store(&r)
+	var stream int64
+	ls.sql.QueryRow("SELECT stream FROM chunks LIMIT 1").Scan(&stream)
+	t5 := later.Add(-5 * time.Hour).UnixNano()
+	ls.sql.Exec("INSERT INTO chunks (stream, t0, t1, lines, bytes, data) VALUES (?, ?, ?, 1, 10, ?)", stream, t5, t5,
+		encodeChunkFast([]logEntry{{ts: t5, line: "late"}}))
+	if err := ls.recompact(t.Context(), later); err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := formats(); l != 1 || mark() != later.Add(-24*time.Hour-fastMargin).UnixNano() {
+		t.Errorf("after the rule grew: %d LZ4, mark %v", l, time.Unix(0, mark()))
+	}
+	if err := ls.recompact(t.Context(), later.Add(20*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if l, _ := formats(); l != 0 {
+		t.Errorf("a chunk older than the rule left as LZ4: %d", l)
+	}
+	ls.sql.Exec("DELETE FROM chunks WHERE t1 = ?", t5)
+	r.LogFastFor = 7200
+	ls.rules.Store(&r)
 
 	// Many chunks with the same newest line, more than a page of the job's query, and a damaged one it leaves.
 	ls.wmu.Lock()
@@ -331,14 +370,14 @@ func TestChunkRecompact(t *testing.T) {
 		ls.sql.Exec("INSERT INTO chunks (stream, t0, t1, lines, bytes, data) VALUES (?, ?, ?, 2, 100, ?)", id, t1-1, t1, data)
 	}
 	ls.wmu.Unlock()
-	if err := ls.recompact(t.Context(), time.Unix(0, t1).Add(recompactAfter+time.Minute)); err != nil {
+	if err := ls.recompact(t.Context(), time.Unix(0, t1).Add(after+time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if l, d := formats(); l != 1 || d != 251 {
 		t.Errorf("after recompacting 250 at once: %d LZ4, %d deflate", l, d)
 	}
 
-	// An old store has no mark: it opens, its chunks read as they did, and its mark starts at the cutoff.
+	// An old store has no mark: it opens, its chunks read as they did, and its mark starts a day and an hour ago.
 	ls.sql.Exec("DELETE FROM chunks WHERE t1 = ?", t1)
 	ls.sql.Exec("DROP TABLE recompacted")
 	s.closeLogStore()
@@ -351,7 +390,7 @@ func TestChunkRecompact(t *testing.T) {
 	if got := lines(); got != want {
 		t.Errorf("after reopening: %s", got)
 	}
-	if m := time.Unix(0, mark()); time.Now().Add(-recompactAfter).Sub(m).Abs() > time.Minute {
+	if m := time.Unix(0, mark()); time.Now().Add(-markStart).Sub(m).Abs() > time.Minute {
 		t.Errorf("an old store's mark is %v", m)
 	}
 }
@@ -473,8 +512,37 @@ func BenchmarkDecodeChunkIn(b *testing.B) {
 	}
 }
 
-// In shared storage the compact holder rewrites LZ4 objects a day old as deflate, and a copy from local storage puts
-// LZ4 chunks already that old in as deflate.
+// BenchmarkChunkDisk is what a benchmark-like line takes on disk in 1 MB chunks, as LZ4 and as deflate, with its share
+// of the token filter, and the share of chunks without a random 32-digit id that a search for one still reads (the
+// filters' false positives): the trade-off behind Rules.LogFastFor and the filters' size (docs/benchmarks.md).
+func BenchmarkChunkDisk(b *testing.B) {
+	var lz4, deflate, filter, lines int
+	var fs [][]byte
+	for i := range 32 {
+		es := codecLinesT(uint64(100+i), time.Now().UnixNano(), 1<<20)
+		d, _ := encodeChunkDeflate(es)
+		f := tokenFilter(es)
+		lz4, deflate, filter, lines = lz4+len(encodeChunkFast(es)), deflate+len(d), filter+len(f), lines+len(es)
+		fs = append(fs, f)
+	}
+	reads, tries := 0, 0
+	for b.Loop() {
+		w := chunkWant{Tokens: lineTokens([]lqStage{lineFilterOf("|=", randHex(32))})}
+		for _, f := range fs {
+			if w.may(f) {
+				reads++
+			}
+			tries++
+		}
+	}
+	b.ReportMetric(float64(lz4)/float64(lines), "lz4-B/line")
+	b.ReportMetric(float64(deflate)/float64(lines), "deflate-B/line")
+	b.ReportMetric(float64(filter)/float64(lines), "filter-B/line")
+	b.ReportMetric(100*float64(reads)/float64(tries), "%-read")
+}
+
+// In shared storage the compact holder rewrites LZ4 objects older than the rule's time (2 hours) and an hour as
+// deflate, and a copy from local storage puts LZ4 chunks already that old in as deflate.
 func TestClusterLogsSharedRecompact(t *testing.T) {
 	u, pg, f := sharedSetup(t)
 	a := sharedLogNode(t, "a", u, f, "local", nodeOpts{})
@@ -537,7 +605,8 @@ func TestClusterLogsSharedRecompact(t *testing.T) {
 	}
 
 	compactHolder(t, a)
-	later := time.Now().Add(recompactAfter + time.Hour)
+	after := 2*time.Hour + sharedMargin
+	later := time.Now().Add(after + time.Hour)
 	if err := ls.cluster.recompactShared(ls, later); err != nil {
 		t.Fatal(err)
 	}
@@ -545,7 +614,7 @@ func TestClusterLogsSharedRecompact(t *testing.T) {
 	if l, d := formats(); l != 0 || d != 2 || len(f.keys()) != 2 || !slices.Equal(all(), want) {
 		t.Errorf("after: %d LZ4, %d deflate objects, %d in the bucket, lines %v", l, d, len(f.keys()), all())
 	}
-	if m := indexCount(t, pg, "SELECT upto FROM _log_recompacted"); m != later.Add(-recompactAfter).UnixNano() {
+	if m := indexCount(t, pg, "SELECT upto FROM _log_recompacted"); m != later.Add(-after).UnixNano() {
 		t.Errorf("mark %d", m)
 	}
 }

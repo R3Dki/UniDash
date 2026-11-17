@@ -340,18 +340,21 @@ func detectLevel(line string) string {
 
 // frame is the line as widgets get it. Without fields, as most lines are, it's printed here as json.Marshal prints it
 // (a busy push's last lines get one each); TestFrame holds it to that.
-func (l *parsedLine) frame() []byte {
+func (l *parsedLine) frame() []byte { return l.appendFrame(nil) }
+
+// appendFrame adds frame to b, with room for the 3 bytes that end a feed's frame (hub.addFrame) unless escapes took it.
+func (l *parsedLine) appendFrame(b []byte) []byte {
 	if len(l.fields) > 0 { // json.Marshal checks and compacts them
 		labels := maps.Clone(l.labels)
 		delete(labels, "level")
-		b, _ := json.Marshal(struct {
+		j, _ := json.Marshal(struct {
 			TS     string            `json:"ts"`
 			Line   string            `json:"line"`
 			Level  string            `json:"level"`
 			Labels map[string]string `json:"labels,omitempty"`
 			Fields json.RawMessage   `json:"fields,omitempty"`
 		}{time.Unix(0, l.ts).UTC().Format(time.RFC3339Nano), l.line, l.labels["level"], labels, l.fields})
-		return b
+		return append(slices.Grow(b, len(j)+3), j...)
 	}
 	var some [8]string
 	keys := some[:0]
@@ -361,7 +364,7 @@ func (l *parsedLine) frame() []byte {
 		}
 	}
 	slices.Sort(keys)
-	b := append(make([]byte, 0, 80+len(l.line)*9/8+48*len(keys)), `{"ts":"`...)
+	b = append(slices.Grow(b, 83+len(l.line)*9/8+48*len(keys)), `{"ts":"`...)
 	b = time.Unix(0, l.ts).UTC().AppendFormat(b, time.RFC3339Nano)
 	b = appendJSONString(append(b, `","line":`...), l.line)
 	b = appendJSONString(append(b, `,"level":`...), l.labels["level"])
@@ -402,6 +405,8 @@ type logStore struct {
 	wmu sync.RWMutex
 	wal *logWAL // lines not in a chunk yet, on disk, with "safe" durability (logwal.go)
 
+	unchecked int // bytes of chunks saveChunks committed since it last checkpointed logs.sqlite's WAL; under fmu
+
 	migrating map[string]bool // modules whose old table is being moved in; under mu
 
 	mu         sync.Mutex
@@ -415,6 +420,7 @@ type logStore struct {
 	nextSeq    int64
 	newStreams []*logStream // streams not in logs.sqlite yet: their heads wait to become chunks until they are
 	pending    []walRow     // lines (and deletes) not in the log yet, in seq order, for the committer
+	spare      []walRow     // the committer's last batch, emptied, for pending to grow into
 	pendBytes  int
 	memory     int64         // bytes of lines in heads
 	committed  atomic.Int64  // lines up to this seq are in the log (or, with "fast", counted): agents may forget them
@@ -889,7 +895,7 @@ func (ls *logStore) appendLocal(org int, feed, module string, lines []parsedLine
 	var prevS *logStream
 	for _, l := range lines {
 		var s *logStream
-		if prevS != nil && maps.Equal(l.labels, prev) {
+		if prevS != nil && (sameMap(l.labels, prev) || maps.Equal(l.labels, prev)) {
 			s = prevS
 		} else if s = ls.streamFor(org, feed, module, l.labels, maxStreams, orgMax); s != nil {
 			prev, prevS = l.labels, s
@@ -1071,7 +1077,7 @@ func (ls *logStore) committer() {
 		for {
 			ls.mu.Lock()
 			rows, closed := ls.pending, ls.closed
-			ls.pending, ls.pendBytes = nil, 0
+			ls.pending, ls.spare, ls.pendBytes = ls.spare, nil, 0
 			ls.cond.Broadcast()
 			ls.mu.Unlock()
 			if len(rows) == 0 {
@@ -1099,6 +1105,10 @@ func (ls *logStore) committer() {
 			ls.committed.Store(rows[len(rows)-1].e.seq) // rows are in seq order: everything up to the last is safe
 			close(ls.synced)
 			ls.synced = make(chan struct{})
+			if cap(rows) <= 1<<16 { // for the batch after next, rather than growing a new one
+				clear(rows)
+				ls.spare = rows[:0]
+			}
 			ls.mu.Unlock()
 		}
 	}
@@ -1410,7 +1420,7 @@ func (ls *logStore) flushStreams(streams []*logStream) error {
 			wg.Go(func() {
 				defer func() { <-sem }()
 				slices.SortStableFunc(f.entries, func(a, b logEntry) int { return cmp.Compare(a.ts, b.ts) })
-				if f.data, f.err = encodeChunk(f.entries); f.err == nil {
+				if f.data, f.err = ls.encodeChunk(f.entries); f.err == nil {
 					f.filter = chunkFilter(f.s.labels, f.entries) // spanstore.go
 				}
 			})
@@ -1445,16 +1455,31 @@ func takeHead(s *logStream, committed int64) *flushing {
 // never in neither, nor in both. Inserting happens before, without wmu: fmu keeps the heads' starts as they were
 // taken. In shared storage they're held until their streams' owners upload them (cluster_logs_shared.go). The caller
 // holds fmu.
+//
+// SQLite checkpoints its WAL in the commit that makes it long (1000 pages), which would be under wmu, holding queries
+// back: this connection's commits don't, and it checkpoints once it has written as much, after letting wmu go.
 func (ls *logStore) saveChunks(fs []*flushing) error {
-	tx, err := ls.sql.Begin()
+	ctx := context.Background()
+	conn, err := ls.sql.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, "PRAGMA wal_autocheckpoint = 0"); err != nil {
+		return err
+	}
+	defer conn.ExecContext(ctx, "PRAGMA wal_autocheckpoint = 1000") // SQLite's default, for the pool's other uses
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	written := 0
 	for _, f := range fs {
 		if f.err != nil {
 			continue
 		}
+		written += len(f.data) + len(f.filter)
 		t0, t1 := f.entries[0].ts, f.entries[len(f.entries)-1].ts
 		if _, err := tx.Exec("INSERT INTO chunks (stream, t0, t1, lines, bytes, filter, data) VALUES (?, ?, ?, ?, ?, ?, ?)", f.s.id, t0, t1, len(f.entries), f.size, f.filter, f.data); err != nil {
 			return err
@@ -1467,10 +1492,23 @@ func (ls *logStore) saveChunks(fs []*flushing) error {
 		}
 	}
 	ls.wmu.Lock()
-	defer ls.wmu.Unlock()
 	if err := tx.Commit(); err != nil {
+		ls.wmu.Unlock()
 		return err
 	}
+	ls.takeChunked(fs)
+	ls.wmu.Unlock()
+	if ls.unchecked += written; ls.unchecked >= 1000*4096 {
+		if _, err := conn.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)"); err != nil {
+			log.Printf("log store: %v", err)
+		}
+		ls.unchecked = 0
+	}
+	return nil
+}
+
+// takeChunked takes the lines of chunks saveChunks committed out of their heads. The caller holds wmu.
+func (ls *logStore) takeChunked(fs []*flushing) {
 	now := time.Now()
 	ls.mu.Lock()
 	defer ls.mu.Unlock()
@@ -1491,7 +1529,6 @@ func (ls *logStore) saveChunks(fs []*flushing) error {
 		}
 	}
 	ls.cond.Broadcast() // memory went down
-	return nil
 }
 
 // appendEntry adds a line and its fields: their lengths as varints, then their bytes.
@@ -1523,14 +1560,14 @@ func takeBytes(b []byte) (v, rest []byte, ok bool) {
 	return b[k : k+int(n)], b[k+int(n):], true
 }
 
-// encodeChunk compresses lines (oldest first): as LZ4 if the newest is under fastFor old, else as deflate
-// (chunkcodec.go).
-func encodeChunk(entries []logEntry) ([]byte, error) {
+// encodeChunk compresses lines (oldest first): as LZ4 if the newest is younger than the rule's time in the fast
+// format, else as deflate (chunkcodec.go).
+func (ls *logStore) encodeChunk(entries []logEntry) ([]byte, error) {
 	newest := int64(math.MinInt64)
 	for i := range entries {
 		newest = max(newest, entries[i].ts)
 	}
-	if len(entries) > 0 && newest >= time.Now().Add(-fastFor).UnixNano() {
+	if len(entries) > 0 && newest >= ls.fastSince(time.Now()) {
 		return encodeChunkFast(entries), nil
 	}
 	return encodeChunkDeflate(entries)

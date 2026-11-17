@@ -11,7 +11,10 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -181,10 +184,34 @@ func TestFrame(t *testing.T) {
 		}
 		lines = append(lines, l)
 	}
+	prefix := []byte(`data: {"f":"server/push","m":"push","d":`)
 	for _, l := range lines {
 		if got, want := l.frame(), marshaled(l); !bytes.Equal(got, want) {
 			t.Fatalf("%+v:\n got %s\nwant %s", l, got, want)
 		}
+		// A feed's frame is made in place after its prefix, which stays as it was.
+		if got := l.appendFrame(prefix[:len(prefix):len(prefix)]); !bytes.Equal(got, append(slices.Clip(prefix), marshaled(l)...)) {
+			t.Fatalf("%+v: frame after a prefix %s", l, got)
+		}
+	}
+	if string(prefix) != `data: {"f":"server/push","m":"push","d":` {
+		t.Fatalf("the prefix changed: %s", prefix)
+	}
+}
+
+// A feed nobody watches gets frames only for the lines it keeps, of these and the push's later ones.
+func TestUnseen(t *testing.T) {
+	h := newHub(new(atomic.Pointer[Rules]))
+	f := h.ensure("server/push", "push", false)
+	f.setKeep(3)
+	for _, c := range []struct{ n, later, want int }{{10, 0, 7}, {10, 1, 8}, {10, 3, 10}, {10, 50, 10}, {2, 0, 0}, {2, 2, 1}} {
+		if got := h.unseen(f, c.n, c.later); got != c.want {
+			t.Errorf("%d lines, %d later: %d unseen, want %d", c.n, c.later, got, c.want)
+		}
+	}
+	h.subscribe(newClient(1<<20), "b", []*feed{f}, nil)
+	if got := h.unseen(f, 10, 50); got != 0 {
+		t.Errorf("a watched feed: %d unseen", got)
 	}
 }
 
@@ -400,6 +427,75 @@ func BenchmarkPush(b *testing.B) {
 			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N*n), "ns/line")
 			b.ReportMetric(float64(allocs)/float64(b.N*n), "allocs/line")
 			b.ReportMetric(float64(nbytes)/float64(b.N*n), "B/line")
+		})
+	}
+}
+
+// BenchmarkPushCPU is a line's whole cost: Loki protobuf pushes of about 1 MiB through the push handler, one after
+// another, until every line is in a chunk, with the store's writer (logs, chunks, token filters) counted too: the
+// process's CPU time (user and system) and allocations a line, as the Docker benchmark's cores a line.
+// go test -run=^$ -bench=BenchmarkPushCPU -benchtime=100x ./src/
+func BenchmarkPushCPU(b *testing.B) {
+	streams, lines := pushBenchLines()
+	n := 0
+	for _, ls := range lines {
+		n += len(ls)
+	}
+	for _, durability := range []string{"fast", "safe"} {
+		b.Run(durability, func(b *testing.B) {
+			st, err := openStore(b.TempDir())
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer st.lock.Close()
+			s := newServer(b.Context(), st, map[string]*Module{}, "")
+			s.openLogDB()
+			s.openLogStore()
+			defer s.closeLogDB()
+			defer s.closeLogStore()
+			r := *s.rule()
+			r.LogDurability, r.MaxLogRate = durability, 0
+			s.rules.Store(&r)
+			s.st.update(func(st *State) error {
+				st.Users["admin"] = &User{Admin: true}
+				st.Tokens[hashToken("udt_push")] = &APIToken{ID: "p", Name: "promtail", User: "admin", Scope: "full"}
+				return nil
+			})
+			h := s.pushHandler("loki")
+			t0 := time.Now().Add(-time.Hour).UnixNano()
+			bodies := make([][]byte, b.N) // made before: each request's lines are dated anew, so none is a repeat
+			for i := range bodies {
+				bodies[i] = pushBenchBodies(streams, lines, t0+int64(i*n))["loki-proto"]
+			}
+			cpu := func() time.Duration {
+				var ru syscall.Rusage
+				syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+				return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+			}
+			var ms0, ms1 runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&ms0)
+			c0 := cpu()
+			b.ResetTimer()
+			for _, body := range bodies {
+				req := httptest.NewRequest("POST", "/loki/api/v1/push", bytes.NewReader(body))
+				req.Header.Set("Content-Type", "application/x-protobuf")
+				req.SetBasicAuth("x", "udt_push")
+				w := httptest.NewRecorder()
+				h(w, req)
+				if w.Code/100 != 2 {
+					b.Fatalf("%d %s", w.Code, w.Body)
+				}
+			}
+			s.hub.logs.Load().flushDue(true)
+			b.StopTimer()
+			c1 := cpu()
+			runtime.ReadMemStats(&ms1)
+			total := float64(b.N * n)
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/total, "ns/line")
+			b.ReportMetric(float64((c1-c0).Nanoseconds())/total, "cpu-ns/line")
+			b.ReportMetric(float64(ms1.Mallocs-ms0.Mallocs)/total, "allocs/line")
+			b.ReportMetric(float64(ms1.TotalAlloc-ms0.TotalAlloc)/total, "B/line")
 		})
 	}
 }

@@ -2,10 +2,11 @@ package unidash
 
 // chunkcodec.go: the fast chunk format for recent lines (docs/benchmarks.md, bigger change 4). Reading chunks is most
 // of a query's work, and Go's deflate reads these lines at about 420 MB/s a core; LZ4 reads them at about 3 GB/s, for
-// about a third more disk. So a chunk whose newest line is under fastFor old, which most queries read, is LZ4, and an
-// older one is deflate, as every chunk was before: the recompaction job (recompact, recompactShared) rewrites LZ4
-// chunks as deflate once they're recompactAfter old. Neither needs anything outside the chunk's bytes to be read, so
-// object storage, shared storage, backups and snapshots carry both as they are.
+// about a third more disk. So a chunk whose newest line is younger than the rule Rules.LogFastFor, which most queries
+// read, is LZ4, and an older one is deflate, as every chunk was before: the recompaction job (recompact,
+// recompactShared) rewrites LZ4 chunks as deflate once they're older than that and a margin (recompactCutoff).
+// Neither needs anything outside the chunk's bytes to be read, so object storage, shared storage, backups and
+// snapshots carry both as they are.
 //
 // An LZ4 chunk is the byte chunkLZ4, then blocks of about chunkBlock bytes of lines. Each block is its raw length and
 // compressed length (uvarints), its oldest and newest line's times (a varint, then a uvarint of the difference), then
@@ -29,14 +30,15 @@ import (
 )
 
 const (
-	chunkLZ4       = 0x06                // an LZ4 chunk's first byte: BFINAL 0, BTYPE 3, which no deflate stream has
-	chunkBlock     = 128 << 10           // raw bytes of lines a block holds before the next starts
-	fastFor        = 24 * time.Hour      // chunks whose newest line is younger than this are written as LZ4
-	recompactAfter = fastFor + time.Hour // and rewritten as deflate once it's this old: cluster members' clocks may be an hour apart
-	lz4HashLog     = 14                  // bits of the encoder's hash of 4 bytes
-	lz4Chain       = 4                   // earlier places with the same hash the encoder tries for a match
-	lz4Window      = 1<<16 - 1           // the farthest back an LZ4 match reaches
-	lz4MaxRatio    = 255                 // LZ4 makes at most this many bytes of one: a corrupt length can't claim more
+	chunkLZ4     = 0x06             // an LZ4 chunk's first byte: BFINAL 0, BTYPE 3, which no deflate stream has
+	chunkBlock   = 128 << 10        // raw bytes of lines a block holds before the next starts
+	fastMargin   = 10 * time.Minute // LZ4 chunks are rewritten this long after the rule's time: flushes under way when the job looks finish first
+	sharedMargin = time.Hour        // the margin with shared storage, where cluster members' clocks may be an hour apart
+	markStart    = 25 * time.Hour   // a new mark is this long ago: before every LZ4 chunk with the rule at a day or less, and from before the rule (a day)
+	lz4HashLog   = 14               // bits of the encoder's hash of 4 bytes
+	lz4Chain     = 4                // earlier places with the same hash the encoder tries for a match
+	lz4Window    = 1<<16 - 1        // the farthest back an LZ4 match reaches
+	lz4MaxRatio  = 255              // LZ4 makes at most this many bytes of one: a corrupt length can't claim more
 )
 
 var (
@@ -45,13 +47,30 @@ var (
 )
 
 // recompactSchema adds the table that holds the recompaction job's mark: every LZ4 chunk's newest line is at or after
-// upto. A store without it has no LZ4 chunk, so the mark starts at the cutoff.
+// upto. A store without it has no LZ4 chunk, so the mark starts at markStart ago.
 func recompactSchema(db *sql.DB) error {
 	if _, err := db.Exec("CREATE TABLE IF NOT EXISTS recompacted (upto INTEGER NOT NULL)"); err != nil {
 		return err
 	}
-	_, err := db.Exec("INSERT INTO recompacted (upto) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM recompacted)", time.Now().Add(-recompactAfter).UnixNano())
+	_, err := db.Exec("INSERT INTO recompacted (upto) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM recompacted)", time.Now().Add(-markStart).UnixNano())
 	return err
+}
+
+// fastSince is when a chunk's newest line must be at or after for the chunk to be written as LZ4 now.
+func (ls *logStore) fastSince(now time.Time) int64 {
+	if f := ls.rules.Load().LogFastFor; f > 0 {
+		return now.Add(-time.Duration(f) * time.Second).UnixNano()
+	}
+	return math.MaxInt64 // never
+}
+
+// recompactCutoff is where the recompaction job rewrites LZ4 chunks up to: those whose newest line is before it.
+func (ls *logStore) recompactCutoff(now time.Time, shared bool) int64 {
+	margin := fastMargin
+	if shared {
+		margin = sharedMargin
+	}
+	return min(ls.fastSince(now), now.UnixNano()) - int64(margin)
 }
 
 // encodeChunkFast is encodeChunk's LZ4 format.
@@ -359,15 +378,17 @@ func (s *Server) recompactChunks(ls *logStore, now time.Time) {
 	}
 }
 
-// recompact rewrites this store's LZ4 chunks whose newest line is between the mark and recompactAfter ago, then moves
-// the mark there. encodeChunk writes LZ4 only for chunks under fastFor old, so none is ever behind the mark. A chunk is
-// rewritten only if it's still as it was read; chunks in the bucket went there as deflate (moveChunk).
+// recompact rewrites this store's LZ4 chunks whose newest line is between the mark and the cutoff, then moves the mark
+// there. encodeChunk writes LZ4 only for chunks newer than the rule's time, so none is ever behind the mark: when the
+// rule grows, the mark moves back to the cutoff. A chunk is rewritten only if it's still as it was read; chunks in
+// the bucket went there as deflate (moveChunk).
 func (ls *logStore) recompact(ctx context.Context, now time.Time) error {
 	var upto int64
 	if err := ls.sql.QueryRowContext(ctx, "SELECT upto FROM recompacted").Scan(&upto); err != nil {
 		return err
 	}
-	cutoff := now.Add(-recompactAfter).UnixNano()
+	cutoff := ls.recompactCutoff(now, false)
+	upto = min(upto, cutoff)
 	type chunk struct{ id, t1 int64 }
 	for last := (chunk{-1, upto}); last.t1 < cutoff; {
 		rows, err := ls.sql.QueryContext(ctx, "SELECT id, t1 FROM chunks WHERE key IS NULL AND (t1, id) > (?, ?) AND t1 < ? ORDER BY t1, id LIMIT 100",
@@ -412,13 +433,13 @@ func (ls *logStore) recompact(ctx context.Context, now time.Time) error {
 			}
 		}
 	}
-	_, err := ls.sql.ExecContext(ctx, "UPDATE recompacted SET upto = ? WHERE upto < ?", cutoff, cutoff)
+	_, err := ls.sql.ExecContext(ctx, "UPDATE recompacted SET upto = ?", cutoff)
 	return err
 }
 
 // recompactShared is recompact for shared storage's chunks, on the compact lease holder: a chunk is rewritten as a new
 // object, as deleteChunks does, and the old one goes. It stops once the lease is lost; the next holder starts again
-// from the mark.
+// from the mark (one whose clock is behind looks at a little again).
 func (c *logCluster) recompactShared(ls *logStore, now time.Time) error {
 	if !c.s.holds("compact") {
 		return nil
@@ -435,7 +456,8 @@ func (c *logCluster) recompactShared(ls *logStore, now time.Time) error {
 	if err := c.pgRow(ctx, "SELECT upto FROM _log_recompacted").Scan(&upto); err != nil {
 		return err
 	}
-	cutoff := now.Add(-recompactAfter).UnixNano()
+	cutoff := ls.recompactCutoff(now, true)
+	upto = min(upto, cutoff)
 	type chunk struct {
 		id, t0, t1, stream, org int64
 		key                     string
@@ -494,6 +516,6 @@ func (c *logCluster) recompactShared(ls *logStore, now time.Time) error {
 			}
 		}
 	}
-	_, err := c.pgExec(ctx, "UPDATE _log_recompacted SET upto = ? WHERE upto < ?", cutoff, cutoff)
+	_, err := c.pgExec(ctx, "UPDATE _log_recompacted SET upto = ?", cutoff)
 	return err
 }

@@ -72,7 +72,7 @@ CREATE INDEX IF NOT EXISTS _log_chunks_stream_t0 ON _log_chunks (stream, t0);
 ALTER TABLE _log_streams ADD COLUMN IF NOT EXISTS first BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE _log_streams ADD COLUMN IF NOT EXISTS last BIGINT NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS _log_recompacted (upto INTEGER NOT NULL);
-INSERT INTO _log_recompacted (upto) SELECT (extract(epoch FROM now())::bigint - `+strconv.Itoa(int(recompactAfter/time.Second))+`) * 1000000000
+INSERT INTO _log_recompacted (upto) SELECT (extract(epoch FROM now())::bigint - `+strconv.Itoa(int(markStart/time.Second))+`) * 1000000000
 	WHERE NOT EXISTS (SELECT 1 FROM _log_recompacted);
 `) // first and last: each stream's uploaded lines' times, as logs.sqlite's streams have them; _log_recompacted: the
 // recompaction job's mark (chunkcodec.go), made before this instance uploads anything
@@ -508,7 +508,7 @@ func (c *logCluster) store(ctx context.Context, ls *logStore, b *bucket, s *logS
 	var key string
 	var size int
 	if len(lines) > 0 {
-		data, err := encodeChunk(lines)
+		data, err := ls.encodeChunk(lines)
 		if err != nil {
 			return err
 		}
@@ -1062,7 +1062,7 @@ func (c *logCluster) copyLogs(ls *logStore) (int, error) {
 				} else if err != nil {
 					return err
 				}
-				if ch.t1 < time.Now().Add(-recompactAfter).UnixNano() { // behind the bucket's recompaction (chunkcodec.go)
+				if ch.t1 < ls.recompactCutoff(time.Now(), true) { // behind the bucket's recompaction (chunkcodec.go)
 					if d, changed, err := deflated(data); err == nil && changed {
 						data = d
 					}
@@ -1255,7 +1255,7 @@ func (c *logCluster) deleteChunks(ctx context.Context, ls *logStore, b *bucket, 
 			}
 			continue
 		}
-		data, err = encodeChunk(keep)
+		data, err = ls.encodeChunk(keep)
 		if err != nil {
 			return err
 		}

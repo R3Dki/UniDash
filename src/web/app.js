@@ -1862,6 +1862,7 @@ async function rulesSection() {
   // The log store's limits: [rule, input, unit]. A profile fills them in together.
   const logs = [['maxLogStore', num(r.maxLogStore, {}, GB), GB], ['maxLogMemory', num(r.maxLogMemory, { min: 1 }), MB],
     ['logChunk', num(r.logChunk, { min: 16, max: 65536 }, KB), KB], ['logChunkAge', num(r.logChunkAge, { min: 1, max: 1440, step: 1 }, 60), 60],
+    ['logFastFor', num(r.logFastFor, { max: 168 }, 3600), 3600],
     ['maxLogRate', num(r.maxLogRate, { step: 1 }, 1), 1],
     ['maxLogLine', num(r.maxLogLine, { min: 1, max: 4096 }, KB), KB], ['maxStreams', num(r.maxStreams, { min: 1, step: 1 }, 1), 1],
     ['agentSpool', num(r.agentSpool), MB], ['querySplit', num(r.querySplit, { step: 1 }, 60), 60],
@@ -1906,6 +1907,7 @@ async function rulesSection() {
       field('Durability', durability, 'Safe also writes new lines to a log on disk, and answers a push or confirms an agent\'s lines once they are there (pushes waiting together share one sync), so a crash loses nothing. Fast skips that for speed: a crash loses what is still in memory, a normal stop loses nothing.'),
       field('Chunk size (KB)', logIn.logChunk, 'How many lines are compressed together.'),
       field('Chunk age (minutes)', logIn.logChunkAge, 'The longest new lines of a stream wait in memory to be compressed together, or a third of it once the stream is quiet. Longer makes fewer, bigger chunks of quiet streams: smaller on disk, quicker to search. With Fast durability at most 15, as a crash loses what is in memory.'),
+      field('Fast chunks for (hours)', logIn.logFastFor, 'Chunks this new are kept in a format searches read several times faster, about a third bigger on disk; then they are rewritten smaller. 0 writes them small at once.'),
       field('Lines a second per feed', logIn.maxLogRate, 'Faster sources are slowed down, not cut off. 0 means no limit.'),
       field('Longest line (KB)', logIn.maxLogLine, 'Longer lines are cut.'),
       field('Label combinations per feed', logIn.maxStreams, 'Past this, lines with new combinations keep their labels as fields instead.'),

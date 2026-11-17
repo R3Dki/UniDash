@@ -28,7 +28,8 @@ In short, after both rounds:
 
 Where Loki is still ahead: a query asked again (its results cache answers the same query in a millisecond, UniDash
 counts it again), CPU per pushed line (it uses less, but memory stops it first), and disk for lines under a day old,
-which UniDash keeps in a faster, bigger format until it rewrites them (see [what's next](#where-loki-is-still-ahead-and-whats-next)).
+which UniDash keeps in a faster, bigger format until it rewrites them. Changes since (measured with Go benchmarks,
+not yet in Docker) address the last two: see [what's next](#where-loki-is-still-ahead-and-whats-next).
 
 ### Server class: 4 CPUs, 4 GB, 3 GB of lines
 
@@ -573,13 +574,29 @@ The eight changes the first round ranked are built (above). What the last run st
    keeps only the parts wholly in the past, more than 10 minutes ago, so the last part is counted again each time (0.13
    to 0.29 s on the server class). Caching the newest part for a few seconds, or keeping each series' bins and adding
    only the lines since, would close it.
-2. **Disk for the newest day.** LZ4 and the token filters make lines under a day old take 1.3 times Loki's space until
-   they're rewritten as deflate. *How long chunks stay fast* could be a rule (a Pi with a small disk might keep them an
-   hour), and the filters could shrink to 1% of the lines (more chunks read for a rare id: 4 to 9% instead of under 1%).
-3. **CPU per pushed line.** Loki takes a line with about a third of UniDash's CPU. What's left in a push: SQLite's own
-   checkpoint while the write lock is held (most of the 20 ms a query may still wait during a flush), comparing a
-   line's labels with `maps.Equal` where the stream's map could be compared by pointer, and the live feed copying each
-   frame again.
+2. **Disk for the newest day.** LZ4 and the token filters made lines under a day old take 1.3 times Loki's space until
+   they were rewritten as deflate. Since built, measured with Go benchmarks (the Docker run hasn't been repeated):
+   *Fast chunks for* is a rule (an hour with the Small profile, two on a server, six on a cluster node; 0 writes
+   deflate at once), and a token filter takes at most 1% of its lines' bytes instead of 2%. In 1 MB chunks of
+   benchmark-like lines (`BenchmarkChunkDisk`) a line takes 90.0 bytes as LZ4 and 65.7 as deflate, plus 2.4 for its
+   filter (4.9 at 2%). A day with two hours fast comes to about 70 bytes a line instead of 95, which puts the server
+   class's 1,245 MB at about 925 (Loki 955) and the Pi-class's 467 at about 340 with an hour fast (Loki 354). A search
+   for a random 32-digit id reads 0.96% of the chunks without it, instead of 0.015%. In `BenchmarkQueries` (6 hours,
+   400 streams, 4 of the hours deflate now) the id search went from 7.6 to 11.6 ms, a regexp search from 45 to 54 ms,
+   and counting every line by level from 58 to 77 ms: over a day, a rare id should stay near 0.2 s against Loki's 2 to
+   5 s, and metric queries read most chunks at deflate's speed again. Denser filters wouldn't buy much: at 2.3 bits a
+   key a Bloom filter is within about 1.5 times of the best any filter can do, and a long id is checked by about five
+   keys at once.
+3. **CPU per pushed line.** Loki took a line with about a third of UniDash's CPU. Since built: the token filter, half
+   of a line's CPU, counts each key once (a small hash table instead of two passes over every word's key), reads ASCII
+   tokens without making runes of them and finds each run's smallest n-gram without looking at all eight again; SQLite's
+   checkpoint runs after a flush's commit, not inside it under the lock queries take (held 0.6 to 2.7 ms instead of 4
+   to 5.6 per round of 256 chunks); a line's labels are compared by pointer first; the live feed's frames are made
+   once, and only for the lines a feed keeps of a whole push, not of each 512 KB part of it; and the log's batches are
+   reused. `BenchmarkPushCPU` (1 MiB Loki protobuf pushes through the handler until every line is in a chunk, counting
+   the process's CPU time) went from 4,420 to 2,640 ns of CPU a line with *fast* and from 4,590 to 2,790 with *safe*,
+   with 1.8 allocations a line instead of 2.5 (1.3 KB instead of 4); the handler alone (`BenchmarkPush`) from 1,220 to
+   970 ns a line.
 4. **Clusters.** In a cluster, queries keep the time-ordered merge of all instances (with the filters and bins, not
    reading each chunk once); merging per instance first would bring the single-server gains there.
 

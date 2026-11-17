@@ -212,13 +212,14 @@ func (h *hub) publish(f *feed, msg []byte) (seq int64) {
 // publishLogs sends a log module's message to viewers as log lines, one frame each, the same
 // for every module, and saves them in the log store.
 func (h *hub) publishLogs(ls *logStore, sp *LogSpec, f *feed, msg []byte) (seq int64) {
-	return h.saveLines(ls, f, sp.parse(msg, time.Now().UnixNano(), h.rules.Load().MaxLogLine))
+	return h.saveLines(ls, f, sp.parse(msg, time.Now().UnixNano(), h.rules.Load().MaxLogLine), 0)
 }
 
-// saveLines is publishLogs once the message is lines.
-func (h *hub) saveLines(ls *logStore, f *feed, lines []parsedLine) (seq int64) {
-	for i := h.unseen(f, len(lines)); i < len(lines); i++ {
-		h.add(f, lines[i].frame())
+// saveLines is publishLogs once the message is lines; later more of the same push will follow them.
+func (h *hub) saveLines(ls *logStore, f *feed, lines []parsedLine, later int) (seq int64) {
+	for i := h.unseen(f, len(lines), later); i < len(lines); i++ {
+		frame := lines[i].appendFrame(f.prefix[:len(f.prefix):len(f.prefix)]) // made once, not copied into a frame
+		h.addFrame(f, append(frame, "}\n\n"...))
 	}
 	if h.unsaved(f) {
 		return 0
@@ -236,8 +237,9 @@ func (h *hub) saveLines(ls *logStore, f *feed, lines []parsedLine) (seq int64) {
 }
 
 // unseen is how many of n new messages of a feed, the first ones, no viewer would get: nobody watches the feed, and
-// it keeps only its last f.keep, so making them is wasted (a busy push brings thousands at once).
-func (h *hub) unseen(f *feed, n int) int {
+// it keeps only its last f.keep of these and the later ones that follow, so making them is wasted (a busy push brings
+// thousands at once).
+func (h *hub) unseen(f *feed, n, later int) int {
 	f.mu.Lock()
 	keep, subs := f.keep, len(f.subs)
 	f.mu.Unlock()
@@ -247,7 +249,7 @@ func (h *hub) unseen(f *feed, n int) int {
 	if subs > 0 || watchers > 0 {
 		return 0
 	}
-	return max(0, n-max(keep, 1))
+	return min(n, max(0, n+later-max(keep, 1)))
 }
 
 // unsaved says whether the history settings of the feed's organization say not to save the feed or its module.
@@ -280,7 +282,11 @@ func (h *hub) saved(f *feed, err error) {
 // messages the feed keeps.
 func (h *hub) add(f *feed, msg []byte) (keep int) {
 	frame := make([]byte, 0, len(f.prefix)+len(msg)+3)
-	frame = append(append(append(frame, f.prefix...), msg...), "}\n\n"...)
+	return h.addFrame(f, append(append(append(frame, f.prefix...), msg...), "}\n\n"...))
+}
+
+// addFrame is add for a frame made already: the feed's prefix, the message and "}\n\n".
+func (h *hub) addFrame(f *feed, frame []byte) (keep int) {
 	maxKeep := h.rules.Load().MaxKeep
 	f.mu.Lock()
 	f.msgs = append(f.msgs, frame)
