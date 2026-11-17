@@ -3,10 +3,12 @@ package unidash
 import (
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -537,6 +539,32 @@ func TestProvisionOrgHistory(t *testing.T) {
 	s.hub.db.Load().flush()
 	if got := fmt.Sprint(count(t, s, "SELECT count(*) FROM chatty WHERE feed = 'pc1/chatty'"), count(t, s, "SELECT count(*) FROM chatty WHERE feed = 'pc2/chatty'")); got != "1 0" {
 		t.Errorf("2's file says not to save chatty, 1 saves it: %s", got)
+	}
+}
+
+// TestProvisionOrgHistoryFeeds: an organization's file keeps exceptions for its own feeds only, as the UI does: its
+// agents' and sources', also those a later file adds; another organization's feeds and unknown ones are left out.
+func TestProvisionOrgHistoryFeeds(t *testing.T) {
+	s, _ := orgsRig(t)
+	dir := t.TempDir()
+	for rel, content := range map[string]string{
+		"orgs/o.json": `{"id":2,"name":"Customers","history":{"raw":86400,"rules":{"chatty":{"off":true},"pc1/system":{"raw":1},
+			"pc2/system":{"raw":2},"server/src1":{"raw":3},"server/src2":{"raw":4},"lab/system":{"raw":5},"ghost/system":{"raw":6}}}}`,
+		"agents/a.json": `{"name":"lab","org":2,"token":"0123456789abcdef0123"}`,
+	} {
+		os.MkdirAll(filepath.Join(dir, filepath.Dir(rel)), 0o750)
+		os.WriteFile(filepath.Join(dir, rel), []byte(content), 0o600)
+	}
+	p := &provisioner{dir: dir, del: true, files: map[string]*provFile{}}
+	p.pass(s, true)
+	var got []string
+	s.st.view(func(st *State) {
+		if h := st.Orgs["2"].History; h != nil {
+			got = slices.Sorted(maps.Keys(h.Rules))
+		}
+	})
+	if want := []string{"chatty", "lab/system", "pc2/system", "server/src2"}; !slices.Equal(got, want) {
+		t.Errorf("organization 2's exceptions: %v, want %v", got, want)
 	}
 }
 

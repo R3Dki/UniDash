@@ -19,7 +19,7 @@ package unidash
 // instances hold and it lacks (a quorum write may have missed it), and uploads them as one chunk, whose row covers
 // every held chunk it read. Each instance drops its covered held chunks once the row is coverDelay old. The next live
 // owner in ring order takes over after heldGrace (twice that for the one after), and held chunks over heldMax go up
-// as they are, so a broken owner can't fill a disk; both may store a line twice, and reads drop the repeats.
+// as they are, so a broken owner can't fill a disk. Each upload leaves out the lines already in the bucket (unstored).
 
 import (
 	"cmp"
@@ -372,9 +372,7 @@ func holdHeads(ls *logStore, streams []*logStream) {
 
 // merge uploads each stream's held lines as one chunk, with the lines the other live instances hold of it and this
 // one lacks, and returns the streams it uploaded. The chunk's row covers every held chunk read, here and there. An
-// instance that doesn't answer keeps its held chunks for a later merge, which may store some lines twice.
-// shortcut: lines this instance flushed that another got only after the merge are uploaded again with that one's
-// next held chunk; keep the last chunk's lineSums too if such repeats add up.
+// instance that doesn't answer keeps its held chunks for a later merge, whose upload leaves out what's up already.
 func (c *logCluster) merge(ctx context.Context, ls *logStore, b *bucket, streams []*logStream, covered map[int64]int64) (map[int64]bool, error) {
 	if len(streams) == 0 {
 		return nil, nil
@@ -503,10 +501,13 @@ func (c *logCluster) store(ctx context.Context, ls *logStore, b *bucket, s *logS
 		return err
 	}
 	lines = slices.DeleteFunc(lines, func(e logEntry) bool { return drops.drop(id, &e) })
+	slices.SortStableFunc(lines, func(a, b logEntry) int { return cmp.Compare(a.ts, b.ts) })
+	if lines, err = c.unstored(ctx, ls, id, lines); err != nil {
+		return err
+	}
 	var key string
 	var size int
 	if len(lines) > 0 {
-		slices.SortStableFunc(lines, func(a, b logEntry) int { return cmp.Compare(a.ts, b.ts) })
 		data, err := encodeChunk(lines)
 		if err != nil {
 			return err
@@ -548,6 +549,66 @@ func (c *logCluster) store(ctx context.Context, ls *logStore, b *bucket, s *logS
 		}
 	}
 	return tx.Commit()
+}
+
+// unstored leaves out of a stream's lines, oldest first, those its uploaded chunks have: a copy that reached a
+// replica after the owner uploaded the stream, or a push sent again once its lines were up. Merges compare held
+// lines only, so the index is asked for the chunks around the lines' times: none for lines newer than all uploaded.
+// shortcut: past mergeMax bytes of such chunks an upload, and between two instances uploading a stream at the same
+// moment, a line may still go up twice, and reads drop the repeats.
+func (c *logCluster) unstored(ctx context.Context, ls *logStore, stream int64, lines []logEntry) ([]logEntry, error) {
+	if len(lines) == 0 {
+		return lines, nil
+	}
+	from, to := lines[0].ts, lines[len(lines)-1].ts
+	rows, err := c.pgRows(ctx, "SELECT key, t0, t1, bytes FROM _log_chunks WHERE stream = ? AND t1 >= ? AND t0 <= ? ORDER BY t1 DESC", stream, from, to)
+	if err != nil {
+		return nil, err
+	}
+	after := func(ts int64) int { // the first line at ts or later
+		i, _ := slices.BinarySearchFunc(lines, ts, func(e logEntry, t int64) int { return cmp.Compare(e.ts, t) })
+		return i
+	}
+	var keys []string
+	var spent int64
+	for rows.Next() {
+		var key string
+		var t0, t1, size int64
+		if err := rows.Scan(&key, &t0, &t1, &size); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if i := after(t0); i < len(lines) && lines[i].ts <= t1 && spent+size <= mergeMax { // a chunk without lines in its span can't hold any
+			keys = append(keys, key)
+			spent += size
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	up := map[uint64]bool{}
+	for _, key := range keys {
+		data, err := ls.objectData(ctx, key)
+		if errors.Is(err, errNoObject) {
+			continue // deleted meanwhile by retention or a delete
+		} else if err != nil {
+			return nil, err
+		}
+		entries, err := decodeChunkIn(data, from, to+1)
+		if err != nil {
+			return nil, err
+		}
+		for i := range entries {
+			if j := after(entries[i].ts); j < len(lines) && lines[j].ts == entries[i].ts {
+				up[entries[i].hash()] = true
+			}
+		}
+	}
+	if len(up) == 0 {
+		return lines, nil
+	}
+	return slices.DeleteFunc(lines, func(e logEntry) bool { return up[e.hash()] }), nil
 }
 
 // held answers a merge (POST /api/cluster/held): for each stream asked about, its head is held first, then come the

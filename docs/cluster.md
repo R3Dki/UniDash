@@ -300,14 +300,16 @@ alive) asks every other live instance for the lines they hold of it and it lacks
 copies without it, and uploads them with its own as one chunk under `<prefix>shared/chunks/<organization>/<day>/<stream>/`,
 adding its row to the index. Instances compare lines by a hash first, so only missing lines cross the network. The
 others then delete their held copies, a minute after the index shows them covered, so queries that already listed
-them still find them. No instance reads the bucket to check.
+them still find them. A line no newer than the stream's newest in the bucket, such as a copy that reached a replica
+after the upload or a push sent again after a timeout, is looked for in the chunks around its time and left out if
+it's there; newer lines need no look.
 
 - **The owner down.** If the owner is suspect, dead or gone when a chunk is due, the next owner in ring order takes
   its place at once, with the same merge. If a held chunk waits longer than 30 minutes anyway (the owner is up but
   never uploads it), the next owner takes over; the one after that waits an hour. An instance holding chunks over a
   quarter of the store's size limit under *Rules* (1 GB without one) uploads its oldest as they are, so a broken owner
-  can't fill its disk. These cases, and an instance that doesn't answer the owner, may store some lines twice; reads
-  drop the repeats.
+  can't fill its disk. These uploads leave out lines already in the bucket too; only two instances uploading a stream
+  at the same moment may store a line twice, and reads drop the repeats.
 - **Queries** read the chunks through the index and the bucket, via the instance's own cache, and ask the live
   ingesters for their recent and held lines only. Each line comes once: repeats are dropped as they're read. Label
   lists, series, volume, stats, patterns, context and live tails work as in local storage, and the instance you're

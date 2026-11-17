@@ -252,6 +252,39 @@ func TestSignalSpecCheck(t *testing.T) {
 	}
 }
 
+// TestSpanTimesKept checks an OTLP span's start, end and events come back to the nanosecond, from its head and from
+// its chunk, so an event at its very end stays within it.
+func TestSpanTimesKept(t *testing.T) {
+	s := newSpanTestServer(t)
+	ls := s.hub.logs.Load()
+	f := s.hub.ensure("desk/otel", "otel", false)
+	start := time.Now().UnixNano()/1e6*1e6 + 123457 // not whole µs or ms
+	end := start + 987654321
+	trace := randHex(32)
+	res := pbLenT(1, pbLenT(1, catT(pbStrT(1, "service.name"), pbLenT(2, pbStrT(1, "shop")))))
+	span := catT(pbLenT(1, hexT(trace)), pbLenT(2, hexT("1111111111111111")), pbStrT(5, "GET /cart"),
+		pbFixT(7, uint64(start)), pbFixT(8, uint64(end)),
+		pbLenT(11, catT(pbFixT(1, uint64(start)), pbStrT(2, "first"))), pbLenT(11, catT(pbFixT(1, uint64(end-1)), pbStrT(2, "last"))))
+	spans, err := otlpTraces(pbLenT(1, catT(res, pbLenT(2, pbLenT(2, span)))), true)
+	if err != nil || len(spans) != 1 {
+		t.Fatalf("decoded %v %+v", err, spans)
+	}
+	msg, _ := json.Marshal(map[string]any{"spans": []rcvSpan{{spans[0].Start, spans[0].Name, spans[0]}}}) // as the receiver prints it
+	s.hub.publish(f, msg)
+	ls.sync()
+	for _, where := range []string{"head", "chunk"} {
+		got, err := ls.traceSpans(t.Context(), 0, trace, 0, math.MaxInt64)
+		if err != nil || len(got) != 1 {
+			t.Fatalf("%s: %v %+v", where, err, got)
+		}
+		sp := got[0]
+		if sp.Start != start || sp.Start+sp.Dur != end || len(sp.Events) != 2 || sp.Events[0].T != start || sp.Events[1].T != end-1 {
+			t.Errorf("%s: start %d end %d events %+v, want %d %d", where, sp.Start, sp.Start+sp.Dur, sp.Events, start, end)
+		}
+		ls.flushDue(true)
+	}
+}
+
 func TestSpanPush(t *testing.T) {
 	s, get := queryRig(t)
 	ts := httptest.NewServer(s.handler())

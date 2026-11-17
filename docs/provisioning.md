@@ -173,7 +173,9 @@ An organization has the fields of *Server settings → Organizations → Edit*, 
 - `name`: unique, not a number.
 - `limits`: as in [Limits](organizations.md#limits), like `{"linesPerSec": 5000, "agents": 20}`. Left out is no limit.
 - `history`: [history settings](organizations.md#history-and-deleting-log-lines) of its own (the keys of `history`
-  under [Server settings](#server-settings)); left out, it follows the server's.
+  under [Server settings](#server-settings)); left out, it follows the server's. As in the UI, an exception for a feed
+  must name one of its own: its agents' and sources', also those an agents or sources file adds. Others are left
+  out, and the log says so, like `organization 3: lab-pi/system isn't one of its feeds`.
 - `editable`: see [Read-only in the UI](#read-only-in-the-ui).
 
 ```json

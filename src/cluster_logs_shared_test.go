@@ -697,3 +697,35 @@ func TestClusterLogsSharedHeld(t *testing.T) {
 	}
 	onceEach(t, replica, pg, 15)
 }
+
+// TestClusterLogsSharedLate checks a line already in the bucket isn't uploaded again: a copy that reaches the last
+// replica after the owner uploaded the stream, and a push of an older line sent again once its first copy went up.
+func TestClusterLogsSharedLate(t *testing.T) {
+	pg, _, nodes, now := sharedTrio(t)
+	owners := ownersOf(t, "u0.service", nodes...)
+	round := func() {
+		t.Helper()
+		for _, n := range nodes {
+			n.s.hub.logs.Load().flushDue(true)
+		}
+		settle(t, nodes...)
+	}
+	late := [][]byte{journal(now-50, "6", "u0.service", "late to the last replica")}
+	appendTo(t, late, owners[:2]...) // a quorum of 2 of 3
+	round()
+	appendTo(t, late, owners[2]) // its queue was behind
+	round()
+	onceEach(t, nodes[0], pg, 21)
+
+	again := [][]byte{journal(now-90, "6", "u0.service", "sent again")}
+	appendTo(t, again, nodes...)
+	round()
+	appendTo(t, [][]byte{journal(now-40, "6", "u0.service", "a later one")}, nodes...)
+	round()
+	appendTo(t, again, nodes...) // the push timed out, and its sender tried again
+	round()
+	onceEach(t, nodes[0], pg, 23)
+	if got := lineTexts(query(t, nodes[1], "sess", `{feed="desk/logs"}`).Lines); len(got) != 23 {
+		t.Errorf("queried %d lines: %v", len(got), got)
+	}
+}

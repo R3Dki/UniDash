@@ -305,7 +305,7 @@ func testHotROD(t *testing.T, r *traceRig) {
 	}
 	var tr spanTrace
 	r.getJSON(&tr, "/api/spans/trace/"+found.Traces[0].TraceID)
-	var failed, logged int
+	var failed, logged, precise int
 	for _, sp := range tr.Spans {
 		if sp.Status == "error" {
 			failed++
@@ -313,17 +313,23 @@ func testHotROD(t *testing.T, r *traceRig) {
 				t.Errorf("failed span %+v", sp)
 			}
 		}
+		// HotROD's SDK ends a span at its start plus the monotonic time since, but stamps events with the wall clock,
+		// so a log just before End can land past the end (seen once): the end gets a millisecond's slack, and what we
+		// control, keeping the nanoseconds we were sent, is checked below (and exactly in TestSpanTimesKept).
 		for _, e := range sp.Events {
-			if e.T < sp.Start || e.T > sp.Start+sp.Dur || e.Name == "" {
+			if e.T < sp.Start || e.T > sp.Start+sp.Dur+1e6 || e.Name == "" {
 				t.Errorf("event %+v of span %s at %d", e, sp.Name, sp.Start)
+			}
+			if e.T%1000 != 0 {
+				precise++
 			}
 		}
 		if len(sp.Events) > 0 {
 			logged++
 		}
 	}
-	if len(tr.Spans) < 20 || failed == 0 || logged < 5 {
-		t.Errorf("trace of %d spans, %d failed, %d with events", len(tr.Spans), failed, logged)
+	if len(tr.Spans) < 20 || failed == 0 || logged < 5 || precise == 0 {
+		t.Errorf("trace of %d spans, %d failed, %d with events, %d event times not whole µs", len(tr.Spans), failed, logged, precise)
 	}
 }
 

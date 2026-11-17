@@ -561,6 +561,20 @@ func (p *provisioner) orgKnown(s *Server, id int) bool {
 	return s.orgExists(id)
 }
 
+// feedOrg is feedOrgIn with the agents and sources the files have: they're put after organizations, in the same pass.
+func (p *provisioner) feedOrg(st *State, feed string) int {
+	src, name, _ := strings.Cut(feed, "/")
+	for _, f := range p.files {
+		if a := f.agents[src]; a != nil {
+			return orgID(a.Org)
+		}
+		if in := f.sources[name]; src == "server" && in != nil {
+			return orgID(in.Org)
+		}
+	}
+	return feedOrgIn(st, feed)
+}
+
 // groupKnown says whether an organization has a group, or a file read before this one adds it there.
 func (p *provisioner) groupKnown(s *Server, name string, org int) (ok bool) {
 	for _, f := range p.files {
@@ -696,13 +710,23 @@ func (s *Server) putServer(st *State, p *provisioner, w *provServer, changed map
 			return nil
 		}
 		st.OrgSeq = max(st.OrgSeq, n) // the UI never gives its id to another
-		// history.go: the times for spans and profiles its history settings left out are the server's
-		if x.History != nil && x.History.noSignals {
-			c := *x
-			c.History = x.History.withSignalTimes(&st.History)
-			return &c
+		if x.History == nil {
+			return x
 		}
-		return x
+		c, h := *x, *x.History
+		// history.go: the times for spans and profiles its history settings left out are the server's
+		if h.noSignals {
+			h = *h.withSignalTimes(&st.History)
+		}
+		h.Rules = maps.Clone(h.Rules)
+		for _, k := range slices.Sorted(maps.Keys(h.Rules)) {
+			if strings.Contains(k, "/") && !sameOrg(n, p.feedOrg(st, k)) { // as setOrgHistory refuses them
+				log.Printf("provisioning %s: organization %d: %s isn't one of its feeds; its history exception is left out", x.Provisioned, n, k)
+				delete(h.Rules, k)
+			}
+		}
+		c.History = &h
+		return &c
 	}, note) {
 		w.changes = append(w.changes, stateChange{"orgs", id})
 	}
