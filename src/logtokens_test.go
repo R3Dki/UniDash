@@ -264,7 +264,7 @@ func TestTokenFilterSkips(t *testing.T) {
 	for _, e := range es {
 		raw += len(e.line)
 	}
-	if f[0]&tokenFilterMark == 0 || len(f)-1 > raw/50+8 {
+	if f[0]&tokenFilterMark == 0 || len(f)-1 > raw/100+8 { // at most 1% of the lines' bytes
 		t.Fatalf("filter of %d bytes for %d of lines, mark %x", len(f), raw, f[0])
 	}
 	if filterHas(f, randHex(32)) != true {
@@ -276,7 +276,7 @@ func TestTokenFilterSkips(t *testing.T) {
 			skipped++
 		}
 	}
-	if skipped < 950 {
+	if skipped < 900 { // at 1%, a small chunk like this reads about 5% of searches for an id it lacks
 		t.Errorf("skipped %d of 1000 chunks without the id", skipped)
 	}
 	want := chunkWant{Tokens: lineTokens([]lqStage{lineFilterOf("|=", genNeedle)})}

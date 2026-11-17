@@ -179,7 +179,7 @@ func testQueryCache(t *testing.T, cacheURL string) {
 }
 
 func TestCacheLRU(t *testing.T) {
-	c := &queryCache{store: &lruCache{max: 4000, ll: list.New(), items: map[string]*list.Element{}}, marks: map[string]map[[2]int64]*cacheMark{}}
+	c := &queryCache{store: &lruCache{max: 4000, ll: list.New(), items: map[string]*list.Element{}}, marks: map[string]map[[3]int64]*cacheMark{}}
 	series := []metricSeries{{Labels: map[string]string{"a": "b"}, Points: []metricPoint{{1, 2}}}}
 	for i := range 50 {
 		c.set(fmt.Sprint(i), &cacheEntry{At: time.Now().UnixNano(), Lo: 0, Hi: 10, Feeds: []string{"x/y"}, Series: series})

@@ -27,7 +27,7 @@ import (
 )
 
 // fastGossip shrinks the cluster's timings for a test.
-func fastGossip(t *testing.T) {
+func fastGossip(t testing.TB) {
 	old := clusterTiming
 	clusterTiming = clusterTimes{20 * time.Millisecond, 300 * time.Millisecond, 800 * time.Millisecond, 2 * time.Second, old.resolveEvery}
 	t.Cleanup(func() { clusterTiming = old })
@@ -39,7 +39,8 @@ type nodeOpts struct {
 	pg    *sql.DB
 	peers []string // host:port of others
 	mods  map[string]*Module
-	seen  func(r *http.Request) // if set, called with each request the node gets
+	seen  func(r *http.Request)                             // if set, called with each request the node gets
+	serve func(w http.ResponseWriter, r *http.Request) bool // if set, answers the requests it returns true for
 }
 
 // A node is an instance of a test cluster on an httptest server.
@@ -51,7 +52,7 @@ type node struct {
 	stop func()
 }
 
-func newNode(t *testing.T, name string, o nodeOpts) *node {
+func newNode(t testing.TB, name string, o nodeOpts) *node {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := openStore(dir)
@@ -83,6 +84,9 @@ func newNode(t *testing.T, name string, o nodeOpts) *node {
 		n.hits.Add(1)
 		if o.seen != nil {
 			o.seen(r)
+		}
+		if o.serve != nil && o.serve(w, r) {
+			return
 		}
 		h.ServeHTTP(w, r)
 	})

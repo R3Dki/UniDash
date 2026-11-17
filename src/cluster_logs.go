@@ -12,10 +12,11 @@ package unidash
 //
 // Reading. logStore.streamsWhere, lines and tail ask every logSource: streams are merged by label set into one
 // logStream each, whose holders say which source keeps it under which id; lines come in time order, with the
-// copies replicas keep dropped. The querier applies the caller's permissions to what it gets, as it does alone,
-// and takes only lines of streams it asked for.
+// copies replicas keep dropped. Searches and counts are done on each source instead, which sends back only its
+// result (cluster_reduce.go). The querier applies the caller's permissions to what it gets, as it does alone, and
+// takes only lines of streams it asked for.
 //
-// Splitting. The parts of a long query (logcache.go) go in turn to the live query members (POST
+// Splitting. The parts of a long chart (logcache.go) go in turn to the live query members (POST
 // /api/cluster/query), which run them for the same user.
 
 import (
@@ -591,11 +592,13 @@ func (c *logCluster) allStreams() []*logStream {
 			key := streamKey(orgID(w.Org), w.Labels)
 			st := byKey[key]
 			if st == nil {
-				st = &logStream{id: int64(ringHash(key) >> 1), org: orgID(w.Org), feed: w.Labels["feed"], module: w.Labels["module"], labels: w.Labels, holders: map[string]int64{}}
+				st = &logStream{id: int64(ringHash(key) >> 1), org: orgID(w.Org), feed: w.Labels["feed"], module: w.Labels["module"], labels: w.Labels,
+					holders: map[string]int64{}, spans: map[string][2]int64{}}
 				byKey[key] = st
 				out = append(out, st)
 			}
 			st.holders[srcs[i].name()] = w.ID
+			st.spans[srcs[i].name()] = [2]int64{w.Oldest, w.Newest}
 			if w.Oldest != 0 && (st.oldest == 0 || w.Oldest < st.oldest) {
 				st.oldest = w.Oldest
 			}
@@ -664,24 +667,7 @@ func (h *cursorHeap) Pop() any {
 // lines is logStore.lines over the cluster's streams: each source's lines of them, merged in time order, the
 // copies of a line its replicas keep given once.
 func (c *logCluster) lines(ctx context.Context, streams []*logStream, from, to int64, backward bool, want chunkWant, fn func(s *logStream, e *logEntry) bool) error {
-	srcs := map[string]logSource{}
-	for _, src := range c.sources() {
-		srcs[src.name()] = src
-	}
-	ids := map[string][]int64{}
-	held := map[string]map[int64]*logStream{} // source → its id → the stream
-	for _, s := range streams {
-		for name, id := range s.holders {
-			if srcs[name] == nil {
-				continue
-			}
-			if held[name] == nil {
-				held[name] = map[int64]*logStream{}
-			}
-			held[name][id] = s
-			ids[name] = append(ids[name], id)
-		}
-	}
+	srcs, ids, held := c.holding(streams) // cluster_reduce.go
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Shared storage's index is read once each ingester took its heads and held chunks, which it does before
@@ -1075,7 +1061,7 @@ func (c *logCluster) send(ctx context.Context, m member, as, path string, body [
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
 		resp.Body.Close()
-		return nil, fmt.Errorf("%s %s", resp.Status, strings.TrimSpace(string(b)))
+		return nil, &peerStatus{resp.StatusCode, resp.Status + " " + strings.TrimSpace(string(b))}
 	}
 	return resp, nil
 }
@@ -1275,7 +1261,8 @@ func (s *Server) clusterLogRoutes(mux *http.ServeMux) {
 	for path, h := range map[string]func(http.ResponseWriter, *http.Request, *logStore){
 		"push": s.postClusterPush, "streams": s.postClusterStreams, "lines": s.postClusterLines, "tail": s.postClusterTail,
 		"stats": s.postClusterStats, "delete": s.postClusterDelete, "mark": s.postClusterMark, "query": s.postClusterQuery,
-		"held": s.postClusterHeld, // cluster_logs_shared.go
+		"held": s.postClusterHeld,                             // cluster_logs_shared.go
+		"top":  s.postClusterTop, "count": s.postClusterCount, // cluster_reduce.go
 	} {
 		mux.HandleFunc("POST /api/cluster/"+path, func(w http.ResponseWriter, r *http.Request) {
 			if s.peerAuth(r) == "" {

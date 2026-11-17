@@ -20,7 +20,7 @@ import (
 
 // logNode is a test cluster instance with a log store, keeping each stream on 2 ingesters, where the modules
 // logs and other write journal lines. viewer (session vsess) may see logs only.
-func logNode(t *testing.T, name string, o nodeOpts) *node {
+func logNode(t testing.TB, name string, o nodeOpts) *node {
 	t.Helper()
 	n := newNode(t, name, o)
 	n.s.st.update(func(st *State) error {
@@ -47,7 +47,7 @@ func noStreamCache(t *testing.T) {
 	t.Cleanup(func() { streamListTTL = old })
 }
 
-func clusterUp(t *testing.T, nodes ...*node) {
+func clusterUp(t testing.TB, nodes ...*node) {
 	t.Helper()
 	waitForT(t, "every instance to know every other", func() bool {
 		for _, n := range nodes {

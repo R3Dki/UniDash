@@ -207,7 +207,9 @@ panel*) and write the query in its *Edit* dialog; **Run** (or Ctrl+Enter) shows 
 - The ⋯ button shows the data as a table with a CSV download (not for the service graph or a flame graph), the query
   with its stats and timing, and opens it in Explore (logs, traces or profiles).
 - It refreshes every step (at least every 10 seconds) while the page is in sight, and when the time range or variables
-  change.
+  change. Its times start on a whole step, so a log chart's refresh comes from what the server kept of it: the past
+  from the results cache, and for counts the newest part with only the lines new since added
+  ([README](../README.md), *Newest counts*).
 
 ## Sharing
 

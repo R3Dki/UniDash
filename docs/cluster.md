@@ -241,9 +241,15 @@ stream's owners on the ring.
   agent's session, and the agent sends the line again from its spool, and a push gets an error to send again.
   Receivers get their answer at once, as with one instance.
 - **Queries.** A query, a label list, a live tail or a log widget's recent lines ask every live ingester for its
-  streams and their lines, and merge them, each line once. The instance you're using checks what you may see; the
-  ingesters answer only the cluster's instances. A long query runs in parts (*Rules → Query split*), which go in
-  turn to the live instances with the `query` role. A stream that's new shows up in queries within a second.
+  streams. Each ingester runs its part of a search or a chart on what it keeps, as a single instance does (it skips
+  chunks without the words searched for, reads each chunk once, and counts lines by step), and sends back only its
+  best lines, or its counts: the instance you're using keeps the best lines of all, each line once, or adds the
+  counts up. Each stream is counted on one of its copies; the others only check they keep the same lines. A stream
+  whose copies differ (a write that missed one, a stream that moved to another ingester) is counted from its lines,
+  merged, as before; so are charts of the lines' values (`unwrap`, like `quantile_over_time`), and everything on an
+  instance older than this. The instance you're using checks what you may see; the ingesters answer only the
+  cluster's instances. A long chart runs in parts (*Rules → Query split*), which go in turn to the live instances
+  with the `query` role; a search runs whole. A stream that's new shows up in queries within a second.
 - **An ingester down.** Queries answer in full while each stream has a copy on a live ingester: with 3 copies, any 2
   can be down. Writing goes on while more than half of a stream's owners answer. With 2 copies, the streams of an
   ingester that stopped answering can't be written for the 15 seconds until it's *dead* and off the ring; agents
@@ -313,9 +319,10 @@ it's there; newer lines need no look.
   can't fill its disk. These uploads leave out lines already in the bucket too; only two instances uploading a stream
   at the same moment may store a line twice, and reads drop the repeats.
 - **Queries** read the chunks through the index and the bucket, via the instance's own cache, and ask the live
-  ingesters for their recent and held lines only. Each line comes once: repeats are dropped as they're read. Label
-  lists, series, volume, stats, patterns, context and live tails work as in local storage, and the instance you're
-  using checks what you may see.
+  ingesters for their recent and held lines only. Each line comes once: repeats are dropped as they're read. A
+  search's ingesters find their own best lines, as in local storage; a chart merges every line, as a line can be
+  stored twice in the bucket. Label lists, series, volume, stats, patterns, context and live tails work as in local
+  storage, and the instance you're using checks what you may see.
 - **An ingester down** leaves its chunks readable by every instance; only its recent and held lines are missing, and
   with 2 copies or more they're on another. **Lost for good**, it loses only lines that no other copy has: with 1
   copy, up to *Chunk age* of its streams (an hour with the server profile). A new instance in its place starts with

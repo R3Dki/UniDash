@@ -687,11 +687,16 @@ func (q *runQuery) streams(ms []lqMatcher) []*logStream {
 	return out
 }
 
-func (q *runQuery) add(st queryStats) {
-	q.stats.Streams += st.Streams
-	q.stats.Lines += st.Lines
-	q.stats.Matched += st.Matched
-	q.stats.Bytes += st.Bytes
+func (q *runQuery) add(st queryStats) { q.stats.add(st) }
+
+// add adds what another read (a part, a source) read, and how it used the newest parts' counts.
+func (st *queryStats) add(o queryStats) {
+	st.Streams += o.Streams
+	st.Lines += o.Lines
+	st.Matched += o.Matched
+	st.Bytes += o.Bytes
+	st.RecentHits += o.RecentHits
+	st.RecentMisses += o.RecentMisses
 }
 
 // run evaluates a parsed query.
@@ -830,6 +835,9 @@ func (q *runQuery) evalRange(ctx context.Context, x *lqRangeAgg, at []int64, kee
 	}
 	if x.Grouping != nil {
 		rq.by, rq.without, rq.grouped = x.Grouping.Labels, x.Grouping.Without, true
+	}
+	if q.who != "" {
+		rq.recent = q.who + "\x00" + x.String() + "\x00" + strings.Join(keep, "\x00")
 	}
 	var more moreLines
 	if q.history != nil {

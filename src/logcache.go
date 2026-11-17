@@ -2,13 +2,13 @@ package unidash
 
 // Query splitting and the results cache (plan item 70).
 //
-// A query longer than the profile's split (Rules.QuerySplit) runs as one part per interval, up to
-// QueryParallel parts at once. A metric query's parts are joined series by series; a log query's
-// go in the order it returns lines, until it has its limit.
+// A metric query longer than the profile's split (Rules.QuerySplit) runs as one part per interval,
+// up to QueryParallel parts at once, joined series by series. A log query runs whole (splitLines).
 //
 // A metric part that covers its interval whole, and ended before the head (the last few minutes,
 // where lines still arrive), is kept in the results cache: in memory (an LRU of QueryCache bytes),
-// or in Redis or memcached (QueryCacheURL). Its key is the query, the interval, the step and whose
+// or in Redis or memcached (QueryCacheURL). One the query's start or end cuts is counted whole, to
+// be kept. The newest part's counts are kept apart (logrecent.go). Its key is the query, the interval, the step and whose
 // permissions it ran with (seeKey), so nobody gets a result built from streams they can't see.
 //
 // Lines can still arrive late, be deleted or expire. Each such change leaves a mark: a feed (""
@@ -152,11 +152,12 @@ func (q *runQuery) each(ctx context.Context, n int, part func(ctx context.Contex
 }
 
 // splitLines runs a log query in parts, newest first unless forward, a batch of parallel() at a
-// time, until it has its limit. In this store alone it runs whole: queryLines reads the chunks
-// that may hold its lines, each once, several at once, and stops as soon as no other could.
+// time, until it has its limit. It runs whole now: queryLines reads the chunks that may hold its
+// lines, each once, several at once, and stops as soon as no other could; in a cluster each
+// instance does so with its own (cluster_reduce.go).
 func (q *runQuery) splitLines(ctx context.Context, le *lqLogExpr) ([]foundLine, error) {
 	limit := min(max(q.limit, 1), maxQueryLines)
-	if q.ls.cluster == nil && !q.ls.refReads {
+	if !q.ls.refReads {
 		lines, st, err := q.ls.queryLines(ctx, q.streams(le.Matchers), q.from, q.to, limit, !q.forward, le.Pipeline)
 		q.add(st)
 		return lines, err
@@ -204,6 +205,10 @@ func (q *runQuery) evalSplit(ctx context.Context, e lqExpr, at []int64) (*queryR
 	if len(at) > 1 && splittable(e) {
 		split = q.splitFor(e, at[0], at[len(at)-1])
 	}
+	c := q.ls.cache() // made before anything is read, for its marks: the newest parts' counts (logrecent.go) use it too
+	if q.who == "" {
+		c = nil
+	}
 	if split == 0 {
 		res, err := q.eval(ctx, e, at)
 		if err == nil && splittable(e) {
@@ -217,18 +222,26 @@ func (q *runQuery) evalSplit(ctx context.Context, e lqExpr, at []int64) (*queryR
 		parts = append(parts, at[i:j])
 		i = j
 	}
-	c := q.ls.cache()
-	if q.who == "" {
-		c = nil
-	}
 	text, back := e.String(), lookback(e)
 	head := time.Now().Add(-cacheHead).UnixNano()
+	recent := c != nil && q.ls.rules.Load().QueryRecent > 0
 	results := make([][]metricSeries, len(parts))
 	keys, cached, memos := make([]string, len(parts)), make([]bool, len(parts)), make([]*rangeMemo, len(parts))
+	cut := make([][]int64, len(parts)) // the steps asked of a part counted whole
 	for k, p := range parts {
 		start := p[0] / split * split
-		// whole: every step of this phase in the interval is here, so the key fixes the steps
-		if c != nil && p[0]-q.step < start && p[len(p)-1]+q.step >= start+split && start+split <= head {
+		if c != nil && start+split <= head {
+			// whole: every step of this phase in the interval, so the key fixes the steps. A part the query's start or
+			// end cuts is counted, and kept, whole: its points are the whole part's at its steps.
+			w0 := start + mod64(p[0]-start, q.step)
+			if n := (start+split-1-w0)/q.step + 1; p[0] != w0 || int64(len(p)) != n {
+				cut[k] = p
+				p = make([]int64, n)
+				for i := range p {
+					p[i] = w0 + int64(i)*q.step
+				}
+				parts[k] = p
+			}
 			keys[k] = fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d", q.who, text, p[0], q.step, len(p))
 			if results[k], cached[k] = c.get(keys[k]); cached[k] {
 				q.stats.Cached++
@@ -236,7 +249,8 @@ func (q *runQuery) evalSplit(ctx context.Context, e lqExpr, at []int64) (*queryR
 			}
 		}
 		if q.ls.cluster == nil && !q.ls.refReads {
-			if k == 0 || memos[k-1] == nil {
+			// the parts still in the head read apart from older ones not cached, whose counts aren't kept (logrecent.go)
+			if k == 0 || memos[k-1] == nil || recent && start+split > head && parts[k-1][0]/split*split+split <= head {
 				memos[k] = &rangeMemo{}
 			} else {
 				memos[k] = memos[k-1]
@@ -271,7 +285,10 @@ func (q *runQuery) evalSplit(ctx context.Context, e lqExpr, at []int64) (*queryR
 	}
 	index := map[string]int{}
 	var out []metricSeries
-	for _, part := range results {
+	for k, part := range results {
+		if p := cut[k]; p != nil {
+			part = seriesIn(part, p[0], p[len(p)-1])
+		}
 		for _, s := range part {
 			key := labelKey(s.Labels)
 			i, ok := index[key]
@@ -399,10 +416,11 @@ type cacheEntry struct {
 	Series     []metricSeries
 }
 
-// A cacheMark says lines changed: of feed ("" = any) between from and to, at at.
+// A cacheMark says lines changed: of feed ("" = any) between from and to, at at. gone: they were deleted, not added.
 type cacheMark struct {
 	feed         string
 	from, to, at int64
+	gone         bool
 }
 
 type queryCache struct {
@@ -411,8 +429,9 @@ type queryCache struct {
 	size      int64
 	epoch     int64 // so entries from another start of the server (and its marks) never match
 	mu        sync.Mutex
-	marks     map[string]map[[2]int64]*cacheMark // feed → hours of from and to → the marks there, merged
+	marks     map[string]map[[3]int64]*cacheMark // feed → hours of from and to, and 1 for deletes → the marks there, merged
 	lastPrune time.Time
+	recent    recentCache // the newest parts' counts (logrecent.go)
 }
 
 // cacheSchemes are the cache URLs' schemes: the server they name and whether it's over TLS.
@@ -456,7 +475,7 @@ func (ls *logStore) cache() *queryCache {
 	if c != nil && c.url == r.QueryCacheURL && c.size == r.QueryCache || c == nil && r.QueryCacheURL == "" && r.QueryCache <= 0 {
 		return c
 	}
-	nc := &queryCache{url: r.QueryCacheURL, size: r.QueryCache, epoch: time.Now().UnixNano(), marks: map[string]map[[2]int64]*cacheMark{}}
+	nc := &queryCache{url: r.QueryCacheURL, size: r.QueryCache, epoch: time.Now().UnixNano(), marks: map[string]map[[3]int64]*cacheMark{}}
 	if u, addr, err := cacheAddr(r.QueryCacheURL); err == nil {
 		sc := cacheSchemes[u.Scheme]
 		rc := &remoteCache{addr: addr, redis: sc.kind == "redis"}
@@ -536,7 +555,12 @@ func (c *queryCache) set(key string, e *cacheEntry) {
 
 // mark notes that lines of feed ("" = any) between from and to changed. Marks in the same hours
 // merge, so there are only a few per feed; they go once older than any entry can be.
-func (c *queryCache) mark(feed string, from, to int64) {
+func (c *queryCache) mark(feed string, from, to int64) { c.note(feed, from, to, false) }
+
+// markGone is mark for lines deleted, which the newest parts' counts (logrecent.go) must hear of too.
+func (c *queryCache) markGone(feed string, from, to int64) { c.note(feed, from, to, true) }
+
+func (c *queryCache) note(feed string, from, to int64, gone bool) {
 	now := time.Now()
 	hour := func(t int64) int64 { return t / int64(time.Hour) }
 	c.mu.Lock()
@@ -555,14 +579,34 @@ func (c *queryCache) mark(feed string, from, to int64) {
 		}
 	}
 	if c.marks[feed] == nil {
-		c.marks[feed] = map[[2]int64]*cacheMark{}
+		c.marks[feed] = map[[3]int64]*cacheMark{}
 	}
-	k := [2]int64{hour(from), hour(to)}
+	k := [3]int64{hour(from), hour(to), 0}
+	if gone {
+		k[2] = 1
+	}
 	if m := c.marks[feed][k]; m != nil {
 		m.from, m.to, m.at = min(m.from, from), max(m.to, to), now.UnixNano()
 	} else {
-		c.marks[feed][k] = &cacheMark{feed, from, to, now.UnixNano()}
+		c.marks[feed][k] = &cacheMark{feed, from, to, now.UnixNano(), gone}
 	}
+}
+
+// goneSince says whether lines of the feeds ("" too) from from on were deleted at since or later.
+func (c *queryCache) goneSince(feeds map[string]bool, from, since int64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for feed, ms := range c.marks {
+		if feed != "" && !feeds[feed] {
+			continue
+		}
+		for _, m := range ms {
+			if m.gone && m.at >= since && m.to >= from {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // cacheWrote marks lines dated before the head: they can change results already cached. The
@@ -584,7 +628,7 @@ func (ls *logStore) cacheWrote(feed string, lines []parsedLine) {
 // cacheDeleted marks lines deleted between from and to.
 func (ls *logStore) cacheDeleted(from, to int64) {
 	if c := ls.qcache.Load(); c != nil {
-		c.mark("", from, to)
+		c.markGone("", from, to)
 	}
 }
 
@@ -598,15 +642,15 @@ func (ls *logStore) cacheRetained(now int64, keep func(feed, module string) int6
 	}
 	for feed, module := range ls.feeds() {
 		if k := keep(feed, module); k > 0 {
-			c.mark(feed, math.MinInt64, (now-k)*1e9)
+			c.markGone(feed, math.MinInt64, (now-k)*1e9)
 		}
 	}
 	if ls.rules.Load().MaxLogStore > 0 {
 		var oldest sql.NullInt64
 		if err := ls.sql.QueryRow("SELECT min(t1) FROM chunks").Scan(&oldest); err != nil {
-			c.mark("", math.MinInt64, math.MaxInt64)
+			c.markGone("", math.MinInt64, math.MaxInt64)
 		} else if oldest.Valid {
-			c.mark("", math.MinInt64, oldest.Int64)
+			c.markGone("", math.MinInt64, oldest.Int64)
 		}
 	}
 }

@@ -299,6 +299,7 @@ type Rules struct {
 	QueryParallel int    `json:"queryParallel"` // parts of one query run at once
 	QueryCache    int64  `json:"queryCache"`    // bytes of memory for metric results of past intervals; 0 = no cache
 	QueryCacheURL string `json:"queryCacheUrl"` // "redis://[user:password@]host:6379[/db]" or "memcached://[user:password@]host:11211" keeps them there instead; rediss:// and memcacheds:// use TLS
+	QueryRecent   int64  `json:"queryRecent"`   // bytes of memory for the newest part of charts, counted on from where it was (logrecent.go), while the results cache is on; 0 = none
 
 	// Traces and profiles (spanstore.go), in the same store.
 	MaxSpanRate  int64 `json:"maxSpanRate"`  // spans a second per feed; faster ones are slowed down; 0 = no limit
@@ -340,13 +341,13 @@ func (r *Rules) usePush() {
 // (docs/benchmarks.md); a cluster node has the disk for more.
 var logProfiles = map[string]Rules{
 	"small": {MaxLogStore: 2 << 30, MaxLogMemory: 32 << 20, LogChunk: 256 << 10, LogChunkAge: 1800, LogFastFor: 3600, LogDurability: "safe", MaxLogRate: 2_000, MaxLogLine: 16 << 10, MaxStreams: 1_000, AgentSpool: 64 << 20,
-		QuerySplit: 6 * 3600, QueryParallel: 2, QueryCache: 16 << 20, MaxSpanRate: 2_000, MaxProfile: 1 << 20, MaxSpansRead: 100_000,
+		QuerySplit: 6 * 3600, QueryParallel: 2, QueryCache: 16 << 20, QueryRecent: 4 << 20, MaxSpanRate: 2_000, MaxProfile: 1 << 20, MaxSpansRead: 100_000,
 		PushItems: 20_000, PushOutput: 16 << 20, PushReading: 4, PushDecoding: 2, PushBodyTime: 30, SourcePushRate: 10},
 	"server": {MaxLogStore: 10 << 30, MaxLogMemory: 256 << 20, LogChunk: 1 << 20, LogChunkAge: 3600, LogFastFor: 7200, LogDurability: "safe", MaxLogRate: 20_000, MaxLogLine: 64 << 10, MaxStreams: 5_000, AgentSpool: 256 << 20,
-		QuerySplit: 3600, QueryParallel: 8, QueryCache: 256 << 20, MaxSpanRate: 50_000, MaxProfile: 4 << 20, MaxSpansRead: 5_000_000,
+		QuerySplit: 3600, QueryParallel: 8, QueryCache: 256 << 20, QueryRecent: 64 << 20, MaxSpanRate: 50_000, MaxProfile: 4 << 20, MaxSpansRead: 5_000_000,
 		PushItems: 100_000, PushOutput: 64 << 20, PushReading: 16, PushDecoding: 4, PushBodyTime: 30, SourcePushRate: 50}, // rcvDefaultLimits
 	"cluster": {MaxLogStore: 100 << 30, MaxLogMemory: 2 << 30, LogChunk: 2 << 20, LogChunkAge: 7200, LogFastFor: 6 * 3600, LogDurability: "safe", MaxLogRate: 100_000, MaxLogLine: 256 << 10, MaxStreams: 20_000, AgentSpool: 1 << 30,
-		QuerySplit: 3600, QueryParallel: 32, QueryCache: 1 << 30, MaxSpanRate: 200_000, MaxProfile: 4 << 20, MaxSpansRead: 20_000_000,
+		QuerySplit: 3600, QueryParallel: 32, QueryCache: 1 << 30, QueryRecent: 256 << 20, MaxSpanRate: 200_000, MaxProfile: 4 << 20, MaxSpansRead: 20_000_000,
 		PushItems: 500_000, PushOutput: 256 << 20, PushReading: 64, PushDecoding: 16, PushBodyTime: 60, SourcePushRate: 200},
 }
 
@@ -383,7 +384,7 @@ func (r *Rules) check() error {
 		return errors.New(`the profile is "small", "server" or "cluster"`)
 	case r.QuerySplit != 0 && (r.QuerySplit < 60 || r.QuerySplit > 31*24*3600):
 		return errors.New("queries split into parts of 1 minute to 31 days, or 0 for never")
-	case r.QueryParallel < 1 || r.QueryParallel > 256 || r.QueryCache < 0:
+	case r.QueryParallel < 1 || r.QueryParallel > 256 || r.QueryCache < 0 || r.QueryRecent < 0:
 		return errors.New("1 to 256 parts of a query run at once, and the cache can't be negative")
 	case r.MaxSpanRate < 0 || r.MaxSpansRead < 0 || r.MaxProfile < 0 || r.MaxProfile > 64<<20:
 		return errors.New("span and profile limits can't be negative, and the longest profile is at most 64 MB")
@@ -499,6 +500,9 @@ func parseState(b []byte) (*State, error) {
 		}
 		if !bytes.Contains(b, []byte(`"logFastFor"`)) && p.LogChunk != 0 {
 			s.Rules.LogFastFor = p.LogFastFor // and before how long chunks stay fast
+		}
+		if !bytes.Contains(b, []byte(`"queryRecent"`)) && p.LogChunk != 0 {
+			s.Rules.QueryRecent = p.QueryRecent // and before the newest parts' counts
 		}
 	}
 	if s.Users == nil {

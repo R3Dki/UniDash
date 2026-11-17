@@ -38,6 +38,9 @@ type queryStats struct {
 	Bytes   int64 `json:"bytes"`   // of lines read
 	Millis  int64 `json:"ms"`
 	Cached  int   `json:"cached,omitempty"` // parts taken from the results cache (logcache.go)
+	// newest parts counted on from what was kept of them (logrecent.go), or counted anew to keep
+	RecentHits   int `json:"recentHits,omitempty"`
+	RecentMisses int `json:"recentMisses,omitempty"`
 }
 
 // newLineCtx starts a line with its stream's labels and its fields (as text) as labels.
@@ -107,7 +110,7 @@ func (ls *logStore) queryWorkers() int { return max(1, ls.rules.Load().QueryPara
 
 // queryLines returns up to limit lines of the streams in [from, to) that pass the pipeline, newest first with
 // backward, skipping the chunks whose token filter says they can't pass its line filters. This store's own streams
-// are read by queryLinesLocal; a cluster's come merged in time order from their sources.
+// are read by queryLinesLocal; in a cluster each source finds its best lines so (cluster_reduce.go).
 func (ls *logStore) queryLines(ctx context.Context, streams []*logStream, from, to int64, limit int, backward bool, pipeline []lqStage) ([]foundLine, queryStats, error) {
 	start := time.Now()
 	st := queryStats{Streams: len(streams)}
@@ -116,6 +119,11 @@ func (ls *logStore) queryLines(ctx context.Context, streams []*logStream, from, 
 		want = chunkWant{}
 	} else if ls.cluster == nil {
 		return ls.queryLinesLocal(ctx, streams, from, to, max(1, limit), backward, pipeline, want)
+	} else {
+		out, cst, err := ls.cluster.topLines(ctx, streams, from, to, max(1, limit), backward, pipeline, want)
+		st.add(cst)
+		st.Matched, st.Millis = len(out), time.Since(start).Milliseconds()
+		return out, st, err
 	}
 	steps, err := compilePipeline(pipeline)
 	if err != nil {
@@ -143,6 +151,7 @@ type rankedLine struct {
 	foundLine
 	src int64 // its chunk's id, math.MaxInt64 for its stream's head
 	i   int
+	raw logEntry // the line as stored
 }
 
 // lineBefore says whether a comes before b in a log query's answer: older first, or newer with backward.
@@ -179,6 +188,16 @@ func (h *lineHeap) Pop() any {
 // ends before its last line (starts after, forward) can't hold a better one, nor can any after it, and reading stops.
 // It reads each chunk at most once, and holds a decompressed chunk a worker, not one a stream.
 func (ls *logStore) queryLinesLocal(ctx context.Context, streams []*logStream, from, to int64, limit int, backward bool, pipeline []lqStage, want chunkWant) ([]foundLine, queryStats, error) {
+	best, st, err := ls.queryLinesRanked(ctx, streams, from, to, limit, backward, pipeline, want)
+	out := make([]foundLine, len(best))
+	for i := range best {
+		out[i] = best[i].foundLine
+	}
+	return out, st, err
+}
+
+// queryLinesRanked is queryLinesLocal's lines with where they are and as they're stored.
+func (ls *logStore) queryLinesRanked(ctx context.Context, streams []*logStream, from, to int64, limit int, backward bool, pipeline []lqStage, want chunkWant) ([]rankedLine, queryStats, error) {
 	start := time.Now()
 	st := queryStats{Streams: len(streams)}
 	heads, chunks, err := ls.localChunks(ctx, streams, from, to, want)
@@ -228,7 +247,7 @@ func (ls *logStore) queryLinesLocal(ctx context.Context, streams []*logStream, f
 				i = len(entries) - 1 - k
 			}
 			e := &entries[i]
-			l := rankedLine{foundLine{TS: e.ts, Stream: s.id}, src, i}
+			l := rankedLine{foundLine: foundLine{TS: e.ts, Stream: s.id}, src: src, i: i}
 			if full && !lineBefore(&l, &bar, backward) {
 				break // nor can the rest
 			}
@@ -236,6 +255,7 @@ func (ls *logStore) queryLinesLocal(ctx context.Context, streams []*logStream, f
 			w.bytes += len(e.line)
 			var ok bool
 			if l.foundLine, ok = passLine(w.steps, pre, &w.probe, s, e); ok {
+				l.raw = *e
 				if got = append(got, l); len(got) == limit {
 					break
 				}
@@ -277,16 +297,12 @@ func (ls *logStore) queryLinesLocal(ctx context.Context, streams []*logStream, f
 		}
 		return 0
 	})
-	out := make([]foundLine, len(best.items))
-	for i := range best.items {
-		out[i] = best.items[i].foundLine
-	}
 	for _, w := range ws {
 		st.Lines += w.lines
 		st.Bytes += int64(w.bytes)
 	}
-	st.Matched, st.Millis = len(out), time.Since(start).Milliseconds()
-	return out, st, err
+	st.Matched, st.Millis = len(best.items), time.Since(start).Milliseconds()
+	return best.items, st, err
 }
 
 // A rangeQuery turns lines into samples for a range function.
@@ -301,6 +317,7 @@ type rangeQuery struct {
 	grouped bool                                     // by or without was given
 	keep    []string                                 // fields kept as labels when not grouped
 	pre     int                                      // the first steps that are line filters (leadingFilters)
+	recent  string                                   // who asks, the function and keep: its newest part's counts are kept by this (logrecent.go); "" = not
 }
 
 // moreLines feeds lines that aren't in the log store (rows of numeric history) into a range
@@ -356,6 +373,7 @@ type rangeWorker struct {
 	probe    lineCtx
 	parts    map[string]*rangePart
 	byStream map[*logStream]*rangePart // plain: each stream's series for lines without fields
+	sums     map[*logStream]lineSums   // a cluster's source: the sums of the lines that pass of the streams in it (cluster_reduce.go)
 	st       queryStats
 }
 
@@ -414,7 +432,9 @@ func (r *rangeRun) line(w *rangeWorker, s *logStream, e *logEntry) {
 		return
 	}
 	if !r.plain || len(e.fields) > 0 {
-		r.consume(w, newLineCtx(s, e), r.q.pre)
+		if r.consume(w, newLineCtx(s, e), r.q.pre) && w.sums != nil {
+			w.sum(s, e)
+		}
 		return
 	}
 	p := w.byStream[s]
@@ -428,12 +448,15 @@ func (r *rangeRun) line(w *rangeWorker, s *logStream, e *logEntry) {
 	}
 	r.add(p, e.ts, v)
 	w.st.Matched++
+	if w.sums != nil {
+		w.sum(s, e)
+	}
 }
 
-// consume runs a line through the steps after the first done and adds its sample.
-func (r *rangeRun) consume(w *rangeWorker, c *lineCtx, done int) {
+// consume runs a line through the steps after the first done and adds its sample, and says whether it did.
+func (r *rangeRun) consume(w *rangeWorker, c *lineCtx, done int) bool {
 	if !runSteps(w.steps[done:], c) {
-		return
+		return false
 	}
 	v := 1.0
 	if r.bytesFn {
@@ -442,7 +465,7 @@ func (r *rangeRun) consume(w *rangeWorker, c *lineCtx, done int) {
 	if r.q.unwrap != nil {
 		x, ok, why := r.q.unwrap(c)
 		if !ok && why == "" {
-			return // left out by a filter after unwrap
+			return false // left out by a filter after unwrap
 		}
 		if !ok {
 			setErr(c, why) // a value that won't convert gives an error series, as in Loki
@@ -451,6 +474,7 @@ func (r *rangeRun) consume(w *rangeWorker, c *lineCtx, done int) {
 	}
 	r.add(w.part(r.seriesKey(c)), c.ts, v)
 	w.st.Matched++
+	return true
 }
 
 // handOver adds the worker's parts, from one chunk or head of a stream (src: the chunk's id, math.MaxInt64 for the
@@ -495,59 +519,39 @@ func (ls *logStore) queryRange(ctx context.Context, streams []*logStream, at []i
 	if len(at) == 0 {
 		return nil, st, nil
 	}
-	r := &rangeRun{q: q, bytesFn: q.fn == "bytes_over_time" || q.fn == "bytes_rate", plain: q.pre == len(pipeline) && q.unwrap == nil,
-		counting: countingFunctions[q.fn] && q.unwrap == nil && q.rng > 0 && !ls.refReads, all: map[string]*rangeAcc{}}
-	if r.counting {
-		for _, t := range at {
-			r.bins = append(r.bins, t-q.rng, t)
-		}
-		slices.Sort(r.bins)
-		r.bins = slices.Compact(r.bins)
-	}
-	ws := make([]rangeWorker, 1)
+	r := ls.newRangeRun(q, pipeline, at)
 	local := ls.cluster == nil && !ls.refReads
+	n := 1
 	if local {
-		ws = make([]rangeWorker, ls.queryWorkers())
+		n = ls.queryWorkers()
 	}
-	for i := range ws {
-		var err error
-		if ws[i].steps, err = compilePipeline(pipeline); err != nil { // each its own: templates aren't safe to share
-			return nil, st, err
-		}
-		ws[i].parts, ws[i].byStream = map[string]*rangePart{}, map[*logStream]*rangePart{}
+	ws, err := rangeWorkers(n, pipeline)
+	if err != nil {
+		return nil, st, err
 	}
 	from, to := at[0]-q.rng-q.offset+1, at[len(at)-1]-q.offset+1
 	want := chunkWant{Tokens: lineTokens(pipeline)}
-	var err error
+	kept := false
+	if local && r.counting && q.recent != "" {
+		var rst queryStats
+		kept, rst, err = ls.recentCounts(ctx, r, streams, at, pipeline, want) // logrecent.go
+		st.add(rst)
+	}
 	switch {
+	case kept || err != nil:
 	case local:
-		var heads [][]logEntry
-		var chunks []chunkRef
-		if heads, chunks, err = ls.localChunks(ctx, streams, from, to, want); err != nil {
-			return nil, st, err
-		}
-		for i, s := range streams {
-			if err := ctx.Err(); err != nil {
-				return nil, st, err
-			}
-			for j := range heads[i] {
-				if e := &heads[i][j]; e.ts >= from && e.ts < to {
-					r.line(&ws[0], s, e)
-				}
-			}
-			r.handOver(&ws[0], s.id, math.MaxInt64)
-		}
-		err = ls.eachChunk(ctx, chunks, from, to, len(ws), nil, func(w int, c *chunkRef, entries []logEntry) error {
-			for i := range entries {
-				r.line(&ws[w], c.s, &entries[i])
-			}
-			r.handOver(&ws[w], c.s.id, c.id)
-			return nil
-		})
+		err = ls.rangeLocal(ctx, r, ws, streams, from, to, want)
 	case ls.refReads:
 		want = chunkWant{}
 		fallthrough
 	default:
+		if ls.cluster != nil && r.counting { // each source counts its own (cluster_reduce.go)
+			var cst queryStats
+			kept, cst, err = ls.cluster.countRange(ctx, r, &ws[0], streams, pipeline, at, from, to, want)
+			if st.add(cst); kept || err != nil {
+				break
+			}
+		}
 		err = ls.linesWant(ctx, streams, from, to, false, want, func(s *logStream, e *logEntry) bool {
 			r.line(&ws[0], s, e)
 			return true
@@ -576,6 +580,60 @@ func (ls *logStore) queryRange(ctx context.Context, streams []*logStream, at []i
 	out := r.series(at)
 	st.Millis = time.Since(start).Milliseconds()
 	return out, st, nil
+}
+
+// newRangeRun starts a range query of pipeline at the steps at.
+func (ls *logStore) newRangeRun(q rangeQuery, pipeline []lqStage, at []int64) *rangeRun {
+	r := &rangeRun{q: q, bytesFn: q.fn == "bytes_over_time" || q.fn == "bytes_rate", plain: q.pre == len(pipeline) && q.unwrap == nil,
+		counting: countingFunctions[q.fn] && q.unwrap == nil && q.rng > 0 && !ls.refReads, all: map[string]*rangeAcc{}}
+	if r.counting {
+		for _, t := range at {
+			r.bins = append(r.bins, t-q.rng, t)
+		}
+		slices.Sort(r.bins)
+		r.bins = slices.Compact(r.bins)
+	}
+	return r
+}
+
+// rangeLocal reads the lines in [from, to) of this store's own streams into r: each chunk once, as many at once as
+// there are workers, in no order.
+func (ls *logStore) rangeLocal(ctx context.Context, r *rangeRun, ws []rangeWorker, streams []*logStream, from, to int64, want chunkWant) error {
+	heads, chunks, err := ls.localChunks(ctx, streams, from, to, want)
+	if err != nil {
+		return err
+	}
+	for i, s := range streams {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for j := range heads[i] {
+			if e := &heads[i][j]; e.ts >= from && e.ts < to {
+				r.line(&ws[0], s, e)
+			}
+		}
+		r.handOver(&ws[0], s.id, math.MaxInt64)
+	}
+	return ls.eachChunk(ctx, chunks, from, to, len(ws), nil, func(w int, c *chunkRef, entries []logEntry) error {
+		for i := range entries {
+			r.line(&ws[w], c.s, &entries[i])
+		}
+		r.handOver(&ws[w], c.s.id, c.id)
+		return nil
+	})
+}
+
+// rangeWorkers are n workers for a range query of pipeline.
+func rangeWorkers(n int, pipeline []lqStage) ([]rangeWorker, error) {
+	ws := make([]rangeWorker, n)
+	for i := range ws {
+		var err error
+		if ws[i].steps, err = compilePipeline(pipeline); err != nil { // each its own: templates aren't safe to share
+			return nil, err
+		}
+		ws[i].parts, ws[i].byStream = map[string]*rangePart{}, map[*logStream]*rangePart{}
+	}
+	return ws, nil
 }
 
 // series is the run's points at each of the steps, the series ordered by their labels.

@@ -26,10 +26,11 @@ In short, after both rounds:
 | idle, empty | 11 MB, 0.001 cores | 48 MB, 0.005 cores |
 | clean stop after the fill | 1 s | 80 to 120 s |
 
-Where Loki is still ahead: a query asked again (its results cache answers the same query in a millisecond, UniDash
-counts it again), CPU per pushed line (it uses less, but memory stops it first), and disk for lines under a day old,
-which UniDash keeps in a faster, bigger format until it rewrites them. Changes since (measured with Go benchmarks,
-not yet in Docker) address the last two: see [what's next](#where-loki-is-still-ahead-and-whats-next).
+Where Loki was still ahead after the second round: a query asked again (its results cache answered in a
+millisecond, UniDash counted again), CPU per pushed line (it uses less, but memory stops it first), and disk for
+lines under a day old, which UniDash kept in a faster, bigger format for a day. All three were then built, and
+clusters got the single-server query gains: see [what's next](#where-loki-is-still-ahead-and-whats-next) and the
+[third round](#third-round-queries-asked-again-and-clusters).
 
 ### Server class: 4 CPUs, 4 GB, 3 GB of lines
 
@@ -391,6 +392,46 @@ after](#before-and-after) measure them together.
 
 Also: label rules for keeping log lines (*Keep log lines by label*, README), which aren't about speed.
 
+## Third round: queries asked again, and clusters
+
+Built on 2026-11-17 for two gaps the second round left (items 1 and 4 of [what's
+next](#where-loki-is-still-ahead-and-whats-next)), under the same rule, and measured with Go benchmarks on 4 CPUs of
+the same desktop; the Docker runs haven't been repeated since.
+
+19. **The newest part of a chart is kept.** The results cache keeps the parts of a chart wholly in the past; the
+    newest part, where lines still arrive, was counted again on every refresh. For the counting functions
+    (`count_over_time`, `rate`, `bytes_over_time`, `bytes_rate`, `present_over_time`, `absent_over_time`) its counts
+    by bin are kept now (`logrecent.go`), by who asks, the function and its steps, and the same chart asked again adds
+    only what's new: the chunks made since (SQLite numbers them in order) and each stream's head lines after the last
+    one counted (a head that has become a chunk meanwhile has what it gave taken back out, and is counted whole).
+    The bins are every window start and end of the chart's step, from its first window on to 10 minutes past now, so
+    a dashboard's chart that moves on, on whole steps, finds its windows there, and late lines just add to their bins.
+    Deletes and retention (by feed and by label) drop the counts; so does a chunk deleted without a mark, as the
+    chunks counted are counted again each time by an index, and the newest one counted must still be there, since
+    SQLite gives its id again once it's gone. Its memory is a rule, *Newest counts* (4 MB on a Pi, 64 MB on a
+    server, 256 MB on a cluster node). A part the chart's start cuts (its first hour, on a dashboard) is counted whole
+    and kept in the results cache, as it would be counted again on every refresh otherwise. `sum by (level)
+    (count_over_time({job="bench"}[1m]))` over 24 hours of 400 streams (1.07 million lines), asked again: 25 ms
+    before, 0.8 ms after; 0.9 ms with 100 new lines between asks (`BenchmarkRepeatedQuery`). `TestRecentCounts` holds
+    the kept counts to counting anew over random stores, queries and changes between asks (lines new, late, out of
+    order, dated ahead and in new streams, heads becoming chunks, deletes, retention, the chart moving on).
+20. **Clusters read on each instance.** A cluster's queries merged every line of every copy on the querier, in time
+    order. Each ingester now runs its part on its own store, with the single server's gains (token filters, each
+    chunk read once, counts by bin), and sends back only its best lines, or its counts by bin (`cluster_reduce.go`).
+    A search runs whole, not in hourly parts. Each stream is counted on one of its copies, the one whose lines cover
+    the chart's time best; the others sum the lines that pass (how many, and a check of each that's the same on every
+    instance), and a stream whose copies with lines differ has its count taken back out and its lines merged as
+    before. Charts of values (`unwrap`) and charts in shared storage, where the bucket may hold a line twice, still
+    merge every line. On 3 instances in one process keeping each stream on 2, 6 hours of 200 streams (273,000 lines):
+    a needle search 11 → 5 ms, 1000 lines of `{job="bench"}` 61 → 15 ms, `count by level` 138 → 95 ms and `rate by
+    service` with a filter 149 → 108 ms, with 40% less allocated (`BenchmarkClusterQueries`; "before" with change 21,
+    which helped the merge too: 13, 80, 146 and 160 ms without). `TestClusterReadsLikeBefore` holds the answers to the
+    merge's over random lines (some kept by one copy only) and queries; `TestClusterReadsShared` and
+    `TestClusterReadsOlderInstance` the same with shared storage and with an instance from before.
+21. **SQLite connections are kept.** A query reads as many chunks at once as *Parts of a query at once* (8 on a
+    server), but Go's database pool kept 2 idle connections, so every read past those opened a new one (18% of a
+    cluster query's CPU). The log store keeps as many as a query reads at once.
+
 ## Before and after
 
 UniDash's numbers before any change, after both rounds, and after the first round alone (for the classes and modes that
@@ -570,10 +611,11 @@ The first round alone:
 
 The eight changes the first round ranked are built (above). What the last run still shows:
 
-1. **Queries asked again.** Loki answers a repeated metric query from its results cache in 1 to 10 ms; UniDash's cache
-   keeps only the parts wholly in the past, more than 10 minutes ago, so the last part is counted again each time (0.13
-   to 0.29 s on the server class). Caching the newest part for a few seconds, or keeping each series' bins and adding
-   only the lines since, would close it.
+1. **Queries asked again.** Loki answers a repeated metric query from its results cache in 1 to 10 ms; UniDash counted
+   the newest part again each time (0.13 to 0.29 s on the server class). Built in the [third
+   round](#third-round-queries-asked-again-and-clusters) for counts (0.8 ms in the Go benchmark), still to be measured
+   in Docker. Charts of values (`unwrap`, like `quantile_over_time`) still count their newest part each time: keeping
+   it would mean keeping its lines' values.
 2. **Disk for the newest day.** LZ4 and the token filters made lines under a day old take 1.3 times Loki's space until
    they were rewritten as deflate. Since built, measured with Go benchmarks (the Docker run hasn't been repeated):
    *Fast chunks for* is a rule (an hour with the Small profile, two on a server, six on a cluster node; 0 writes
@@ -597,8 +639,12 @@ The eight changes the first round ranked are built (above). What the last run st
    the process's CPU time) went from 4,420 to 2,640 ns of CPU a line with *fast* and from 4,590 to 2,790 with *safe*,
    with 1.8 allocations a line instead of 2.5 (1.3 KB instead of 4); the handler alone (`BenchmarkPush`) from 1,220 to
    970 ns a line.
-4. **Clusters.** In a cluster, queries keep the time-ordered merge of all instances (with the filters and bins, not
-   reading each chunk once); merging per instance first would bring the single-server gains there.
+4. **Clusters.** Built in the third round for searches and counts: each instance does its part and sends back the
+   result. Still merged line by line: charts of values (each instance could send its lines' values instead of the
+   lines), and charts in shared storage, where the bucket may hold a line twice (the querier could drop the repeats
+   per stream as it counts). Every copy of a stream still reads its lines to check it keeps the same as the one that
+   counts it, so a chart costs CPU once per copy, as the merge did; and the newest part's counts aren't kept in a
+   cluster yet.
 
 ## What this doesn't measure
 

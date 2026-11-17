@@ -77,7 +77,7 @@ func (s *rcvSyncBufT) Write(p []byte) (int, error) {
 }
 func (s *rcvSyncBufT) String() string { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
 
-func waitForT(t *testing.T, what string, ok func() bool) {
+func waitForT(t testing.TB, what string, ok func() bool) {
 	t.Helper()
 	for end := time.Now().Add(5 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(end) {

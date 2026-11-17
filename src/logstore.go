@@ -446,13 +446,14 @@ type logStream struct {
 	id           int64
 	org          int // its organization (orgs.go), 1 or more
 	feed, module string
-	labels       map[string]string // all of them, built in too
-	head         []logEntry        // lines not in a chunk yet, in the order they came (by seq)
-	logged       bool              // its record is in the log this run (logwal.go); the committer's
-	bytes        int               // of head
-	since, last  time.Time         // when head's first and last lines came
-	seen, before map[uint64]bool   // the head's lines and the last chunk's, to drop repeats
-	holders      map[string]int64  // a cluster's stream: the sources keeping it, and its id in each (cluster_logs.go)
+	labels       map[string]string   // all of them, built in too
+	head         []logEntry          // lines not in a chunk yet, in the order they came (by seq)
+	logged       bool                // its record is in the log this run (logwal.go); the committer's
+	bytes        int                 // of head
+	since, last  time.Time           // when head's first and last lines came
+	seen, before map[uint64]bool     // the head's lines and the last chunk's, to drop repeats
+	holders      map[string]int64    // a cluster's stream: the sources keeping it, and its id in each (cluster_logs.go)
+	spans        map[string][2]int64 // and its oldest and newest line in each
 	// oldest and newest are its lines' times (unix ns) in its chunks and head, 0 for none: the streams table's first
 	// and last, which flushes push out and refreshTimes pulls back after retention.
 	oldest, newest int64
@@ -584,6 +585,7 @@ func newLogStore(path string, rules *atomic.Pointer[Rules]) (*logStore, error) {
 	if err != nil {
 		return nil, err
 	}
+	sdb.SetMaxIdleConns(max(4, rules.Load().QueryParallel)) // a query reads that many chunks at once: not a new connection each time
 	wal, err := openWAL(walDir(path))
 	if err != nil {
 		sdb.Close()
