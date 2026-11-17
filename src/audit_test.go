@@ -16,6 +16,7 @@ import (
 )
 
 func TestAuditAndModuleLogs(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	os.MkdirAll(filepath.Join(dir, "tick"), 0o755)
 	os.WriteFile(filepath.Join(dir, "tick", "module.json"), []byte(`{"name":"Tick","actions":[{"name":"hello","label":"Say hello"},{"name":"bye","label":"Bye"}]}`), 0o644)
@@ -126,6 +127,7 @@ func TestAuditAndModuleLogs(t *testing.T) {
 }
 
 func TestAuditFeedAndForwarding(t *testing.T) {
+	t.Parallel()
 	s, get := queryRig(t)
 	s.st.update(func(st *State) error {
 		st.Users["bob"] = &User{Modules: []string{"*"}}

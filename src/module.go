@@ -616,6 +616,9 @@ func (m *Module) env(base []string, settings map[string]string) []string {
 	return env
 }
 
+// killGrace is how long a run script has after SIGTERM before it and what it started are killed.
+var killGrace = 5 * time.Second
+
 // command prepares the run script. It gets its own process group so that stopping it
 // also stops whatever it started.
 func (m *Module) command(ctx context.Context, env []string, args ...string) *exec.Cmd {
@@ -623,7 +626,7 @@ func (m *Module) command(ctx context.Context, env []string, args ...string) *exe
 	cmd.Dir = m.Dir
 	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.WaitDelay = 5 * time.Second
+	cmd.WaitDelay = killGrace
 	cmd.Cancel = func() error {
 		pid := cmd.Process.Pid
 		// after WaitDelay Go kills only the script: this kills what it started too, if that ignored SIGTERM

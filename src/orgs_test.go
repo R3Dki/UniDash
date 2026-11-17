@@ -212,6 +212,7 @@ func TestOrgIsolation(t *testing.T) {
 }
 
 func TestEffectiveUser(t *testing.T) {
+	t.Parallel()
 	s, _ := orgsRig(t)
 	who := func(session, org string) *User {
 		r := httptest.NewRequest("GET", "/", nil)
@@ -258,6 +259,7 @@ func TestEffectiveUser(t *testing.T) {
 // TestServerAdminOnly: an organization's admin (dave) can't use what's the whole server's, but can use what's the
 // organization's; a server admin can use both.
 func TestServerAdminOnly(t *testing.T) {
+	t.Parallel()
 	_, do := orgsRig(t)
 	server := []struct{ method, path, body string }{
 		{"PUT", "/api/users/zed", `{"password":"12345678"}`},
@@ -387,6 +389,7 @@ func sse(t *testing.T, url, session string) string {
 }
 
 func TestOrgLogsAndFeeds(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	now := time.Now().Unix()
 	for _, a := range []string{"pc1", "pc2"} {
@@ -446,6 +449,7 @@ func TestOrgLogsAndFeeds(t *testing.T) {
 // TestOrgLogDeletes: an organization's admins delete its log lines only, its pushed ones too; the server's admins
 // delete everywhere; the audit says whose.
 func TestOrgLogDeletes(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	now := time.Now().Unix()
 	for _, a := range []string{"pc1", "pc2"} {
@@ -493,6 +497,7 @@ func TestOrgLogDeletes(t *testing.T) {
 
 // TestOrgPeerOrg: another instance passing on a user's request says the organization it acts in, and is believed.
 func TestOrgPeerOrg(t *testing.T) {
+	t.Parallel()
 	s, _ := orgsRig(t)
 	peer := func(as, org string) *http.Request {
 		r := httptest.NewRequest("GET", "/", nil)
@@ -572,6 +577,7 @@ func deleteAs(t *testing.T, n *node, session string) (int, string) {
 // TestClusterOrgLogs: log lines keep their organization on the ingesters they go to, in shared storage too, and
 // queriers keep organizations apart.
 func TestClusterOrgLogs(t *testing.T) {
+	t.Parallel()
 	check := func(t *testing.T, n *node) {
 		t.Helper()
 		for _, c := range []struct{ session, has, hasnt string }{
@@ -655,6 +661,7 @@ func TestPGOrgs(t *testing.T) {
 // TestOrgDeletedFeedHistory: a deleted agent's or source's history doesn't become organization 1's (security review,
 // cluster M4).
 func TestOrgDeletedFeedHistory(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	define(t, s, "system", Manifest{Table: Columns{"cpu": "real"}})
 	now := time.Now().Unix()
@@ -679,6 +686,7 @@ func TestOrgDeletedFeedHistory(t *testing.T) {
 // organization, but in another one sees nothing from before: not in the history API, LogQL over history, its log
 // lines or the messages its feed kept (security review, cluster M4).
 func TestOrgRecreatedAgentHistory(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	define(t, s, "system", Manifest{Table: Columns{"cpu": "real"}})
 	now := time.Now().Unix()

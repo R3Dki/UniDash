@@ -22,6 +22,7 @@ import (
 // admin, nor see server admins who aren't members; a credential made in an organization the server admin isn't in
 // acts as that organization's admin only (auth C1, L5).
 func TestOrgAdminNotServerAdmin(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	if _, b := do("GET", "/api/org/members", "bob", "", "X-Unidash-Org", "2"); strings.Contains(b, `"name":"admin"`) {
 		t.Errorf("organization 2's members name the server admin: %s", b)
@@ -78,6 +79,7 @@ func TestOrgAdminNotServerAdmin(t *testing.T) {
 // TestOrgSourceModules: organizations' server sources run only modules a server admin allowed for them; their admins
 // (and organization 1's, who aren't the server's) set up only those (auth H2, outbound H2).
 func TestOrgSourceModules(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	s.st.update(func(st *State) error {
 		st.OrgModules = nil
@@ -204,6 +206,7 @@ func TestVisitorButtons(t *testing.T) {
 
 // TestAuditRefreshName: only the refresh routes skip the audit, not anything named refresh (auth M3).
 func TestAuditRefreshName(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	do("PUT", "/api/users/refresh", "admin", `{"admin":true,"password":"longenough1"}`)
 	do("POST", "/api/feeds/server/src1/refresh", "admin", "")
@@ -223,6 +226,7 @@ func TestAuditRefreshName(t *testing.T) {
 
 // TestLoginThrottle: wrong passwords slow down their user name and their address, not everyone (auth M4).
 func TestLoginThrottle(t *testing.T) {
+	t.Parallel()
 	var th loginThrottle
 	now := time.Now()
 	for i := range loginFree {
@@ -310,6 +314,7 @@ func TestLocalPathControl(t *testing.T) {
 // TestDeletedUserLeavesNothing: a deleted user's tokens, reports, own dashboards and conversations go, so a new user
 // of that name gets none of them (auth L2).
 func TestDeletedUserLeavesNothing(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	s.st.update(func(st *State) error {
 		st.Dashboards["mine"] = &Dashboard{Slug: "mine", Name: "Mine", Owner: "alice", Widgets: []*Widget{}}
@@ -479,6 +484,7 @@ func TestSSOUsersLimit(t *testing.T) {
 // TestExportAndNames: an export has only the widgets its viewer is shown; guests don't learn playlists' owners, nor
 // snapshots' takers (web L5, L6).
 func TestExportAndNames(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	if _, b := do("GET", "/api/dashboards/one/export", "carol", ""); strings.Contains(b, "*/logs") {
 		t.Errorf("carol may not see logs, yet exports its widget: %s", b)
@@ -595,6 +601,7 @@ func TestSSOLinking(t *testing.T) {
 // TestInvitations: an organization's admin invites, and only an accepted invitation makes a member; inviting and
 // adding say the same whether or not the name exists; server admins still add directly (auth L5).
 func TestInvitations(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	org2 := []string{"X-Unidash-Org", "2"}
 	member := func(name string) (ok bool) {

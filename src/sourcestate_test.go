@@ -27,6 +27,7 @@ func TestSourceState(t *testing.T) {
 // TestSourceOutbound: an organization's sources run with UNIDASH_OUTBOUND=restricted unless a server admin allowed
 // internal addresses; its own admin can't allow them, and saving it again takes a server admin's allowance back.
 func TestSourceOutbound(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	restricted := func(name string) bool { return slices.Contains(s.sourceEnv(name), "UNIDASH_OUTBOUND=restricted") }
 	if restricted("src1") || !restricted("src2") {

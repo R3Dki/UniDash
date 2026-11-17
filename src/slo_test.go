@@ -77,6 +77,7 @@ func TestSLOStatusAndBurnRules(t *testing.T) {
 }
 
 func TestSLOFeedRecording(t *testing.T) {
+	t.Parallel()
 	s, _ := queryRig(t)
 	one := 1.0
 	o := &SLO{Name: "Probe", Target: 99, Window: "7d", Feed: "server/recorded", Field: "up", Op: "==", Value: &one}

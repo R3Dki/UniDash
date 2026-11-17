@@ -30,6 +30,7 @@ func profileEntries(t *testing.T, ls *logStore) (es []logEntry, total int64) {
 }
 
 func TestProfileCompaction(t *testing.T) {
+	t.Parallel()
 	s := newSpanTestServer(t)
 	ls := s.hub.logs.Load()
 	now := time.Now()
@@ -147,6 +148,7 @@ func profileRig(t *testing.T) (*logStore, func(method, path, ctype, session stri
 }
 
 func TestProfileAPI(t *testing.T) {
+	t.Parallel()
 	ls, do := profileRig(t)
 	now := time.Now()
 	ts := now.Add(-10 * time.Minute).UnixNano()
@@ -266,6 +268,7 @@ func TestProfileAPI(t *testing.T) {
 // In a cluster with local storage each holder merges its own copy: one that missed a profile merges into another
 // entry, and a query counts the fuller copy only, not both.
 func TestProfileReplicas(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	noStreamCache(t)
 	a := logNode(t, "a", nodeOpts{})
@@ -437,6 +440,7 @@ func TestProfileFilter(t *testing.T) {
 }
 
 func TestProfileSpansAndMore(t *testing.T) {
+	t.Parallel()
 	ls, do := profileRig(t)
 	now := time.Now()
 	ts := now.Add(-10 * time.Minute).UnixNano()
@@ -519,6 +523,7 @@ func TestProfileSpansAndMore(t *testing.T) {
 
 // A stream's first and last follow its lines, and come back from its chunks after retention.
 func TestStreamTimes(t *testing.T) {
+	t.Parallel()
 	s := newSpanTestServer(t)
 	ls := s.hub.logs.Load()
 	now := time.Now()

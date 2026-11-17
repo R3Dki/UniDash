@@ -103,6 +103,7 @@ func TestQuotaCounts(t *testing.T) {
 }
 
 func TestQuotaQueries(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	now := time.Now().Unix()
 	query := func(who string, from int64, hdr ...string) (int, string) {
@@ -184,6 +185,7 @@ func TestQuotaQueries(t *testing.T) {
 }
 
 func TestQuotaIngest(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	push := func(token string, lines int, text string) (int, string) {
 		var vals []string
@@ -226,6 +228,7 @@ func TestQuotaIngest(t *testing.T) {
 }
 
 func TestQuotaStreams(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	setLimits(t, do, 2, "Customers", `{"streams":2}`)
 	f := s.hub.ensure("pc2/logs", "logs", false)
@@ -255,6 +258,7 @@ func TestQuotaStreams(t *testing.T) {
 }
 
 func TestQuotaStorage(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	setLimits(t, do, 2, "Customers", `{"retention":3600}`)
 	setLimits(t, do, 1, "Main", `{"storedBytes":1}`)
@@ -418,6 +422,7 @@ func nodesKept(t *testing.T, nodes ...*node) (streams int, bytes int64) {
 // TestClusterQuotaStorage: in local storage, an organization's streams and stored bytes are the cluster's, each line
 // counted once though two instances keep it, and its stored bytes limit holds for the cluster.
 func TestClusterQuotaStorage(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	noStreamCache(t)
 	a := logNode(t, "a", nodeOpts{})
@@ -460,6 +465,7 @@ func TestClusterQuotaStorage(t *testing.T) {
 // TestClusterQuotaStreams: an organization's streams limit counts the streams made through other instances; near it,
 // lines of a stream that exists keep their labels on any instance, and a new stream's are kept as fields.
 func TestClusterQuotaStreams(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	noStreamCache(t)
 	a := logNode(t, "a", nodeOpts{})

@@ -228,6 +228,7 @@ func TestSnapshotListExpiryAndLimits(t *testing.T) {
 
 // A snapshot over its size cap is refused before it's all recorded.
 func TestSnapshotCap(t *testing.T) {
+	t.Parallel()
 	s, _ := snapshotServer(t)
 	req := httptest.NewRequest("GET", "/", nil)
 	req.AddCookie(&http.Cookie{Name: "session", Value: "ann"})
@@ -239,6 +240,7 @@ func TestSnapshotCap(t *testing.T) {
 
 // A snapshot holds the annotations its charts may show for its range, as its maker may see them, and no more.
 func TestSnapshotAnnotations(t *testing.T) {
+	t.Parallel()
 	s, call := snapshotServer(t)
 	s.hub.ensure("desk/logs", "logs", false)
 	s.hub.ensure("desk/weather", "weather", false)

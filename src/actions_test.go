@@ -145,6 +145,7 @@ func (g *rig) wait(id, what string, ok func(feedState) bool) {
 }
 
 func TestActionArgsAndRole(t *testing.T) {
+	t.Parallel()
 	g := newRig(t, func(s *State) {
 		s.Instances["p"] = &Instance{Module: "probe", Settings: map[string]string{"mode": "fast"}}
 		s.Dashboards["d"] = &Dashboard{Slug: "d", Name: "D", Widgets: []*Widget{{ID: "a", Feed: "pc/probe", W: 4, H: 2}}}
@@ -221,6 +222,7 @@ func TestActionArgsAndRole(t *testing.T) {
 }
 
 func TestFeedListTokens(t *testing.T) {
+	t.Parallel()
 	g := newRig(t, func(s *State) { s.Instances["p"] = &Instance{Module: "probe", Settings: map[string]string{}} })
 	g.agent()
 	g.wait("pc/probe", "connected", func(f feedState) bool { return f.Connected })

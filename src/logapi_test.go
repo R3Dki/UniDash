@@ -42,6 +42,7 @@ func queryRig(t *testing.T) (*Server, func(path, session string) (int, string)) 
 }
 
 func TestQueryLabelsAndContext(t *testing.T) {
+	t.Parallel()
 	s, get := queryRig(t)
 	f := s.hub.ensure("desk/logs", "logs", false)
 	base := time.Now().Unix() - 100
@@ -72,6 +73,7 @@ func TestQueryLabelsAndContext(t *testing.T) {
 }
 
 func TestQueryAPI(t *testing.T) {
+	t.Parallel()
 	s, get := queryRig(t)
 	f := s.hub.ensure("desk/logs", "logs", false)
 	now := time.Now().Unix()
@@ -133,6 +135,7 @@ func TestQueryAPI(t *testing.T) {
 func urlq(s string) string { return url.QueryEscape(s) }
 
 func TestQueryTailAndDelete(t *testing.T) {
+	t.Parallel()
 	s, get := queryRig(t)
 	ts := httptest.NewServer(s.handler())
 	defer ts.Close()
@@ -187,6 +190,7 @@ func TestQueryTailAndDelete(t *testing.T) {
 }
 
 func TestLokiAPIAndTokens(t *testing.T) {
+	t.Parallel()
 	s, get := queryRig(t)
 	ts := httptest.NewServer(s.handler())
 	defer ts.Close()
@@ -292,6 +296,7 @@ func TestQueryHistory(t *testing.T) {
 }
 
 func TestPushToServer(t *testing.T) {
+	t.Parallel()
 	s, get := queryRig(t)
 	ts := httptest.NewServer(s.handler())
 	defer ts.Close()
@@ -352,6 +357,7 @@ func TestPushToServer(t *testing.T) {
 }
 
 func TestQueryNeedsLogin(t *testing.T) {
+	t.Parallel()
 	_, get := queryRig(t)
 	for _, p := range []string{"/api/query?q=" + urlq(`{module="logs"}`), "/api/query/labels", "/api/query/tail?q=" + urlq(`{module="logs"}`)} {
 		if code, _ := get(p, "nobody"); code != 401 {
@@ -361,6 +367,7 @@ func TestQueryNeedsLogin(t *testing.T) {
 }
 
 func TestRecordingRules(t *testing.T) {
+	t.Parallel()
 	s, get := queryRig(t)
 	f := s.hub.ensure("desk/logs", "logs", false)
 	now := time.Now()
@@ -392,6 +399,7 @@ func TestRecordingRules(t *testing.T) {
 // A sum by of counts or rates over more streams than a query may have series counts them by group, so it answers
 // (and Grafana's log volume, which is one); other aggregations still refuse that many series.
 func TestQuerySumByManyStreams(t *testing.T) {
+	t.Parallel()
 	s, get := queryRig(t)
 	f := s.hub.ensure("desk/logs", "logs", false)
 	now := time.Now().Unix()

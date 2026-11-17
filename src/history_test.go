@@ -262,6 +262,7 @@ func TestHistoryOrgs(t *testing.T) {
 
 // TestOrgLogRetention: each organization's log lines, its pushed ones too, go when the settings it follows say.
 func TestOrgLogRetention(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	if code, b := do("PUT", "/api/org/history", "bob", `{"raw":86400,"stages":[],"delete":0,"logs":86400,"rules":{}}`); code != 204 {
 		t.Fatalf("organization 2's settings: %d %s", code, b)
@@ -294,6 +295,7 @@ func TestOrgLogRetention(t *testing.T) {
 // TestLogRetentionByLabel: label rules keep some streams of a feed shorter or longer than the feed, for the
 // organizations that follow those settings; one with settings of its own doesn't get the server's rules.
 func TestLogRetentionByLabel(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	put := func(streams string) (int, string) {
 		return do("PUT", "/api/history/settings", "admin", `{"raw":86400,"stages":[],"delete":0,"logs":86400,"rules":{},`+
@@ -451,6 +453,7 @@ func TestHistoryKeys(t *testing.T) {
 // TestHistoryFieldsOfShapes: a feed whose rows fill different columns, like the probe's checks, lists every field
 // its recent rows have, not only the newest row's.
 func TestHistoryFieldsOfShapes(t *testing.T) {
+	t.Parallel()
 	s, get := queryRig(t)
 	define(t, s, "probe", Manifest{Table: Columns{"check": "text", "up": "int", "connect": "real", "days_left": "real"}})
 	now := time.Now().Unix()

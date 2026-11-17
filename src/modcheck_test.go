@@ -168,6 +168,7 @@ func testIn(t *testing.T, dir string, o testOpts) (bool, string) {
 // The system and power modules, run as an agent runs them: their messages fit their tables, the preview draws, and
 // power's test.json cases pass and fail as they should (only actions that fail before doing anything).
 func TestModuleTestShipped(t *testing.T) {
+	t.Parallel()
 	dir := shippedCopy(t, "system")
 	pngPath := filepath.Join(t.TempDir(), "preview.png")
 	ok, out := testIn(t, dir, testOpts{role: "agent", settings: map[string]string{"every": "1"}, preview: pngPath, pdf: true})
@@ -204,6 +205,7 @@ func TestModuleTestShipped(t *testing.T) {
 
 // A module's messages are checked against its tables, logs, traces and profiles, and its layout's paths.
 func TestModuleTestMessages(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	d := writeModule(t, dir, "rows", `{"api": 1, "version": "1", "capabilities": ["read"], "keep": 5,
 		"table": {"cpu": "real", "host": "text"},
@@ -264,6 +266,7 @@ sleep 30
 // test.json's cases: settings, an action's text or JSON answer, values, matches, expected errors; a misspelled
 // expectation fails instead of checking nothing.
 func TestModuleTestCases(t *testing.T) {
+	t.Parallel()
 	d := writeModule(t, t.TempDir(), "cases", `{"api": 1, "version": "1", "capabilities": ["control"],
 		"settings": [{"key": "word", "label": "Word", "hint": "Default hi"}],
 		"actions": [{"name": "say", "label": "Say"}, {"name": "data", "label": "Data", "returns": "json"}, {"name": "fail", "label": "Fail"}],
@@ -377,6 +380,7 @@ func TestModuleTestFakeAPI(t *testing.T) {
 
 // What unidash module new writes passes check and test as written.
 func TestModuleTestScaffolds(t *testing.T) {
+	t.Parallel()
 	for kind := range scaffolds {
 		dir := filepath.Join(t.TempDir(), "my-"+kind)
 		if err := newModule(dir, kind); err != nil {

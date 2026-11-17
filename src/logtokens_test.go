@@ -221,6 +221,7 @@ func TestWinnow(t *testing.T) {
 // TestTokenFilterNoMisses holds the filter to every line filter a line passes, for pieces of random lines cut at any
 // byte, as literals and as regexps.
 func TestTokenFilterNoMisses(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(7, 8))
 	for range 20000 {
 		line := randText(r)

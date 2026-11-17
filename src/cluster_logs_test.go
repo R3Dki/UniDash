@@ -121,6 +121,7 @@ func localLines(t *testing.T, n *node) []string {
 }
 
 func TestClusterLogs(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	noStreamCache(t)
 	a := logNode(t, "a", nodeOpts{})
@@ -255,6 +256,7 @@ func (a *agentSession) upload(t *testing.T, msgs ...[]byte) {
 }
 
 func TestClusterLogsQuorum(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	a := logNode(t, "a", nodeOpts{})
 	b := logNode(t, "b", nodeOpts{peers: []string{a.host()}})
@@ -286,6 +288,7 @@ func TestClusterLogsQuorum(t *testing.T) {
 // TestClusterLogsSameAnswers checks a cluster answers as one instance does on the same lines, with the parts
 // of long queries run by another querier.
 func TestClusterLogsSameAnswers(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	noStreamCache(t)
 	var parts atomic.Int64
@@ -362,6 +365,7 @@ func TestClusterLogsSameAnswers(t *testing.T) {
 }
 
 func TestClusterLogsPermissions(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	noStreamCache(t)
 	a := logNode(t, "a", nodeOpts{})
@@ -396,6 +400,7 @@ func TestClusterLogsPermissions(t *testing.T) {
 }
 
 func TestClusterLogsTail(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	noStreamCache(t)
 	a := logNode(t, "a", nodeOpts{})

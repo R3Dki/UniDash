@@ -485,6 +485,7 @@ func TestProvisionAuditObjectStore(t *testing.T) {
 // TestProvisionOrgHistory: an organization's own history settings from orgs/ apply to compaction and to what isn't
 // saved, and its members and history show it's provisioned.
 func TestProvisionOrgHistory(t *testing.T) {
+	t.Parallel()
 	s, do := orgsRig(t)
 	dir := t.TempDir()
 	for rel, content := range map[string]string{
@@ -571,6 +572,7 @@ func TestProvisionOrgHistoryFeeds(t *testing.T) {
 // TestProvisionRestore: restoring a backup's settings puts back what provisioning had then; the files are applied
 // again right after.
 func TestProvisionRestore(t *testing.T) {
+	t.Parallel()
 	s, p, write := provTest(t)
 	s.openLogDB()
 	defer s.closeLogDB()

@@ -208,6 +208,7 @@ func TestIncidentsMoved(t *testing.T) {
 
 // TestSnapshotOps: a snapshot keeps what the SLO and Incidents widgets asked the API for, as they ask it.
 func TestSnapshotOps(t *testing.T) {
+	t.Parallel()
 	s, call := snapshotServer(t)
 	s.st.update(func(st *State) error {
 		st.SLOs = map[string]*SLO{"api": {Name: "API", Target: 99, Window: "7d", Good: "vector(1)", Total: "vector(1)"}}

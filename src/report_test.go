@@ -332,6 +332,7 @@ func TestReportTemplates(t *testing.T) {
 
 // TestReportsAPI makes, previews and sends a report through a notify source, as its owner, and checks who may.
 func TestReportsAPI(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	out := filepath.Join(dir, "sent")
 	mod := writeModule(t, filepath.Join(dir, "modules"), "fakenotify", `{"name":"Notify","runs":["server"],

@@ -11,6 +11,7 @@ import (
 
 // Profiles sent whole (Alloy's Go allocations) to UniDash's port: each organization's series have bases of their own.
 func TestProfileBasesByOrg(t *testing.T) {
+	t.Parallel()
 	s, _ := orgsRig(t)
 	baser := func(token string) profileBaser {
 		r := httptest.NewRequest("POST", "/push.v1.PusherService/Push", nil)
@@ -31,6 +32,7 @@ func TestProfileBasesByOrg(t *testing.T) {
 // In a cluster, a series' pushes coming in on any instance (behind a load balancer) have their base on one, its
 // owner, so each profile kept is the difference from the one before, whichever instance had that one.
 func TestProfileBasesCluster(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	noStreamCache(t)
 	a := logNode(t, "a", nodeOpts{})

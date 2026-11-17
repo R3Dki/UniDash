@@ -66,6 +66,7 @@ func TestAvailabilityRecordsChangesOnly(t *testing.T) {
 }
 
 func TestAvailabilityStartStop(t *testing.T) {
+	t.Parallel()
 	st := newAvailStore(t)
 	s, _ := newAvailServer(t, st)
 	s.record(100, "server", true, "")
@@ -99,6 +100,7 @@ func TestAvailabilityStartStop(t *testing.T) {
 // TestAvailabilityAgents runs real agents against the server: a shutdown with bye, a lost
 // connection, and the API.
 func TestAvailabilityAgents(t *testing.T) {
+	t.Parallel()
 	st := newAvailStore(t)
 	token := "agent-token"
 	st.update(func(s *State) error {

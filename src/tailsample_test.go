@@ -14,6 +14,7 @@ import (
 )
 
 func TestSamplingPolicy(t *testing.T) {
+	t.Parallel()
 	c := TraceSettings{KeepErrors: true, SlowerThan: 1, Share: 0, Services: map[string]float64{"checkout": 100}}
 	tr := func(err bool, dur time.Duration, svc string) *tailTrace {
 		return &tailTrace{id: randHex(32), err: err, start: 1e9, end: 1e9 + int64(dur), service: svc}
@@ -123,6 +124,7 @@ func storedSpans(t *testing.T, s *Server, id string) int {
 }
 
 func TestSamplingWait(t *testing.T) {
+	t.Parallel()
 	s, ts, clock := tailRig(t, func(c *TraceSettings) { c.Share, c.Wait = 0, 10 })
 	now := time.Now().UnixNano()
 	failed, fine := randHex(32), randHex(32)
@@ -177,6 +179,7 @@ func TestSamplingWait(t *testing.T) {
 }
 
 func TestSamplingMemory(t *testing.T) {
+	t.Parallel()
 	s, ts, clock := tailRig(t, func(c *TraceSettings) { c.Share, c.Memory = 100, 1<<20 })
 	now := time.Now().UnixNano()
 	var ids []string
@@ -200,6 +203,7 @@ func TestSamplingMemory(t *testing.T) {
 }
 
 func TestSamplingShutdown(t *testing.T) {
+	t.Parallel()
 	st, err := openStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -289,6 +293,7 @@ func TestSamplingSettings(t *testing.T) {
 // TestSamplingCluster: spans of a trace come in on different instances, go to its owner, and it's decided there once;
 // with the owner down, the next owner decides.
 func TestSamplingCluster(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	noStreamCache(t)
 	a := logNode(t, "a", nodeOpts{})
@@ -432,6 +437,7 @@ func TestSamplingCrash(t *testing.T) {
 // TestSamplingRetry: a kept trace whose spans the store doesn't take waits and is written again, its late spans
 // with it, and is given up on after tailTries failures.
 func TestSamplingRetry(t *testing.T) {
+	t.Parallel()
 	s, ts, clock := tailRig(t, func(c *TraceSettings) { c.Share, c.Wait = 0, 10 })
 	now := time.Now().UnixNano()
 	failing := 2

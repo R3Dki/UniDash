@@ -195,6 +195,7 @@ func TestSpanStore(t *testing.T) {
 }
 
 func TestProfileStore(t *testing.T) {
+	t.Parallel()
 	s := newSpanTestServer(t)
 	ls := s.hub.logs.Load()
 	f := s.hub.ensure("desk/otel", "otel", false)
@@ -286,6 +287,7 @@ func TestSpanTimesKept(t *testing.T) {
 }
 
 func TestSpanPush(t *testing.T) {
+	t.Parallel()
 	s, get := queryRig(t)
 	ts := httptest.NewServer(s.handler())
 	defer ts.Close()
@@ -358,6 +360,7 @@ func TestSpanPush(t *testing.T) {
 }
 
 func TestSpanStoreCluster(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	noStreamCache(t)
 	a := logNode(t, "a", nodeOpts{})
@@ -434,6 +437,7 @@ func TestSpanStoreShared(t *testing.T) {
 // TestSignalAcks: messages of a module with traces count for an agent's acks only when the agent said it spools them,
 // as an older agent doesn't.
 func TestSignalAcks(t *testing.T) {
+	t.Parallel()
 	s := newSpanTestServer(t)
 	s.hub.logs.Load().define("zipkin", &Manifest{Traces: &SignalSpec{}})
 	for _, spools := range []bool{false, true} {

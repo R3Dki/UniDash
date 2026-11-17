@@ -13,6 +13,7 @@ import (
 // Every kind "unidash module new" writes loads as the server loads modules, and runs: its messages are JSON with
 // the fields its table or logs declare, and the action kind's action answers.
 func TestModuleNewKinds(t *testing.T) {
+	t.Parallel()
 	for kind := range scaffolds {
 		t.Run(kind, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "my-"+kind)

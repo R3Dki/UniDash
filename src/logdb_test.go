@@ -269,6 +269,7 @@ func TestLogDBOldFormat(t *testing.T) {
 }
 
 func TestLogDBRetention(t *testing.T) {
+	t.Parallel()
 	s := newTestServer(t)
 	const limit = 8 << 20
 	s.rules.Store(&Rules{MaxKeep: 16 << 20, MaxLogDB: limit})
@@ -318,6 +319,7 @@ func TestLogDBRetention(t *testing.T) {
 
 // TestLogDBThroughput appends from several goroutines for a moment and checks nothing was lost.
 func TestLogDBThroughput(t *testing.T) {
+	t.Parallel()
 	s := newTestServer(t)
 	s.rules.Store(&Rules{MaxKeep: 16 << 20}) // no size limit, so every message stays to be counted
 	s.openLogDB()

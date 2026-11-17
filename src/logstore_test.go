@@ -116,6 +116,7 @@ func journal(sec int64, prio, unit, msg string) []byte {
 }
 
 func TestLogStore(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := newLogTestServer(t, dir)
 	now := time.Now().Unix()
@@ -186,6 +187,7 @@ func TestLogStore(t *testing.T) {
 }
 
 func TestLogStoreLimits(t *testing.T) {
+	t.Parallel()
 	s := newLogTestServer(t, t.TempDir())
 	defer s.closeLogDB()
 	defer s.closeLogStore()
@@ -234,6 +236,7 @@ func TestLogStoreLimits(t *testing.T) {
 }
 
 func TestLogStoreSizeLimit(t *testing.T) {
+	t.Parallel()
 	s := newLogTestServer(t, t.TempDir())
 	defer s.closeLogDB()
 	defer s.closeLogStore()
@@ -272,6 +275,7 @@ func TestLogStoreSizeLimit(t *testing.T) {
 }
 
 func TestLogTableMigration(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	st, err := openStore(dir)
 	if err != nil {
@@ -401,6 +405,7 @@ func TestStampLog(t *testing.T) {
 }
 
 func TestLogStoreConcurrent(t *testing.T) {
+	t.Parallel()
 	s := newLogTestServer(t, t.TempDir())
 	defer s.closeLogDB()
 	defer s.closeLogStore()
@@ -437,6 +442,7 @@ func TestLogStoreConcurrent(t *testing.T) {
 }
 
 func TestLogScan(t *testing.T) {
+	t.Parallel()
 	s := newLogTestServer(t, t.TempDir())
 	defer s.closeLogDB()
 	defer s.closeLogStore()
@@ -483,6 +489,7 @@ func TestLogScan(t *testing.T) {
 }
 
 func TestLogTailAndDelete(t *testing.T) {
+	t.Parallel()
 	s := newLogTestServer(t, t.TempDir())
 	defer s.closeLogDB()
 	defer s.closeLogStore()
@@ -525,6 +532,7 @@ func TestLogTailAndDelete(t *testing.T) {
 // it, so it waits up to a second): the committer mustn't write it anyway (it came back after a
 // restart, and flushing then crashed).
 func TestLogDeleteWaiting(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := newLogTestServer(t, dir)
 	ls := s.hub.logs.Load()
@@ -567,6 +575,7 @@ func TestAckQueue(t *testing.T) {
 // TestLogRepeatAfterCleanStop sends lines again after a clean stop wrote them as chunks, as an
 // agent does with lines the server hadn't confirmed yet: they're kept once.
 func TestLogRepeatAfterCleanStop(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := newLogTestServer(t, dir)
 	f := s.hub.ensure("desk/logs", "logs", false)

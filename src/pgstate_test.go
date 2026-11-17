@@ -238,6 +238,7 @@ func TestPGStateFollows(t *testing.T) {
 }
 
 func TestPGStateConcurrent(t *testing.T) {
+	t.Parallel()
 	u := pgURL(t)
 	stores := []*store{pgStore(t, t.TempDir(), u), pgStore(t, t.TempDir(), u)}
 	var wg sync.WaitGroup

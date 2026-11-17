@@ -84,6 +84,7 @@ func TestMagicPacket(t *testing.T) {
 // TestServerAndAgent runs a server and an agent with a small module and checks data, actions,
 // refresh, permissions and the browser event stream.
 func TestServerAndAgent(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	mods := filepath.Join(dir, "modules")
 	os.MkdirAll(filepath.Join(mods, "tick"), 0o755)
@@ -298,6 +299,7 @@ func TestCheckDashboardVariables(t *testing.T) {
 // TestDashboardVariables checks that the events stream, the dashboard and widget buttons replace a feed's
 // $variables with the viewer's values, and still only show feeds the viewer may see.
 func TestDashboardVariables(t *testing.T) {
+	t.Parallel()
 	s := testServer(t, func(st *State) {
 		st.Users["admin"] = &User{Admin: true}
 		st.Users["bob"] = &User{Modules: []string{"system"}, Dashboards: map[string]string{"*": "view"}}

@@ -224,6 +224,7 @@ func (v *viewer) offline(id string) (out []bool) {
 // TestClusterLiveMirror: a viewer on b gets the feed of an agent connected to a, starting with what a kept, and
 // b lets the mirror go a while after its last viewer.
 func TestClusterLiveMirror(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	liveTimings(t)
 	mods, lines := tailModule(t)
@@ -266,6 +267,7 @@ func TestClusterLiveMirror(t *testing.T) {
 
 // TestClusterLiveModules: "*/tail" on either instance gets the tail feeds of the agents on both.
 func TestClusterLiveModules(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	liveTimings(t)
 	mods, lines := tailModule(t)
@@ -295,6 +297,7 @@ func TestClusterLiveModules(t *testing.T) {
 
 // TestClusterLiveMove: an agent moves from a to b while a viewer on c watches: the viewer never sees it offline.
 func TestClusterLiveMove(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	liveTimings(t)
 	mods, lines := tailModule(t)
@@ -335,6 +338,7 @@ func TestClusterLiveMove(t *testing.T) {
 // TestClusterLiveForward: actions on an agent's feed go to the instance it's connected to, and their answers and
 // errors come back; the instance the user called audits them, once.
 func TestClusterLiveForward(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	liveTimings(t)
 	mods, _ := tailModule(t)
@@ -806,6 +810,7 @@ func TestClusterSourceSlowCopy(t *testing.T) {
 // TestClusterLiveAgents: the agents list, an agent's settings and the feed list on b show an agent connected to a,
 // with a's numbers and name. One instance alone names no instance.
 func TestClusterLiveAgents(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	liveTimings(t)
 	mods, _ := tailModule(t)

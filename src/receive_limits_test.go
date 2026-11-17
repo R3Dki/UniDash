@@ -221,7 +221,7 @@ func TestReceiveAnyDepth(t *testing.T) {
 	}
 }
 
-func TestReceiveSlowBodies(t *testing.T) {
+func TestReceiveSlowBodies(t *testing.T) { // not parallel: it times how soon a server gives up
 	withLimitsT(t, func(l *rcvLimits) { l.BodyTime = 500 * time.Millisecond })
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

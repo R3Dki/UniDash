@@ -58,6 +58,7 @@ func setQueryRules(s *Server, split int64, cache int64) {
 }
 
 func TestQuerySplitSameResult(t *testing.T) {
+	t.Parallel()
 	s, _, now := cacheRig(t)
 	ls := s.hub.logs.Load()
 	from, to := (now-3*86400)*1e9, now*1e9

@@ -212,6 +212,7 @@ func queryAnswer(ls *logStore, e lqExpr, ref bool, who string, from, to, step in
 // counts by bin, token filters) to the old (a time-ordered merge a part, a sample a line, every chunk) over random
 // stores and queries: the same answers, to the byte.
 func TestQueryReadsLikeBefore(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(11, 12))
 	now := time.Now().Truncate(time.Hour).Add(-2 * time.Hour).UnixNano()
 	queries, lines, series := 0, 0, 0
@@ -331,6 +332,7 @@ func TestQueryReadsOnce(t *testing.T) {
 
 // TestQueryManySeriesSameError: the series limit refuses split queries as it did, with the same message.
 func TestQueryManySeriesSameError(t *testing.T) {
+	t.Parallel()
 	ls := testLogStore(t, func(r *Rules) { r.QuerySplit, r.QueryParallel, r.QueryCache = 3600, 3, 0 })
 	now := time.Now().Truncate(time.Hour).Add(-time.Hour).UnixNano()
 	var lines []parsedLine

@@ -41,6 +41,7 @@ func waitUntil(t *testing.T, what string, ok func() bool) {
 // A dev instance serves its module's dashboard after the one-time link logs in, reloads the module and the page
 // when its files change, shows why they don't load, and removes everything when it stops.
 func TestModuleDev(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "hello")
 	if err := newModule(dir, "data"); err != nil {
 		t.Fatal(err)

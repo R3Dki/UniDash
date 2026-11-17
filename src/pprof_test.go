@@ -53,6 +53,7 @@ func stacksOf(t *testing.T, raw []byte) map[string]int64 {
 }
 
 func TestPprofRealProfiles(t *testing.T) {
+	t.Parallel()
 	var keep [][]byte
 	for i := range 1000 {
 		keep = append(keep, make([]byte, 1024+i))

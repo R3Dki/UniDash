@@ -132,6 +132,7 @@ func TestTailGlobstar(t *testing.T) {
 }
 
 func TestTailRotateRename(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	log := filepath.Join(dir, "a.log")
 	w, err := os.Create(log)

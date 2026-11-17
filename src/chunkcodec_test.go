@@ -101,6 +101,7 @@ func inRangeT(entries []logEntry, from, to int64) []logEntry {
 
 // Every format reads back what it was given, whole and by range: edge cases and blocks of every kind.
 func TestChunkCodecs(t *testing.T) {
+	t.Parallel()
 	r := rand.New(rand.NewPCG(3, 4))
 	noise := make([]byte, 300<<10)
 	for i := range noise {
@@ -265,6 +266,7 @@ func TestChunkFormats(t *testing.T) {
 // margin, and only those; queries read the same lines before and after, the mark follows the rule when it grows, and
 // an old store opens and reads as it did.
 func TestChunkRecompact(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := newLogTestServer(t, dir)
 	ls := s.hub.logs.Load()
@@ -397,6 +399,7 @@ func TestChunkRecompact(t *testing.T) {
 
 // Chunks go to the bucket as deflate, whatever they were here.
 func TestChunkRecompactBucket(t *testing.T) {
+	t.Parallel()
 	fs := newFakeS3(t)
 	dir := t.TempDir()
 	s := newLogTestServer(t, dir)

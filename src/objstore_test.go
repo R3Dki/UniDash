@@ -258,6 +258,7 @@ func TestS3Client(t *testing.T) {
 }
 
 func TestObjectStore(t *testing.T) {
+	t.Parallel()
 	f := newTestS3(t)
 	dir := t.TempDir()
 	s := newLogTestServer(t, dir)
@@ -377,6 +378,7 @@ func TestObjectStore(t *testing.T) {
 // replaced store knew of stay while the backup made before the restore does, so restoring it still reads them, and
 // go once it's pruned.
 func TestObjectStoreRestore(t *testing.T) {
+	t.Parallel()
 	f := newTestS3(t)
 	dir := t.TempDir()
 	s := newLogTestServer(t, dir)
@@ -493,6 +495,7 @@ func TestChunkCache(t *testing.T) {
 }
 
 func TestObjectStoreSettings(t *testing.T) {
+	t.Parallel()
 	f := newTestS3(t)
 	s := newLogTestServer(t, t.TempDir())
 	defer s.closeLogDB()

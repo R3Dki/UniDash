@@ -196,6 +196,9 @@ func TestLoadSocketPrivate(t *testing.T) {
 
 // TestActionTimeoutKillsGroup: what an action started is killed with it on a timeout, even if it ignores SIGTERM.
 func TestActionTimeoutKillsGroup(t *testing.T) {
+	old := killGrace
+	killGrace = 300 * time.Millisecond // the same path, sooner
+	t.Cleanup(func() { killGrace = old })
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "pid")
 	d := writeModule(t, dir, "stubborn", `{"actions":[{"name":"go","label":"Go"}]}`)
@@ -240,6 +243,7 @@ func TestSpoolCap(t *testing.T) {
 // TestAgentDefineOnlyAdds: an agent's manifest can add columns and history keys to a module's shared tables, not
 // retype or drop them, and not touch a module the server has a copy of.
 func TestAgentDefineOnlyAdds(t *testing.T) {
+	t.Parallel()
 	s, _ := queryRig(t)
 	define(t, s, "probe", Manifest{Table: Columns{"check": "text", "up": "int"}, History: &HistorySpec{Key: []string{"check"}}})
 	db := s.hub.db.Load()

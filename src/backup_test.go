@@ -31,6 +31,7 @@ func backupHas(t *testing.T, s *Server, name, text string) bool {
 }
 
 func TestBackupCopies(t *testing.T) {
+	t.Parallel()
 	s := newTestServer(t)
 	s.openLogDB()
 	defer s.closeLogDB()
@@ -138,6 +139,7 @@ func TestNextDue(t *testing.T) {
 }
 
 func TestBackupLoop(t *testing.T) {
+	t.Parallel()
 	s := newTestServer(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	s.ctx = ctx
@@ -163,6 +165,7 @@ func TestBackupLoop(t *testing.T) {
 }
 
 func TestRestore(t *testing.T) {
+	t.Parallel()
 	s := newTestServer(t)
 	s.openLogDB()
 	defer s.closeLogDB()
@@ -257,6 +260,7 @@ func TestRestore(t *testing.T) {
 }
 
 func TestRestoreSettings(t *testing.T) {
+	t.Parallel()
 	s := newTestServer(t)
 	s.openLogDB()
 	defer s.closeLogDB()

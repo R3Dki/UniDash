@@ -286,6 +286,7 @@ func TestAgentModuleInstallChecks(t *testing.T) {
 // kept, checked against the sha256 it had. A version that never connects goes back by itself, and the roll-out hears
 // why.
 func TestAgentUpdate(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	rel := filepath.Join(dir, "release")
 	os.MkdirAll(rel, 0o755)
@@ -584,6 +585,7 @@ func TestClusterCatalogAndFleet(t *testing.T) {
 // again on every ack tick with nothing to acknowledge, so an agent installed a module (or swapped its binary, losing
 // the one it kept) twice, and ran actions twice.
 func TestAgentCommandOnce(t *testing.T) {
+	t.Parallel()
 	s := testServer(t, func(st *State) { st.Agents["pc"] = &AgentInfo{Token: hashToken("token-pc")} })
 	ts := httptest.NewServer(s.handler())
 	defer ts.Close()

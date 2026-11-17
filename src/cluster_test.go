@@ -355,6 +355,7 @@ func TestClusterSettings(t *testing.T) {
 }
 
 func TestClusterForward(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	web := newNode(t, "web", nodeOpts{roles: "web"})
 	back := logNode(t, "back", nodeOpts{roles: "ingest,query", peers: []string{web.host()}})
@@ -589,6 +590,7 @@ func (f readFunc) Read(p []byte) (int, error) { return f(p) }
 // strangers' bodies passed on for a role are small (cluster M3, ingest M5). An older instance's signature is named
 // on the cluster page.
 func TestClusterVerifyBeforeBody(t *testing.T) {
+	t.Parallel()
 	fastGossip(t)
 	a := newNode(t, "a", nodeOpts{roles: "web"})
 	var read atomic.Bool

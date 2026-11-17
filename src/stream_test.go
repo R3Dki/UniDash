@@ -97,6 +97,7 @@ func TestStreamAndSourceKeys(t *testing.T) {
 }
 
 func TestWatchFollow(t *testing.T) {
+	t.Parallel()
 	g := newRig(t, func(st *State) { st.Instances["p"] = &Instance{Module: "probe"} })
 	ctx, cancel := context.WithTimeout(g.ctx, 2*time.Second)
 	defer cancel()

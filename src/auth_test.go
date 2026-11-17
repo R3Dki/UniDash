@@ -90,6 +90,7 @@ func TestCanSeeCanRun(t *testing.T) {
 }
 
 func TestLogin(t *testing.T) {
+	t.Parallel()
 	s := testServer(t, func(st *State) {
 		st.Users["kid"] = &User{Password: hashPassword("password1")}
 		st.Logins["expired"] = &Login{User: "kid", Expires: 1}
