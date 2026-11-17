@@ -695,15 +695,29 @@ each line): deflate gets 3.3 to 3.9 times on them.
 Needs Docker with `alpine:3.22` and `grafana/loki:latest`, and Go. From the repository's folder:
 
 ```bash
-go run ./scripts/bench run                       # everything: about 4 hours
-go run ./scripts/bench run -targets loki -classes pi -phases ingest   # a part
-go run ./scripts/bench report                     # the tables, from ~/.cache/unidash-bench/results.json
+go run ./scripts/bench run                       # the quick run: UniDash, both classes, under 10 minutes
+go run ./scripts/bench run -targets loki         # Loki the same way, to compare with (rerun when its image changes)
+go run ./scripts/bench report                     # the tables, from ~/.cache/unidash-bench/quick.json
+go run ./scripts/bench run -full                  # the long run the tables above came from: about 4 hours
+go run ./scripts/bench report -full               # its tables, from ~/.cache/unidash-bench/results.json
 ```
+
+**The quick run** is for checking a change: it measures `unidash-safe` and `unidash-fast` on both classes with a
+third of the data (1 GB for the server class, 0.3 GB for the Pi class, cut in 6 parts instead of 26). Instead of
+the ramp, ingest is one 20-second step with every sender pushing its next batch as soon as the last is answered;
+the lines it took are counted over those 20 seconds plus the time the server then took to finish writing them,
+so a server that only buffers doesn't look faster than it is. `unidash-fast` only runs that step, since the two
+differ only in how pushes are written. The empty server's idle use is measured before the step. Queries are one of
+each kind over the whole day (`|= "error"`, regex, json, needle, count by level, topk rate), each after a restart,
+3 runs; live tails are one step of 10 clients for 15 seconds; idle use is measured over 10 seconds after 10 of
+quiet. It doesn't wait for the host to be quiet: it says when the load was high, and the results keep it. Its
+numbers are on less data than the long run's, so compare quick runs with quick runs.
 
 `-targets` takes `unidash-safe`, `unidash-fast` and `loki`; `-classes` `server` and `pi`; `-phases` `ingest`,
 `fill`, `query`, `tail`, `profile` and `idle` (query, tail and profile use the data fill left on the volume). `-gb`
-changes the data's size, `-rates` the ingest steps, `-step` their length, and `-label` keeps a run's results apart
-from earlier ones. Containers are named `ubench-*` and the volume `ubench-data`; the run removes and remakes them.
+changes the data's size, `-rates` the ingest steps (a ramp, as the long run does), `-step` their length, and
+`-label` keeps a run's results apart from earlier ones. Containers are named `ubench-*` and the volume
+`ubench-data`; the run removes and remakes them.
 
 To profile UniDash yourself, start it with `-pprof 127.0.0.1:6060` (left out of `unidash serve -h`: it has no login,
 so keep it on loopback) and take `go tool pprof http://127.0.0.1:6060/debug/pprof/profile?seconds=30`. The `profile`

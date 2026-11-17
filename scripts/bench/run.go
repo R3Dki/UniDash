@@ -2,7 +2,8 @@ package main
 
 // run.go: the benchmark itself, run on the host: it builds UniDash and the client, starts each server in a
 // container with a class's CPU and memory limits, runs the client's phases against it in another container on the
-// same Docker network, and keeps the results in <work>/results.json (see report.go).
+// same Docker network, and keeps the results in <work>/quick.json, or <work>/results.json for -full (see report.go).
+// The quick run (the default) fits in 10 minutes; -full is the long one the write-up's tables came from (hours).
 
 import (
 	"bytes"
@@ -46,13 +47,14 @@ type class struct {
 	Name, CPUs, Mem string
 	Profile         string    // UniDash's rules profile
 	GB              float64   // raw data for storage and queries
-	Rates           []float64 // ingest steps, lines a second
+	QuickGB         float64   // the same, for the quick run
+	Rates           []float64 // ingest steps, lines a second (-full; the quick run pushes as fast as it can)
 	CacheMB         int       // results cache: UniDash's profile's, and Loki's the same
 }
 
 var classes = map[string]class{
-	"server": {"server", "4", "4g", "server", 3, []float64{5e3, 10e3, 20e3, 40e3, 60e3, 80e3, 100e3, 130e3, 160e3, 200e3, 250e3, 300e3, 400e3, 500e3, 600e3, 800e3}, 256},
-	"pi":     {"pi", "1", "1g", "small", 1, []float64{1e3, 2e3, 5e3, 10e3, 15e3, 20e3, 30e3, 40e3, 60e3, 80e3, 100e3, 130e3, 160e3, 200e3}, 16},
+	"server": {"server", "4", "4g", "server", 3, 1, []float64{5e3, 10e3, 20e3, 40e3, 60e3, 80e3, 100e3, 130e3, 160e3, 200e3, 250e3, 300e3, 400e3, 500e3, 600e3, 800e3}, 256},
+	"pi":     {"pi", "1", "1g", "small", 1, 0.3, []float64{1e3, 2e3, 5e3, 10e3, 15e3, 20e3, 30e3, 40e3, 60e3, 80e3, 100e3, 130e3, 160e3, 200e3}, 16},
 }
 
 // The queries, as Grafana sends them: log queries newest first with a limit of 1000, metric queries with a step.
@@ -82,6 +84,10 @@ func benchQueries() []benchQuery {
 		{"topk rate, info 24h", `topk(10, sum by (service_name) (rate({job="bench", level="info"}[5m])))`, 24, "300s"},
 	}
 }
+
+// quickQueries are the ones the quick run asks: one of each kind, over the whole day.
+var quickQueries = map[string]bool{`|= "error" 24h`: true, "regex 24h": true, "json status>=500 24h": true,
+	"needle 24h (full scan)": true, "count by level 24h": true, "topk rate 24h": true}
 
 // ---- results
 
@@ -156,21 +162,29 @@ type orch struct {
 	pw      string
 	repo    string
 	pprofOn bool
+	full    bool // the long run: ingest ramp, all queries, longer waits
 }
 
 func runCmd(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	home, _ := os.UserHomeDir()
 	work := fs.String("work", filepath.Join(home, ".cache", "unidash-bench"), "folder for the binaries, profiles and results.json (Docker must be able to mount it)")
-	tlist := fs.String("targets", "unidash-safe,unidash-fast,loki", "what to measure")
+	full := fs.Bool("full", false, "the long run (hours): Loki too, an ingest ramp, 3 GB, every query, longer waits; results in results.json instead of quick.json")
+	tlist := fs.String("targets", "", "what to measure: unidash-safe, unidash-fast, loki (default: unidash-safe,unidash-fast, and loki with -full)")
 	clist := fs.String("classes", "server,pi", "resource classes: server (4 CPUs, 4 GB) and pi (1 CPU, 1 GB)")
-	phases := fs.String("phases", "ingest,fill,query,tail,idle", "phases: ingest, fill, query and tail (which need fill's data), profile (UniDash only, after tail), idle")
+	phases := fs.String("phases", "", "phases: ingest, fill, query and tail (which need fill's data), profile (UniDash only, after tail), idle (default: all but profile; unidash-fast only ingest in the quick run)")
 	gb := fs.Float64("gb", 0, "raw GB for fill instead of the class's")
-	step := fs.Duration("step", 30*time.Second, "each ingest step's length")
+	step := fs.Duration("step", 0, "each ingest step's length (default 20s, 30s with -full)")
 	rates := fs.String("rates", "", "ingest steps, lines a second, separated by commas, instead of the class's")
 	bin := fs.String("bin", "", "a UniDash binary (static, linux/amd64) to measure instead of building this tree")
 	label := fs.String("label", "", "a suffix for the results' keys, to keep runs apart (say \"after\")")
 	fs.Parse(args)
+	if *tlist == "" {
+		*tlist = map[bool]string{false: "unidash-safe,unidash-fast", true: "unidash-safe,unidash-fast,loki"}[*full]
+	}
+	if *step == 0 {
+		*step = map[bool]time.Duration{false: 20 * time.Second, true: 30 * time.Second}[*full]
+	}
 	os.MkdirAll(filepath.Join(*work, "profiles"), 0o755)
 	repo, _ := os.Getwd()
 	builds := [][]string{{filepath.Join(*work, "unidash"), "."}, {filepath.Join(*work, "bench"), "./scripts/bench"}}
@@ -192,7 +206,7 @@ func runCmd(args []string) {
 		}
 	}
 	docker("network", "create", netName) // fine if it's there
-	resPath := filepath.Join(*work, "results.json")
+	resPath := resultsPath(*work, *full)
 	results := loadResults(resPath)
 	api := dockerAPI()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -202,6 +216,9 @@ func runCmd(args []string) {
 		c, ok := classes[cn]
 		if !ok {
 			log.Fatalf("no class %q", cn)
+		}
+		if !*full {
+			c.GB, c.Rates = c.QuickGB, nil
 		}
 		if *gb > 0 {
 			c.GB = *gb
@@ -226,8 +243,15 @@ func runCmd(args []string) {
 				results[key] = &Result{Target: t.Name, Class: c.Name}
 			}
 			r := results[key]
-			o := &orch{work: *work, t: t, c: c, api: api, stats: stats, repo: repo, pw: randText()}
-			for _, ph := range strings.Split(*phases, ",") {
+			o := &orch{work: *work, t: t, c: c, api: api, stats: stats, repo: repo, pw: randText(), full: *full}
+			phs := *phases
+			if phs == "" {
+				phs = "ingest,fill,query,tail,idle"
+				if !*full { // fast and safe differ only in how pushes are written; an empty idle is measured before ingest
+					phs = map[bool]string{false: "ingest,fill,query,tail", true: "ingest"}[t.Durability == "fast"]
+				}
+			}
+			for _, ph := range strings.Split(phs, ",") {
 				log.Printf("== %s: %s", key, ph)
 				switch ph {
 				case "ingest":
@@ -250,7 +274,11 @@ func runCmd(args []string) {
 			o.remove()
 		}
 	}
-	log.Printf("results in %s; `go run ./scripts/bench report -work %s` prints the tables", resPath, *work)
+	log.Printf("results in %s; `go run ./scripts/bench report%s` prints the tables", resPath, map[bool]string{false: "", true: " -full"}[*full])
+}
+
+func resultsPath(work string, full bool) string {
+	return filepath.Join(work, map[bool]string{false: "quick.json", true: "results.json"}[full])
 }
 
 func randText() string {
@@ -347,14 +375,16 @@ func (o *orch) running() (bool, string) {
 	return len(f) > 0 && f[0] == "true", strings.TrimSpace(out)
 }
 
-// quiet waits until the host's load average is low, so other work doesn't skew a run; it returns the load.
-func quiet() float64 {
+// quiet waits until the host's load average is low, so other work doesn't skew a run; it returns the load. The quick
+// run doesn't wait: it only says so when the load is high.
+func (o *orch) quiet() float64 {
+	tries := map[bool]int{false: 0, true: 60}[o.full]
 	for i := 0; ; i++ {
 		b, _ := os.ReadFile("/proc/loadavg")
 		l, _ := strconv.ParseFloat(strings.Fields(string(b))[0], 64)
-		if l < 6 || i == 60 {
-			if i == 60 {
-				log.Printf("load %.1f after waiting 5 minutes: going on", l)
+		if l < 6 || i == tries {
+			if l >= 6 {
+				log.Printf("host load %.1f: other work may skew this step", l)
 			}
 			return l
 		}
@@ -366,7 +396,7 @@ func quiet() float64 {
 func (o *orch) drain() float64 {
 	start := time.Now()
 	time.Sleep(2 * time.Second)
-	for time.Since(start) < 3*time.Minute && o.stats.cores(2*time.Second) > 0.25 {
+	for time.Since(start) < map[bool]time.Duration{false: 30 * time.Second, true: 3 * time.Minute}[o.full] && o.stats.cores(2*time.Second) > 0.25 {
 		time.Sleep(time.Second)
 	}
 	return time.Since(start).Seconds() - 2
@@ -375,8 +405,14 @@ func (o *orch) drain() float64 {
 func (o *orch) phaseIngest(r *Result, step time.Duration) {
 	o.start(true)
 	r.Ingest, r.MaxRate = nil, 0
-	for _, rate := range o.c.Rates {
-		load := quiet()
+	rates, flat := o.c.Rates, len(o.c.Rates) == 0
+	if flat { // the quick run: one step, every sender pushing its next batch as soon as the last is in
+		rates = []float64{1e7}
+		r.IdleEmpty = o.idle()
+		log.Printf("idle: %.3f cores %.0f MB rss", r.IdleEmpty.Cores, r.IdleEmpty.RSSMB)
+	}
+	for _, rate := range rates {
+		load := o.quiet()
 		var res ingestResult
 		t0 := time.Now()
 		err := o.client(&res, "ingest", "-rate", fmt.Sprint(rate), "-dur", step.String())
@@ -388,8 +424,13 @@ func (o *orch) phaseIngest(r *Result, step time.Duration) {
 		s := IngestStep{ingestResult: res, Usage: o.stats.window(t0, t1), Load: load}
 		s.Drain = o.drain()
 		s.OK = res.Achieved >= 0.95*rate && res.Errors == 0 && res.P99 < 2000 && s.Drain < 10
+		if flat { // what it took, over the time it pushed plus the time it then took to finish writing it
+			f := res.Seconds / (res.Seconds + max(0, s.Drain-1))
+			s.Achieved, s.MBps = res.Achieved*f, res.MBps*f
+			s.OK = res.Errors == 0
+		}
 		log.Printf("ingest %.0f/s: got %.0f/s %.1f MB/s p50 %.0f p99 %.0f ms errors %d, %.2f cores, %.0f MB, drain %.0fs ok=%v",
-			rate, res.Achieved, res.MBps, res.P50, res.P99, res.Errors, s.Cores, s.MemMaxMB, s.Drain, s.OK)
+			rate, s.Achieved, s.MBps, res.P50, res.P99, res.Errors, s.Cores, s.MemMaxMB, s.Drain, s.OK)
 		r.Ingest = append(r.Ingest, s)
 		if up, state := o.running(); !up {
 			r.Notes = append(r.Notes, fmt.Sprintf("ingest at %.0f lines/s: the server stopped (%s)", rate, state))
@@ -405,22 +446,23 @@ func (o *orch) phaseIngest(r *Result, step time.Duration) {
 
 // fillSlices is how many parts the fill's day goes in: the server cuts its chunks after each, as it would cut them
 // within about an hour running live (Loki at 2 hours, UniDash at 15 minutes), so neither has day-long chunks that
-// every hour of a query reads again.
-const fillSlices = 26
+// every hour of a query reads again. The quick run, with a third of the data, cuts them every 4 hours or so.
+func (o *orch) fillSlices() int { return map[bool]int{false: 6, true: 26}[o.full] }
 
 func (o *orch) phaseFill(r *Result) {
 	o.start(true)
-	quiet()
+	o.quiet()
 	end := time.Now().UnixNano()
 	total := &fillResult{From: end - int64(26*time.Hour), To: end}
 	var p50s []float64
 	var busy time.Duration
 	var cpu float64
-	for k := range fillSlices {
+	parts := o.fillSlices()
+	for k := range parts {
 		var res fillResult
 		t0 := time.Now()
 		o.must(o.client(&res, "fill", "-bytes", fmt.Sprint(int64(o.c.GB*1e9)), "-span", "26h", "-end", fmt.Sprint(end),
-			"-slice", fmt.Sprint(k), "-slices", fmt.Sprint(fillSlices)))
+			"-slice", fmt.Sprint(k), "-slices", fmt.Sprint(parts)))
 		u := o.stats.window(t0, time.Now())
 		busy += time.Duration(res.Seconds * float64(time.Second))
 		cpu += u.Cores * res.Seconds
@@ -437,8 +479,8 @@ func (o *orch) phaseFill(r *Result) {
 		}
 		p50s = append(p50s, res.P50)
 		total.P99, total.Max = max(total.P99, res.P99), max(total.Max, res.Max)
-		log.Printf("fill %d/%d: %.0f lines/s, %.1f MB/s, p99 %.0f ms, %.2f cores, %.0f MB, %d retries %s", k+1, fillSlices, res.LinesPerSec, res.MBps, res.P99, u.Cores, u.MemMaxMB, res.Retries, res.ErrSample)
-		if k < fillSlices-1 { // cut the chunks
+		log.Printf("fill %d/%d: %.0f lines/s, %.1f MB/s, p99 %.0f ms, %.2f cores, %.0f MB, %d retries %s", k+1, parts, res.LinesPerSec, res.MBps, res.P99, u.Cores, u.MemMaxMB, res.Retries, res.ErrSample)
+		if k < parts-1 { // cut the chunks
 			if o.t.Loki {
 				o.lokiFlush(false)
 			} else {
@@ -555,23 +597,27 @@ func (o *orch) phaseQuery(r *Result) {
 	}
 	r.Queries = nil
 	o.start(false)
+	runs := map[bool]string{false: "3", true: "4"}[o.full]
 	for _, q := range benchQueries() {
+		if !o.full && !quickQueries[q.Name] {
+			continue
+		}
 		docker("restart", "-t", "900", srvName) // cold: nothing cached in the process (the OS's page cache stays)
 		o.waitReady()
-		load := quiet()
+		load := o.quiet()
 		end := r.Fill.To + 1e9
-		var runs []queryRun
+		var got []queryRun
 		t0 := time.Now()
-		args := []string{"-q", q.Q, "-start", fmt.Sprint(end - int64(q.Hours)*int64(time.Hour)), "-stop", fmt.Sprint(end), "-n", "4"}
+		args := []string{"-q", q.Q, "-start", fmt.Sprint(end - int64(q.Hours)*int64(time.Hour)), "-stop", fmt.Sprint(end), "-n", runs}
 		if q.Step != "" {
 			args = append(args, "-step", q.Step)
 		}
-		if err := o.client(&runs, "query", args...); err != nil || len(runs) == 0 {
+		if err := o.client(&got, "query", args...); err != nil || len(got) == 0 {
 			log.Print(err)
 			continue
 		}
-		qr := QueryResult{benchQuery: q, Cold: runs[0], Usage: o.stats.window(t0, time.Now()), Load: load}
-		warm := runs[1:]
+		qr := QueryResult{benchQuery: q, Cold: got[0], Usage: o.stats.window(t0, time.Now()), Load: load}
+		warm := got[1:]
 		slices.SortFunc(warm, func(a, b queryRun) int { return int(a.Total*1000 - b.Total*1000) })
 		qr.Warm = warm[len(warm)/2]
 		log.Printf("%-24s cold %8.0f ms  warm %8.0f ms  %d results  %.1f MB processed %s", q.Name, qr.Cold.Total, qr.Warm.Total, qr.Cold.Results,
@@ -588,12 +634,16 @@ func (o *orch) phaseTail(r *Result) {
 	}
 	r.Tail = nil
 	q := `{service_name=~"` + strings.Join(tailServices, "|") + `"}`
-	for _, n := range []int{1, 10, 50} {
-		quiet()
+	clients, dur := []int{10}, "15s"
+	if o.full {
+		clients, dur = []int{1, 10, 50}, "30s"
+	}
+	for _, n := range clients {
+		o.quiet()
 		var res tailResult
 		t0 := time.Now()
 		if err := o.client(&res, "tail", "-kind", map[bool]string{true: "loki", false: "unidash"}[o.t.Loki], "-q", q,
-			"-match", strings.Join(tailServices, ","), "-n", fmt.Sprint(n), "-rate", "2000", "-dur", "30s"); err != nil {
+			"-match", strings.Join(tailServices, ","), "-n", fmt.Sprint(n), "-rate", "2000", "-dur", dur); err != nil {
 			log.Print(err)
 			continue
 		}
@@ -608,9 +658,10 @@ func (o *orch) phaseTail(r *Result) {
 }
 
 func (o *orch) idle() *Idle {
-	time.Sleep(30 * time.Second)
+	wait := map[bool]time.Duration{false: 10 * time.Second, true: 30 * time.Second}[o.full]
+	time.Sleep(wait)
 	t0 := time.Now()
-	time.Sleep(30 * time.Second)
+	time.Sleep(wait)
 	id := &Idle{Usage: o.stats.window(t0, time.Now())}
 	out, _ := docker("top", srvName, "-o", "pid,rss")
 	for _, l := range strings.Split(out, "\n")[1:] {

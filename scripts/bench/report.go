@@ -16,8 +16,9 @@ func reportCmd(args []string) {
 	fs := flag.NewFlagSet("report", flag.ExitOnError)
 	home, _ := os.UserHomeDir()
 	work := fs.String("work", filepath.Join(home, ".cache", "unidash-bench"), "the run's folder")
+	full := fs.Bool("full", false, "the long run's results (results.json) instead of the quick run's (quick.json)")
 	fs.Parse(args)
-	res := loadResults(filepath.Join(*work, "results.json"))
+	res := loadResults(resultsPath(*work, *full))
 	keys := make([]string, 0, len(res))
 	for k := range res {
 		keys = append(keys, k)
@@ -85,7 +86,7 @@ func reportCmd(args []string) {
 				float64(r.Fill.Bytes)/float64(max(1, r.Disk["total"])), strings.Join(parts, ", "))
 		}
 
-		fmt.Print("\n### Queries\n\nms, cold (first run after a restart) / warm (median of the next three). For queries that read over 100 MB, " +
+		fmt.Print("\n### Queries\n\nms, cold (first run after a restart) / warm (median of the later runs). For queries that read over 100 MB, " +
 			"MB/s is the lines in the query's range (the smallest count the servers give: Loki counts lines it reads twice " +
 			"where a chunk spans two parts) divided by the cold time.\n\n| query |")
 		for _, r := range rs {
@@ -96,21 +97,27 @@ func reportCmd(args []string) {
 			fmt.Print("---|")
 		}
 		fmt.Println("---|")
-		for i, q := range benchQueries() {
-			fmt.Printf("| `%s` |", q.Name)
+		for _, q := range benchQueries() {
 			var results []string
-			inRange := int64(math.MaxInt64)
+			inRange, asked := int64(math.MaxInt64), false
 			for _, r := range rs {
-				if i < len(r.Queries) && r.Queries[i].Cold.Error == "" && r.Queries[i].Cold.BytesProcessed > 0 {
-					inRange = min(inRange, r.Queries[i].Cold.BytesProcessed)
+				if x := r.query(q.Name); x != nil {
+					asked = true
+					if x.Cold.Error == "" && x.Cold.BytesProcessed > 0 {
+						inRange = min(inRange, x.Cold.BytesProcessed)
+					}
 				}
 			}
+			if !asked { // the quick run asks only some
+				continue
+			}
+			fmt.Printf("| `%s` |", q.Name)
 			for _, r := range rs {
-				if i >= len(r.Queries) {
+				x := r.query(q.Name)
+				if x == nil {
 					fmt.Print(" - |")
 					continue
 				}
-				x := r.Queries[i]
 				cell := fmt.Sprintf(" %s / %s", msCell(x.Cold), msCell(x.Warm))
 				if inRange > 100e6 && inRange < math.MaxInt64 && x.Cold.Error == "" {
 					cell += fmt.Sprintf(" (%.0f MB/s)", float64(inRange)/1e6/(x.Cold.Total/1000))
@@ -173,9 +180,9 @@ func compare(res Results, keys []string) {
 			fmt.Printf("| burst push, lines/s | %s | %s |\n", num(b.Fill.LinesPerSec), num(r.Fill.LinesPerSec))
 			fmt.Printf("| on disk MB | %.0f | %.0f |\n", float64(b.Disk["total"])/1e6, float64(r.Disk["total"])/1e6)
 		}
-		for i, q := range benchQueries() {
-			if i < len(b.Queries) && i < len(r.Queries) {
-				fmt.Printf("| `%s`, cold / warm ms | %s / %s | %s / %s |\n", q.Name, msCell(b.Queries[i].Cold), msCell(b.Queries[i].Warm), msCell(r.Queries[i].Cold), msCell(r.Queries[i].Warm))
+		for _, q := range benchQueries() {
+			if x, y := b.query(q.Name), r.query(q.Name); x != nil && y != nil {
+				fmt.Printf("| `%s`, cold / warm ms | %s / %s | %s / %s |\n", q.Name, msCell(x.Cold), msCell(x.Warm), msCell(y.Cold), msCell(y.Warm))
 			}
 		}
 		fmt.Println()
@@ -212,4 +219,14 @@ func num(x float64) string {
 		s = s[:i] + "," + s[i:]
 	}
 	return s
+}
+
+// query is the result's run of the named query, if it asked it.
+func (r *Result) query(name string) *QueryResult {
+	for i := range r.Queries {
+		if r.Queries[i].Name == name {
+			return &r.Queries[i]
+		}
+	}
+	return nil
 }
