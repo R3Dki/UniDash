@@ -671,6 +671,7 @@ type runQuery struct {
 	forward  bool
 	stats    queryStats
 	feeds    map[string]bool // the log feeds the query read, for the results cache
+	memo     *rangeMemo      // a part of a split query: the range functions' results over its run of parts (logcache.go)
 }
 
 func (q *runQuery) streams(ms []lqMatcher) []*logStream {
@@ -820,10 +821,6 @@ var sumOfGroups = map[string]bool{"count_over_time": true, "rate": true, "bytes_
 // evalRange evaluates a range function. Its lines' fields (history columns, stored fields) aren't labels of its
 // series unless it groups by them, or keep names them: what the aggregation around it groups by.
 func (q *runQuery) evalRange(ctx context.Context, x *lqRangeAgg, at []int64, keep []string) (*queryResult, error) {
-	steps, err := compilePipeline(x.Log.Pipeline)
-	if err != nil {
-		return nil, err
-	}
 	rq := rangeQuery{fn: x.Op, rng: int64(x.Range), offset: int64(x.Offset), param: x.Param, keep: keep, pre: leadingFilters(x.Log.Pipeline)}
 	if x.Op == "rate_counter" {
 		rq.fn = "rate" // shortcut: rate over a counter's resets isn't modeled; it's the rate of the values' sum
@@ -838,7 +835,22 @@ func (q *runQuery) evalRange(ctx context.Context, x *lqRangeAgg, at []int64, kee
 	if q.history != nil {
 		more = q.history(x.Log.Matchers)
 	}
-	series, st, err := q.ls.queryRange(ctx, q.streams(x.Log.Matchers), at, steps, rq, more)
+	streams := q.streams(x.Log.Matchers)
+	var series []metricSeries
+	var st queryStats
+	var err error
+	if m := q.memo; m != nil { // all the run's steps, read once by the first of its parts to get here
+		var ran bool
+		series, st, ran, err = m.get(x.String()+"\x00"+strings.Join(keep, "\x00"), func() ([]metricSeries, queryStats, error) {
+			return q.ls.queryRange(ctx, streams, m.at, x.Log.Pipeline, rq, more)
+		})
+		if !ran {
+			st = queryStats{}
+		}
+		series = seriesIn(series, at[0], at[len(at)-1])
+	} else {
+		series, st, err = q.ls.queryRange(ctx, streams, at, x.Log.Pipeline, rq, more)
+	}
 	if err != nil {
 		return nil, err
 	}

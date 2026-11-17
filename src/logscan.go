@@ -7,10 +7,11 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"sync"
 )
 
-// Reading the log store: the streams a query picks, and their lines in time order. Queries
-// (logquery.go) run on top of these.
+// Reading the log store: the streams a query picks, and their lines in time order, or chunk by
+// chunk in any order. Queries (logquery.go) run on top of these.
 
 // streamsWhere returns the streams whose labels match; in a cluster, every ingester's (cluster_logs.go).
 func (ls *logStore) streamsWhere(match func(labels map[string]string) bool) []*logStream {
@@ -69,25 +70,68 @@ func (h *sourceHeap) Pop() any {
 // or with backward newest first, until fn returns false or ctx ends. Chunks are read one at a
 // time as the merge reaches them, so stopping early reads little.
 func (ls *logStore) lines(ctx context.Context, streams []*logStream, from, to int64, backward bool, fn func(s *logStream, e *logEntry) bool) error {
-	return ls.linesOf(ctx, streams, from, to, backward, "", fn)
+	return ls.linesWant(ctx, streams, from, to, backward, chunkWant{}, fn)
 }
 
 // linesOf is lines that, given a trace id, skips the chunks whose trace id filter says they don't hold it
 // (spanstore.go). Heads, and chunks without a filter, are always read.
 func (ls *logStore) linesOf(ctx context.Context, streams []*logStream, from, to int64, backward bool, trace string, fn func(s *logStream, e *logEntry) bool) error {
+	return ls.linesWant(ctx, streams, from, to, backward, chunkWant{Trace: trace}, fn)
+}
+
+// linesWant is lines skipping the chunks want says can't hold what's wanted (logtokens.go).
+func (ls *logStore) linesWant(ctx context.Context, streams []*logStream, from, to int64, backward bool, want chunkWant, fn func(s *logStream, e *logEntry) bool) error {
 	if ls.cluster != nil { // the streams are the cluster's, from streamsWhere
-		return ls.cluster.lines(ctx, streams, from, to, backward, trace, fn)
+		return ls.cluster.lines(ctx, streams, from, to, backward, want, fn)
 	}
-	return ls.localLinesOf(ctx, streams, from, to, backward, trace, fn)
+	return ls.localLinesOf(ctx, streams, from, to, backward, want, fn)
 }
 
 // localLines is lines for this store's own streams.
 func (ls *logStore) localLines(ctx context.Context, streams []*logStream, from, to int64, backward bool, fn func(s *logStream, e *logEntry) bool) error {
-	return ls.localLinesOf(ctx, streams, from, to, backward, "", fn)
+	return ls.localLinesOf(ctx, streams, from, to, backward, chunkWant{}, fn)
 }
 
-// localLinesOf is linesOf for this store's own streams.
-func (ls *logStore) localLinesOf(ctx context.Context, streams []*logStream, from, to int64, backward bool, trace string, fn func(s *logStream, e *logEntry) bool) error {
+// A chunkRef is a chunk of a stream a query reads, not read yet.
+type chunkRef struct {
+	s          *logStream
+	id, t0, t1 int64
+}
+
+// localChunks returns copies of the streams' heads (heads[i] is streams[i]'s, as it came) and their chunks with lines
+// in [from, to) that want says may hold what's wanted, as they are together: never mid-flush.
+func (ls *logStore) localChunks(ctx context.Context, streams []*logStream, from, to int64, want chunkWant) (heads [][]logEntry, chunks []chunkRef, err error) {
+	ls.wmu.RLock()
+	defer ls.wmu.RUnlock()
+	for _, s := range streams {
+		ls.mu.Lock()
+		heads = append(heads, slices.Clone(s.head))
+		ls.mu.Unlock()
+		rows, err := ls.sql.QueryContext(ctx, "SELECT id, t0, t1, filter FROM chunks WHERE stream = ? AND t1 >= ? AND t0 < ?", s.id, from, to)
+		if err != nil {
+			return nil, nil, err
+		}
+		for rows.Next() {
+			c := chunkRef{s: s}
+			var filter []byte
+			if err := rows.Scan(&c.id, &c.t0, &c.t1, &filter); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			if want.may(filter) {
+				chunks = append(chunks, c)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, nil, err
+		}
+	}
+	return heads, chunks, nil
+}
+
+// localLinesOf is linesWant for this store's own streams.
+func (ls *logStore) localLinesOf(ctx context.Context, streams []*logStream, from, to int64, backward bool, want chunkWant, fn func(s *logStream, e *logEntry) bool) error {
 	h := &sourceHeap{backward: backward}
 	in := func(ts int64) bool { return ts >= from && ts < to }
 	add := func(src *lineSource) {
@@ -102,41 +146,20 @@ func (ls *logStore) localLinesOf(ctx context.Context, streams []*logStream, from
 		src.i, src.key = 0, src.entries[0].ts
 		heap.Push(h, src)
 	}
-	ls.wmu.RLock() // a stream's head and chunks as they are together, never mid-flush
-	for _, s := range streams {
-		ls.mu.Lock()
-		head := slices.Clone(s.head)
-		ls.mu.Unlock()
-		add(&lineSource{s: s, entries: head})
-		rows, err := ls.sql.QueryContext(ctx, "SELECT id, t0, t1, filter FROM chunks WHERE stream = ? AND t1 >= ? AND t0 < ?", s.id, from, to)
-		if err != nil {
-			ls.wmu.RUnlock()
-			return err
-		}
-		for rows.Next() {
-			var id, t0, t1 int64
-			var filter []byte
-			if err := rows.Scan(&id, &t0, &t1, &filter); err != nil {
-				rows.Close()
-				ls.wmu.RUnlock()
-				return err
-			}
-			if trace != "" && !filterHas(filter, trace) {
-				continue
-			}
-			key := t0
-			if backward {
-				key = t1
-			}
-			heap.Push(h, &lineSource{s: s, chunk: id, key: key})
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			ls.wmu.RUnlock()
-			return err
-		}
+	heads, chunks, err := ls.localChunks(ctx, streams, from, to, want)
+	if err != nil {
+		return err
 	}
-	ls.wmu.RUnlock()
+	for i, s := range streams {
+		add(&lineSource{s: s, entries: heads[i]})
+	}
+	for _, c := range chunks {
+		key := c.t0
+		if backward {
+			key = c.t1
+		}
+		heap.Push(h, &lineSource{s: c.s, chunk: c.id, key: key})
+	}
 	for h.Len() > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -165,6 +188,55 @@ func (ls *logStore) localLinesOf(ctx context.Context, streams []*logStream, from
 		}
 	}
 	return nil
+}
+
+// eachChunk reads chunks in their order, up to workers at once, and calls fn from the worker that read one (w, from 0
+// to workers-1) with its lines in [from, to), oldest first. Before a chunk is started, more (if not nil) says whether
+// it's still worth reading; once it says no, no later one is. Chunks deleted meanwhile are skipped. The first error
+// stops the rest. Memory: a decompressed chunk a worker, not one a stream as in a time-ordered merge.
+func (ls *logStore) eachChunk(ctx context.Context, chunks []chunkRef, from, to int64, workers int, more func(c *chunkRef) bool, fn func(w int, c *chunkRef, entries []logEntry) error) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	next := make(chan *chunkRef)
+	go func() {
+		defer close(next)
+		for i := range chunks {
+			if more != nil && !more(&chunks[i]) {
+				return
+			}
+			select {
+			case next <- &chunks[i]:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	var wg sync.WaitGroup
+	for w := range max(1, workers) {
+		wg.Go(func() {
+			for c := range next {
+				if ctx.Err() != nil {
+					continue // the sender stops on its own
+				}
+				data, err := ls.chunkData(ctx, c.id)
+				if errors.Is(err, sql.ErrNoRows) || errors.Is(err, errNoObject) {
+					continue // deleted meanwhile by retention
+				}
+				var entries []logEntry
+				if err == nil {
+					entries, err = decodeChunkIn(data, from, to)
+				}
+				if err == nil {
+					err = fn(w, c, entries)
+				}
+				if err != nil {
+					cancel(err)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return context.Cause(ctx)
 }
 
 // A logTail gets new lines of the streams it matches as they're saved, for live views. A tail

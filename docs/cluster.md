@@ -336,7 +336,8 @@ them still find them. No instance reads the bucket to check.
   upload in the background, a stream at a time, so a slow bucket holds up uploads but not writing.
 - **Backups** don't hold the chunks or their index: back up the bucket, and the database with `pg_dump`.
 - **Spans and profiles** are stored the same way. The index keeps each span chunk's trace id filter
-  (`unidash_log_chunks.filter`), so finding a trace downloads only the chunks that may hold it.
+  (`unidash_log_chunks.filter`), so finding a trace downloads only the chunks that may hold it; for a log chunk it's
+  a filter of its lines' words and ids, so a search for an id does the same.
 
 **Switching to shared** (*Settings → Cluster*): each instance copies the chunks in its `logs.sqlite`, those it moved
 to the bucket included, into shared storage once, as soon as it learns of the change or on its next start. It then

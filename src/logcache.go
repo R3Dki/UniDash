@@ -152,9 +152,15 @@ func (q *runQuery) each(ctx context.Context, n int, part func(ctx context.Contex
 }
 
 // splitLines runs a log query in parts, newest first unless forward, a batch of parallel() at a
-// time, until it has its limit.
+// time, until it has its limit. In this store alone it runs whole: queryLines reads the chunks
+// that may hold its lines, each once, several at once, and stops as soon as no other could.
 func (q *runQuery) splitLines(ctx context.Context, le *lqLogExpr) ([]foundLine, error) {
 	limit := min(max(q.limit, 1), maxQueryLines)
+	if q.ls.cluster == nil && !q.ls.refReads {
+		lines, st, err := q.ls.queryLines(ctx, q.streams(le.Matchers), q.from, q.to, limit, !q.forward, le.Pipeline)
+		q.add(st)
+		return lines, err
+	}
 	var parts [][2]int64
 	split := q.splitFor(le, q.from, q.to)
 	for t := q.from; t < q.to; {
@@ -175,11 +181,7 @@ func (q *runQuery) splitLines(ctx context.Context, le *lqLogExpr) ([]foundLine, 
 		parts = parts[len(batch):]
 		got := make([][]foundLine, len(batch))
 		err := q.each(ctx, len(batch), func(ctx context.Context, sub *runQuery, k int) error {
-			steps, err := compilePipeline(le.Pipeline) // each part its own: templates aren't safe to share
-			if err != nil {
-				return err
-			}
-			lines, st, err := q.linesPart(ctx, k, le, streams, batch[k][0], batch[k][1], limit, steps) // cluster_logs.go
+			lines, st, err := q.linesPart(ctx, k, le, streams, batch[k][0], batch[k][1], limit) // cluster_logs.go
 			got[k] = lines
 			sub.add(st)
 			return err
@@ -195,7 +197,8 @@ func (q *runQuery) splitLines(ctx context.Context, le *lqLogExpr) ([]foundLine, 
 }
 
 // evalSplit evaluates a metric expression in parts, taking whole past ones from the results cache.
-// The series come sorted by their labels, unless e sorts them itself.
+// The series come sorted by their labels, unless e sorts them itself. In this store alone, each
+// run of parts in a row not in the cache reads its lines once (rangeMemo).
 func (q *runQuery) evalSplit(ctx context.Context, e lqExpr, at []int64) (*queryResult, error) {
 	var split int64
 	if len(at) > 1 && splittable(e) {
@@ -221,20 +224,33 @@ func (q *runQuery) evalSplit(ctx context.Context, e lqExpr, at []int64) (*queryR
 	text, back := e.String(), lookback(e)
 	head := time.Now().Add(-cacheHead).UnixNano()
 	results := make([][]metricSeries, len(parts))
-	err := q.each(ctx, len(parts), func(ctx context.Context, sub *runQuery, k int) error {
-		p := parts[k]
+	keys, cached, memos := make([]string, len(parts)), make([]bool, len(parts)), make([]*rangeMemo, len(parts))
+	for k, p := range parts {
 		start := p[0] / split * split
 		// whole: every step of this phase in the interval is here, so the key fixes the steps
-		key := ""
 		if c != nil && p[0]-q.step < start && p[len(p)-1]+q.step >= start+split && start+split <= head {
-			key = fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d", q.who, text, p[0], q.step, len(p))
-			if s, ok := c.get(key); ok {
-				results[k] = s
-				sub.stats.Cached++
-				return nil
+			keys[k] = fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d", q.who, text, p[0], q.step, len(p))
+			if results[k], cached[k] = c.get(keys[k]); cached[k] {
+				q.stats.Cached++
+				continue
 			}
 		}
-		began := time.Now().UnixNano()
+		if q.ls.cluster == nil && !q.ls.refReads {
+			if k == 0 || memos[k-1] == nil {
+				memos[k] = &rangeMemo{}
+			} else {
+				memos[k] = memos[k-1]
+			}
+			memos[k].at = append(memos[k].at, p...)
+		}
+	}
+	began := time.Now().UnixNano() // before any part reads: a part may use lines another read
+	err := q.each(ctx, len(parts), func(ctx context.Context, sub *runQuery, k int) error {
+		if cached[k] {
+			return nil
+		}
+		p, key := parts[k], keys[k]
+		sub.memo = memos[k]
 		r, err := sub.evalPart(ctx, k, e, p) // cluster_logs.go: on another query member, in turn
 		if err != nil {
 			return err
@@ -272,6 +288,56 @@ func (q *runQuery) evalSplit(ctx context.Context, e lqExpr, at []int64) (*queryR
 	}
 	sortSeries(out)
 	return &queryResult{Kind: "series", Series: out}, nil
+}
+
+// A rangeMemo is the range functions' results over a run of a split query's parts in a row, each
+// made by the first part that needs it, for the run's steps: the run's lines are read once, not
+// once a part (twice where a part's window reaches back into the part before).
+type rangeMemo struct {
+	at  []int64 // the run's steps
+	mu  sync.Mutex
+	got map[string]*memoed // range function and the labels kept → its result
+}
+
+type memoed struct {
+	once   sync.Once
+	series []metricSeries
+	st     queryStats
+	err    error
+}
+
+// get returns the result for key, made with run unless it's made already; ran says whether this
+// call made it.
+func (m *rangeMemo) get(key string, run func() ([]metricSeries, queryStats, error)) (series []metricSeries, st queryStats, ran bool, err error) {
+	m.mu.Lock()
+	if m.got == nil {
+		m.got = map[string]*memoed{}
+	}
+	r := m.got[key]
+	if r == nil {
+		r = &memoed{}
+		m.got[key] = r
+	}
+	m.mu.Unlock()
+	r.once.Do(func() {
+		ran = true
+		r.series, r.st, r.err = run()
+	})
+	return r.series, r.st, ran, r.err
+}
+
+// seriesIn is the series' points at steps from lo to hi, without the series that have none there.
+func seriesIn(series []metricSeries, lo, hi int64) []metricSeries {
+	var out []metricSeries
+	for _, s := range series {
+		at := func(p metricPoint, t int64) int { return cmp.Compare(p.T, t) }
+		i, _ := slices.BinarySearchFunc(s.Points, lo, at)
+		j, _ := slices.BinarySearchFunc(s.Points, hi+1, at)
+		if i < j {
+			out = append(out, metricSeries{Labels: s.Labels, Points: s.Points[i:j:j]})
+		}
+	}
+	return out
 }
 
 // sortSeries orders series by their labels, so a split result and a whole one read the same.

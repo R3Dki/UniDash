@@ -4,7 +4,8 @@ package unidash
 // entries of streams of their own, labelled __kind="span" or __kind="profile", which LogQL never matches
 // (selectorMatch), so replication, shared storage, object storage, retention, the size limit, quotas, backups,
 // organizations and deletes work for them as they do for log lines. A span chunk's filter column holds a Bloom filter
-// of its trace ids (traceFilter), so finding a trace reads only the chunks that may hold it.
+// of its trace ids (traceFilter), so finding a trace reads only the chunks that may hold it; a log chunk's holds its
+// lines' tokens (logtokens.go).
 
 import (
 	"bytes"
@@ -90,9 +91,10 @@ func traceFilter(ids map[string]bool) []byte {
 	return f
 }
 
-// filterHas says whether a chunk with filter f may hold trace id; without a filter it may hold any.
+// filterHas says whether a chunk with filter f may hold trace id; without a filter it may hold any, as may a log chunk
+// with a token filter (logtokens.go).
 func filterHas(f []byte, id string) bool {
-	if len(f) < 2 {
+	if len(f) < 2 || f[0]&tokenFilterMark != 0 {
 		return true
 	}
 	n := uint64(len(f)-1) * 8
@@ -111,17 +113,24 @@ func traceHash(id string) (uint64, uint64) {
 	h := fnv.New128a()
 	h.Write([]byte(id))
 	s := h.Sum(nil)
-	mix := func(x uint64) uint64 { // splitmix64's finalizer
-		x = (x ^ x>>30) * 0xbf58476d1ce4e5b9
-		x = (x ^ x>>27) * 0x94d049bb133111eb
-		return x ^ x>>31
-	}
-	return mix(binary.LittleEndian.Uint64(s[:8])), mix(binary.LittleEndian.Uint64(s[8:])) | 1
+	return mix64(binary.LittleEndian.Uint64(s[:8])), mix64(binary.LittleEndian.Uint64(s[8:])) | 1
 }
 
-// chunkFilter is the filter of a chunk of a stream with these labels: its trace ids for a span stream, else none.
+// mix64 is splitmix64's finalizer: every bit of x moves every bit of the result.
+func mix64(x uint64) uint64 {
+	x = (x ^ x>>30) * 0xbf58476d1ce4e5b9
+	x = (x ^ x>>27) * 0x94d049bb133111eb
+	return x ^ x>>31
+}
+
+// chunkFilter is the filter of a chunk of a stream with these labels: its trace ids for a span stream, its lines'
+// tokens for a log stream (logtokens.go), else none.
 func chunkFilter(labels map[string]string, entries []logEntry) []byte {
-	if labels["__kind"] != "span" {
+	switch labels["__kind"] {
+	case "":
+		return tokenFilter(entries)
+	case "span":
+	default:
 		return nil
 	}
 	ids := map[string]bool{}

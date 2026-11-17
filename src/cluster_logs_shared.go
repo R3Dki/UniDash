@@ -688,7 +688,7 @@ func (x sharedSource) lines(ctx context.Context, in linesRequest, emit func([]wi
 			rows.Close()
 			return err
 		}
-		if in.Trace != "" && !filterHas(filter, in.Trace) {
+		if !in.want().may(filter) {
 			continue
 		}
 		if streams[id] == nil {

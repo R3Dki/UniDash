@@ -411,6 +411,7 @@ type logStore struct {
 	queries    atomic.Int64 // queries run, and the milliseconds they took
 	queryMs    atomic.Int64
 	qcache     atomic.Pointer[queryCache] // past results of metric queries (logcache.go); nil for none
+	refReads   bool                       // tests: query as before (logquery.go): a time-ordered merge a part, a sample a line, no token filters
 	tails      []*logTail
 	obj        bucketState  // object storage for older chunks (objstore.go)
 	cluster    *logCluster  // cluster mode: where lines go and queries read (cluster_logs.go); nil outside it

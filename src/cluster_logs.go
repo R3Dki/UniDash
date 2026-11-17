@@ -123,7 +123,8 @@ type (
 		IDs      []int64
 		From, To int64
 		Backward bool
-		Trace    string // a trace id: only the chunks whose filter may hold it (spanstore.go); an older instance reads all
+		Trace    string       // a trace id: only the chunks whose filter may hold it (spanstore.go); an older instance reads all
+		Tokens   [][][]uint64 // only the chunks whose token filter may hold these (chunkWant); an older instance reads all
 	}
 	lineBatch struct {
 		Lines []wireLine
@@ -662,7 +663,7 @@ func (h *cursorHeap) Pop() any {
 
 // lines is logStore.lines over the cluster's streams: each source's lines of them, merged in time order, the
 // copies of a line its replicas keep given once.
-func (c *logCluster) lines(ctx context.Context, streams []*logStream, from, to int64, backward bool, trace string, fn func(s *logStream, e *logEntry) bool) error {
+func (c *logCluster) lines(ctx context.Context, streams []*logStream, from, to int64, backward bool, want chunkWant, fn func(s *logStream, e *logEntry) bool) error {
 	srcs := map[string]logSource{}
 	for _, src := range c.sources() {
 		srcs[src.name()] = src
@@ -705,7 +706,7 @@ func (c *logCluster) lines(ctx context.Context, streams []*logStream, from, to i
 			if name == sharedName {
 				heads.Wait()
 			}
-			cur.err = srcs[name].lines(ctx, linesRequest{list, from, to, backward, trace}, func(b []wireLine) bool {
+			cur.err = srcs[name].lines(ctx, linesRequest{list, from, to, backward, want.Trace, want.Tokens}, func(b []wireLine) bool {
 				took()
 				select {
 				case cur.ch <- b:
@@ -1007,13 +1008,16 @@ func (s *Server) peerAs(r *http.Request) string {
 	return ""
 }
 
+// want is which chunks the reader may skip.
+func (in linesRequest) want() chunkWant { return chunkWant{in.Trace, in.Tokens} }
+
 // linesPart runs part k of a split log query: here, or on the next query member in turn.
-func (q *runQuery) linesPart(ctx context.Context, k int, le *lqLogExpr, streams []*logStream, from, to int64, limit int, steps []lineStep) ([]foundLine, queryStats, error) {
+func (q *runQuery) linesPart(ctx context.Context, k int, le *lqLogExpr, streams []*logStream, from, to int64, limit int) ([]foundLine, queryStats, error) {
 	var out partResult
 	if q.remotePart(ctx, k, partRequest{Query: le.String(), Lines: true, From: from, To: to, Limit: limit, Forward: q.forward}, &out) {
 		return out.Lines, out.Stats, nil
 	}
-	return q.ls.queryLines(ctx, streams, from, to, limit, !q.forward, steps, leadingFilters(le.Pipeline))
+	return q.ls.queryLines(ctx, streams, from, to, limit, !q.forward, le.Pipeline)
 }
 
 // evalPart is eval for part k of a split metric query: here, or on the next query member in turn.
@@ -1125,7 +1129,7 @@ func (l localSource) lines(ctx context.Context, in linesRequest, emit func([]wir
 	l.ls.mu.Unlock()
 	var batch []wireLine
 	stopped := false
-	err := l.ls.localLinesOf(ctx, streams, in.From, in.To, in.Backward, in.Trace, func(s *logStream, e *logEntry) bool {
+	err := l.ls.localLinesOf(ctx, streams, in.From, in.To, in.Backward, in.want(), func(s *logStream, e *logEntry) bool {
 		if batch = append(batch, wireLine{s.id, e.ts, e.line, e.fields}); len(batch) < 512 {
 			return true
 		}
@@ -1403,10 +1407,7 @@ func (s *Server) postClusterQuery(w http.ResponseWriter, r *http.Request, ls *lo
 	defer cancel()
 	var out partResult
 	if le, ok := expr.(*lqLogExpr); in.Lines && ok {
-		var steps []lineStep
-		if steps, err = compilePipeline(le.Pipeline); err == nil {
-			out.Lines, out.Stats, err = ls.queryLines(ctx, rq.streams(le.Matchers), in.From, in.To, in.Limit, !in.Forward, steps, leadingFilters(le.Pipeline))
-		}
+		out.Lines, out.Stats, err = ls.queryLines(ctx, rq.streams(le.Matchers), in.From, in.To, in.Limit, !in.Forward, le.Pipeline)
 	} else if in.Lines {
 		err = errors.New("a log query's part needs a log query")
 	} else {

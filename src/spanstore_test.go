@@ -166,8 +166,17 @@ func TestSpanStore(t *testing.T) {
 		var filter []byte
 		rows.Scan(&labels, &filter)
 		span := strings.Contains(labels, `"__kind":"span"`)
-		if span != (filter != nil) || span && strings.Contains(labels, "api") && filterHas(filter, traceB) {
-			t.Errorf("chunk of %s: filter %d bytes, holds trace B: %v", labels, len(filter), filterHas(filter, traceB))
+		want, got := "none", "none" // a trace id filter for spans, a token filter for log lines (logtokens.go)
+		if span {
+			want = "trace"
+		} else if !strings.Contains(labels, `"__kind"`) {
+			want = "token"
+		}
+		if len(filter) > 0 {
+			got = map[bool]string{false: "trace", true: "token"}[filter[0]&tokenFilterMark != 0]
+		}
+		if got != want || span && strings.Contains(labels, "api") && filterHas(filter, traceB) {
+			t.Errorf("chunk of %s: %s filter of %d bytes, holds trace B: %v", labels, got, len(filter), filterHas(filter, traceB))
 		}
 	}
 	rows.Close()
@@ -365,7 +374,7 @@ func TestSpanStoreShared(t *testing.T) {
 		n.s.hub.logs.Load().flushDue(true)
 	}
 	settle(t, nodes...)
-	if k := indexCount(t, pg, `SELECT count(*) FROM _log_chunks WHERE filter IS NOT NULL`); k != 2 {
+	if k := indexCount(t, pg, `SELECT count(*) FROM _log_chunks c JOIN _log_streams s ON s.id = c.stream WHERE c.filter IS NOT NULL AND s.labels LIKE '%"__kind":"span"%'`); k != 2 {
 		t.Errorf("%d span chunks with a filter in the index, want 2", k)
 	}
 	for _, n := range nodes {
@@ -381,7 +390,7 @@ func TestSpanStoreShared(t *testing.T) {
 	holder, _ := compactHolder(t, nodes...)
 	holder.s.st.update(func(st *State) error { st.History.Traces = 60; return nil })
 	compactAt(t, holder, time.Now().Unix()+3600, true)
-	if k := indexCount(t, pg, `SELECT count(*) FROM _log_chunks WHERE filter IS NOT NULL`); k != 0 {
+	if k := indexCount(t, pg, `SELECT count(*) FROM _log_chunks c JOIN _log_streams s ON s.id = c.stream WHERE c.filter IS NOT NULL AND s.labels LIKE '%"__kind":"span"%'`); k != 0 {
 		t.Errorf("%d span chunks left past Traces", k)
 	}
 	if k := indexCount(t, pg, `SELECT count(*) FROM _log_chunks`); k != 2 {
