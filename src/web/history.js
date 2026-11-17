@@ -10,6 +10,9 @@ addStyle(`
 .hs-box:disabled { opacity: 0.55; } /* the server's apply until the organization has its own */
 .hs-rec { display: grid; grid-template-columns: 1fr 3fr 1fr auto; gap: 0.5rem; align-items: end; }
 .hs-rec .mono { font-family: var(--mono); }
+.hs-stream { display: grid; grid-template-columns: 3fr 1fr auto; gap: 0.5rem; align-items: end; }
+.hs-stream .mono { font-family: var(--mono); }
+@media (max-width: 700px) { .hs-stream { grid-template-columns: 1fr auto; } .hs-stream label:first-child { grid-column: 1 / -1; } }
 @media (max-width: 700px) { .hs-rec { grid-template-columns: 1fr 1fr; } .hs-rec label:nth-child(2) { grid-column: 1 / -1; } }
 .hs-chart { display: grid; gap: 0.4rem; }
 .hs-chart .bar { display: flex; gap: 0.4rem; flex-wrap: wrap; }
@@ -76,8 +79,18 @@ function historyForm(set, save, lead) {
       h('button', { type: 'button', 'aria-label': 'Remove this exception', onclick: () => row.remove() }, '✕'));
     ruleBox.append(row);
   };
+  // Label rules: the log lines of the streams a selector matches, kept for their own time (first match wins).
+  const streamBox = h('div');
+  const streamRow = (r = {}) => {
+    const row = h('div', { class: 'hs-stream' },
+      field('Streams', h('input', { value: r.match ?? '', required: true, class: 'match mono', placeholder: '{feed="desk/logs", unit="noisy.service"}' })),
+      field('Log lines (days)', num(r.logs != null ? days(r.logs) : '', { required: true, class: 'logs' })),
+      h('button', { type: 'button', 'aria-label': 'Remove this label rule', onclick: () => row.remove() }, '✕'));
+    streamBox.append(row);
+  };
   (set.stages || []).forEach(stageRow);
   Object.entries(set.rules || {}).sort().forEach(([k, r]) => ruleRow(k, r));
+  (set.streams || []).forEach(streamRow);
   const val = (row, cls) => row.querySelector('.' + cls).value;
   return h('form', {
     onsubmit: async e => {
@@ -91,6 +104,7 @@ function historyForm(set, save, lead) {
         rules: Object.fromEntries([...ruleBox.children].map(r => [val(r, 'key').trim(),
           { raw: opt(val(r, 'raw')), delete: opt(val(r, 'del')), logs: opt(val(r, 'logs')), traces: opt(val(r, 'traces')),
             rawProfiles: opt(val(r, 'rawProfiles')), profiles: opt(val(r, 'profiles')), off: r.querySelector('.off').checked }])),
+        streams: [...streamBox.children].map(r => ({ match: val(r, 'match').trim(), logs: Math.round(val(r, 'logs') * DAY) })),
       };
       await attempt(() => save(body), 'History settings saved');
     },
@@ -105,7 +119,10 @@ function historyForm(set, save, lead) {
     field('Keep profiles for (days)', profiles, 'Merged profiles. 30 days by default, 7 with the Small profile. 0 keeps them until the log store is full.'),
     h('fieldset', {}, h('legend', {}, 'Exceptions'),
       h('p', { class: 'hint' }, 'For a module everywhere (logs), or one feed (desk/logs, server/weather). Empty boxes follow the settings above; a feed\'s exception wins over its module\'s.'),
-      ruleBox, h('button', { type: 'button', onclick: () => ruleRow('') }, 'Add an exception'))),
+      ruleBox, h('button', { type: 'button', onclick: () => ruleRow('') }, 'Add an exception')),
+    h('fieldset', {}, h('legend', {}, 'Keep log lines by label'),
+      h('p', { class: 'hint' }, 'For some streams of a feed: the log lines a stream selector matches, as in Explore, are kept for their own time, longer or shorter than their feed\'s. The first rule that matches wins. 0 keeps them until the log store is full. The audit log keeps its own time.'),
+      streamBox, h('button', { type: 'button', onclick: () => streamRow() }, 'Add a label rule'))),
     buttons(h('button', { class: 'primary' }, 'Save history settings')));
 }
 

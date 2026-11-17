@@ -429,6 +429,14 @@ func TestClusterLogsSharedReplicas(t *testing.T) {
 	if n := indexCount(t, pg, "SELECT count(*) FROM _log_chunks"); n == 0 {
 		t.Error("an instance without the lease ran retention")
 	}
+	// A label rule keeps u1's lines forever: retention leaves its chunks, and only its.
+	holder.s.st.update(func(st *State) error { st.History.Streams = []StreamKeep{{Match: `{unit="u1"}`}}; return nil })
+	compactAt(t, holder, later, true)
+	u1 := `SELECT count(*) FROM _log_chunks c JOIN _log_streams s ON s.id = c.stream WHERE s.labels LIKE '%"unit":"u1"%'`
+	if kept, all := indexCount(t, pg, u1), indexCount(t, pg, "SELECT count(*) FROM _log_chunks"); kept == 0 || kept != all {
+		t.Errorf("with u1 kept forever: %d of its chunks, %d in all", kept, all)
+	}
+	holder.s.st.update(func(st *State) error { st.History.Streams = nil; return nil })
 	compactAt(t, holder, later, true)
 	if chunks, streams := indexCount(t, pg, "SELECT count(*) FROM _log_chunks"), indexCount(t, pg, "SELECT count(*) FROM _log_streams"); chunks+streams != 0 || len(f.keys()) != 0 {
 		t.Errorf("after retention: %d chunks, %d streams, %d objects", chunks, streams, len(f.keys()))

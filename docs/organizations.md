@@ -112,7 +112,8 @@ own. Its administrators give it some under *Organization settings → History* b
 feeds follow them from then on, and the rest the server's. Unticking goes back to the server's. The server's
 administrators find the server's settings under *Server settings → History*, and below them the own settings of the
 organization they're switched into. An exception for a module covers the organization's feeds of that module; one for a feed must name one of its own
-feeds. The same goes for how long its [spans and profiles](traces.md#storage-and-retention) are kept; settings
+feeds. Its label rules (*Keep log lines by label*) only ever match its own streams, and an organization with settings of its
+own doesn't get the server's. The same goes for how long its [spans and profiles](traces.md#storage-and-retention) are kept; settings
 saved before UniDash kept them, or a provisioning file that leaves those times out, take the server's. The longest
 retention among its [limits](#limits) still caps how long its log lines, spans and profiles are kept.
 

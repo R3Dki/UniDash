@@ -36,6 +36,8 @@ type HistorySettings struct {
 	Delete int64                  `json:"delete"` // seconds after which everything goes; 0 = never
 	Logs   int64                  `json:"logs"`   // seconds log lines are kept (modules with logs); 0 = until the store is full
 	Rules  map[string]HistoryRule `json:"rules"`  // by module ("system") or by feed ("desk/system"); the feed wins
+	// Streams keeps the log lines of the streams a label rule picks for the rule's time instead of their feed's.
+	Streams []StreamKeep `json:"streams,omitempty"`
 	// Spans and profiles are kept in the log store too (spanstore.go), for these many seconds; 0 = until it's full.
 	Traces      int64 `json:"traces"`
 	RawProfiles int64 `json:"rawProfiles"` // profiles as they came, before they're merged per minute
@@ -78,6 +80,60 @@ type HistoryRule struct {
 	Traces      *int64 `json:"traces,omitempty"`
 	RawProfiles *int64 `json:"rawProfiles,omitempty"`
 	Profiles    *int64 `json:"profiles,omitempty"`
+}
+
+// StreamKeep is a label rule: the log lines of the streams its selector matches (one noisy service of a machine's
+// journal, say) are kept for Logs seconds, 0 = until the store is full. The first rule that matches a stream wins,
+// over its feed's and module's times too.
+type StreamKeep struct {
+	Match string `json:"match"` // a stream selector, like {feed="desk/logs", unit="noisy.service"}
+	Logs  int64  `json:"logs"`
+}
+
+// streamSelector parses a label rule's selector: matchers alone, no pipeline.
+func streamSelector(q string) (*lqLogExpr, error) {
+	if len(q) > 1000 {
+		return nil, errors.New("selector too long")
+	}
+	e, err := parseLogQL(q)
+	if err != nil {
+		return nil, err
+	}
+	le, ok := e.(*lqLogExpr)
+	if !ok || len(le.Pipeline) > 0 {
+		return nil, errors.New(`use a stream selector alone, like {feed="desk/logs", unit="noisy.service"}`)
+	}
+	return le, nil
+}
+
+// streamKeep returns, for a stream's labels, the time the first label rule that matches it gives its log lines, and
+// whether one does; nil without rules. Span and profile streams never match (selectorMatch), nor does the audit log,
+// which keeps its own time (audit.go).
+func (h *HistorySettings) streamKeep() func(labels map[string]string) (int64, bool) {
+	type rule struct {
+		match func(map[string]string) bool
+		keep  int64
+	}
+	var rules []rule
+	for _, r := range h.Streams {
+		if le, err := streamSelector(r.Match); err == nil { // check() refused bad ones
+			rules = append(rules, rule{selectorMatch(le.Matchers), r.Logs})
+		}
+	}
+	if len(rules) == 0 {
+		return nil
+	}
+	return func(labels map[string]string) (int64, bool) {
+		if labels["feed"] == "server/"+auditModule {
+			return 0, false
+		}
+		for _, r := range rules {
+			if r.match(labels) {
+				return r.keep, true
+			}
+		}
+		return 0, false
+	}
 }
 
 var defaultHistory = HistorySettings{Raw: 7 * day, Stages: []HistoryStage{{7 * day, 300}, {90 * day, 3600}}, Delete: 730 * day,
@@ -164,6 +220,17 @@ func (h *HistorySettings) check() error {
 		}
 		if slices.ContainsFunc([]*int64{r.Raw, r.Delete, r.Logs, r.Traces, r.RawProfiles, r.Profiles}, func(v *int64) bool { return v != nil && *v < 0 }) {
 			return fmt.Errorf("exception %q: times can't be negative", key)
+		}
+	}
+	if len(h.Streams) > 100 {
+		return errors.New("too many label rules (at most 100)")
+	}
+	for _, r := range h.Streams {
+		if r.Logs < 0 {
+			return fmt.Errorf("label rule %s: times can't be negative", r.Match)
+		}
+		if _, err := streamSelector(r.Match); err != nil {
+			return fmt.Errorf("label rule %s: %v", r.Match, err)
 		}
 	}
 	if h.Rules == nil {
@@ -312,16 +379,7 @@ func (s *Server) historyByFeed() func(feed string) *HistorySettings {
 // logsKeepIn is logsKeep (audit.go) for each organization: how many seconds its feed keeps its log lines, spans
 // or profiles (kind, as keepOf), as the settings it follows say.
 func (s *Server) logsKeepIn() func(org int, feed, module, kind string) int64 {
-	var server HistorySettings
-	own := map[int]*HistorySettings{}
-	s.st.view(func(st *State) {
-		server = st.History
-		for _, id := range orgIDs(st) {
-			if h := ownHistory(st, id); h != nil {
-				own[id] = h
-			}
-		}
-	})
+	server, own := s.historyByOrg()
 	keep := map[int]func(feed, module string) int64{0: s.logsKeep(server)}
 	sets := map[int]*HistorySettings{0: &server}
 	for id, h := range own {
@@ -339,10 +397,100 @@ func (s *Server) logsKeepIn() func(org int, feed, module, kind string) int64 {
 	}
 }
 
+// historyByOrg returns the server's history settings and each organization's own, read once.
+func (s *Server) historyByOrg() (server HistorySettings, own map[int]*HistorySettings) {
+	own = map[int]*HistorySettings{}
+	s.st.view(func(st *State) {
+		server = st.History
+		for _, id := range orgIDs(st) {
+			if h := ownHistory(st, id); h != nil {
+				own[id] = h
+			}
+		}
+	})
+	return server, own
+}
+
+// logsKeepStreams is streamKeep for each organization: the time a label rule of the settings a stream's organization
+// follows gives its log lines, and whether one does. nil when no settings have label rules.
+func (s *Server) logsKeepStreams() func(org int, labels map[string]string) (int64, bool) {
+	server, own := s.historyByOrg()
+	pick := map[int]func(map[string]string) (int64, bool){0: server.streamKeep()}
+	some := pick[0] != nil
+	for id, h := range own {
+		pick[id] = h.streamKeep() // nil for one without rules: it doesn't follow the server's
+		some = some || pick[id] != nil
+	}
+	if !some {
+		return nil
+	}
+	return func(org int, labels map[string]string) (int64, bool) {
+		f, ok := pick[orgID(org)]
+		if !ok {
+			f = pick[0]
+		}
+		if f == nil {
+			return 0, false
+		}
+		return f(labels)
+	}
+}
+
+// pickedStreams are the log streams a label rule picks (byLabels, as logsKeepStreams): by organization and feed,
+// their ids, which their feed's time doesn't apply to; and by the rule's time, their ids.
+type pickedStreams struct {
+	byFeed map[orgFeed][]int64
+	byKeep map[int64][]int64
+}
+
+func pickStreams(streams map[int64]streamInfo, byLabels func(org int, labels map[string]string) (int64, bool)) pickedStreams {
+	p := pickedStreams{map[orgFeed][]int64{}, map[int64][]int64{}}
+	if byLabels == nil {
+		return p
+	}
+	for id, st := range streams {
+		if st.labels["__kind"] != "" {
+			continue
+		}
+		if k, ok := byLabels(st.org, st.labels); ok {
+			of := orgFeed{orgID(st.org), st.feed}
+			p.byFeed[of] = append(p.byFeed[of], id)
+			p.byKeep[k] = append(p.byKeep[k], id)
+		}
+	}
+	return p
+}
+
+// streamInfo is what label rules look at: a stream's organization, feed and labels.
+type streamInfo struct {
+	org    int
+	feed   string
+	labels map[string]string
+}
+
+// idList is ids as a JSON array, for json_each (SQLite) and jsonb_array_elements_text (PostgreSQL).
+func idList(ids []int64) string {
+	b, _ := json.Marshal(ids)
+	return string(b)
+}
+
 // retainLogs deletes the lines, spans and profiles in ls past the time their organization's feed keeps them (keep,
-// 0 = forever), and returns, by feed, the shortest time any organization keeps its log lines, for the results cache.
-func retainLogs(ls *logStore, now int64, keep func(org int, feed, module, kind string) int64) (map[string]int64, error) {
+// 0 = forever), or a label rule keeps a stream's lines (byLabels, may be nil), and returns, by feed, the shortest time
+// any organization keeps its log lines, for the results cache.
+func retainLogs(ls *logStore, now int64, keep func(org int, feed, module, kind string) int64, byLabels func(org int, labels map[string]string) (int64, bool)) (map[string]int64, error) {
 	shortest := map[string]int64{}
+	note := func(feed string, k int64) {
+		if s, ok := shortest[feed]; k > 0 && (!ok || k < s) {
+			shortest[feed] = k
+		}
+	}
+	streams := map[int64]streamInfo{}
+	if byLabels != nil {
+		for _, st := range ls.localStreams(func(map[string]string) bool { return true }) {
+			streams[st.id] = streamInfo{st.org, st.feed, st.labels}
+		}
+	}
+	picked := pickStreams(streams, byLabels)
 	var errs []error
 	for of, module := range ls.orgFeeds() {
 		for _, kind := range streamKinds {
@@ -350,14 +498,28 @@ func retainLogs(ls *logStore, now int64, keep func(org int, feed, module, kind s
 			if k <= 0 {
 				continue
 			}
-			if s, ok := shortest[of.feed]; kind == "" && (!ok || k < s) {
-				shortest[of.feed] = k
+			if kind == "" {
+				note(of.feed, k)
 			}
 			cond, like := kindWhere(kind) // spanstore.go
-			_, err := ls.sql.Exec("DELETE FROM chunks WHERE t1 < ? AND stream IN (SELECT id FROM streams WHERE org = ? AND feed = ? AND "+cond+")",
-				(now-k)*1e9, orgID(of.org), of.feed, like)
+			args := []any{(now - k) * 1e9, orgID(of.org), of.feed, like}
+			if ids := picked.byFeed[orgFeed{orgID(of.org), of.feed}]; kind == "" && len(ids) > 0 {
+				cond += " AND id NOT IN (SELECT value FROM json_each(?))"
+				args = append(args, idList(ids))
+			}
+			_, err := ls.sql.Exec("DELETE FROM chunks WHERE t1 < ? AND stream IN (SELECT id FROM streams WHERE org = ? AND feed = ? AND "+cond+")", args...)
 			errs = append(errs, err)
 		}
+	}
+	for k, ids := range picked.byKeep {
+		if k <= 0 {
+			continue
+		}
+		for _, id := range ids {
+			note(streams[id].feed, k)
+		}
+		_, err := ls.sql.Exec("DELETE FROM chunks WHERE t1 < ? AND stream IN (SELECT value FROM json_each(?))", (now-k)*1e9, idList(ids))
+		errs = append(errs, err)
 	}
 	return shortest, errors.Join(errs...)
 }
@@ -385,7 +547,7 @@ func (s *Server) historyLoop() {
 		s.pruneAssistant(time.Now().Unix()) // assistant.go
 		if ls := s.hub.logs.Load(); ls != nil {
 			now := time.Now().Unix()
-			shortest, err := retainLogs(ls, now, s.logsKeepIn())
+			shortest, err := retainLogs(ls, now, s.logsKeepIn(), s.logsKeepStreams())
 			err = errors.Join(err, ls.retain(now, func(string, string) int64 { return 0 })) // the size limit, and streams left empty
 			if err != nil {
 				log.Printf("log store: %v", err)

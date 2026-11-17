@@ -1233,15 +1233,56 @@ func (c *logCluster) retainShared(now int64) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	// Streams a label rule picks keep their log lines for the rule's time instead of their feed's.
+	streams := map[int64]streamInfo{}
+	byLabels := c.s.logsKeepStreams()
+	if byLabels != nil {
+		rows, err := c.pgRows(ctx, "SELECT id, org, feed, labels FROM _log_streams")
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id, org int64
+			var st streamInfo
+			var labels string
+			if err := rows.Scan(&id, &org, &st.feed, &labels); err != nil {
+				rows.Close()
+				return err
+			}
+			st.org = int(org)
+			json.Unmarshal([]byte(labels), &st.labels)
+			streams[id] = st
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	picked := pickStreams(streams, byLabels)
+	gone := func(where string, args ...any) error {
+		_, err := c.pgExec(ctx, `WITH d AS (DELETE FROM _log_chunks WHERE `+where+`
+			RETURNING key) INSERT INTO _log_gone (key) SELECT DISTINCT key FROM d ON CONFLICT DO NOTHING`, args...)
+		return err
+	}
 	for _, f := range feeds {
 		for _, kind := range streamKinds {
 			if k := keep(int(f.org), f.feed, f.module, kind); k > 0 {
 				cond, like := kindWhere(kind) // spanstore.go
-				_, err := c.pgExec(ctx, `WITH d AS (DELETE FROM _log_chunks WHERE t1 < ? AND stream IN (SELECT id FROM _log_streams WHERE org = ? AND feed = ? AND `+cond+`)
-					RETURNING key) INSERT INTO _log_gone (key) SELECT DISTINCT key FROM d ON CONFLICT DO NOTHING`, (now-k)*1e9, f.org, f.feed, like)
-				if err != nil {
+				args := []any{(now - k) * 1e9, f.org, f.feed, like}
+				if ids := picked.byFeed[orgFeed{orgID(int(f.org)), f.feed}]; kind == "" && len(ids) > 0 {
+					cond += " AND id NOT IN (SELECT jsonb_array_elements_text(?::jsonb)::bigint)"
+					args = append(args, idList(ids))
+				}
+				if err := gone("t1 < ? AND stream IN (SELECT id FROM _log_streams WHERE org = ? AND feed = ? AND "+cond+")", args...); err != nil {
 					return err
 				}
+			}
+		}
+	}
+	for k, ids := range picked.byKeep {
+		if k > 0 {
+			if err := gone("t1 < ? AND stream IN (SELECT jsonb_array_elements_text(?::jsonb)::bigint)", (now-k)*1e9, idList(ids)); err != nil {
+				return err
 			}
 		}
 	}

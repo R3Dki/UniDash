@@ -207,6 +207,7 @@ Modules that declare a table in their `module.json` have every message saved in 
 - **Keep log lines for**: 30 days by default, for modules that write logs (below).
 - **Keep spans for**, **raw profiles for** and **profiles for**: 7 days, 1 day and 30 days by default (3 days, 6 hours and 7 days with the *Small* profile under *Rules*), for [traces and profiles](docs/traces.md#storage-and-retention), which the log store keeps too.
 - **Exceptions**: for one module everywhere (`system`: delete after 1 year, `logs`: log lines 90 days, `otlp`: spans 14 days) or one feed (`desk/logs`, `server/weather`), with their own times, or *Don't save* at all. A feed's exception wins over its module's.
+- **Keep log lines by label**: for some streams of a feed, a stream selector as in Explore and a time: `{feed="desk/logs", unit="noisy.service"}` for 1 day, or `{agent="solar"}` for 0 (forever, as far as the log store's disk space allows). The lines of the streams it matches are kept for that time instead of their feed's or module's, longer or shorter; the first rule that matches wins. Only labels can be matched (`unit`, `level`, a pushed line's `app`…), not fields, and lines go a chunk at a time, once the newest line in it is past the time. The audit log keeps its own time.
 
 With [organizations](docs/organizations.md#history-and-deleting-log-lines), each can have settings of its own, which its feeds then follow.
 

@@ -174,7 +174,7 @@ func TestSpanStore(t *testing.T) {
 
 	// Retention by kind: spans past Traces go, log lines stay for Logs.
 	keep := func(_ int, _, _, kind string) int64 { return map[string]int64{"": 30 * day, "span": 1}[kind] }
-	if _, err := retainLogs(ls, time.Now().Unix()+10, keep); err != nil {
+	if _, err := retainLogs(ls, time.Now().Unix()+10, keep, nil); err != nil {
 		t.Fatal(err)
 	}
 	var spanChunks, logChunks int

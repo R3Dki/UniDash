@@ -283,11 +283,77 @@ func TestOrgLogRetention(t *testing.T) {
 	if chunks(1) == 0 || chunks(2) == 0 {
 		t.Fatalf("chunks: %d in 1, %d in 2", chunks(1), chunks(2))
 	}
-	if _, err := retainLogs(ls, time.Now().Unix(), s.logsKeepIn()); err != nil {
+	if _, err := retainLogs(ls, time.Now().Unix(), s.logsKeepIn(), nil); err != nil {
 		t.Fatal(err)
 	}
 	if chunks(1) == 0 || chunks(2) != 0 {
 		t.Errorf("2 keeps lines a day, 1 the server's 30: %d in 1, %d in 2 left", chunks(1), chunks(2))
+	}
+}
+
+// TestLogRetentionByLabel: label rules keep some streams of a feed shorter or longer than the feed, for the
+// organizations that follow those settings; one with settings of its own doesn't get the server's rules.
+func TestLogRetentionByLabel(t *testing.T) {
+	s, do := orgsRig(t)
+	put := func(streams string) (int, string) {
+		return do("PUT", "/api/history/settings", "admin", `{"raw":86400,"stages":[],"delete":0,"logs":86400,"rules":{},`+
+			`"traces":604800,"rawProfiles":86400,"profiles":2592000,"streams":`+streams+`}`)
+	}
+	for _, bad := range []string{`[{"match":"{app=\"a\"} |= \"x\"","logs":3600}]`, `[{"match":"app=a","logs":3600}]`,
+		`[{"match":"{app=\"a\"}","logs":-1}]`, `[{"match":"{app=~\".*\"}","logs":3600}]`} {
+		if code, _ := put(bad); code != 400 {
+			t.Errorf("%s: %d, want 400", bad, code)
+		}
+	}
+	if code, b := put(`[{"match":"{feed=\"server/push\", app=\"short\"}","logs":3600},{"match":"{app=~\"long|short\"}","logs":0}]`); code != 204 {
+		t.Fatalf("label rules: %d %s", code, b)
+	}
+	if code, b := do("PUT", "/api/org/history", "bob", `{"raw":86400,"stages":[],"delete":0,"logs":86400,"rules":{}}`); code != 204 {
+		t.Fatalf("organization 2's own settings: %d %s", code, b)
+	}
+	twoDays, twoHours := time.Now().Add(-48*time.Hour).UnixNano(), time.Now().Add(-2*time.Hour).UnixNano()
+	for _, token := range []string{"udt_alice", "udt_bob"} {
+		var streams []string
+		for _, l := range []struct {
+			unit string
+			at   int64
+		}{{"short", twoHours}, {"long", twoDays}, {"plain", twoDays}, {"recent", twoHours}} {
+			streams = append(streams, fmt.Sprintf(`{"stream":{"job":"x","app":%q},"values":[["%d","a line"]]}`, l.unit, l.at))
+		}
+		body := `{"streams":[` + strings.Join(streams, ",") + `]}`
+		if code, b := do("POST", "/loki/api/v1/push", token, body, "Content-Type", "application/json"); code != 204 {
+			t.Fatalf("push with %s: %d %s", token, code, b)
+		}
+	}
+	ls := s.hub.logs.Load()
+	ls.sync()
+	ls.flushDue(true)
+	left := func(org int) string {
+		var out []string
+		for _, unit := range []string{"short", "long", "plain", "recent"} {
+			var n int
+			ls.sql.QueryRow(`SELECT count(*) FROM chunks c JOIN streams s ON s.id = c.stream WHERE s.org = ? AND s.labels LIKE ?`,
+				org, `%"app":"`+unit+`"%`).Scan(&n)
+			if n > 0 {
+				out = append(out, unit)
+			}
+		}
+		return strings.Join(out, " ")
+	}
+	if got := left(1) + " / " + left(2); got != "short long plain recent / short long plain recent" {
+		t.Fatalf("before: %s", got)
+	}
+	shortest, err := retainLogs(ls, time.Now().Unix(), s.logsKeepIn(), s.logsKeepStreams())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 1 follows the server's: short goes after an hour (the first rule wins), long stays (forever), plain goes after
+	// the feed's day. 2 has its own settings, without rules: only plain and long go, after its day.
+	if got := left(1) + " / " + left(2); got != "long recent / short recent" {
+		t.Errorf("after: %s", got)
+	}
+	if shortest["server/push"] != 3600 {
+		t.Errorf("shortest time for the results cache: %d", shortest["server/push"])
 	}
 }
 
