@@ -144,9 +144,19 @@ var rcvPorts = map[string][][3]string{
 }
 
 func receiveCmd(args []string) {
+	if len(args) > 0 && args[0] == "mqtt" { // mqtt.go and snmp_trap.go: for devices
+		receiveMQTT(args[1:])
+		return
+	}
+	if len(args) > 0 && args[0] == "snmptrap" {
+		receiveSNMPTrap(args[1:])
+		return
+	}
 	if len(args) == 0 || rcvDefaults[args[0]][0] == "" {
 		fmt.Fprintln(os.Stderr, "usage: unidash receive syslog|loki|otlp|zipkin|jaeger|pyroscope [-listen ADDR] [-grpc ADDR] [-compact ADDR] [-binary ADDR] [-key SECRET] [-tls-cert FILE -tls-key FILE] [-labels a,b,c] "+
-			"[-max-items N] [-max-output MB] [-reading N] [-decoding N] [-body-time 30s] [-idle 5m] [-host-conns N]")
+			"[-max-items N] [-max-output MB] [-reading N] [-decoding N] [-body-time 30s] [-idle 5m] [-host-conns N]\n"+
+			"       unidash receive mqtt [-broker URL | -listen :1883] [-topic T]... (unidash receive mqtt -h lists its flags)\n"+
+			"       unidash receive snmptrap [-listen :1162] [-users FILE]")
 		os.Exit(2)
 	}
 	kind, def := args[0], rcvDefaults[args[0]]

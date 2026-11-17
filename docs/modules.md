@@ -945,6 +945,142 @@ of its own and prints the `curl` line that pushes to it, so you can push as a de
 { "name": "converts a reading", "pushes": [{ "body": { "w": 5 } }, { "query": { "w": "6" } }], "expect": { "values": { "w": 6 } } }
 ```
 
+## Talking to devices
+
+Smart plugs, meters, inverters, UPSes, switches and printers can't run an agent, but they speak MQTT, Modbus or SNMP,
+and so does `$UNIDASH_BIN`: a module can read and control them with a shell script and nothing else installed. Each
+command prints JSON, one line per message or value, which the module prints on as its messages (with a `table`, and
+`history.key` when lines are about several things, to keep them).
+
+Secrets never go on the command line, where any user on the machine can read them (see
+[Talking to UniDash](#talking-to-unidash)): passwords and communities come from the source's settings, as
+`$SETTING_PASSWORD`, `$SETTING_COMMUNITY` and the like, or from files. For an organization's sources
+(`UNIDASH_OUTBOUND=restricted`), the commands that connect out refuse the server's own and internal addresses, as the
+probe does ([Security](security.md#outbound-requests)).
+
+### MQTT
+
+`$UNIDASH_BIN receive mqtt` prints every message it gets as one line:
+
+```json
+{"time": "2026-11-17T10:00:00.123Z", "topic": "shellies/plug1/relay/0/power", "qos": 0, "retain": false, "payload": 12.5}
+```
+
+`payload` is the message as JSON when it is JSON (`12.5`, `{"on": true}`), else as text (`on`); a message that isn't
+text comes as `payload_base64` instead. `retain` says the broker kept it from before. `-topic` chooses the topics
+printed, with `+` for one level and `#` for the rest (`shellies/+/relay/#`); repeat it for more. The default is `#`,
+every topic but those starting with `$`.
+
+It works in two ways:
+
+- **With a broker of your own** (Mosquitto, Home Assistant's, EMQX): `-broker mqtt://host:1883`, or
+  `mqtts://host:8883` for TLS, subscribes to the `-topic`s and follows them, connecting again when the broker goes
+  away: after a second, then longer, up to a minute. `-username` (default `$SETTING_USERNAME`) with its password in
+  `$SETTING_PASSWORD` logs in; a password in the URL is refused. `-client-id` (default `unidash-` and random letters),
+  `-clean=false` (the broker keeps QoS 1 and 2 messages while UniDash is away; needs `-client-id`), `-qos` (the highest
+  QoS taken, default 1) and `-keepalive` (1m). For TLS, `-ca FILE` trusts a broker's own certificate authority,
+  `-insecure` doesn't check its certificate, and `-tls-cert`/`-tls-key` give a client certificate to brokers that ask.
+- **As the broker** devices connect to: without `-broker` it listens on `-listen` (`:1883`) as a small but complete
+  MQTT 3.1.1 broker (3.1 too; MQTT 5 clients are told to use 3.1.1, and do). Devices publish to it, and can subscribe
+  to it for commands: QoS 0, 1 and 2, retained messages, wills (a device's last word when it drops off without saying
+  goodbye), and sessions kept for clients that come back with a clean session off, with the QoS 1 and 2 messages
+  they missed, and those they hadn't acknowledged sent again. A client connecting with the id of one connected takes
+  its place, without the old connection's will; a session another user made isn't taken (the client is refused, as
+  for an id it may not have). Users who may connect are `name:password` lines in `$SETTING_USERS`
+  (a setting with `"lines": true` and `"secret": true`), or in a file given with `-users`; without any, anyone who
+  reaches the port may connect, so limit that with a firewall or the listen address. `-tls-cert`/`-tls-key` serve
+  TLS on the port. Everything is kept in memory, as Mosquitto does by default: retained messages and kept sessions are
+  gone after a restart.
+
+**What clients may cost the broker** is bounded, as anyone who reaches its port may connect: `-max-conns` (1024)
+clients at once, and as many sessions kept for clients away (the oldest go first); `-host-conns` (64) from one
+address; `-max-size` (1024 KB) a message, past which the connection is closed; `-idle` (5m) without a packet, or the
+client's keepalive and a half if shorter, and to connect in (30 seconds at most); `-max-subs` (1000) subscriptions of a
+client; `-inflight` (32) QoS 1 and 2 messages to or from a client not yet acknowledged; `-queue` (1000) messages
+waiting for a slow client or one away, past which new ones to it are dropped; and `-max-memory` (128 MB) for all
+messages kept, retained or waiting, each counted once however many clients wait for it. A client that doesn't take
+what's sent to it within 30 seconds is let go. What goes over says so in the source's log, once a minute.
+
+`$UNIDASH_BIN mqtt publish [-broker URL] [-qos 0|1|2] [-retain] TOPIC MESSAGE` sends one message and, for QoS 1 and 2,
+waits until the broker has it: a module's action, like switching a plug. A MESSAGE of `-` is read from stdin. It takes
+the same `-username`, `$SETTING_PASSWORD`, `-client-id`, `-ca`, `-insecure` and `-tls-cert`/`-tls-key`, and `-timeout`
+(10s). The broker defaults to `mqtt://localhost:1883`, a `receive mqtt` broker on the same machine. When the broker
+refuses or doesn't answer, it says why and exits 1.
+
+```sh
+"$UNIDASH_BIN" mqtt publish -broker "$SETTING_BROKER" -qos 1 "shellies/$ARG_PLUG/relay/0/command" "$ARG_STATE"
+```
+
+### Modbus TCP
+
+`$UNIDASH_BIN modbus read [flags] HOST[:502]` reads coils, discrete inputs, holding or input registers (`-kind coil`,
+`discrete`, `holding` or `input`; default `holding`) from `-address` and prints one line per value:
+
+```json
+{"address": 100, "value": 230.1}
+```
+
+`-address` is 0 to 65535, as sent: manuals often count from 1, or from 40001 for holding registers, so register 40001
+is address 0. `-count` is how many values (default 1). Registers hold `-type` values: `u16` (default), `s16`, `u32`,
+`s32`, `u64`, `s64`, `f32`, `f64`, or `string` (`-count` registers, 2 characters each, trailing spaces and zeros cut).
+Values over 16 bits take 2 or 4 registers, high word first unless `-word-order little`, and each register has its high
+byte first unless `-byte-order little`; the device's manual says which (floats with their words swapped are common).
+`-scale 0.1` multiplies what's read, so a register of 2301 decivolts reads `230.1`. A float a meter sends as NaN, for
+a reading it doesn't have, is `null`. Coils and discrete inputs are `true` or `false`. A read takes up to 125 registers
+or 2000 bits, as Modbus allows.
+
+`$UNIDASH_BIN modbus write [flags] HOST[:502] VALUE...` writes coils (`-kind coil`: `1`, `0`, `on`, `off`, `true` or
+`false`) or holding registers (the default: values of `-type`, divided by `-scale`) from `-address`: one with the
+function for one, several with the function for several, and `-multiple` writes one with the function for several,
+which some devices insist on. It prints nothing and exits 0 once the device confirms the write.
+
+Both take `-unit` (1: the device behind a gateway), `-timeout` (3s to connect, and for each answer) and `-retries` (1:
+asked again on a new connection when no answer comes). A device's refusal shows as its exception, explained, like
+`the device answered exception 2, illegal data address: …`, and isn't asked again.
+
+### SNMP
+
+`$UNIDASH_BIN snmp get|walk|set [flags] HOST[:161] …` asks an SNMP agent: `get OID…` the values of numeric OIDs,
+`walk [OID]` every value below one (default `1.3.6.1.2.1`, all of MIB-2), and `set OID TYPE VALUE…` changes values
+and prints what the agent answers. Set's types are `int`, `uint`, `counter`, `timeticks`, `ip`, `oid`, `string` and
+`hex`, or Net-SNMP's letters `i`, `u`, `c`, `t`, `a`, `o`, `s` and `x`. Each value is a line, with its type:
+
+```json
+{"oid": "1.3.6.1.2.1.1.3.0", "type": "timeticks", "value": 123456}
+{"oid": "1.3.6.1.2.1.2.2.1.6.1", "type": "octets", "hex": "001122334455"}
+```
+
+Types are `int`, `octets` (text as `value`, or `hex` when it isn't text, like a MAC address), `oid`, `ip`,
+`counter32`, `gauge32`, `timeticks` (hundredths of a second), `counter64`, `opaque` (as `hex`), `null`, and
+`nosuchobject`, `nosuchinstance` or `endofmibview` for what the agent doesn't have. With `table` columns `oid` and
+`value`, and `"history": {"key": ["oid"]}`, each OID keeps its own history.
+
+`-v` is `1`, `2c` (default) or `3`. v1 and v2c send the community in `$SETTING_COMMUNITY` (default `public`). v3 logs in
+as `-user` (default `$SETTING_USER`) with the passwords in `$SETTING_AUTH_PASSWORD` and `$SETTING_PRIV_PASSWORD`, 8
+characters at least: `-auth` is `MD5`, `SHA` (default), `SHA224`, `SHA256`, `SHA384` or `SHA512`, `-priv` is `DES` or
+`AES` (default; AES-128), and `-level` is `noAuthNoPriv`, `authNoPriv` or `authPriv`, by default as the passwords
+given. It finds the agent's engine id and clock by itself; `-context` names a context. A walk asks `-max-repetitions`
+(10) values at once on v2c and v3, one at a time on v1. `-timeout` (2s) and `-retries` (1) bound each request. What
+goes wrong is said plainly: the agent's error (`noSuchName for 1.3.6.1…`, `notWritable`), a v3 user it doesn't know,
+a wrong digest (check the auth protocol and password) or what it couldn't decrypt (the privacy ones).
+
+`$UNIDASH_BIN receive snmptrap [-listen :1162]` prints the traps sent to it, one line each:
+
+```json
+{"time": "2026-11-17T10:00:00Z", "from": "10.0.0.9", "version": "2c", "type": "trap", "trap_oid": "1.3.6.1.6.3.1.1.5.3",
+ "uptime": 4200, "vars": [{"oid": "1.3.6.1.2.1.2.2.1.1.3", "type": "int", "value": 3}]}
+```
+
+v1 traps add `enterprise`, `agent`, `generic` and `specific`, with their `trap_oid` made as for v2 (RFC 3584). v2c
+informs print with `"type": "inform"` and are answered, so the sender stops sending them again. It takes every
+community, or only those in `$SETTING_COMMUNITY`, separated by commas. v3 traps come from the users in
+`$SETTING_USERS` or a file given with `-users`, one a line: the name, then the auth protocol and password, then the
+privacy protocol and password (passwords without spaces), like `nms SHA256 auth-password AES priv-password`. Each
+must send at its level; its traps are checked and decrypted with its keys for the sender's engine id, and one older
+than the latest from that engine is refused as a replay. v3 informs aren't taken. Port 162, the usual one, needs root:
+point devices at 1162, or forward the port. What it can't take is said in the source's log, at most once a minute;
+who may send is up to a firewall or the listen address.
+
 ## Checking and testing
 
 `unidash module check [-strict] DIR...` reads each module without running it, by the rules the server loads modules

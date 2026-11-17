@@ -61,6 +61,12 @@ func Main() {
 		pipeCmd(args)
 	case "probe":
 		probeCmd(args)
+	case "mqtt":
+		mqttCmd(args)
+	case "modbus":
+		modbusCmd(args)
+	case "snmp":
+		snmpCmd(args)
 	case "load":
 		loadCmd(args)
 	case "module":
@@ -105,6 +111,16 @@ func usage() {
                  inside a log module: follows every Docker or Podman container's logs
   unidash receive syslog|loki|otlp [-listen ADDR] [-key KEY] [-labels a,b] [-tls-cert F -tls-key F]
                  inside a log module: takes logs pushed to it (syslog, Loki push, OpenTelemetry)
+  unidash receive mqtt [-broker mqtt://HOST:1883 | -listen :1883] [-topic T]...
+                 prints MQTT messages as JSON lines: from the user's broker, or as a broker itself
+  unidash receive snmptrap [-listen :1162] [-users FILE]
+                 prints SNMP traps and informs as JSON lines
+  unidash mqtt publish [-broker URL] [-qos 0|1|2] [-retain] TOPIC [MESSAGE|-]
+                 publishes one MQTT message, for module actions ($SETTING_PASSWORD)
+  unidash modbus read|write [-unit 1] [-kind holding|input|coil|discrete] [-address N] HOST[:502] ...
+                 reads or writes a Modbus TCP device's registers and coils (docs/modules.md)
+  unidash snmp get|walk|set [-v 1|2c|3] HOST[:161] OID...
+                 asks an SNMP agent ($SETTING_COMMUNITY, or v3's user and passwords)
   unidash pipe [-config FILE | -stages JSON]
                  inside a log module: parses, labels, drops, redacts and rate-limits log entries
   unidash probe [-checks JSON] [-once]

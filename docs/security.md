@@ -403,8 +403,9 @@ Off by default; see [Organizations and limits](organizations.md).
 
 An organization's admin sets up its server sources, which run on the server's own host and network. So that they
 can't use it to reach inside, a server source of an organization other than the main one runs with
-`UNIDASH_OUTBOUND=restricted`: the built-in probe (`unidash probe`: http, steps, tcp, cert, dns servers and ping) and
-load tests (`unidash load`) then refuse to connect to this server's own addresses, loopback, unspecified and
+`UNIDASH_OUTBOUND=restricted`: the built-in probe (`unidash probe`: http, steps, tcp, cert, dns servers and ping),
+load tests (`unidash load`) and the device commands (`unidash receive mqtt -broker`, `unidash mqtt publish`,
+`unidash modbus` and `unidash snmp`) then refuse to connect to this server's own addresses, loopback, unspecified and
 link-local addresses (`169.254.0.0/16`, `fe80::/10`, which includes the clouds' metadata service at
 `169.254.169.254`) and the metadata addresses outside those (`fd00:ec2::254`, `100.100.100.200`). The address is
 checked after DNS, as each connection is made, so a name or a redirect can't lead there. Private networks aren't
