@@ -30,6 +30,7 @@ schema_config:
         prefix: index_
         period: 24h
 ingester:
+  flush_check_period: 2s # flushed chunks leave memory at the next check (default 30s), which each fill part waits for
   lifecycler:
     min_ready_duration: 0s # ready at once after a restart (default 15s): the benchmark restarts it before each query
   wal:

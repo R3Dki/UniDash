@@ -440,13 +440,17 @@ func (o *orch) phaseIngest(r *Result, step time.Duration) {
 			break
 		}
 		r.MaxRate = rate
+		if flat {
+			r.MaxRate = s.Achieved
+		}
 	}
 	o.remove()
 }
 
 // fillSlices is how many parts the fill's day goes in: the server cuts its chunks after each, as it would cut them
 // within about an hour running live (Loki at 2 hours, UniDash at 15 minutes), so neither has day-long chunks that
-// every hour of a query reads again. The quick run, with a third of the data, cuts them every 4 hours or so.
+// every hour of a query reads again (Loki splits even a day-long query by the hour, each part reading every chunk
+// that overlaps it). The quick run, with a third of the data, cuts them every 4 hours or so.
 func (o *orch) fillSlices() int { return map[bool]int{false: 6, true: 26}[o.full] }
 
 func (o *orch) phaseFill(r *Result) {
@@ -499,11 +503,14 @@ func (o *orch) phaseFill(r *Result) {
 		total.Lines, float64(total.Bytes)/1e9, total.Seconds, total.LinesPerSec, total.MBps, total.Needles, total.Retries, total.Errors, total.ErrSample)
 	t1 := time.Now()
 	if o.t.Loki { // Loki keeps chunks in memory (and its WAL) until they're full or old: write them out first
-		o.lokiFlush(true)
+		o.lokiFlush(o.full) // the quick run doesn't wait for a WAL checkpoint: its disk leaves the WAL out instead
 	}
 	docker("stop", "-t", "900", srvName) // UniDash writes every head as chunks on a clean stop
 	r.Flush = time.Since(t1).Seconds()
 	r.Disk = diskUsage()
+	if o.t.Loki && !o.full { // what's in its WAL is in chunks too now, and a checkpoint would drop it
+		r.Disk["total"] -= r.Disk["wal"]
+	}
 	if !o.t.Loki {
 		r.Disk["logs.sqlite used"] = sqliteUsed("/d/logs.sqlite")
 	}

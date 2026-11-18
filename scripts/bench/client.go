@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -191,8 +192,8 @@ func (p *pushStats) add(q *pushStats) {
 }
 
 // push sends one request; the error says why it didn't go in.
-func push(base string, auth func(*http.Request), body []byte) (time.Duration, error) {
-	req, _ := http.NewRequest("POST", base+"/loki/api/v1/push", bytes.NewReader(body))
+func push(ctx context.Context, base string, auth func(*http.Request), body []byte) (time.Duration, error) {
+	req, _ := http.NewRequestWithContext(ctx, "POST", base+"/loki/api/v1/push", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/x-protobuf")
 	auth(req)
 	t0 := time.Now()
@@ -246,6 +247,9 @@ type ingestResult struct {
 func ingest(base string, auth func(*http.Request), rate float64, dur time.Duration, workers int, seed int64) ingestResult {
 	start := time.Now()
 	deadline := start.Add(dur)
+	// a server that stalls (Loki at its memory limit, say) mustn't stretch the step: a push still out 10 s after it is an error
+	pushCtx, cancel := context.WithDeadline(context.Background(), deadline.Add(10*time.Second))
+	defer cancel()
 	st, _ := senders(workers, seed, func(_ int, g *gen, share float64, st *pushStats) {
 		per := rate * share // this sender's lines a second
 		var b batch
@@ -268,7 +272,7 @@ func ingest(base string, auth func(*http.Request), rate float64, dur time.Durati
 			t := max(time.Now().UnixNano(), last+1)
 			body := b.pushRequest(g.all, func(i int) int64 { return t + int64(i) })
 			last = t + int64(len(b.lines))
-			d, err := push(base, auth, body)
+			d, err := push(pushCtx, base, auth, body)
 			st.Pushes++
 			st.lat = append(st.lat, float64(d.Microseconds())/1000)
 			if err != nil {
@@ -338,7 +342,7 @@ func fill(base string, auth func(*http.Request), size int64, span time.Duration,
 			}
 			body := b.pushRequest(g.all, nil)
 			for try := 0; ; try++ {
-				d, err := push(base, auth, body)
+				d, err := push(context.Background(), base, auth, body)
 				st.Pushes++
 				st.lat = append(st.lat, float64(d.Microseconds())/1000)
 				if err == nil {
@@ -522,7 +526,7 @@ func tailTest(base, kind, token string, auth func(*http.Request), query string, 
 			t := max(time.Now().UnixNano(), last+1)
 			body := b.pushRequest(g.all, func(i int) int64 { return t + int64(i) })
 			last = t + int64(len(b.lines))
-			if _, err := push(base, auth, body); err != nil {
+			if _, err := push(context.Background(), base, auth, body); err != nil {
 				st.Errors++
 				st.ErrSample = err.Error()
 			}

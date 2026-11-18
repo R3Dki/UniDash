@@ -27,10 +27,13 @@ In short, after both rounds:
 | clean stop after the fill | 1 s | 80 to 120 s |
 
 Where Loki was still ahead after the second round: a query asked again (its results cache answered in a
-millisecond, UniDash counted again), CPU per pushed line (it uses less, but memory stops it first), and disk for
-lines under a day old, which UniDash kept in a faster, bigger format for a day. All three were then built, and
-clusters got the single-server query gains: see [what's next](#where-loki-is-still-ahead-and-whats-next) and the
-[third round](#third-round-queries-asked-again-and-clusters).
+millisecond, UniDash counted again), CPU per pushed line, and disk for lines under a day old, which UniDash kept in a
+faster, bigger format for a day. All three were then built, and clusters got the single-server query gains (the
+[third round](#third-round-queries-asked-again-and-clusters) and [what's next](#where-loki-is-still-ahead-and-whats-next)).
+[Quick runs on 2026-11-18](#the-server-round-measured-quick-runs) measured them: UniDash now takes less disk than
+Loki (318 against 321 MB on the server class), answers a count asked again in 3 ms (Loki 380 ms), and pushes 30%
+more lines a second than before; a metric query asked for the first time got slower (0.9 s instead of 0.5 on the
+server class, against Loki's 5.6 s), as chunks older than two hours are now deflate.
 
 ### Server class: 4 CPUs, 4 GB, 3 GB of lines
 
@@ -432,6 +435,55 @@ the same desktop; the Docker runs haven't been repeated since.
     server), but Go's database pool kept 2 idle connections, so every read past those opened a new one (18% of a
     cluster query's CPU). The log store keeps as many as a query reads at once.
 
+## The server round, measured: quick runs
+
+Measured on 2026-11-18 with the [quick run](#how-to-rerun) (a third of the data, one ingest step pushing as fast as
+the server takes lines), after the third round and the [disk and CPU changes](#where-loki-is-still-ahead-and-whats-next)
+were built. Quick runs use less data than the tables above, so their numbers only compare with each other. *Before*
+is the same quick run on the code before this round (it shared the machine with other work; the load stayed under
+6).
+
+**UniDash, before and after** (cold / warm ms for queries):
+
+| | server class, before | after | Pi-class, before | after |
+|---|---|---|---|---|
+| ingest *safe*, lines/s | 359,000 | 414,000 | 140,000 | 160,000 |
+| ingest *fast*, lines/s | 646,000 | 844,000 | 166,000 | 214,000 |
+| an hour's lines at a time (the fill), lines/s | 813,000 | 962,000 | 342,000 | 442,000 |
+| on disk | 416 MB | 318 MB | 139 MB | 107 MB |
+| `\|= "error"` over a day | 165 / 124 | 136 / 97 | 158 / 175 | 155 / 115 |
+| regex over a day | 640 / 629 | 579 / 543 | 817 / 801 | 668 / 687 |
+| one rare id over a day | 83 / 85 | 74 / 46 | 78 / 71 | 73 / 69 |
+| count by level over a day | 509 / 131 | **907 / 4** | 630 / 266 | **1,361 / 3** |
+| topk rate over a day | 532 / 124 | **900 / 3** | 651 / 270 | **1,386 / 2** |
+
+A metric query asked again now answers from its kept counts in 2 to 4 ms. Asked for the first time it got slower:
+chunks older than *Fast chunks for* (two hours on a server, one on a Pi) are deflate now, which reads at about a
+third of LZ4's speed, so counting every line of the day takes 0.9 s instead of 0.5 (Pi-class 1.4 s instead of 0.6).
+A longer *Fast chunks for* trades disk back for that speed.
+
+**UniDash against Loki** (the latest quick runs, cold / warm ms for queries):
+
+| | UniDash, server class | Loki | UniDash, Pi-class | Loki |
+|---|---|---|---|---|
+| ingest for 20 s, lines/s | 498,000 *safe*, 844,000 *fast*, at 2.2 to 2.6 GB | 863,000, holding it all in memory: 4,065 MB of its 4 GB | 157,000 *safe*, 212,000 *fast*, at 440 to 600 MB | 63,000 with 166 errors, then killed for memory |
+| the fill, lines/s | 992,000 | 883,000 | 464,000 | 355,000 |
+| on disk | 318 MB | 321 MB | 107 MB | 109 MB |
+| clean stop after the fill | 1 s | 7 s | 1 s | 9 s |
+| `\|= "error"` over a day | 143 / 103 | 512 / 2,244 | 140 / 158 | 5,718 / 1,802 |
+| regex over a day | 582 / 552 | 2,293 / 4,078 | 709 / 692 | 8,006 / 9,079 |
+| json `status >= 500` over a day | 129 / 94 | 176 / 161 | 89 / 162 | 197 / 204 |
+| one rare id over a day | 75 / 54 | 4,345 / 2,125 | 76 / 70 | 5,226 / 2,231 |
+| count by level over a day | 940 / 3 | 5,599 / 378 | 1,383 / 3 | 6,073 / 200 |
+| topk rate over a day | 907 / 3 | 5,307 / 403 | 1,384 / 3 | 6,332 / 204 |
+| 10 live tails | every line, p99 3 ms | 89% of lines, p99 497 ms | every line, p99 5 ms | 79% of lines, p99 498 ms |
+| idle with the data, the process's own memory | 125 MB | 475 MB | 66 MB | 486 MB |
+
+On these runs Loki is ahead on nothing measured. Its 20 seconds of server-class ingest look as fast as UniDash's
+*fast*, but it took them by holding every line in memory, at its limit; the long run's ramp, which pushes for
+minutes, shows where that ends (killed at 200,000 lines a second). UniDash wrote them to disk as they came (with
+*safe*, synced before each push was answered).
+
 ## Before and after
 
 UniDash's numbers before any change, after both rounds, and after the first round alone (for the classes and modes that
@@ -609,6 +661,11 @@ The first round alone:
 
 ## Where Loki is still ahead, and what's next
 
+Items 1 to 3 below were measured in [quick runs](#the-server-round-measured-quick-runs) on 2026-11-18: on them Loki
+is ahead on nothing. What's left to make faster is UniDash's own: metric queries asked for the first time, which read
+deflate chunks at about a third of LZ4's speed now (a faster decoder, or *Fast chunks for* chosen per stream), charts
+of values (`unwrap`) asked again, and the kept counts in clusters.
+
 The eight changes the first round ranked are built (above). What the last run still shows:
 
 1. **Queries asked again.** Loki answers a repeated metric query from its results cache in 1 to 10 ms; UniDash counted
@@ -766,15 +823,19 @@ go run ./scripts/bench report -full               # its tables, from ~/.cache/un
 ```
 
 **The quick run** is for checking a change: it measures `unidash-safe` and `unidash-fast` on both classes with a
-third of the data (1 GB for the server class, 0.3 GB for the Pi class, cut in 6 parts instead of 26). Instead of
-the ramp, ingest is one 20-second step with every sender pushing its next batch as soon as the last is answered;
-the lines it took are counted over those 20 seconds plus the time the server then took to finish writing them,
-so a server that only buffers doesn't look faster than it is. `unidash-fast` only runs that step, since the two
-differ only in how pushes are written. The empty server's idle use is measured before the step. Queries are one of
-each kind over the whole day (`|= "error"`, regex, json, needle, count by level, topk rate), each after a restart,
-3 runs; live tails are one step of 10 clients for 15 seconds; idle use is measured over 10 seconds after 10 of
-quiet. It doesn't wait for the host to be quiet: it says when the load was high, and the results keep it. Its
-numbers are on less data than the long run's, so compare quick runs with quick runs.
+third of the data (1 GB for the server class, 0.3 GB for the Pi class), cut in 6 parts instead of 26 (Loki splits
+even a day-long query by the hour, and each hour reads every chunk that overlaps it, so chunks a whole day long would
+make it read the day many times over). Loki checks for flushed chunks to free every 2 seconds instead of 30, so a
+part's flush doesn't wait for its next check; it only changes when Loki frees memory. Instead of the ramp, ingest is one 20-second step with every sender pushing its next batch as soon as the
+last is answered; the lines it took are counted over those 20 seconds plus the time the server then took to finish
+writing them, so a server that only buffers doesn't look faster than it is, and a push still out 10 seconds after
+the step counts as an error, so a server that stalls doesn't stretch it. `unidash-fast` only runs that step, since
+the two differ only in how pushes are written. The empty server's idle use is measured before the step. Queries are
+one of each kind over the whole day (`|= "error"`, regex, json, needle, count by level, topk rate), each after a
+restart, 3 runs; live tails are one step of 10 clients for 15 seconds; idle use is measured over 10 seconds after 10
+of quiet. Loki's disk leaves out its WAL, which by then holds only lines already in its chunks, instead of waiting
+for a checkpoint to empty it. It doesn't wait for the host to be quiet: it says when the load was high, and the
+results keep it. Its numbers are on less data than the long run's, so compare quick runs with quick runs.
 
 `-targets` takes `unidash-safe`, `unidash-fast` and `loki`; `-classes` `server` and `pi`; `-phases` `ingest`,
 `fill`, `query`, `tail`, `profile` and `idle` (query, tail and profile use the data fill left on the volume). `-gb`
