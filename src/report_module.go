@@ -61,20 +61,35 @@ func checkLayout(list []map[string]any, depth int) error {
 	return nil
 }
 
-// feedData for a module widget: its messages, oldest first, with their times when they say, and its history.
+// feedData for a module widget: its messages, oldest first, with their times when they say, its history, and its
+// options and choices.
 type modData struct {
-	msgs  []any
-	times []int64 // ms, 0 when a message doesn't say
-	hist  map[string][][2]float64
-	from  int64
-	to    int64
-	logs  bool // a log module: messages are lines
+	msgs    []any
+	times   []int64 // ms, 0 when a message doesn't say
+	hist    map[string][][2]float64
+	keyed   map[string][]keyedPoints // a field's history split by the values of its table's history keys
+	keyVals map[string][]string      // every value each history key had (/api/history with keys)
+	from    int64
+	to      int64
+	logs    bool           // a log module: messages are lines
+	opts    map[string]any // its options and choices, by key (setOpts): opt.<key> in its layout
+	decls   []WidgetOption // the options and choices they are
+}
+
+// keyedPoints are a field's points for one value of its history keys: key holds them by their fields
+// (filesystems/mount), short by their columns (mount), for labels.
+type keyedPoints struct {
+	field string // as /api/history names it: used{"filesystems/mount":"/"}
+	key   map[string]string
+	short map[string]any
+	pts   [][2]float64
 }
 
 // newModData is a widget's data from its feed's kept messages, oldest first, and its history as /api/history answers
-// it (nil for none): the messages' times from their ts, time or t, a log module's lines in time order.
+// it (nil for none), with keys or without: the messages' times from their ts, time or t, a log module's lines in time
+// order.
 func newModData(msgs []any, history []byte, from, to int64, logs bool) *modData {
-	md := &modData{from: from, to: to, logs: logs, hist: map[string][][2]float64{}}
+	md := &modData{from: from, to: to, logs: logs, hist: map[string][][2]float64{}, keyed: map[string][]keyedPoints{}, opts: map[string]any{}}
 	for _, msg := range msgs {
 		t := int64(0)
 		if obj, ok := msg.(map[string]any); ok {
@@ -104,17 +119,355 @@ func newModData(msgs []any, history []byte, from, to int64, logs bool) *modData 
 			T float64              `json:"t"`
 			V map[string][]float64 `json:"v"`
 		} `json:"points"`
+		Keys map[string][]string `json:"keys"`
 	}
 	if history != nil && json.Unmarshal(history, &h) == nil {
+		keyed := map[string][][2]float64{}
 		for _, p := range h.Points {
 			for f, v := range p.V {
-				if len(v) > 0 {
+				switch {
+				case len(v) == 0:
+				case strings.Contains(f, "{"):
+					keyed[f] = append(keyed[f], [2]float64{p.T * 1000, v[0]})
+				default:
 					md.hist[f] = append(md.hist[f], [2]float64{p.T * 1000, v[0]})
 				}
 			}
 		}
+		for _, f := range slices.Sorted(maps.Keys(keyed)) {
+			name, key := pointField(f)
+			short := map[string]any{}
+			for k, v := range key {
+				if _, col, ok := strings.Cut(k, "/"); ok {
+					k = col
+				}
+				short[k] = v
+			}
+			md.keyed[name] = append(md.keyed[name], keyedPoints{f, key, short, keyed[f]})
+		}
+		md.keyVals = h.Keys
 	}
 	return md
+}
+
+// get reads a path: opt.<key> from the options and choices, anything else from the latest message.
+func (md *modData) get(path string) (any, bool) {
+	if rest, ok := strings.CutPrefix(path, "opt."); ok {
+		return lookup(md.opts, strings.Split(rest, "."))
+	}
+	return lookup(md.latest(), strings.Split(path, "."))
+}
+
+// widgetKind is the module's widget a card shows: the one it names, else the first.
+func widgetKind(m *Manifest, kind string) *WidgetKind {
+	i := slices.IndexFunc(m.Widgets, func(k WidgetKind) bool { return k.Name == kind })
+	if i < 0 && len(m.Widgets) > 0 {
+		i = 0
+	}
+	if i < 0 {
+		return nil
+	}
+	return &m.Widgets[i]
+}
+
+// optItem is one entry of an option's list: its value and what it shows.
+type optItem struct {
+	value any
+	text  string
+}
+
+// optList is what an option or choice offers: its fixed list, or the values in the latest message's array (each
+// element's value path, shown by its text template), or those a history key has had, up to maxRowsPerTable.
+func (md *modData) optList(d *WidgetOption) (out []optItem) {
+	if len(d.Options) > 0 {
+		for _, it := range d.Options {
+			v, l, _ := optionItem(it)
+			out = append(out, optItem{v, l})
+		}
+		return out
+	}
+	var list []any
+	if key, ok := strings.CutPrefix(d.From, "history:"); ok {
+		col := key[strings.Index(key, "/")+1:]
+		for _, v := range md.keyVals[key] {
+			list = append(list, map[string]any{col: v})
+		}
+		d = &WidgetOption{Value: col, Text: d.Text}
+	} else if d.From != "" {
+		v, _ := lookup(md.latest(), strings.Split(d.From, "."))
+		list, _ = v.([]any)
+	}
+	seen := map[string]bool{}
+	for _, el := range list {
+		v := el
+		if d.Value != "" {
+			v, _ = lookup(el, strings.Split(d.Value, "."))
+		}
+		if !scalar(v) || seen[fmtRaw(v)] || len(out) == maxRowsPerTable {
+			continue
+		}
+		s := fmtRaw(v)
+		seen[s] = true
+		out = append(out, optItem{s, s})
+		if d.Text != "" {
+			out[len(out)-1].text = fillTpl(d.Text, el)
+		}
+	}
+	return out
+}
+
+// setOpts works out the widget's options and choices from values (the card's options, a viewer's choices over them):
+// one it can't have takes its default (for a list from the data, a value that's no longer there too), and without a
+// default a list's first item, none of a multiple one, no number, empty text or off.
+func (md *modData) setOpts(decls []WidgetOption, values map[string]any) {
+	md.decls, md.opts = decls, map[string]any{}
+	for i := range decls {
+		d := &decls[i]
+		var vals []string
+		items := md.optList(d)
+		for _, it := range items {
+			vals = append(vals, fmtRaw(it.value))
+		}
+		v, ok := values[d.Key]
+		switch {
+		case ok && optionFits(d, v, vals):
+		case d.Default != nil:
+			v = d.Default
+		case d.Multiple:
+			v = []any{}
+		case d.Type == "bool":
+			v = false
+		case d.Type == "text":
+			v = ""
+		case d.Type == "" && len(items) > 0:
+			v = items[0].value
+		default:
+			v = nil
+		}
+		md.opts[d.Key] = v
+	}
+}
+
+// optLabel is the label of value in the fixed list of the option at path (opt.<key>), or "".
+func (md *modData) optLabel(path, value string) string {
+	key, _ := strings.CutPrefix(path, "opt.")
+	for i := range md.decls {
+		if d := &md.decls[i]; d.Key == key && len(d.Options) > 0 {
+			for _, it := range md.optList(d) {
+				if fmtRaw(it.value) == value {
+					return it.text
+				}
+			}
+		}
+	}
+	return ""
+}
+
+var optRe = regexp.MustCompile(`\{opt\.([\w.@-]+)(?:\|(\w+))?\}`)
+
+// withOpts is v with each {opt.key} (or {opt.key|format}) in its texts replaced by that option's value, as it is (a
+// list's joined by ", ") or in that format, so an option can pick what a path reads ("gpus.{opt.gpu}.busy") as well as
+// what a text says. A missing one is —.
+func (md *modData) withOpts(v any) any {
+	switch x := v.(type) {
+	case string:
+		if !strings.Contains(x, "{opt.") {
+			return x
+		}
+		return optRe.ReplaceAllStringFunc(x, func(m string) string {
+			sub := optRe.FindStringSubmatch(m)
+			o, ok := lookup(md.opts, strings.Split(sub[1], "."))
+			list, isList := o.([]any)
+			switch {
+			case !ok || o == nil:
+				return "—"
+			case sub[2] != "":
+				return formatAs(o, sub[2])
+			case isList:
+				parts := make([]string, len(list))
+				for i, it := range list {
+					parts[i] = fmtRaw(it)
+				}
+				return strings.Join(parts, ", ")
+			}
+			return fmtRaw(o)
+		})
+	case []any:
+		out := make([]any, len(x))
+		for i := range x {
+			out[i] = md.withOpts(x[i])
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, y := range x {
+			out[k] = md.withOpts(y)
+		}
+		return out
+	}
+	return v
+}
+
+// shows says whether an element is drawn by its "when": a path whose value is there (not missing, null, empty text,
+// an empty object or false), or {path: value} or {path: [values]}, each path's value being one of those (a list's
+// having one).
+func (md *modData) shows(when any) bool {
+	switch w := when.(type) {
+	case string:
+		v, found := md.get(w)
+		s, isS := v.(string)
+		m, isM := v.(map[string]any)
+		return found && v != nil && v != false && !(isS && s == "") && !(isM && len(m) == 0)
+	case map[string]any:
+		for path, want := range w {
+			v, _ := md.get(path)
+			wants, ok := want.([]any)
+			if !ok {
+				wants = []any{want}
+			}
+			vals, ok := v.([]any)
+			if !ok {
+				vals = []any{v}
+			}
+			if !slices.ContainsFunc(vals, func(x any) bool {
+				return slices.ContainsFunc(wants, func(y any) bool { return fmtRaw(x) == fmtRaw(y) })
+			}) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// keyOf is the field of a history key named by its column in a where or each, for the field it splits: mount of
+// filesystems/used is filesystems/mount.
+func keyOf(field, col string) string {
+	if t, _, ok := strings.Cut(field, "/"); ok {
+		return t + "/" + col
+	}
+	return col
+}
+
+// matches says whether kp is the points of the key values in where: {column: value}.
+func (kp keyedPoints) matches(field string, where map[string]any) bool {
+	for col, want := range where {
+		if v, ok := kp.key[keyOf(field, col)]; !ok || v != fmtRaw(want) {
+			return false
+		}
+	}
+	return true
+}
+
+// pointsOf is a field's points over the range: of the key values in where, or over all of them (over).
+func (md *modData) pointsOf(field string, where any) [][2]float64 {
+	w, _ := where.(map[string]any)
+	if len(w) == 0 {
+		return md.over(field)
+	}
+	for _, kp := range md.keyed[field] {
+		if kp.matches(field, w) {
+			return kp.pts
+		}
+	}
+	return nil
+}
+
+// eachOf are a field's points for each value of the key named by its column, among those of where, by that value.
+func (md *modData) eachOf(field, col string, where any) []keyedPoints {
+	w, _ := where.(map[string]any)
+	var out []keyedPoints
+	for _, kp := range md.keyed[field] {
+		if _, ok := kp.key[keyOf(field, col)]; ok && kp.matches(field, w) {
+			out = append(out, kp)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].key[keyOf(field, col)] < out[j].key[keyOf(field, col)] })
+	return out
+}
+
+// maxSeries is how many series a chart draws: it says how many more it left out.
+const maxSeries = 32
+
+// seriesSpecs are a chart's series: keys, or objects, the series option being one of them too, where one with "keys"
+// (a path to a list, like opt.metrics) stands for a series of each key in it, labeled by its "labels", else by the
+// option's list.
+func (md *modData) seriesSpecs(spec map[string]any) []map[string]any {
+	list, _ := spec["series"].([]any)
+	if m, ok := spec["series"].(map[string]any); ok {
+		list = []any{m}
+	}
+	var out []map[string]any
+	for _, s := range list {
+		switch x := s.(type) {
+		case string:
+			out = append(out, map[string]any{"key": x})
+		case map[string]any:
+			path, ok := x["keys"].(string)
+			if !ok {
+				out = append(out, x)
+				break
+			}
+			v, _ := md.get(path)
+			keys, _ := v.([]any)
+			labels, _ := x["labels"].(map[string]any)
+			for _, k := range keys {
+				sp := maps.Clone(x)
+				delete(sp, "keys")
+				delete(sp, "labels")
+				key := fmtRaw(k)
+				sp["key"], sp["label"] = key, cmp.Or(optS(labels, key), md.optLabel(path, key), key)
+				out = append(out, sp)
+			}
+		}
+	}
+	return out
+}
+
+// historyKeys are the history keys a layout splits the history by (a series' or an element's where and each, a list
+// from history:), and the fields it reads so: what to ask /api/history with keys for.
+func (md *modData) historyKeys(layout []map[string]any) (keys, fields []string) {
+	keys, fields = []string{}, []string{}
+	add := func(list *[]string, s string) {
+		if s != "" && !slices.Contains(*list, s) {
+			*list = append(*list, s)
+		}
+	}
+	split := func(sp map[string]any) {
+		field, where := optS(sp, "key"), sp["where"]
+		if field == "" {
+			field = optS(sp, "value")
+		}
+		w, _ := where.(map[string]any)
+		for _, col := range slices.Sorted(maps.Keys(w)) {
+			add(&keys, keyOf(field, col))
+		}
+		if each := optS(sp, "each"); each != "" {
+			add(&keys, keyOf(field, each))
+		}
+		if len(w) > 0 || optS(sp, "each") != "" {
+			add(&fields, field)
+		}
+	}
+	for _, d := range md.decls {
+		if key, ok := strings.CutPrefix(d.From, "history:"); ok {
+			add(&keys, key)
+		}
+	}
+	walkLayout(layout, "", func(_ string, el map[string]any) bool {
+		el, _ = md.withOpts(el).(map[string]any)
+		switch optS(el, "element") {
+		case "chart":
+			if optS(el, "rows") == "" {
+				for _, sp := range md.seriesSpecs(el) {
+					split(sp)
+				}
+			}
+		case "sparkline", "statusHistory", "histogram":
+			split(el)
+		}
+		return true
+	})
+	return keys, fields
 }
 
 func (m *modData) latest() any {
@@ -141,7 +494,7 @@ func fillTpl(s string, msg any) string {
 	})
 }
 
-// formatAs writes a value in one of a layout's formats: decimals, bytes, kb, duration, time, day or upper.
+// formatAs writes a value in one of a layout's formats: decimals, bytes, kb, duration, time, day, upper, series or join.
 func formatAs(v any, how string) string {
 	if b, ok := v.(bool); ok {
 		return strconv.FormatBool(b)
@@ -193,6 +546,19 @@ func formatAs(v any, how string) string {
 		return t.Format("Jan 2 15:04")
 	case "upper":
 		return strings.ToUpper(fmtVal(v, -1, ""))
+	case "join": // a list as text: 1.1.1.1, 8.8.8.8
+		l, ok := v.([]any)
+		if !ok {
+			break
+		}
+		if len(l) == 0 {
+			return "—"
+		}
+		parts := make([]string, len(l))
+		for i, x := range l {
+			parts[i] = fmtVal(x, -1, "")
+		}
+		return strings.Join(parts, ", ")
 	case "series": // a series' labels as a data source widget names it: name{k="v", …}
 		m, ok := v.(map[string]any)
 		if !ok {
@@ -260,14 +626,15 @@ var textKeys = []string{"text", "label", "detail", "sub", "unit", "empty", "titl
 
 func (md *modData) build(spec map[string]any) *elem {
 	msg := md.latest()
-	if w, ok := spec["when"].(string); ok {
-		v, found := lookup(msg, strings.Split(w, "."))
-		if s, isS := v.(string); !found || v == nil || v == false || isS && s == "" {
-			return nil
+	s := make(map[string]any, len(spec))
+	for k, v := range spec { // the options in: the items get theirs as they're built
+		if s[k] = v; k != "items" {
+			s[k] = md.withOpts(v)
 		}
-		if m, isM := v.(map[string]any); isM && len(m) == 0 {
-			return nil
-		}
+	}
+	spec = s
+	if !md.shows(spec["when"]) {
+		return nil
 	}
 	kind, _ := spec["element"].(string)
 	if interactiveElements[kind] { // buttons, selects and inputs are for screens
@@ -284,7 +651,7 @@ func (md *modData) build(spec map[string]any) *elem {
 	}
 	path, _ := spec["value"].(string)
 	if path != "" {
-		e.value, _ = lookup(msg, strings.Split(path, "."))
+		e.value, _ = md.get(path)
 	}
 	// map and tones: a value's text and tone
 	pick := func(m any) (string, bool) { return mapped(m, e.value) }
@@ -377,13 +744,13 @@ func (md *modData) build(spec map[string]any) *elem {
 		parts, _ := spec["parts"].([]any)
 		for _, p := range parts {
 			m, _ := p.(map[string]any)
-			v, _ := lookup(msg, strings.Split(optS(m, "value"), "."))
+			v, _ := md.get(optS(m, "value"))
 			e.rows = append(e.rows, map[string]any{"label": fillTpl(optS(m, "label"), msg), "value": v, "tone": optS(m, "tone")})
 		}
 	case "chart":
 		md.chart(e, spec)
 	case "sparkline":
-		e.series = []series{{pts: md.over(path)}}
+		e.series = []series{{pts: md.pointsOf(path, spec["where"])}}
 	case "columns":
 		e.series = []series{{}}
 		for i, v := range md.array(spec["value"]) {
@@ -404,7 +771,7 @@ func (md *modData) build(spec map[string]any) *elem {
 				}
 			}
 		} else {
-			for _, p := range md.over(path) {
+			for _, p := range md.pointsOf(path, spec["where"]) {
 				e.vals = append(e.vals, p[1])
 			}
 		}
@@ -425,7 +792,7 @@ func (md *modData) build(spec map[string]any) *elem {
 		}
 	case "statusHistory":
 		r := shRow{label: cmp.Or(optS(e.o, "label"), path)}
-		for _, p := range md.over(path) {
+		for _, p := range md.pointsOf(path, spec["where"]) {
 			e.buckets = append(e.buckets, p[0])
 			r.values = append(r.values, p[1])
 		}
@@ -524,7 +891,7 @@ func (md *modData) array(p any) []any {
 	if s == "" {
 		return nil
 	}
-	v, _ := lookup(md.latest(), strings.Split(s, "."))
+	v, _ := md.get(s)
 	a, _ := v.([]any)
 	return a
 }
@@ -552,16 +919,7 @@ func (md *modData) over(path string) [][2]float64 {
 }
 
 func (md *modData) chart(e *elem, spec map[string]any) {
-	list, _ := spec["series"].([]any)
-	var specs []map[string]any
-	for _, s := range list {
-		switch x := s.(type) {
-		case string:
-			specs = append(specs, map[string]any{"key": x})
-		case map[string]any:
-			specs = append(specs, x)
-		}
-	}
+	specs := md.seriesSpecs(spec)
 	if rows := md.array(spec["rows"]); len(rows) > 0 { // rows in the message, like a forecast: x and a value per key
 		xk := cmp.Or(optS(spec, "x"), "x")
 		for i, r := range rows {
@@ -581,14 +939,27 @@ func (md *modData) chart(e *elem, spec map[string]any) {
 		}
 		return
 	}
-	if len(specs) == 0 { // every field of the history
+	_, one := spec["series"].(map[string]any)
+	if list, _ := spec["series"].([]any); len(list) == 0 && !one { // every field of the history (not when keys picked none)
 		for _, k := range slices.Sorted(maps.Keys(md.hist)) {
 			specs = append(specs, map[string]any{"key": k})
 		}
 	}
 	for _, sp := range specs {
-		key := optS(sp, "key")
-		e.series = append(e.series, series{name: cmp.Or(optS(sp, "label"), key), tone: optS(sp, "tone"), unit: optS(sp, "unit"), axis: optS(sp, "axis"), pts: md.over(key)})
+		key, each := optS(sp, "key"), optS(sp, "each")
+		s := series{name: cmp.Or(optS(sp, "label"), key), tone: optS(sp, "tone"), unit: optS(sp, "unit"), axis: optS(sp, "axis")}
+		if each == "" {
+			s.pts = md.pointsOf(key, sp["where"])
+			e.series = append(e.series, s)
+			continue
+		}
+		for _, kp := range md.eachOf(key, each, sp["where"]) { // a series of each value of the key, labeled by them
+			s.name, s.pts = fillTpl(cmp.Or(optS(sp, "label"), "{"+each+"}"), kp.short), kp.pts
+			e.series = append(e.series, s)
+		}
+	}
+	if n := len(e.series) - maxSeries; n > 0 {
+		e.series, e.o["cut"] = e.series[:maxSeries], float64(n)
 	}
 	if _, ok := e.o["type"]; !ok {
 		e.o["type"] = "line"

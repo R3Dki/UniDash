@@ -58,6 +58,11 @@ Widgets work like any page: buttons, menus and charts respond to the mouse, touc
 logs can have a ⤢ button that opens a larger view. A refresh button on a widget's title asks its module for a new reading, for
 modules that read on a schedule.
 
+Some widgets let each viewer choose what they show, like which disk or GPU: pickers at the widget's top, or behind
+the small sliders button in its corner. Your choices are kept in this browser, for that card, and change nothing for
+anyone else, so they work on public dashboards and wall screens too. They start from the card's options, which are
+also what reports show.
+
 ## Editing
 
 *Edit this dashboard* shows the grid's cells and a bar at the top. Nothing is saved until **Done**; **Cancel** throws
@@ -78,7 +83,8 @@ the changes away.
 - **Move** a widget by dragging it, and **resize** it by dragging its bottom right corner. It snaps to the cells and
   never overlaps another. With the keyboard: Tab to a widget, then the arrow keys move it and Shift+arrows resize it.
 - **Edit** (the pencil on a widget) changes which feed it shows, which of the module's widgets shows it, and its
-  title, and the widget's own options, if it has any. Without a title it shows the widget's or the module's name.
+  title, and the widget's own options, if it has any: what it shows and how, like a style, the metrics in its chart
+  or a disk picked from its feed's data. They're saved for this card only. Without a title it shows the widget's or the module's name.
   With [variables](#time-range-and-variables), the data can be one made of them, like `$host · System`, and the
   title can use them too (`CPU of $host`). **Apply and save to the library** also makes it a
   [library widget](#library-widgets), to use on other dashboards.

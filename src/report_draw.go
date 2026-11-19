@@ -1241,6 +1241,10 @@ func (d *dc) chart(e *elem, b rect) {
 		d.empty(b, "No data in this time range")
 		return
 	}
+	if n, ok := optF(e.o, "cut"); ok { // series past maxSeries
+		d.say(rect{b.x, b.y + b.h - 16, b.w, 16}, fmt.Sprintf("%d more not shown", int(n)), d.f(12), d.th.muted, 0)
+		b.h -= 20
+	}
 	if typ == "pie" || typ == "donut" {
 		d.pie(e, S, b, typ == "donut")
 		return

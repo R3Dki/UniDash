@@ -2,6 +2,7 @@ package unidash
 
 import (
 	"bytes"
+	"fmt"
 	"image/png"
 	"net/http"
 	"os"
@@ -41,7 +42,7 @@ func TestModuleCheckShipped(t *testing.T) {
 				t.Errorf("%s: %v", id, is)
 			}
 		}
-		if m == nil || !has(issues, "module.json", "api", `add "api": 1`, true) {
+		if m == nil || m.API == 0 && !has(issues, "module.json", "api", `add "api": 1`, true) {
 			t.Errorf("%s: no warning to add api: %v", id, issues)
 		}
 		if _, err := loadModule(dir); err != nil {
@@ -152,6 +153,63 @@ func TestModuleCheckBroken(t *testing.T) {
 	}
 }
 
+// Options, choices, tables from arrays and keys of one table: the example in docs/modules.md passes, mistakes don't.
+func TestModuleCheckOptions(t *testing.T) {
+	dir := t.TempDir()
+	good := writeModule(t, dir, "disks", `{"api": 1, "name": "Disks", "version": "1", "capabilities": ["read"],
+		"tables": {"filesystems": {"from": "filesystems", "columns": {"mount": "text", "used": "int", "size": "int"}}},
+		"history": {"key": ["filesystems/mount"]},
+		"options": [{"key": "style", "label": "Style", "options": [["bars", "Bars"], ["gauges", "Gauges"]], "default": "bars"},
+			{"key": "metrics", "label": "Chart", "multiple": true, "options": [["filesystems/used", "Used"], ["filesystems/size", "Size"]], "default": ["filesystems/used"]}],
+		"choices": [{"key": "disk", "label": "Disk", "show": "menu", "from": "filesystems", "value": "mount", "text": "{mount}"},
+			{"key": "past", "label": "Was", "from": "history:filesystems/mount"}],
+		"layout": [{"element": "list", "rows": "filesystems", "item": {"label": "{mount}"}, "when": {"opt.style": "bars"}},
+			{"element": "chart", "series": {"keys": "opt.metrics", "where": {"mount": "{opt.disk}"}}},
+			{"element": "chart", "series": [{"key": "filesystems/used", "each": "mount", "label": "{mount}"}]},
+			{"element": "sparkline", "value": "filesystems/used", "where": {"mount": "{opt.past}"}}]}`)
+	os.WriteFile(filepath.Join(good, "run"), []byte("#!/bin/sh\necho '{}'\n"), 0o755)
+	if _, issues := checkModule(good, true); len(issues) > 0 {
+		t.Errorf("the example: %v", issues)
+	}
+	bad := writeModule(t, dir, "bad", `{"api": 1, "name": "Bad", "version": "1", "capabilities": ["read"],
+		"tables": {"fs": {"from": "a..b", "columns": {"mount": "text", "used": "int"}}}, "history": {"key": ["fs/used", "nope/x"]},
+		"widgets": [{"name": "a", "options": [{"key": "Bad"}, {"key": "x", "options": ["a"], "type": "text"}, {"key": "y", "type": "number", "default": "ten"},
+			{"key": "z", "options": ["a", "b"], "default": "c", "show": "menu"}, {"key": "w", "type": "bool", "multiple": true}],
+			"choices": [{"key": "c", "from": "history:fs/mount", "show": "side"}, {"key": "d", "options": [1, [2, "Two"], {"no": 1}]}],
+			"layout": [{"element": "text", "text": "{opt.nope}", "when": {"opt.gone": 1}},
+				{"element": "chart", "series": [{"key": "fs/used", "each": "mount"}]}]}]}`)
+	os.WriteFile(filepath.Join(bad, "run"), []byte("#!/bin/sh\necho '{}'\n"), 0o755)
+	_, issues := checkModule(bad, true)
+	for _, want := range []struct{ key, what string }{
+		{"tables.fs.from", "a path to an array"},
+		{"history.key[0]", "isn't a text column"},
+		{"history.key[1]", "isn't a text column"},
+		{"widgets[0].options[0].key", `"Bad"`},
+		{"widgets[0].options[0]", "give it one of options"},
+		{"widgets[0].options[1]", "give it one of options"},
+		{"widgets[0].options[2].default", "isn't a value it can have"},
+		{"widgets[0].options[3].default", "isn't a value it can have"},
+		{"widgets[0].options[3].show", "for choices"},
+		{"widgets[0].options[4].multiple", "is for lists"},
+		{"widgets[0].choices[0].from", "fs/mount isn't one of the history's keys"},
+		{"widgets[0].choices[0].show", "is bar or menu"},
+		{"widgets[0].choices[1].options[2]", "a value, or [value, label]"},
+	} {
+		if !has(issues, "module.json", want.key, want.what, false) {
+			t.Errorf("no error %s %q in:\n%v", want.key, want.what, issues)
+		}
+	}
+	for _, want := range []struct{ key, what string }{
+		{"widgets[0].layout[0]", "reads opt.nope"},
+		{"widgets[0].layout[0]", "reads opt.gone"},
+		{"widgets[0].layout[1].series[0]", "fs/mount isn't one of the history's keys"},
+	} {
+		if !has(issues, "module.json", want.key, want.what, true) {
+			t.Errorf("no warning %s %q in:\n%v", want.key, want.what, issues)
+		}
+	}
+}
+
 // testIn runs module test on dir with o, its preview in a temporary folder, and returns whether it passed and what
 // it printed.
 func testIn(t *testing.T, dir string, o testOpts) (bool, string) {
@@ -172,7 +230,11 @@ func TestModuleTestShipped(t *testing.T) {
 	dir := shippedCopy(t, "system")
 	pngPath := filepath.Join(t.TempDir(), "preview.png")
 	ok, out := testIn(t, dir, testOpts{role: "agent", settings: map[string]string{"every": "1"}, preview: pngPath, pdf: true})
-	if !ok || !strings.Contains(out, "drew 2 widgets") || strings.Contains(out, "error:") {
+	m, err := loadModule(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || !strings.Contains(out, fmt.Sprintf("drew %d widgets", len(m.Widgets))) || strings.Contains(out, "error:") {
 		t.Fatalf("system:\n%s", out)
 	}
 	f, err := os.Open(pngPath)
@@ -260,6 +322,26 @@ sleep 30
 	}
 	if ok || strings.Contains(out, "message 1:") || strings.Contains(out, "message 3:") || strings.Contains(out, "message 4:") {
 		t.Errorf("good lines and spans weren't taken as such:\n%s", out)
+	}
+
+	// a table from an array: a row per element, checked one by one, and a preview of each disk's history
+	d = writeModule(t, dir, "arrays", `{"api": 1, "version": "1", "capabilities": ["read"], "history": {"key": ["fs/mount"]},
+		"tables": {"fs": {"from": "fs", "columns": {"mount": "text", "used": "int"}}},
+		"layout": [{"element": "chart", "series": [{"key": "fs/used", "each": "mount"}]}]}`)
+	os.WriteFile(filepath.Join(d, "run"), []byte(`#!/bin/sh
+echo '{"fs": [{"mount": "/", "used": 1}, {"mount": "/home", "used": 2}]}'
+echo '{"fs": [{"mount": "/", "used": "full"}]}'
+printf '{"fs": [' ; i=0; while [ $i -lt 256 ]; do printf '{"mount": "x", "used": 1},'; i=$((i+1)); done; echo '{}]}'
+`), 0o755)
+	_, out = testIn(t, d, testOpts{preview: filepath.Join(t.TempDir(), "p.png")})
+	for _, want := range []string{
+		`error: message 2: not saved: fs.0.used must be int, not "full"`,
+		"warning: message 3: fs has 257 elements: table fs saves the first 256",
+		"drew 1 widget",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("no %q in:\n%s", want, out)
+		}
 	}
 }
 

@@ -341,6 +341,11 @@ dialog.modal.ui-expand { width: min(80rem, calc(100% - 2rem)); }
 .ui-more { position: absolute; top: -4px; right: -4px; z-index: 1; opacity: 0.55; }
 :hover > .ui-more, .ui-more:focus-visible { opacity: 1; }
 @media (hover: none) { .ui-more { opacity: 1; } }
+.ui-layout { position: relative; }
+.ui-layout > .ui-choices { align-items: end; }
+.ui-choice-several { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ui-layout > .ui-choice-menu { position: absolute; top: 0; right: 0; z-index: 1; }
+.ui-popcard:has(> .ui-col > .ui-field) { min-width: 14rem; }
 .ui-detail h2 { margin: 0; }
 .ui-detail > .ui-spread { align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .ui-detail-table { max-height: 60vh; overflow: auto; }

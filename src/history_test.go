@@ -46,7 +46,7 @@ func TestHistoryCompaction(t *testing.T) {
 	defer s.closeLogDB()
 	define(t, s, "system", Manifest{Table: Columns{"cpu": "real"}})
 	define(t, s, "logs", Manifest{Table: Columns{"MESSAGE": "text"}})
-	define(t, s, "weather", Manifest{Table: Columns{"temp": "int", "sky": "text"}, Tables: map[string]Columns{"daily": {"max": "real"}}})
+	define(t, s, "weather", Manifest{Table: Columns{"temp": "int", "sky": "text"}, Tables: map[string]TableSpec{"daily": {Columns: Columns{"max": "real"}}}})
 	now := time.Now().Unix()
 	now -= now % 300 // so readings a minute apart share a 5-minute bucket
 	ten, one := int64(10*day), int64(day)
@@ -369,7 +369,7 @@ func TestHistoryKeys(t *testing.T) {
 		t.Error("a number as a history key passed")
 	}
 	define(t, s, "probe", Manifest{Table: Columns{"check": "text", "up": "int", "duration": "real"}, History: &HistorySpec{Key: []string{"check"}}})
-	define(t, s, "load", Manifest{Table: Columns{"state": "text", "rps": "real"}, Tables: map[string]Columns{"runs": {"scenario": "text", "rps": "real"}},
+	define(t, s, "load", Manifest{Table: Columns{"state": "text", "rps": "real"}, Tables: map[string]TableSpec{"runs": {Columns: Columns{"scenario": "text", "rps": "real"}}},
 		History: &HistorySpec{Key: []string{"scenario"}}})
 	define(t, s, "probe", Manifest{Table: Columns{"check": "text", "up": "int", "duration": "real"}}) // an older version: the keys stay
 	now := time.Now().Unix()
@@ -450,6 +450,96 @@ func TestHistoryKeys(t *testing.T) {
 	}
 }
 
+// TestHistoryFromArrays: a table from an array saves a row per element, its key keeps each value's history apart as
+// it's compressed, and /api/history with keys gives it split by them, as layouts' where and each read it.
+func TestHistoryFromArrays(t *testing.T) {
+	t.Parallel()
+	s, get := queryRig(t)
+	m := Manifest{Table: Columns{"cpu": "real"}, Tables: map[string]TableSpec{"filesystems": {From: "filesystems", Columns: Columns{"mount": "text", "used": "int"}}},
+		History: &HistorySpec{Key: []string{"filesystems/mount"}}}
+	if err := m.check("system"); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := json.Marshal(m.Tables); string(b) != `{"filesystems":{"from":"filesystems","columns":{"mount":"text","used":"int"}}}` {
+		t.Errorf("a table from an array, as JSON: %s", b)
+	}
+	define(t, s, "system", m)
+	now := time.Now().Unix()
+	now -= now % 3600
+	ten := int64(10 * day)
+	insert(t, s, now, ten, "desk/system", "system", `{"cpu":10,"filesystems":[{"mount":"/","used":5},{"mount":"/home","used":7}]}`)
+	insert(t, s, now, ten-60, "desk/system", "system", `{"cpu":30,"filesystems":[{"mount":"/","used":6}]}`)
+	insert(t, s, now, ten-3*day, "desk/system", "system", `{"cpu":50,"filesystems":[{"mount":"/","used":9},{"mount":"/boot","used":1}]}`)
+	if n := count(t, s, `SELECT count(*) FROM "system/filesystems"`); n != 5 {
+		t.Errorf("%d rows of filesystems, want one per element: 5", n)
+	}
+	if _, err := s.hub.db.Load().rows("system", []byte(`{"cpu":1,"filesystems":[{"mount":"/","used":"lots"}]}`)); err == nil || err.Error() != `filesystems.0.used must be int, not "lots"` {
+		t.Errorf("an element of the wrong type: %v", err)
+	}
+	many := `{"filesystems":[` + strings.Repeat(`{"mount":"x","used":1},`, maxRowsPerTable) + `{"mount":"y","used":1}]}`
+	if recs, _ := s.hub.db.Load().rows("system", []byte(many)); len(recs) != 1+maxRowsPerTable {
+		t.Errorf("%d rows of a message with %d elements, want the main one and %d", len(recs), maxRowsPerTable+1, maxRowsPerTable)
+	}
+	if err := s.compactHistory(now - 5*day); err != nil { // the first two are compressed, the last stays raw
+		t.Fatal(err)
+	}
+	from, to := now-ten-1800, now
+	code, body := get(fmt.Sprintf("/api/history?feed=desk/system&keys=filesystems/mount&fields=filesystems/used&from=%d&to=%d&points=1", from, to), "ann")
+	var h historyAnswer
+	json.Unmarshal([]byte(body), &h)
+	key := func(mount string) string { return `filesystems/used{"filesystems/mount":"` + mount + `"}` }
+	if code != 200 || len(h.Points) != 1 || h.Points[0].V[key("/")] != (stat{20.0 / 3, 5, 9, 3}) || h.Points[0].V[key("/home")] != (stat{7, 7, 7, 1}) ||
+		h.Points[0].V[key("/boot")] != (stat{1, 1, 1, 1}) || len(h.Points[0].V) != 3 || fmt.Sprint(h.Keys) != "map[filesystems/mount:[/ /boot /home]]" {
+		t.Errorf("by mount, raw and compressed: %d %s", code, body)
+	}
+	_, body = get(fmt.Sprintf("/api/history?feed=desk/system&keys=filesystems/mount&from=%d&to=%d", from, to), "ann")
+	if h = (historyAnswer{}); json.Unmarshal([]byte(body), &h) != nil || len(h.Points) != 0 || len(h.Keys["filesystems/mount"]) != 3 {
+		t.Errorf("without fields, only the values: %s", body)
+	}
+	_, body = get(fmt.Sprintf("/api/history?feed=desk/system&fields=filesystems/used&from=%d&to=%d&points=1", from, to), "ann")
+	if h = (historyAnswer{}); json.Unmarshal([]byte(body), &h) != nil || len(h.Points) != 1 || h.Points[0].V["filesystems/used"] != (stat{28.0 / 5, 1, 9, 5}) {
+		t.Errorf("without keys, every mount averaged: %s", body)
+	}
+	if code, _ := get("/api/history?feed=desk/system&keys=a,b,c,d,e", "ann"); code != 400 {
+		t.Errorf("up to 4 keys: %d", code)
+	}
+
+	// what a layout draws from it, in reports and on dashboards (the conformance cases hold the details)
+	_, body = get(fmt.Sprintf("/api/history?feed=desk/system&keys=filesystems/mount&fields=filesystems/used&from=%d&to=%d&points=300", from, to), "ann")
+	md := newModData(nil, []byte(body), from*1000, to*1000, false)
+	md.setOpts([]WidgetOption{{Key: "disk", From: "history:filesystems/mount"}}, map[string]any{"disk": "/home"})
+	els := moduleElems([]map[string]any{{"element": "chart", "series": []any{map[string]any{"key": "filesystems/used", "each": "mount"},
+		map[string]any{"key": "filesystems/used", "where": map[string]any{"mount": "{opt.disk}"}, "label": "{opt.disk}"}}}}, md)
+	var names []string
+	for _, s := range els[0].series {
+		names = append(names, fmt.Sprintf("%s:%d", s.name, len(s.pts)))
+	}
+	if got := strings.Join(names, " "); got != "/:2 /boot:1 /home:1 /home:1" {
+		t.Errorf("a series per mount, then /home's: %s", got)
+	}
+}
+
+// TestHistoryFromArraysReplay: rows from arrays are parts of messages, so a restart doesn't make messages of them,
+// even before the module is defined again.
+func TestHistoryFromArraysReplay(t *testing.T) {
+	s := newTestServer(t)
+	s.openLogDB()
+	define(t, s, "sysx", Manifest{Table: Columns{"cpu": "real"}, Tables: map[string]TableSpec{"disks": {From: "disks", Columns: Columns{"name": "text"}}}})
+	f := s.hub.ensure("pc/sysx", "sysx", false)
+	s.hub.publish(f, []byte(`{"cpu":1,"disks":[{"name":"a"}]}`))
+	s.hub.publish(f, []byte(`{"cpu":2,"disks":[{"name":"b"},{"name":"c"}]}`))
+	s.closeLogDB()
+
+	s2 := newServer(t.Context(), s.st, s.modules(), "")
+	sharedForTest(t, s2)
+	s2.hub.ensure("pc/sysx", "sysx", false).setKeep(3) // as its agent would say, had it connected
+	s2.openLogDB()
+	defer s2.closeLogDB()
+	if got, want := kept(s2, "pc/sysx"), `{"cpu":1} {"cpu":2}`; got != want {
+		t.Errorf("pc/sysx: got %s, want %s", got, want)
+	}
+}
+
 // TestHistoryFieldsOfShapes: a feed whose rows fill different columns, like the probe's checks, lists every field
 // its recent rows have, not only the newest row's.
 func TestHistoryFieldsOfShapes(t *testing.T) {
@@ -464,5 +554,25 @@ func TestHistoryFieldsOfShapes(t *testing.T) {
 	json.Unmarshal([]byte(body), &h)
 	if code != 200 || strings.Join(h.Fields, ",") != "connect,days_left,up" {
 		t.Errorf("fields: %d %s", code, body)
+	}
+}
+
+// TestHistoryKeysPerTable: the limit of 4 key columns is each table's, so a module with many tables from arrays can key
+// each of them.
+func TestHistoryKeysPerTable(t *testing.T) {
+	tables := map[string]TableSpec{}
+	var keys []string
+	for _, n := range []string{"fs", "drives", "net", "gpus", "batteries"} {
+		tables[n] = TableSpec{From: n, Columns: Columns{"name": "text", "v": "real"}}
+		keys = append(keys, n+"/name")
+	}
+	m := Manifest{Table: Columns{"cpu": "real"}, Tables: tables, History: &HistorySpec{Key: keys}}
+	if err := m.check("x"); err != nil {
+		t.Fatalf("one key in each of 5 tables: %v", err)
+	}
+	tables["fs"] = TableSpec{From: "fs", Columns: Columns{"a": "text", "b": "text", "c": "text", "d": "text", "e": "text"}}
+	m.History.Key = []string{"fs/a", "fs/b", "fs/c", "fs/d", "fs/e"}
+	if err := m.check("x"); err == nil {
+		t.Fatal("5 keys in one table passed")
 	}
 }

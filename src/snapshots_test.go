@@ -146,6 +146,50 @@ func TestSnapshotData(t *testing.T) {
 	}
 }
 
+// TestSnapshotKeyedHistory: a snapshot holds the history split by the keys its module widgets read (each, where,
+// lists from history:), and the report drawn from it shows a series of each value.
+func TestSnapshotKeyedHistory(t *testing.T) {
+	st, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.lock.Close() })
+	usePGForTest(t, st)
+	sys := &Module{ID: "sys", Manifest: Manifest{Keep: 1, Table: Columns{"cpu": "real"},
+		Tables:  map[string]TableSpec{"fs": {From: "fs", Columns: Columns{"mount": "text", "used": "int"}}},
+		History: &HistorySpec{Key: []string{"fs/mount"}},
+		Layout:  []map[string]any{{"element": "chart", "series": []any{map[string]any{"key": "fs/used", "each": "mount"}}}}}}
+	if err := sys.Manifest.check("sys"); err != nil {
+		t.Fatal(err)
+	}
+	s := newServer(t.Context(), st, map[string]*Module{"sys": sys}, "")
+	sharedForTest(t, s)
+	s.openLogDB()
+	t.Cleanup(s.closeLogDB)
+	snapRate.Lock()
+	clear(snapRate.times)
+	snapRate.Unlock()
+	call := shareRig(t, s, func(st *State) {
+		st.Users["admin"] = &User{Admin: true}
+		st.Dashboards["home"] = &Dashboard{Slug: "home", Name: "Home", Theme: map[string]string{}, Widgets: []*Widget{{ID: "a", Feed: "desk/sys", W: 4, H: 3}}}
+	})
+	s.hub.publish(s.hub.ensure("desk/sys", "sys", false), []byte(`{"cpu":1,"fs":[{"mount":"/","used":5},{"mount":"/home","used":7}]}`))
+	s.hub.db.Load().flush()
+	key, _ := takeSnap(t, call, "admin", 0)
+	_, body, _ := call("GET", "/api/snapshots/"+key, "", "")
+	var sn snapshot
+	if json.Unmarshal([]byte(body), &sn) != nil || !strings.Contains(string(sn.History["desk/sys"]), `fs/used{\"fs/mount\":\"/home\"}`) ||
+		!strings.Contains(string(sn.History["desk/sys"]), `"keys":{"fs/mount":["/","/home"]}`) {
+		t.Fatalf("the snapshot's history of desk/sys: %s", sn.History["desk/sys"])
+	}
+	var bv boardView
+	json.Unmarshal(sn.Dashboard, &bv)
+	els := moduleCard(&sn, &bv, bv.Widgets[0], map[string]string{}, map[string][]any{})
+	if len(els) != 1 || len(els[0].series) != 2 || els[0].series[0].name != "/" || els[0].series[1].name != "/home" {
+		t.Errorf("the report's chart: %+v", els)
+	}
+}
+
 func TestSnapshotListExpiryAndLimits(t *testing.T) {
 	s, call := snapshotServer(t)
 	key, id := takeSnap(t, call, "ann", 3600)

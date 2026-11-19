@@ -3248,7 +3248,7 @@ function fitFills() {
   }
 }
 
-export const _ = { tall, svg, paint, ticks, tickText, textW, num, clamp, curvePath, segments, TONES, isOpts, setTone, still, wheelSteps, stepKey, compact, level, ramp, bytes };
+export const _ = { tall, svg, paint, ticks, tickText, textW, num, clamp, curvePath, segments, TONES, isOpts, setTone, still, wheelSteps, stepKey, compact, level, ramp, bytes, toggler };
 
 export * from './ui-map.js';
 export * from './ui-graphs.js';

@@ -7,6 +7,7 @@ package unidash
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -155,12 +156,18 @@ func authorIssues(m *Module, orig *Manifest, raw []byte) (out []issue) {
 		}
 	}
 	oldName("", orig.Layout, orig.Report)
-	layoutIssues(m.Layout, name(orig.Layout, orig.Report), &m.Manifest, add)
+	decls := slices.Concat(m.Options, m.Choices) // the module's layout draws the widgets without their own
+	for _, k := range m.Widgets {
+		if len(k.Layout) == 0 {
+			decls = slices.Concat(decls, k.Options, k.Choices)
+		}
+	}
+	layoutIssues(m.Layout, name(orig.Layout, orig.Report), &m.Manifest, decls, add)
 	for i, k := range m.Widgets {
 		key := fmt.Sprintf("widgets[%d].", i)
 		if i < len(orig.Widgets) {
 			oldName(key, orig.Widgets[i].Layout, orig.Widgets[i].Report)
-			layoutIssues(k.Layout, key+name(orig.Widgets[i].Layout, orig.Widgets[i].Report), &m.Manifest, add)
+			layoutIssues(k.Layout, key+name(orig.Widgets[i].Layout, orig.Widgets[i].Report), &m.Manifest, slices.Concat(k.Options, k.Choices), add)
 		}
 	}
 	widgetIssues(m, add)
@@ -264,7 +271,7 @@ func init() {
 		unique columns item parts series type stacked min max zones warn bad curve legend labels labelFormat x xFormat
 		source n height size muted format digits decimals align color colors gradient log mono striped weight axis
 		rightUnit states marks annotations buckets pointColor start end from to schedule at lat lon key name icon trend
-		steps values gap style action args confirm options placeholder arg kind small`) {
+		steps values gap style action args confirm options placeholder arg kind small where`) {
 		layoutOptions[k] = true
 	}
 }
@@ -296,9 +303,20 @@ func walkLayout(list []map[string]any, key string, fn func(key string, el map[st
 }
 
 // layoutRefs calls fn with each path an element reads: rows is "" for a path into a message, else the path of the
-// array of objects it's in; hist says it's drawn from the history.
-func layoutRefs(el map[string]any, fn func(path, rows string, hist bool)) {
+// array of objects it's in; hist says it's drawn from the history. Paths into the options (opt.<key>), and those an
+// option picks ("gpus.{opt.gpu}.busy"), are left out: optRefs checks them.
+func layoutRefs(el map[string]any, report func(path, rows string, hist bool)) {
+	fn := func(path, rows string, hist bool) {
+		if !strings.HasPrefix(path, "opt.") && !strings.Contains(path, "{opt.") && !strings.Contains(rows, "{opt.") {
+			report(path, rows, hist)
+		}
+	}
 	name, rows := optS(el, "element"), optS(el, "rows")
+	if w, ok := el["when"].(map[string]any); ok {
+		for _, p := range slices.Sorted(maps.Keys(w)) {
+			fn(p, "", false)
+		}
+	}
 	tpl := func(s, rows string) {
 		for _, m := range tplRe.FindAllStringSubmatch(s, -1) {
 			fn(m[1], rows, false)
@@ -399,14 +417,59 @@ func historyFields(m *Manifest) map[string]bool {
 		}
 	}
 	add("", m.Table)
-	for name, cols := range m.Tables {
-		add(name+"/", cols)
+	for name, t := range m.Tables {
+		add(name+"/", t.Columns)
 	}
 	return out
 }
 
-// layoutIssues checks a layout's options, its paths' spelling and that what charts draw is in the history.
-func layoutIssues(list []map[string]any, key string, m *Manifest, add func(warn bool, file, key, format string, a ...any)) {
+var optUse = regexp.MustCompile(`["{]opt\.([A-Za-z0-9_]+)`)
+
+// optRefs checks what an element reads of the options and choices (opt.<key>, {opt.<key>}) is among decls, and that
+// its where and each name history keys.
+func optRefs(el map[string]any, k string, m *Manifest, decls []WidgetOption, add func(warn bool, file, key, format string, a ...any)) {
+	own := maps.Clone(el)
+	delete(own, "items")
+	b, _ := json.Marshal(own)
+	seen := map[string]bool{}
+	for _, mm := range optUse.FindAllStringSubmatch(string(b), -1) {
+		if !seen[mm[1]] && !slices.ContainsFunc(decls, func(d WidgetOption) bool { return d.Key == mm[1] }) {
+			add(true, "module.json", k, "reads opt.%s, which isn't one of the widget's options or choices", mm[1])
+		}
+		seen[mm[1]] = true
+	}
+	split := func(at string, sp map[string]any) {
+		field := cmp.Or(optS(sp, "key"), optS(sp, "value"))
+		w, _ := sp["where"].(map[string]any)
+		cols := slices.Sorted(maps.Keys(w))
+		if each := optS(sp, "each"); each != "" {
+			cols = append(cols, each)
+		}
+		for _, c := range cols {
+			if key := keyOf(field, c); field != "" && !strings.Contains(key, "{") && !m.isHistoryKey(key) { // keys picked by an option aren't known here
+				add(true, "module.json", at, "%s isn't one of the history's keys (history.key): where and each read the history each key's values keep", key)
+			}
+		}
+	}
+	switch optS(el, "element") {
+	case "chart":
+		list, _ := el["series"].([]any)
+		if one, ok := el["series"].(map[string]any); ok {
+			list = []any{one}
+		}
+		for i, s := range list {
+			if sp, ok := s.(map[string]any); ok {
+				split(fmt.Sprintf("%s.series[%d]", k, i), sp)
+			}
+		}
+	case "sparkline", "statusHistory", "histogram":
+		split(k, el)
+	}
+}
+
+// layoutIssues checks a layout's options, its paths' spelling and that what charts draw is in the history. decls are
+// the options and choices of the widgets it draws.
+func layoutIssues(list []map[string]any, key string, m *Manifest, decls []WidgetOption, add func(warn bool, file, key, format string, a ...any)) {
 	fields := historyFields(m)
 	walkLayout(list, key, func(k string, el map[string]any) bool {
 		name := optS(el, "element")
@@ -418,6 +481,7 @@ func layoutIssues(list []map[string]any, key string, m *Manifest, add func(warn 
 				add(true, "module.json", k+"."+opt, "isn't an option layout elements take: a typo?")
 			}
 		}
+		optRefs(el, k, m, decls, add)
 		layoutRefs(el, func(path, rows string, hist bool) {
 			switch {
 			case !layoutPathRe.MatchString(path):

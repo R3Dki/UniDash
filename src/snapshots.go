@@ -248,9 +248,13 @@ func (s *Server) takeSnapshot(r *http.Request, d *Dashboard, key string, from, t
 		return nil, nil, err
 	}
 	var feeds []string
+	msgs, mod := map[string][]any{}, map[string]string{}
 	for _, fr := range strings.Split(t.body.String(), "\n\n") {
 		data, ok := strings.CutPrefix(fr, "data: ")
-		var m struct{ F string }
+		var m struct {
+			F, M string
+			D    any
+		}
 		if !ok || json.Unmarshal([]byte(data), &m) != nil || m.F == "" {
 			continue // pings, and {"dropped": n}
 		}
@@ -258,17 +262,60 @@ func (s *Server) takeSnapshot(r *http.Request, d *Dashboard, key string, from, t
 		if !slices.Contains(feeds, m.F) {
 			feeds = append(feeds, m.F)
 		}
+		msgs[m.F], mod[m.F] = append(msgs[m.F], m.D), m.M
 	}
 
+	var mods map[string]*Manifest
+	json.Unmarshal(view["modules"], &mods)
 	for _, f := range feeds {
 		hq := url.Values{"feed": {f}, "from": {strconv.FormatInt(from/1000, 10)}, "to": {strconv.FormatInt((to+999)/1000, 10)}, "points": {"300"}}
 		t, err := c.run(s.getHistory, "GET", "/api/history?"+hq.Encode(), nil)
 		if err != nil {
 			return nil, nil, err
 		}
-		var h struct{ Points []json.RawMessage }
+		var h historyAnswer
 		if t.code == http.StatusOK && json.Unmarshal(t.body.Bytes(), &h) == nil && len(h.Points) > 0 {
 			sn.History[f] = t.body.Bytes()
+		}
+		// and split by the history keys its module's cards read so (where, each, lists from history:), in the same answer
+		var keys, fields []string
+		for _, w := range widgets {
+			m := mods[w.Module]
+			if w.Module != mod[f] || m == nil {
+				continue
+			}
+			if k := widgetKind(m, w.Kind); k != nil {
+				md := newModData(msgs[f], nil, from, to, false)
+				var values map[string]any
+				json.Unmarshal(w.Options, &values)
+				md.setOpts(append(slices.Clone(k.Options), k.Choices...), values)
+				layout := k.Layout
+				if len(layout) == 0 {
+					layout = m.Layout
+				}
+				ks, fs := md.historyKeys(layout)
+				keys, fields = append(keys, ks...), append(fields, fs...)
+			}
+		}
+		slices.Sort(keys)
+		slices.Sort(fields)
+		if keys, fields = slices.Compact(keys), slices.Compact(fields); len(keys) == 0 {
+			continue
+		}
+		hq.Set("keys", strings.Join(keys[:min(len(keys), 4)], ","))
+		if len(fields) > 0 {
+			hq.Set("fields", strings.Join(fields[:min(len(fields), 100)], ","))
+		}
+		if t, err = c.run(s.getHistory, "GET", "/api/history?"+hq.Encode(), nil); err != nil {
+			return nil, nil, err
+		}
+		var k historyAnswer
+		if t.code == http.StatusOK && json.Unmarshal(t.body.Bytes(), &k) == nil && (len(k.Points) > 0 || len(k.Keys) > 0) {
+			h.Points, h.Keys = append(h.Points, k.Points...), k.Keys
+			if h.Fields == nil {
+				h.Fields = []string{}
+			}
+			sn.History[f], _ = json.Marshal(h)
 		}
 	}
 

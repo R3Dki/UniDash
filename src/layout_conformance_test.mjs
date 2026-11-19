@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
-import { modData, resolve } from './web/layout-data.js';
+import { modData, resolve, optList, historyKeys } from './web/layout-data.js';
 
 process.env.TZ = 'UTC'; // times without a zone, and written times, as a report in UTC writes them
 
@@ -28,8 +28,11 @@ function match(want, got, at) {
 for (const f of readdirSync(dir).filter(f => f.endsWith('.json')).sort()) {
   for (const c of JSON.parse(readFileSync(new URL(f, dir), 'utf8'))) {
     test(`${f}/${c.name}`, () => {
-      const got = JSON.parse(JSON.stringify(resolve(c.layout, modData(c.data)))); // as JSON, like Go's: NaN is null
-      match(c.expect, got, 'elements');
+      const md = modData({ ...c.data, options: c.options || [] }), json = v => JSON.parse(JSON.stringify(v)); // as JSON, like Go's: NaN is null
+      match(c.expect, json(resolve(c.layout, md)), 'elements');
+      if (c.opts) match(c.opts, json(md.opts), 'opts');
+      if (c.lists) match(c.lists, json(Object.fromEntries((c.options || []).map(d => [d.key, optList(d, md)]))), 'lists');
+      if (c.keys) match(c.keys, json(historyKeys(c.layout, md)), 'keys');
     });
   }
 }

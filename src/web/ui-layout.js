@@ -2,34 +2,115 @@
 // What each element shows comes from layout-data.js, the same reading reports make; this file only draws it.
 // ui.js re-exports this file, and this file imports ui.js back, so it only uses those imports inside functions.
 //
-//   const view = ui.layout(manifest.layout, widget);   // widget: { feed, manifest, canControl, act, range }
+//   const view = ui.layout(manifest.layout, widget);   // widget: { feed, manifest, kind, options, canControl, act, range }
 //   view.push(message, feed);                          // a message came: values follow it
 //   view.range({ from, to });                          // history-backed elements load the range's history
+//   view.options(o);                                   // the card's options changed
 import * as ui from './ui.js';
-import { modData, build, shows, msgTime, toNum, fmtVal, CONTAINERS, INTERACTIVE } from './layout-data.js';
+import { modData, build, shows, msgTime, toNum, fmtVal, optList, historyKeys, CONTAINERS, INTERACTIVE } from './layout-data.js';
 
 const HISTORY = new Set(['chart', 'sparkline', 'statusHistory', 'histogram']);
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
+const unitShown = (el, on) => {
+  const u = el.querySelector(':scope > .v > small');
+  if (u) u.hidden = !on;
+  return el;
+};
+
+// optionFields are the fields setting a widget's options or choices (decls, as module.json declares them) from
+// values (md is the data their lists come from): a list to pick from, buttons to press for several, a box for a
+// number or text, a switch. set(key, value) hears of each change. The Edit dialog shows them too.
+export function optionFields(decls, md, values, set) {
+  return decls.map(d => {
+    const v = values[d.key], label = d.label || d.key, items = optList(d, md);
+    if (d.type === 'bool') return ui.toggle(label, !!v, x => set(d.key, x));
+    if (d.type) return ui.field(label, ui.input(v ?? '', x => set(d.key, x), { type: d.type === 'number' ? 'number' : 'text', label }), d.hint);
+    if (d.multiple) { // not a label: a click on its text would press the first button
+      let cur = [].concat(v ?? []);
+      const press = x => on => set(d.key, cur = on ? [...cur, x] : cur.filter(y => String(y) !== String(x)));
+      return ui.h('div', { class: 'ui-field', role: 'group', 'aria-label': label }, ui.h('span', {}, label),
+        ui.row(...items.map(([x, t]) => ui.toggleButton(t, cur.some(y => String(y) === String(x)), press(x)))), d.hint && ui.h('small', {}, d.hint));
+    }
+    return ui.field(label, ui.select(items, v, x => set(d.key, x), { label, placeholder: items.length ? undefined : 'No data yet' }), d.hint);
+  });
+}
+
+// kindOf is the module's widget ctx shows: the one it names, else the first.
+const kindOf = ctx => ctx.manifest?.widgets?.find(k => k.name === (ctx.kind || '')) || ctx.manifest?.widgets?.[0] || {};
 
 // layout draws spec, a list of elements (or one), for ctx: the widget it's in, or anything with its feed, its
-// module's manifest (keep, logs, actions), canControl, act(name, args) and range. The element it returns has
-// push(message, feed) for each message, range(r) when the time range changes, and set(data) to show data of your own:
+// module's manifest (keep, logs, actions, widgets with their options and choices), kind, options (the card's),
+// canControl, act(name, args) and range. The element it returns has push(message, feed) for each message, range(r)
+// when the time range changes, options(o) when the card's options do, and set(data) to show data of your own:
 // { msgs, history, from, to } as layout-data.js's modData takes it.
 export function layout(spec, ctx = {}) {
   spec = [].concat(spec || []).filter(isObj);
   const feeds = new Map(); // feed → its kept messages, oldest first
-  let given = null, history = null, fields = new Set(), live = [], range = null, queued = 0, seq = 0;
+  let given = null, history = null, keyed = null, need = '', fields = new Set(), live = [], range = null, queued = 0, seq = 0, kseq = 0;
   const env = { ctx, notes: null, charts: new Set() }; // notes: the dashboard's annotations, for the time charts drawn
   const top = spec.map(s => slot(s, env, [new Map()]));
   const el = ui.col(...top.map(s => s.node));
   el.classList.add('ui-layout');
   const span = () => range || ctx.range || { from: Date.now() - 36e5, to: Date.now() };
+  // Choices: what this viewer picked, kept per card in this browser only, over the card's options.
+  const kind = kindOf(ctx), choices = kind.choices || [], decls = [...kind.options || [], ...choices];
+  const store = `unidash.choices.${ctx.dashboard || ''}.${ctx.cardId || ctx.feed + '.' + (ctx.kind || '')}`;
+  let picks = {}, drawn = '', cardOpts = ctx.options;
+  try { const p = JSON.parse(localStorage.getItem(store)); if (isObj(p)) picks = p; } catch { /* none kept, or no storage */ }
+  const values = () => ({ ...isObj(cardOpts) ? cardOpts : {}, ...Object.fromEntries(choices.filter(d => Object.hasOwn(picks, d.key)).map(d => [d.key, picks[d.key]])) });
+  const pick = (key, v) => {
+    picks = { ...picks, [key]: v };
+    try { localStorage.setItem(store, JSON.stringify(picks)); } catch { /* kept until the page closes */ }
+    later();
+  };
+  const bar = ui.row(), menu = ui.col(), corner = ui.button('', null, { icon: 'sliders', title: 'Choices', small: true });
+  bar.classList.add('ui-choices');
+  corner.classList.add('ui-choice-menu');
+  const panel = ui.h('div', { class: 'ui-pop ui-popcard', popover: 'auto' }, menu);
+  corner.addEventListener('click', ui._.toggler(corner, () => panel));
+  if (choices.some(d => d.show !== 'menu')) el.prepend(bar);
+  if (choices.some(d => d.show === 'menu')) el.prepend(corner);
+  // In the bar a choice of several is a button saying what's picked, opening its buttons, so a long list doesn't push
+  // the widget's content out of its card; kept across redraws, so its panel stays open while the viewer picks.
+  const several = new Map(), inBar = choices.filter(d => d.show !== 'menu');
+  const barFields = md => optionFields(inBar, md, md.opts, pick).map((f, i) => {
+    const d = inBar[i];
+    if (!d.multiple || d.type) return f;
+    let s = several.get(d.key);
+    if (!s) {
+      const btn = ui.button('', null, { small: true }), panel = ui.h('div', { class: 'ui-pop ui-popcard', popover: 'auto' });
+      btn.classList.add('ui-choice-several');
+      btn.addEventListener('click', ui._.toggler(btn, () => panel));
+      several.set(d.key, s = { btn, panel });
+    }
+    const cur = [].concat(md.opts[d.key] ?? []).map(String);
+    const names = optList(d, md).filter(([x]) => cur.includes(String(x))).map(([, t]) => t);
+    s.btn.textContent = `${d.label || d.key}: ${names.join(', ') || 'none'}`;
+    s.btn.title = s.btn.textContent;
+    s.panel.replaceChildren(f);
+    return s.btn;
+  });
+  const drawChoices = md => { // again only when what they offer or show changed, so a box being typed in stays
+    const k = JSON.stringify(choices.map(d => [optList(d, md), md.opts[d.key]]));
+    if (k === drawn) return;
+    drawn = k;
+    bar.replaceChildren(...barFields(md));
+    menu.replaceChildren(...optionFields(choices.filter(d => d.show === 'menu'), md, md.opts, pick));
+  };
   const refresh = () => {
     queued = 0;
-    const r = span(), md = modData(given || {
-      msgs: [...feeds.values()].flat(), from: r.from, to: r.to, logs: !!ctx.manifest?.logs,
-      history: history && { points: [...history.points || [], ...live] },
+    const r = span(), md = modData({
+      options: decls, values: values(), ...given || {
+        msgs: [...feeds.values()].flat(), from: r.from, to: r.to, logs: !!ctx.manifest?.logs,
+        history: (history || keyed) && { points: [...history ? [...history.points || [], ...live] : [], ...keyed?.points || []], keys: { ...history?.keys, ...keyed?.keys } },
+      },
     });
+    drawChoices(md);
+    const n = JSON.stringify(historyKeys(spec, md));
+    if (n !== need) {
+      need = n;
+      loadKeyed();
+    }
     for (const s of top) s.update(md);
   };
   const later = () => queued ||= requestAnimationFrame(refresh);
@@ -59,6 +140,20 @@ export function layout(spec, ctx = {}) {
       // no history (the log database is off): kept messages instead
     }
   };
+  // History split by its keys' values, for where, each and lists from history: (layout-data.js historyKeys).
+  const loadKeyed = async () => {
+    const r = span(), feed = ctx.feed, mine = ++kseq, n = JSON.parse(need || '{"keys":[]}');
+    if (given || !feed || feed.startsWith('*/') || !n.keys.length) return;
+    try {
+      const q = { feed, from: Math.floor(r.from / 1000), to: Math.ceil(r.to / 1000), points: 300, keys: n.keys.join(), ...n.fields.length && { fields: n.fields.join() } };
+      const res = await fetch('/api/history?' + new URLSearchParams(q));
+      if (!res.ok || mine !== kseq) return;
+      keyed = await res.json();
+      later();
+    } catch {
+      // no history: those series stay empty
+    }
+  };
   el.push = (msg, feed = '') => {
     const list = feeds.get(feed) || [];
     list.push(msg);
@@ -77,7 +172,13 @@ export function layout(spec, ctx = {}) {
   el.range = r => {
     range = r;
     load();
+    loadKeyed();
     notes();
+    later();
+    return el;
+  };
+  el.options = o => {
+    cardOpts = o;
     later();
     return el;
   };
@@ -161,6 +262,7 @@ function chartRows(n) {
   return [...at.keys()].sort((a, b) => a - b).map(t => at.get(t));
 }
 const numOrNull = v => Number.isFinite(v) ? v : null;
+const seriesNames = n => JSON.stringify(n.series.map(s => [s.label, s.tone, s.unit, s.axis, s.spec]));
 
 const listItem = r => ({
   label: r.label ?? '', sub: r.sub && r.sub !== '—' ? r.sub : undefined, value: r.value != null ? fmtVal(r.value) : undefined, icon: r.icon,
@@ -189,7 +291,11 @@ const KINDS = {
   text: { make: n => ui.text(n.text ?? '', n), live: ['text', 'tone'], set: (el, n) => el.set(n.text ?? '', n.tone ?? null) },
   markdown: { make: n => ui.markdown(n.text ?? '', n) },
   label: { make: n => ui.label(n.text ?? '', n.icon) },
-  stat: { make: n => ui.stat(n.value ?? null, { ...n, unit: n.value == null ? '' : n.unit }), live: ['value', 'sub'], set: (el, n) => n.value != null && el.set(n.value, { sub: n.sub }) },
+  // The unit waits hidden while there's no value (no "—%"), and shows with the first one.
+  stat: {
+    make: n => unitShown(ui.stat(n.value ?? null, n), n.value != null), live: ['value', 'sub'],
+    set: (el, n) => n.value != null && unitShown(el.set(n.value, { sub: n.sub }), true),
+  },
   bar: { make: n => ui.bar(num(n.value), n), live: ['value', 'detail'], set: (el, n) => el.set(num(n.value), n.detail) },
   stackedBar: {
     make: n => ui.stackedBar(KINDS.stackedBar.parts(n), n), live: ['parts'], set: (el, n) => el.set(KINDS.stackedBar.parts(n)),
@@ -208,13 +314,14 @@ const KINDS = {
     make: (n, spec, env) => {
       const timed = !n.labels && n.annotations !== false, c = ui.chart(chartRows(n), {
         ...fill(n), x: 'x', xFormat: undefined, // the labels are written already
-        series: n.series.map((s, i) => ({ ...isObj(spec.series?.[i]) ? spec.series[i] : {}, key: `s${i}`, label: s.label, tone: s.tone, unit: s.unit, axis: s.axis })),
+        series: n.series.map((s, i) => ({ ...s.spec, key: `s${i}`, label: s.label, tone: s.tone, unit: s.unit, axis: s.axis })),
         annotations: timed ? env.notes || [] : undefined,
       });
       if (timed) env.charts.add(c);
-      return c;
+      const box = n.cut ? Object.assign(ui.col(c, ui.text(`${n.cut} more not shown`, { muted: true, size: 'sm' })), { set: rows => c.set(rows) }) : c; // past 32 series
+      return Object.assign(box, { names: seriesNames(n) });
     },
-    live: ['series', 'labels'], set: (el, n) => el.set(chartRows(n)),
+    live: ['series', 'labels'], set: (el, n) => el.names === seriesNames(n) ? void el.set(chartRows(n)) : false, // other series (each, keys): drawn again
   },
   sparkline: { make: n => ui.sparkline(n.points.map(p => p[1]), { ...n, keep: n.keep ?? Infinity }), live: ['points'], set: (el, n) => el.set(n.points.map(p => p[1])) },
   columns: {

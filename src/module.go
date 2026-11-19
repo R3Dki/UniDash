@@ -46,6 +46,8 @@ type Manifest struct {
 	Min         [2]int           `json:"min,omitempty"`      // smallest widget width and height
 	Scale       string           `json:"scale,omitempty"`    // "zoom": the widget grows and shrinks with its card, like a picture
 	Widgets     []WidgetKind     `json:"widgets,omitempty"`  // the widgets it offers; one from size, min and scale when it lists none
+	Options     []WidgetOption   `json:"options,omitempty"`  // its widgets' options and choices, for those without their own
+	Choices     []WidgetOption   `json:"choices,omitempty"`
 	Settings    []Setting        `json:"settings,omitempty"`
 	Actions     []Action         `json:"actions,omitempty"`
 	Widget      bool             `json:"widget,omitempty"` // has a widget.js; set when loading
@@ -60,9 +62,9 @@ type Manifest struct {
 
 	// What its messages save to the log database: column → int, real, text or bool. Without
 	// these its messages are shown but not saved. A message naming one of Tables in its "table"
-	// key goes there instead of Table.
-	Table  Columns            `json:"table,omitempty"`
-	Tables map[string]Columns `json:"tables,omitempty"`
+	// key goes there instead of Table; a table "from" an array gets a row per element of it.
+	Table  Columns              `json:"table,omitempty"`
+	Tables map[string]TableSpec `json:"tables,omitempty"`
 	// History says how its tables are compressed: their key columns' values keep points of their own (history.go).
 	History *HistorySpec `json:"history,omitempty"`
 	// Logs says its messages are log lines, kept in the log store instead (see logstore.go).
@@ -77,10 +79,49 @@ type Manifest struct {
 }
 
 // HistorySpec is a module's "history": Key names text columns, like a probe's check, whose every value keeps its own
-// points when rows are averaged, so each check's history stays apart for as long as it's kept.
+// points when rows are averaged, so each check's history stays apart for as long as it's kept. A key is a column of
+// any of the module's tables (check), or of one of them (filesystems/mount).
 type HistorySpec struct {
 	Key []string `json:"key"`
 }
+
+// historyKey says whether column col of table extra ("" for the main one) is one of keys.
+func historyKey(keys []string, extra, col string) bool {
+	return slices.Contains(keys, col) || extra != "" && slices.Contains(keys, extra+"/"+col)
+}
+
+// TableSpec is one of a module's "tables": its columns, or {"from": path, "columns": {…}} for a table whose rows are
+// the elements of the array at path in each message, its columns being paths into the element.
+type TableSpec struct {
+	From    string
+	Columns Columns
+}
+
+func (t *TableSpec) UnmarshalJSON(b []byte) error {
+	var spec struct {
+		From    string          `json:"from"`
+		Columns json.RawMessage `json:"columns"`
+	}
+	if json.Unmarshal(b, &spec) == nil && bytes.HasPrefix(spec.Columns, []byte("{")) {
+		t.From = spec.From
+		return json.Unmarshal(spec.Columns, &t.Columns)
+	}
+	t.From = ""
+	return json.Unmarshal(b, &t.Columns) // columns alone, as before tables had "from"
+}
+
+func (t TableSpec) MarshalJSON() ([]byte, error) {
+	if t.From == "" {
+		return json.Marshal(t.Columns)
+	}
+	return json.Marshal(struct {
+		From    string  `json:"from"`
+		Columns Columns `json:"columns"`
+	}{t.From, t.Columns})
+}
+
+// maxRowsPerTable is how many elements of a message's array a table from it saves: the rest are left out.
+const maxRowsPerTable = 256
 
 // renameReport moves "report", the old name of "layout", to Layout, the module's and each widget's, when they have no
 // layout: in manifests as modules write them and in dashboards saved in snapshots before the rename.
@@ -142,8 +183,146 @@ type WidgetKind struct {
 	Size        [2]int           `json:"size,omitempty"`
 	Min         [2]int           `json:"min,omitempty"`
 	Scale       string           `json:"scale,omitempty"`
-	Layout      []map[string]any `json:"layout,omitempty"` // what it shows; none = the module's
-	Report      []map[string]any `json:"report,omitempty"` // the old name of Layout, still read
+	Layout      []map[string]any `json:"layout,omitempty"`  // what it shows; none = the module's
+	Report      []map[string]any `json:"report,omitempty"`  // the old name of Layout, still read
+	Options     []WidgetOption   `json:"options,omitempty"` // set in its card's Edit dialog; none = the module's
+	Choices     []WidgetOption   `json:"choices,omitempty"` // picked by each viewer, kept in their browser; none = the module's
+}
+
+// WidgetOption is one of a widget's options or choices, read by its layout as opt.<key> (docs/modules.md, Options and
+// choices): a fixed list, a list from the data, or a number, text or switch.
+type WidgetOption struct {
+	Key      string `json:"key"`
+	Label    string `json:"label,omitempty"`
+	Hint     string `json:"hint,omitempty"`
+	Default  any    `json:"default,omitempty"`
+	Options  []any  `json:"options,omitempty"`  // a fixed list: values, or [value, label] pairs
+	Multiple bool   `json:"multiple,omitempty"` // several of the list
+	Type     string `json:"type,omitempty"`     // number, text or bool, for one that isn't a list
+	From     string `json:"from,omitempty"`     // a list from the data: a path to an array in the latest message, or history:<key>
+	Value    string `json:"value,omitempty"`    // with from: the path of each item's value in its element
+	Text     string `json:"text,omitempty"`     // with from: what each item shows, like "{mount} ({type})"
+	Show     string `json:"show,omitempty"`     // a choice: "bar" (at the top of the widget, the default) or "menu"
+}
+
+// optionItem is one of a fixed list's entries: its value and its label.
+func optionItem(it any) (any, string, bool) {
+	if pair, ok := it.([]any); ok && len(pair) == 2 {
+		l, isS := pair[1].(string)
+		return pair[0], l, isS && scalar(pair[0])
+	}
+	return it, fmtRaw(it), scalar(it)
+}
+
+func scalar(v any) bool {
+	switch v.(type) {
+	case string, float64, bool:
+		return true
+	}
+	return false
+}
+
+// checkOptions checks a widget's options or choices (key says which, like widgets[1].choices).
+func (m *Manifest) checkOptions(list []WidgetOption, key string, bad func(key, format string, a ...any)) {
+	if len(list) > 20 {
+		bad(key, "up to 20")
+	}
+	seen := map[string]bool{}
+	for i := range list {
+		o, k := &list[i], fmt.Sprintf("%s[%d]", key, i)
+		if !keyRe.MatchString(o.Key) || seen[o.Key] {
+			bad(k+".key", "bad or repeated key %q: lowercase letters, digits and _", o.Key)
+		}
+		seen[o.Key] = true
+		o.Label, o.Hint, o.Text = clip(o.Label, 100), clip(o.Hint, 500), clip(o.Text, 200)
+		if o.Label == "" {
+			o.Label = o.Key
+		}
+		kinds := 0
+		for _, has := range []bool{len(o.Options) > 0, o.From != "", o.Type != ""} {
+			if has {
+				kinds++
+			}
+		}
+		switch {
+		case kinds != 1:
+			bad(k, "give it one of options (a list), from (a list from the data) or type (number, text or bool)")
+		case o.Type != "" && o.Type != "number" && o.Type != "text" && o.Type != "bool":
+			bad(k+".type", "must be number, text or bool, not %q", o.Type)
+		case o.Multiple && o.Type != "":
+			bad(k+".multiple", "is for lists")
+		case (o.Value != "" || o.Text != "") && o.From == "":
+			bad(k, "value and text are for lists from the data")
+		}
+		if len(o.Options) > 100 {
+			bad(k+".options", "up to 100")
+		}
+		var values []string
+		for j, it := range o.Options {
+			v, l, ok := optionItem(it)
+			if !ok || len(fmtRaw(v)) > 100 || len(l) > 100 {
+				bad(fmt.Sprintf("%s.options[%d]", k, j), "a value, or [value, label], of up to 100 bytes")
+			}
+			values = append(values, fmtRaw(v))
+		}
+		if hist, ok := strings.CutPrefix(o.From, "history:"); ok {
+			if !m.isHistoryKey(hist) {
+				bad(k+".from", "%s isn't one of the history's keys (history.key)", hist)
+			}
+		} else if o.From != "" && (len(o.From) > 200 || !columnRe.MatchString(o.From)) {
+			bad(k+".from", "a path to an array in the messages, like filesystems, or history:<table>/<key>")
+		}
+		if o.Value != "" && !columnRe.MatchString(o.Value) {
+			bad(k+".value", "a path into each element, like mount")
+		}
+		if o.Show != "" && (!strings.HasSuffix(key, "choices") || o.Show != "bar" && o.Show != "menu") {
+			bad(k+".show", "is bar or menu, for choices")
+		}
+		if o.Default != nil && !optionFits(o, o.Default, values) {
+			bad(k+".default", "isn't a value it can have")
+		}
+	}
+}
+
+// optionFits says whether v is a value option o can have: one of values, for a fixed list.
+func optionFits(o *WidgetOption, v any, values []string) bool {
+	one := func(x any) bool {
+		switch {
+		case !scalar(x) || len(fmtRaw(x)) > 200:
+			return false
+		case len(values) > 0:
+			return slices.Contains(values, fmtRaw(x))
+		case o.Type == "number":
+			_, ok := x.(float64)
+			return ok
+		case o.Type == "bool":
+			_, ok := x.(bool)
+			return ok
+		}
+		return true
+	}
+	if o.Multiple {
+		list, ok := v.([]any)
+		return ok && len(list) <= 100 && !slices.ContainsFunc(list, func(x any) bool { return !one(x) })
+	}
+	return one(v)
+}
+
+// isHistoryKey says whether key, a table's column (filesystems/mount, or mount for the main table), is one of the
+// history's keys.
+func (m *Manifest) isHistoryKey(key string) bool {
+	if m.History == nil {
+		return false
+	}
+	extra, col, ok := strings.Cut(key, "/")
+	if !ok {
+		extra, col = "", key
+	}
+	cols := m.Table
+	if extra != "" {
+		cols = m.Tables[extra].Columns
+	}
+	return cols[col] == "text" && historyKey(m.History.Key, extra, col)
 }
 
 type Setting struct {
@@ -203,6 +382,8 @@ func (m *Manifest) check(id string) error {
 	if len(m.Widgets) == 0 {
 		m.Widgets = []WidgetKind{{Label: m.Name, Size: m.Size, Min: m.Min, Scale: m.Scale}}
 	}
+	m.checkOptions(m.Options, "options", bad)
+	m.checkOptions(m.Choices, "choices", bad)
 	if len(m.Widgets) > 20 {
 		bad("widgets", "more than 20 widgets")
 	}
@@ -229,6 +410,16 @@ func (m *Manifest) check(id string) error {
 		}
 		if k.Scale != "zoom" && k.Scale != "" {
 			bad(fmt.Sprintf("widgets[%d].scale", i), "must be zoom or left out, not %q", k.Scale)
+		}
+		if k.Options == nil {
+			k.Options = m.Options
+		} else {
+			m.checkOptions(k.Options, fmt.Sprintf("widgets[%d].options", i), bad)
+		}
+		if k.Choices == nil {
+			k.Choices = m.Choices
+		} else {
+			m.checkOptions(k.Choices, fmt.Sprintf("widgets[%d].choices", i), bad)
 		}
 	}
 	m.renameReport()
@@ -333,21 +524,36 @@ func (m *Manifest) check(id string) error {
 		if !keyRe.MatchString(name) {
 			bad("tables."+name, "bad table name %q", name)
 		}
-		if err := m.Tables[name].check(true); err != nil {
+		if err := m.Tables[name].Columns.check(true); err != nil {
 			bad("tables."+name, "%v", err)
+		}
+		if f := m.Tables[name].From; f != "" && (len(f) > 200 || !columnRe.MatchString(f)) {
+			bad("tables."+name+".from", "a path to an array in the messages, like filesystems")
 		}
 	}
 	if h := m.History; h != nil {
-		if len(h.Key) > 4 {
-			bad("history.key", "up to 4 key columns")
+		perTable := map[string]int{} // keys tell one table's rows apart, so the limit is each table's: "" for unqualified
+		for _, k := range h.Key {
+			t, _, _ := strings.Cut(k, "/")
+			if !strings.Contains(k, "/") {
+				t = ""
+			}
+			if perTable[t]++; perTable[t] == 5 {
+				bad("history.key", "up to 4 key columns for each table")
+			}
 		}
 		for i, k := range h.Key {
-			text := m.Table[k] == "text"
-			for _, cols := range m.Tables {
-				text = text || cols[k] == "text"
+			text := false
+			if extra, col, ok := strings.Cut(k, "/"); ok {
+				text = m.Tables[extra].Columns[col] == "text"
+			} else {
+				text = m.Table[k] == "text"
+				for _, t := range m.Tables {
+					text = text || t.Columns[k] == "text"
+				}
 			}
 			if !text {
-				bad(fmt.Sprintf("history.key[%d]", i), "key %q isn't a text column of its table or tables", k)
+				bad(fmt.Sprintf("history.key[%d]", i), "key %q isn't a text column of its table or tables (one table's is table/column)", k)
 			}
 		}
 	}

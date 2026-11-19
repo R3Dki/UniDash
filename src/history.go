@@ -322,6 +322,16 @@ type bucketKey struct {
 // A keyed point's field carries its key's values after its name, as JSON: duration{"check":"site"}. So the stages,
 // backups and a move to shared storage keep them apart with nothing more, and field names never have a {.
 
+// keyCols are the columns of td that are among the module's history keys: its text and bool columns named there.
+func (td *tableDef) keyCols(keys []string) (out []int) {
+	for i, c := range td.cols {
+		if !td.numeric(i) && historyKey(keys, td.extra, c) {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
 // pointKey is how a row's key values (cols are their columns) ride along its fields' names in _points; "" for none.
 func (td *tableDef) pointKey(cols []int, vals []sql.NullString) string {
 	key := map[string]string{}
@@ -690,11 +700,9 @@ func (db *logDB) compress(td *tableDef, setOf func(feed string) *HistorySettings
 			cols += ", " + quote(c)
 		}
 	}
-	for i, c := range td.cols {
-		if !td.numeric(i) && slices.Contains(db.keysOf(td.module), c) {
-			keys = append(keys, i)
-			cols += ", " + quote(c)
-		}
+	for _, i := range td.keyCols(db.keysOf(td.module)) {
+		keys = append(keys, i)
+		cols += ", " + quote(td.cols[i])
 	}
 	for {
 		rows, err := db.hist.Query("SELECT "+cols+" FROM "+td.table+" WHERE "+where+" LIMIT 5000", args...)
@@ -814,16 +822,22 @@ func (s *Server) getHistory(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "from must be before to", http.StatusBadRequest)
 		return
 	}
-	var want []string
+	var want, keys []string
 	if f := q.Get("fields"); f != "" {
 		want = strings.Split(f, ",")
 	}
-	fields, buckets, err := s.feedHistory(r.Context(), feed, from, to, max((to-from+n-1)/n, 1), want) // cluster_history.go
+	if k := q.Get("keys"); k != "" {
+		if keys = strings.Split(k, ","); len(keys) > 4 || len(want) > 100 {
+			http.Error(w, "up to 4 keys and 100 fields", http.StatusBadRequest)
+			return
+		}
+	}
+	fields, buckets, values, err := s.feedHistory(r.Context(), peerHistoryAsk{feed, from, to, max((to-from+n-1)/n, 1), want, keys}) // cluster_history.go
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	out := historyAnswer{fields, []*point{}}
+	out := historyAnswer{fields, []*point{}, values}
 	for _, t := range slices.Sorted(maps.Keys(buckets)) {
 		out.Points = append(out.Points, buckets[t])
 	}
@@ -831,18 +845,144 @@ func (s *Server) getHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 // feedHistory reads a feed's numbers (fields) and its history of the fields asked for (all of them
-// when none are) in buckets width seconds wide, from this instance's database.
-func (db *logDB) feedHistory(feed string, from, to, width int64, want []string) ([]string, map[int64]*point, error) {
+// when none are) in buckets width seconds wide, from this instance's database; with keys, split by
+// their values (keyed) instead.
+func (db *logDB) feedHistory(in peerHistoryAsk) ([]string, map[int64]*point, map[string][]string, error) {
 	db.flush()
-	fields, err := db.fields(feed)
-	if err != nil {
-		return nil, nil, err
+	if len(in.Keys) > 0 {
+		buckets, values, err := db.keyed(in.Feed, in.From, in.To, in.Width, in.Fields, in.Keys)
+		return []string{}, buckets, values, err
 	}
+	fields, err := db.fields(in.Feed)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	want := in.Fields
 	if len(want) == 0 {
 		want = fields
 	}
-	buckets, err := db.history(feed, from, to, width, want)
-	return fields, buckets, err
+	buckets, err := db.history(in.Feed, in.From, in.To, in.Width, want)
+	return fields, buckets, nil, err
+}
+
+// maxKeyValues is how many values of each key a keyed history gives.
+const maxKeyValues = 256
+
+// keyed reads a feed's history split by the values of history keys (keys: their fields, like filesystems/mount):
+// each field asked for of the tables with one of those keys, a value's points named like name{"filesystems/mount":"/"}
+// as _points names them, and every value each key had, up to maxKeyValues. Without fields, only the values.
+func (db *logDB) keyed(feed string, from, to, width int64, fields, keys []string) (map[int64]*point, map[string][]string, error) {
+	module := db.module(feed)
+	declared := db.keysOf(module)
+	buckets, values := map[int64]*point{}, map[string][]string{}
+	// known adds a key's values, and says whether all of them are among those given (maxKeyValues per key)
+	known := func(kv map[string]string) bool {
+		ok := true
+		for k, v := range kv {
+			switch {
+			case !slices.Contains(keys, k) || slices.Contains(values[k], v):
+			case len(values[k]) < maxKeyValues:
+				values[k] = append(values[k], v)
+			default:
+				ok = false
+			}
+		}
+		return ok
+	}
+	add := func(b int64, field string, v stat) {
+		if v[3] == 0 {
+			return
+		}
+		p := buckets[from+b*width]
+		if p == nil {
+			p = &point{T: from + b*width}
+			buckets[p.T] = p
+		}
+		p.add(map[string]stat{field: v})
+	}
+	for _, td := range db.tablesOf(module) {
+		kc := td.keyCols(declared)
+		if !slices.ContainsFunc(kc, func(i int) bool { return slices.Contains(keys, td.field(td.cols[i])) }) {
+			continue
+		}
+		var names []string // only columns of the table go in SQL
+		sel, group := "", "1"
+		for j, i := range kc {
+			sel += ", " + quote(td.cols[i])
+			group += fmt.Sprintf(", %d", j+2)
+		}
+		for i, c := range td.cols {
+			if td.numeric(i) && slices.Contains(fields, td.field(c)) && len(names) < 50 {
+				names = append(names, td.field(c))
+				sel += fmt.Sprintf(", avg(%s), min(%s), max(%s), count(%s)", quote(c), quote(c), quote(c), quote(c))
+			}
+		}
+		w := width
+		if len(names) == 0 { // only the values: one bucket
+			w = to - from + 1
+		}
+		rows, err := db.hist.Query("SELECT (t / 1000000000 - ?1) / ?2 AS b"+sel+" FROM "+td.table+
+			" WHERE feed = ?3 AND t >= ?4 AND t < ?5 GROUP BY "+group, from, w, feed, from*1e9, to*1e9)
+		if err != nil {
+			return nil, nil, err
+		}
+		for rows.Next() {
+			var b int64
+			kv := make([]sql.NullString, len(kc))
+			vals := make([]sql.NullFloat64, 4*len(names))
+			ptrs := []any{&b}
+			for i := range kv {
+				ptrs = append(ptrs, &kv[i])
+			}
+			for i := range vals {
+				ptrs = append(ptrs, &vals[i])
+			}
+			if err := rows.Scan(ptrs...); err != nil {
+				rows.Close()
+				return nil, nil, err
+			}
+			key := td.pointKey(kc, kv)
+			var m map[string]string
+			if key == "" || json.Unmarshal([]byte(key), &m) != nil || !known(m) {
+				continue
+			}
+			for i, f := range names {
+				c := vals[4*i : 4*i+4]
+				add(b, f+key, stat{c[0].Float64, c[1].Float64, c[2].Float64, c[3].Float64})
+			}
+		}
+		rows.Close()
+	}
+	args, or := []any{from, width, feed, from, to}, []string{}
+	for _, f := range fields {
+		or = append(or, `field LIKE ? ESCAPE '\'`)
+		args = append(args, likeEscape.Replace(f)+"{%")
+	}
+	if len(or) == 0 {
+		or = append(or, "field LIKE '%{%'")
+	}
+	rows, err := db.hist.Query(`SELECT field, (t - ?1) / ?2 AS b, sum(avg * n) / sum(n), min(min), max(max), sum(n)
+		FROM _points WHERE feed = ?3 AND t >= ?4 AND t < ?5 AND (`+strings.Join(or, " OR ")+`) GROUP BY field, b`, args...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var field string
+		var b int64
+		var v stat
+		if err := rows.Scan(&field, &b, &v[0], &v[1], &v[2], &v[3]); err != nil {
+			return nil, nil, err
+		}
+		name, kv := pointField(field)
+		if kv != nil && slices.ContainsFunc(keys, func(k string) bool { _, ok := kv[k]; return ok }) && known(kv) && slices.Contains(fields, name) {
+			add(b, field, v)
+		}
+	}
+	for _, list := range values {
+		slices.Sort(list)
+	}
+	return buckets, values, rows.Err()
 }
 
 // module returns the module whose tables a feed is saved in, or "" if it has nothing saved.

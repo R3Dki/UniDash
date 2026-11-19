@@ -66,12 +66,14 @@ func define(t *testing.T, s *Server, module string, m Manifest) {
 func insert(t *testing.T, s *Server, now, age int64, feed, mod, msg string) {
 	t.Helper()
 	db := s.hub.db.Load()
-	td, args, err := db.row(mod, []byte(msg))
-	if td == nil || err != nil {
+	recs, err := db.rows(mod, []byte(msg))
+	if len(recs) == 0 || err != nil {
 		t.Fatalf("%s: %v", msg, err)
 	}
-	args[0], args[1] = (now-age)*1e9, feed
-	if err := db.write([]record{{td, args}}); err != nil {
+	for _, r := range recs {
+		r.args[0], r.args[1] = (now-age)*1e9, feed
+	}
+	if err := db.write(recs); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -115,7 +117,7 @@ func TestLogDBTables(t *testing.T) {
 	db := s.hub.db.Load()
 	define(t, s, "pc", Manifest{
 		Table:  Columns{"uptime": "int", "status": "text", "temps.cpu": "real", "load.0": "real", "load.1": "real", "ok": "bool"},
-		Tables: map[string]Columns{"disks": {"name": "text", "used": "real"}},
+		Tables: map[string]TableSpec{"disks": {Columns: Columns{"name": "text", "used": "real"}}},
 	})
 	f := s.hub.ensure("desk/pc", "pc", false)
 	f.setKeep(10)
@@ -197,7 +199,7 @@ func TestLogDBTables(t *testing.T) {
 	}
 
 	for _, bad := range []Manifest{{Table: Columns{"t": "int"}}, {Table: Columns{"x": "float"}}, {Table: Columns{`a"b`: "int"}},
-		{Tables: map[string]Columns{"Bad-Name": {"x": "int"}}}, {Table: Columns{"table": "text"}, Tables: map[string]Columns{"x": {"y": "int"}}}} {
+		{Tables: map[string]TableSpec{"Bad-Name": {Columns: Columns{"x": "int"}}}}, {Table: Columns{"table": "text"}, Tables: map[string]TableSpec{"x": {Columns: Columns{"y": "int"}}}}} {
 		if bad.check("pc") == nil {
 			t.Errorf("manifest %+v should be refused", bad)
 		}
@@ -215,7 +217,8 @@ func TestShippedTables(t *testing.T) {
 	db := s.hub.db.Load()
 	for mod, msg := range map[string]string{
 		"system": `{"host":"desk","cpu":4.9,"mem":16.9,"memUsed":10754684,"memTotal":63331916,"disk":30.1,"diskUsed":293796916,` +
-			`"diskTotal":974049280,"load":[1.48,1.48,1.23],"uptime":16016,"temps":{"gpu":48.0,"disk":73.8,"cpu":54.6}}`,
+			`"diskTotal":974049280,"load":[1.48,1.48,1.23],"uptime":16016,"temps":{"gpu":48.0,"disk":73.8,"cpu":54.6},` +
+			`"procs":512,"threads":2400,"users":2,"memory":{"available":50248577024,"cached":50260590592},"swap":{"used":0,"use":0}}`,
 		"weather": `{"place":"Berlin","forecast":{"current_units":{"temperature_2m":"°C"},"current":{"time":"2026-11-09T12:00",` +
 			`"temperature_2m":8.4,"apparent_temperature":5.1,"relative_humidity_2m":81,"weather_code":3,"wind_speed_10m":12.2,"is_day":1},` +
 			`"daily":{"time":["2026-11-09"],"weather_code":[3],"temperature_2m_max":[9.1],"temperature_2m_min":[2.0]}}}`,
@@ -224,19 +227,19 @@ func TestShippedTables(t *testing.T) {
 		if mods[mod] == nil {
 			t.Fatalf("module %s didn't load", mod)
 		}
-		td, args, err := db.row(mod, []byte(msg))
-		if td == nil || err != nil {
+		recs, err := db.rows(mod, []byte(msg))
+		if len(recs) == 0 || err != nil {
 			t.Errorf("%s: %v", mod, err)
 			continue
 		}
 		filled := 0
-		for _, v := range args[2:] {
+		for _, v := range recs[0].args[2:] {
 			if v != nil {
 				filled++
 			}
 		}
-		if filled != len(td.cols) {
-			t.Errorf("%s: %d of %d columns filled", mod, filled, len(td.cols))
+		if filled != len(recs[0].td.cols) {
+			t.Errorf("%s: %d of %d columns filled", mod, filled, len(recs[0].td.cols))
 		}
 	}
 }

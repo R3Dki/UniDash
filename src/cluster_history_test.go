@@ -186,7 +186,7 @@ func TestClusterHistoryShared(t *testing.T) {
 
 	// History written by a, read by b; module tables with every type of column, in PostgreSQL.
 	define(t, a.s, "pc", Manifest{Table: Columns{"uptime": "int", "status": "text", "temps.cpu": "real", "ok": "bool"},
-		Tables: map[string]Columns{"disks": {"used": "real"}}})
+		Tables: map[string]TableSpec{"disks": {Columns: Columns{"used": "real"}}}})
 	f := a.s.hub.ensure("desk/pc", "pc", false)
 	f.setKeep(10)
 	for _, m := range []string{`{"uptime":5,"status":"up","temps":{"cpu":61.5},"ok":true}`, `{"uptime":7,"ok":false}`, `{"table":"disks","used":12}`} {

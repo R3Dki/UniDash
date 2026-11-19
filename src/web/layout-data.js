@@ -6,15 +6,98 @@
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 // modData is a widget's data, as Go's newModData makes it: its kept messages, oldest first, with their times from
-// ts, time or t (0 when they don't say), a log module's in time order, and its history as /api/history answers it.
-export function modData({ msgs = [], history, from = 0, to = 0, logs = false } = {}) {
+// ts, time or t (0 when they don't say), a log module's in time order, its history as /api/history answers it (with
+// keys or without: a field's points split by its history keys' values are keyed, by field), and its options and
+// choices (options, as module.json declares them) from values: the card's options with a viewer's choices over them.
+export function modData({ msgs = [], history, from = 0, to = 0, logs = false, options = [], values = {} } = {}) {
   let list = msgs.map(m => [m, msgTime(m)]);
   if (logs) list = list.map((x, i) => [...x, i]).sort((a, b) => a[1] - b[1] || a[2] - b[2]);
-  const hist = {};
+  const hist = {}, split = {}, keyed = {};
   for (const p of history?.points || []) {
-    for (const [f, v] of Object.entries(p.v || {})) if (v?.length) (hist[f] ||= []).push([p.t * 1000, v[0]]);
+    for (const [f, v] of Object.entries(p.v || {})) if (v?.length) ((f.includes('{') ? split : hist)[f] ||= []).push([p.t * 1000, v[0]]);
   }
-  return { msgs: list.map(x => x[0]), times: list.map(x => x[1]), hist, from, to, logs };
+  for (const f of Object.keys(split).sort()) {
+    const i = f.indexOf('{'), key = (() => { try { const k = JSON.parse(f.slice(i)); return isObj(k) ? k : {}; } catch { return {}; } })(); // as Go's pointField, which ignores a bad one
+    const short = Object.fromEntries(Object.entries(key).map(([k, v]) => [k.includes('/') ? k.slice(k.indexOf('/') + 1) : k, v]));
+    (keyed[f.slice(0, i)] ||= []).push({ field: f, key, short, pts: split[f] });
+  }
+  const md = { msgs: list.map(x => x[0]), times: list.map(x => x[1]), hist, keyed, keyVals: history?.keys || {}, from, to, logs, opts: {}, decls: options };
+  setOpts(md, options, values);
+  return md;
+}
+
+// read reads a path, [value, found]: opt.<key> from the options and choices, anything else from the latest message.
+const read = (md, path) => String(path).startsWith('opt.') ? lookup(md.opts, String(path).slice(4)) : lookup(latest(md), path);
+
+const scalar = v => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
+const item = it => Array.isArray(it) && it.length === 2 ? [it[0], String(it[1])] : [it, raw(it)];
+
+// optList is what an option or choice offers, [value, text] pairs: its fixed list, or the values in the latest
+// message's array (each element's value path, shown by its text template), or those a history key has had.
+export function optList(d, md) {
+  if (d.options?.length) return d.options.map(item);
+  let list = [], value = d.value, text = d.text;
+  if (String(d.from).startsWith('history:')) {
+    const key = d.from.slice(8), col = key.slice(key.indexOf('/') + 1);
+    list = (md.keyVals[key] || []).map(v => ({ [col]: v }));
+    value = col;
+  } else if (d.from) {
+    const v = lookup(latest(md), d.from)[0];
+    list = Array.isArray(v) ? v : [];
+  }
+  const out = [], seen = new Set();
+  for (const el of list) {
+    const v = value ? lookup(el, value)[0] : el;
+    if (!scalar(v) || seen.has(raw(v)) || out.length === 256) continue;
+    seen.add(raw(v));
+    out.push([raw(v), text ? fillTpl(text, el) : raw(v)]);
+  }
+  return out;
+}
+
+// fits says whether v is a value option d can have: one of values, for a list (from the data: when there's any).
+function fits(d, v, values) {
+  const one = x => scalar(x) && raw(x).length <= 200 && (values.length ? values.includes(raw(x)) : d.type === 'number' ? typeof x === 'number' : d.type === 'bool' ? typeof x === 'boolean' : true);
+  return d.multiple ? Array.isArray(v) && v.length <= 100 && v.every(one) : one(v);
+}
+
+// setOpts works out the options and choices from values: one it can't have takes its default (for a list from the
+// data, a value that's no longer there too), and without a default a list's first item, none of a multiple one, no
+// number, empty text or off, as Go's setOpts does.
+export function setOpts(md, decls = [], values = {}) {
+  md.decls = decls;
+  md.opts = {};
+  for (const d of decls) {
+    const items = optList(d, md), vals = items.map(it => raw(it[0]));
+    let v = values?.[d.key];
+    if (!(Object.hasOwn(values || {}, d.key) && fits(d, v, vals))) {
+      v = d.default != null ? d.default : d.multiple ? [] : d.type === 'bool' ? false : d.type === 'text' ? '' : !d.type && items.length ? items[0][0] : null;
+    }
+    md.opts[d.key] = v;
+  }
+  return md;
+}
+
+// optLabel is the label of value in the fixed list of the option at path (opt.<key>), or ''.
+const optLabel = (md, path, value) => {
+  const d = md.decls.find(x => 'opt.' + x.key === path && x.options?.length);
+  return d ? optList(d, md).find(it => raw(it[0]) === value)?.[1] || '' : '';
+};
+
+const OPT = /\{opt\.([\w.@-]+)(?:\|(\w+))?\}/g;
+
+// withOpts is v with each {opt.key} (or {opt.key|format}) in its texts replaced by that option's value, as it is (a
+// list's joined by ", ") or in that format, so an option can pick what a path reads as well as what a text says.
+export function withOpts(v, opts) {
+  if (typeof v === 'string') {
+    return !v.includes('{opt.') ? v : v.replace(OPT, (_, p, how) => {
+      const [o, ok] = lookup(opts, p);
+      return !ok || o == null ? '—' : how ? formatAs(o, how) : Array.isArray(o) ? o.map(raw).join(', ') : raw(o);
+    });
+  }
+  if (Array.isArray(v)) return v.map(x => withOpts(x, opts));
+  if (isObj(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, withOpts(x, opts)]));
+  return v;
 }
 
 // msgTime is a message's time in ms from its ts, time or t, or 0.
@@ -102,7 +185,7 @@ export function timeOf(v) {
 
 const dayTime = t => `${MONTHS[t.getMonth()]} ${t.getDate()} ${pad(t.getHours())}:${pad(t.getMinutes())}`;
 
-// formatAs writes a value in one of a layout's formats: decimals, bytes, kb, duration, time, day, upper or series.
+// formatAs writes a value in one of a layout's formats: decimals, bytes, kb, duration, time, day, upper, series or join.
 export function formatAs(v, how = '') {
   if (typeof v === 'boolean') return String(v);
   let [n, isNum] = toNum(v);
@@ -127,6 +210,9 @@ export function formatAs(v, how = '') {
     }
     case 'upper':
       return fmtVal(v).toUpperCase();
+    case 'join': // a list as text: 1.1.1.1, 8.8.8.8
+      if (!Array.isArray(v)) break;
+      return v.length ? v.map(x => fmtVal(x)).join(', ') : '—';
     case 'series': { // a series' labels as a data source widget names it: name{k="v", …}
       if (!isObj(v)) break;
       const parts = Object.keys(v).sort().filter(k => !['name', 'feed', 'module', 'agent', 'level'].includes(k)).map(k => `${k}=${JSON.stringify(raw(v[k]))}`);
@@ -163,10 +249,18 @@ export function mapped(m, v) {
   return Object.hasOwn(m, '*') ? raw(m['*']) : undefined;
 }
 
-// shows says whether an element is drawn: its "when" path's value is there (not missing, empty or false).
+// shows says whether an element is drawn by its "when": a path whose value is there (not missing, empty or false), or
+// {path: value} or {path: [values]}, each path's value being one of those (a list's having one).
 export function shows(spec, md) {
-  if (typeof spec.when !== 'string') return true;
-  const [v, found] = lookup(latest(md), spec.when);
+  const when = withOpts(spec.when, md.opts);
+  if (isObj(when)) {
+    return Object.entries(when).every(([p, want]) => {
+      const v = read(md, p)[0], wants = [].concat(want).map(raw);
+      return (Array.isArray(v) ? v : [v]).some(x => wants.includes(raw(x)));
+    });
+  }
+  if (typeof when !== 'string') return true;
+  const [v, found] = read(md, when);
   return !(!found || v == null || v === false || v === '' || isObj(v) && !Object.keys(v).length);
 }
 
@@ -181,11 +275,12 @@ export const resolve = (layout, md) => (layout || []).map(spec => build(spec, md
 // build is one element with its data, or null.
 export function build(spec, md) {
   if (!shows(spec, md)) return null;
+  spec = Object.fromEntries(Object.entries(spec).map(([k, v]) => [k, k === 'items' ? v : withOpts(v, md.opts)])); // the items get theirs as they're built
   const msg = latest(md), kind = spec.element, path = typeof spec.value === 'string' ? spec.value : '';
   const e = { ...spec };
   delete e.value;
   for (const k of TEXT_KEYS) if (typeof spec[k] === 'string') e[k] = fillTpl(spec[k], msg);
-  let value = path ? get(msg, path) : undefined;
+  let value = path ? read(md, path)[0] : undefined;
   const tone = mapped(spec.tones, value);
   if (tone !== undefined) {
     e.tone = tone;
@@ -231,13 +326,13 @@ export function build(spec, md) {
       });
       break;
     case 'stackedBar':
-      e.parts = (Array.isArray(spec.parts) ? spec.parts : []).map(p => ({ label: fillTpl(str(p?.label), msg), value: get(msg, str(p?.value)) ?? null, tone: str(p?.tone) }));
+      e.parts = (Array.isArray(spec.parts) ? spec.parts : []).map(p => ({ label: fillTpl(str(p?.label), msg), value: read(md, str(p?.value))[0] ?? null, tone: str(p?.tone) }));
       break;
     case 'chart':
       chart(e, spec, md);
       break;
     case 'sparkline':
-      e.points = over(md, path);
+      e.points = pointsOf(md, path, spec.where);
       break;
     case 'columns':
       e.values = array(md, spec.value).map(v => { const [n, ok] = toNum(v); return ok ? n : NaN; });
@@ -245,7 +340,7 @@ export function build(spec, md) {
       break;
     case 'histogram': {
       const a = array(md, spec.value);
-      e.values = a.length ? a.map(toNum).filter(x => x[1]).map(x => x[0]) : over(md, path).map(p => p[1]);
+      e.values = a.length ? a.map(toNum).filter(x => x[1]).map(x => x[0]) : pointsOf(md, path, spec.where).map(p => p[1]);
       break;
     }
     case 'stateTimeline': {
@@ -260,7 +355,7 @@ export function build(spec, md) {
       break;
     }
     case 'statusHistory': {
-      const pts = over(md, path);
+      const pts = pointsOf(md, path, spec.where);
       e.buckets = pts.map(p => p[0]);
       e.rows = pts.length ? [{ label: str(e.label) || path, values: pts.map(p => p[1]) }] : [];
       break;
@@ -285,10 +380,10 @@ export function build(spec, md) {
 const str = v => typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : '';
 const num = (v, def) => { const [n, ok] = toNum(v); return ok && !(typeof v === 'boolean') ? n : def; };
 
-// array is the array at a path in the latest message.
+// array is the array at a path in the latest message (or the options).
 function array(md, p) {
   if (typeof p !== 'string' || !p) return [];
-  const v = get(latest(md), p);
+  const v = read(md, p)[0];
   return Array.isArray(v) ? v : [];
 }
 
@@ -324,8 +419,62 @@ export function over(md, path) {
   return out;
 }
 
+// keyOf is the field of a history key named by its column in a where or each, for the field it splits: mount of
+// filesystems/used is filesystems/mount.
+const keyOf = (field, col) => field.includes('/') ? field.slice(0, field.indexOf('/') + 1) + col : col;
+const matches = (kp, field, where) => Object.entries(isObj(where) ? where : {}).every(([c, want]) => Object.hasOwn(kp.key, keyOf(field, c)) && kp.key[keyOf(field, c)] === raw(want));
+
+// pointsOf is a field's points over the range: of the key values in where, or over all of them (over).
+function pointsOf(md, field, where) {
+  if (!isObj(where) || !Object.keys(where).length) return over(md, field);
+  return (md.keyed[field] || []).find(kp => matches(kp, field, where))?.pts || [];
+}
+
+// eachOf are a field's points for each value of the key named by its column, among those of where, by that value.
+function eachOf(md, field, col, where) {
+  const k = keyOf(field, col), list = (md.keyed[field] || []).filter(kp => Object.hasOwn(kp.key, k) && matches(kp, field, where));
+  return list.sort((a, b) => a.key[k] < b.key[k] ? -1 : a.key[k] > b.key[k] ? 1 : 0);
+}
+
+const MAX_SERIES = 32; // a chart draws this many series, and says how many more it left out
+
+// seriesSpecs are a chart's series: keys, or objects, the series option being one of them too, where one with "keys"
+// (a path to a list, like opt.metrics) stands for a series of each key in it, labeled by its "labels", else by the
+// option's list.
+export function seriesSpecs(spec, md) {
+  const list = Array.isArray(spec.series) ? spec.series : isObj(spec.series) ? [spec.series] : [];
+  return list.flatMap(s => {
+    if (typeof s === 'string') return [{ key: s }];
+    if (!isObj(s)) return [];
+    if (typeof s.keys !== 'string') return [s];
+    const { keys, labels, ...rest } = s, v = read(md, keys)[0];
+    return (Array.isArray(v) ? v : []).map(k => ({ ...rest, key: raw(k), label: str(isObj(labels) ? labels[raw(k)] : '') || optLabel(md, keys, raw(k)) || raw(k) }));
+  });
+}
+
+// historyKeys are the history keys a layout splits the history by (a series' or an element's where and each, a list
+// from history:), and the fields it reads so: what to ask /api/history with keys for.
+export function historyKeys(layout, md) {
+  const keys = [], fields = [], add = (list, s) => s && !list.includes(s) && list.push(s);
+  const split = sp => {
+    const field = str(sp.key) || str(sp.value), w = isObj(sp.where) ? sp.where : {};
+    for (const c of Object.keys(w).sort()) add(keys, keyOf(field, c));
+    if (str(sp.each)) add(keys, keyOf(field, str(sp.each)));
+    if (Object.keys(w).length || str(sp.each)) add(fields, field);
+  };
+  for (const d of md.decls) if (String(d.from).startsWith('history:')) add(keys, d.from.slice(8));
+  const walk = list => (list || []).filter(isObj).forEach(el => {
+    el = withOpts(el, md.opts);
+    if (el.element === 'chart' && !str(el.rows)) seriesSpecs(el, md).forEach(split);
+    if (['sparkline', 'statusHistory', 'histogram'].includes(el.element)) split(el);
+    if (CONTAINERS.has(el.element)) walk(Array.isArray(el.items) ? el.items : []);
+  });
+  walk(layout);
+  return { keys, fields };
+}
+
 function chart(e, spec, md) {
-  const specs = (Array.isArray(spec.series) ? spec.series : []).map(s => typeof s === 'string' ? { key: s } : isObj(s) ? s : null).filter(Boolean);
+  const specs = seriesSpecs(spec, md);
   const rows = array(md, spec.rows);
   const series = (sp, extra) => ({ label: str(sp.label) || str(sp.key), ...sp.tone && { tone: str(sp.tone) }, ...sp.unit && { unit: str(sp.unit) }, ...extra });
   if (rows.length) { // rows in the message, like a forecast: x and a value per key
@@ -334,8 +483,17 @@ function chart(e, spec, md) {
     e.series = specs.map(sp => series(sp, { points: rows.map((r, i) => { const [n, ok] = toNum(get(r, str(sp.key))); return [i, ok ? n : NaN]; }) }));
     return;
   }
-  if (!specs.length) for (const k of Object.keys(md.hist).sort()) specs.push({ key: k }); // every field of the history
-  e.series = specs.map(sp => series(sp, { ...sp.axis && { axis: str(sp.axis) }, points: over(md, str(sp.key)) }));
+  if (!(Array.isArray(spec.series) && spec.series.length) && !isObj(spec.series)) for (const k of Object.keys(md.hist).sort()) specs.push({ key: k }); // every field of the history (not when keys picked none)
+  const draw = sp => ({ ...sp, key: undefined, where: undefined, each: undefined }); // its other options (type, band, color…) for the drawing
+  e.series = specs.flatMap(sp => {
+    const base = series(sp, { ...sp.axis && { axis: str(sp.axis) }, spec: draw(sp) });
+    if (!str(sp.each)) return [{ ...base, points: pointsOf(md, str(sp.key), sp.where) }];
+    return eachOf(md, str(sp.key), str(sp.each), sp.where).map(kp => ({ ...base, label: fillTpl(str(sp.label) || `{${str(sp.each)}}`, kp.short), points: kp.pts }));
+  });
+  if (e.series.length > MAX_SERIES) {
+    e.cut = e.series.length - MAX_SERIES;
+    e.series = e.series.slice(0, MAX_SERIES);
+  }
   e.type ??= 'line';
 }
 

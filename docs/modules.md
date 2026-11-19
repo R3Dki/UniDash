@@ -105,6 +105,8 @@ change the files: each save loads the module again, as the server would, restart
 (not while the dashboard is being edited). A change that doesn't load, like a typo in `module.json` or a `run` that
 isn't executable, is shown in the terminal and at the bottom of the page, and the module as it was keeps running
 until it's fixed. When the script fails, the terminal shows what it wrote on standard error, as its widget does.
+A widget's [options](#options-and-choices) are in its *Edit* dialog (*Edit this dashboard*, then its pencil), and its
+choices at its top or in its corner menu, as viewers will see them.
 
 - `-settings every=2,mode=fast` gives the module settings, as *Server sources* or an agent's *Configure* would.
 - `-role agent` runs it on an agent instead of as a server source: a local agent in the same process, connected to
@@ -235,7 +237,8 @@ built-in `unidash probe` and `unidash load` do (see [docs/security.md](security.
     { "name": "probe", "label": "Probe", "hidden": true }
   ],
   "table": { "load": "real", "status": "text", "temps.cpu": "real" },
-  "tables": { "disks": { "name": "text", "used": "int" } }
+  "tables": { "disks": { "from": "disks", "columns": { "name": "text", "used": "int" } } },
+  "history": { "key": ["disks/name"] }
 }
 ```
 
@@ -253,8 +256,9 @@ built-in `unidash probe` and `unidash load` do (see [docs/security.md](security.
 | `widgets` | several widgets instead of one (see [Several widgets](#several-widgets)) |
 | `settings` | what users fill in (below) |
 | `actions` | its buttons (below) |
-| `table`, `tables` | what its history saves (see [History tables](#history-tables)) |
-| `history` | `{"key": ["check"]}`: text columns whose values keep points of their own as history is averaged (see [Keys](#history-tables)) |
+| `table`, `tables` | what its history saves; a table `from` an array saves a row per element (see [History tables](#history-tables)) |
+| `history` | `{"key": ["check"]}`: text columns whose values keep points of their own as history is averaged, `disks/name` for one table's (see [Keys](#history-tables)) |
+| `options`, `choices` | what a card's *Edit* dialog sets, and what each viewer picks, read by its layout as `opt.<key>` (see [Options and choices](#options-and-choices)); also on each of `widgets` |
 | `logs` | its messages are log lines, kept in the log store (see [Log modules](#log-modules)); not with `table` |
 | `traces`, `profiles` | it may print spans and profiles, kept in the log store too (see [Trace and profile modules](#trace-and-profile-modules)); not with `table` |
 | `push` | its server sources take pushes from devices: `"message"` or `"stdin"` (see [Pushes from devices](#pushes-from-devices)) |
@@ -344,7 +348,8 @@ export default class extends HTMLElement {
 ### Options
 
 Each card can keep options for its widget, a JSON object of up to 16 KB: what to show, units, colors. They're saved
-with the dashboard and travel with its export. Give the class a `static editor(options)` that returns an element
+with the dashboard and travel with its export. Options declared in `module.json` get a form of their own in the
+*Edit* dialog, with no JavaScript (see [Options and choices](#options-and-choices)). Or give the class a `static editor(options)` that returns an element
 whose `value` is the new options; the card's *Edit* dialog shows it under the data, widget and title, and **Apply**
 saves `value` and calls `options(o)`. For [several widgets](#several-widgets), each class has its own editor.
 
@@ -414,7 +419,7 @@ export class history extends HTMLElement { … }
 - `name`: lowercase letters, digits and `_`, starting with a letter. It's the export's name. Up to 20 widgets.
 - `label` and `description` show in *Add widget*, where each widget is a tile of its own, and in a card's *Edit*
   dialog, which can switch the card to another widget of the same module.
-- `size`, `min` and `scale` default to the module's own.
+- `size`, `min` and `scale` default to the module's own, and so do `options` and `choices`.
 - A widget without an export of its own uses the `default` class, which can tell them apart by `this.kind`. So one
   class can draw several widgets, and a module that adds a `widgets` list keeps working with its old class.
 - Cards that don't name a widget (made before the module had several) show the first one, so list your original
@@ -579,7 +584,8 @@ report's dashboard has it, for the report's range.
   `args`) fill in `{path}` from the latest message, with an optional format after `|`: a number of decimals
   (`{cpu|0}`), `bytes` or `kb` (a size in bytes or kibibytes, written as `1.5 GB`), `duration` (seconds, as `3d 4h`),
   `time` (Unix seconds or milliseconds, or ISO text, as a date and time: `Nov 16 09:00`), `day` (the same, as a
-  weekday: `Mon`), `upper`, `series` (a series' labels as data sources name it: `name{host="desk"}`). A missing value
+  weekday: `Mon`), `upper`, `series` (a series' labels as data sources name it: `name{host="desk"}`), `join` (a
+  list's items, as `1.1.1.1, 8.8.8.8`; `—` when it's empty). A missing value
   is `—`. Numbers are written as in English (`1,234.5`), with one decimal below 100 unless they're whole; values
   without a format as JavaScript writes them (`1e+21`, `1.5e-7`), objects and lists as JSON with their keys in order.
 - `chart`, `sparkline`, `statusHistory` and `histogram` read their keys from the feed's **history** over the range
@@ -588,11 +594,19 @@ report's dashboard has it, for the report's range.
   `stateTimeline` reads the kept messages, a state as long as it lasts. On a dashboard they follow its time range,
   and new messages join the history until it's loaded again (every minute for a range like *Last 6 hours*). Time
   charts show the dashboard's annotations, as query panels do; `"annotations": false` leaves them out.
+- History split by a [key](#history-tables): a series (or a `sparkline`, `statusHistory` or `histogram`) with
+  `"where": { "mount": "/home" }` draws one value's own history, and a series with `"each": "mount"` draws a series
+  per value, labeled by `"label": "{mount}"` (the value, without one), in the values' order. The columns are those of
+  the field's table: `mount` of `filesystems/used` is `filesystems/mount`, which must be one of `history.key`. A
+  chart draws up to 32 series and says how many more it left out. These read the history only, not the kept
+  messages.
 - `"map"` turns a value into text and `"tones"` into a tone: `{ "true": "On", "false": "Off", "*": "Unknown" }`,
   a range of numbers as `"45-48"`, `*` for any other value (indicator, badge, stat, text, a table's column, a list
   item's `tones`).
 - `"when": "path"` draws the element only when that value is there (not missing, `null`, empty text, an empty object
-  or `false`; `0` and an empty list count as there). On a dashboard elements come and go as it changes.
+  or `false`; `0` and an empty list count as there). `"when": { "state": "up" }` draws it when the value is that one,
+  `{ "state": ["up", "starting"] }` when it's one of those (a list's when it has one), and several paths must all
+  match. On a dashboard elements come and go as it changes.
 - Lists: `table` and `list` take `"rows": "containers"`, a path to an array of objects, or `"rows": "*"`: the kept
   messages, newest first (with `"unique": "labels"`, only the newest of each value there: each series); table
   columns are `{ "key", "label", "unit", "format", "type", "map" }` (`format` as after `|` above; `type: "check"`,
@@ -607,7 +621,8 @@ report's dashboard has it, for the report's range.
 `gauge`, `indicator`, `badge`, `keyValue` (`items`: `[label, text]` pairs, in their order, or an object of them, in
 alphabetical order; or `value`: a path to an object in the message, its keys in alphabetical order, its values with
 `format` and `unit`), `table`, `list`,
-`chart` (`series`, `type`, `stacked`, `unit`, `min`, `max`, `zones`, `warn`, `bad`, `curve`, `legend`), `sparkline`,
+`chart` (`series`, `type`, `stacked`, `unit`, `min`, `max`, `zones`, `warn`, `bad`, `curve`, `legend`; a series'
+`where` and `each`, above, and `keys`, in [Options and choices](#options-and-choices)), `sparkline`,
 `columns` (`value` and `labels`: paths to arrays), `logs`, `markdown`, `stateTimeline` (`value` and `states`),
 `statusHistory`, `histogram`, `worldMap` (`value`: a path to `{ "IT": 12 }` or to points `[{ lat, lon, value }]`;
 drawn simplified), `flame` (`value`: a path to a flame graph's JSON), `alertList` (`rows`), `divider`, `empty`, and
@@ -635,12 +650,13 @@ drawn simplified), `flame` (`value`: a path to a flame graph's JSON), `alertList
   press buttons.
 
 **In widget.js**: `ui.layout(spec, this)` draws a layout (a list of elements, or one) inside a widget, with the
-widget's feed, manifest, permissions and range. Pass it the widget's messages and range:
+widget's feed, manifest, permissions, range, options and choices. Pass it the widget's messages, range and options:
 
 ```js
 connectedCallback() { this.view ||= this.appendChild(ui.layout(this.manifest.layout, this)); }
 push(data, feed) { this.view.push(data, feed); }
 range(r) { this.view.range(r); }
+options(o) { this.view.options(o); }
 ```
 
 `view.set({ msgs, history, from, to })` shows data of your own instead: messages oldest first, `history` as
@@ -648,7 +664,8 @@ range(r) { this.view.range(r); }
 
 **One meaning, two renderers**: reports read layouts in Go (`src/report_module.go`), dashboards in JavaScript
 (`src/web/layout-data.js`, drawn by `src/web/ui-layout.js`). The cases in `src/testdata/layouts` (a layout, a feed's
-messages and history, and the elements they must make: names, texts, values, tones, rows and series) run against
+messages and history, the widget's options and choices with a card's values, and the elements they must make: names,
+texts, values, tones, rows and series; and the options' values, their lists and the history keys read) run against
 both, in `go test -run TestLayoutConformance ./src/` (which runs `node --test src/layout_conformance_test.mjs` too,
 when node is installed). A change to what a layout means changes both renderers and adds a case there.
 
@@ -661,6 +678,67 @@ as the next ones on a dashboard and not at all in a report.
 histograms, maps and flame graphs share what's left of the card, unless `"height"` says how many pixels (at the
 dashboard's scale). An element that doesn't fit is cut at the card's edge; a table or list says how many rows it left
 out.
+
+### Options and choices
+
+A widget can have **options**, set for each card in its *Edit* dialog and saved with the dashboard, and **choices**,
+picked by each viewer and kept in their browser, never in the dashboard. Its layout reads both as `opt.<key>`, so a
+setting can move from one to the other without touching the layout. Declare them in `module.json`, on each of
+`widgets` (one without uses the module's `"options"` and `"choices"`):
+
+```json
+{ "key": "style", "label": "Style", "options": [["bars", "Bars"], ["gauges", "Gauges"]], "default": "bars" }
+```
+
+- `key`: lowercase letters, digits and `_`. `label` and `hint` show by it.
+- What it is, one of: `"options"`, a list (values, or `[value, label]` pairs), with `"multiple": true` for several;
+  `"type"`: `"number"`, `"text"` or `"bool"` (a switch); or `"from"`, a list from the feed's data (below).
+- `default`: a value it can have (a list of them for `multiple`). Without it, a list starts at its first item, a
+  multiple one at none, a number empty, text empty, a switch off.
+- A choice also has `"show"`: `"bar"` (the default) draws it at the top of the widget, `"menu"` behind a small button
+  in its corner, for tablets and small cards. In the bar, a choice of several is one button saying what's picked
+  (`Values: CPU, Memory`), which opens its buttons, so a long list doesn't push the widget's content out of its card.
+- **Lists from the data**: `"from": "filesystems"` is a path to an array in the latest message, each element an item:
+  `"value": "mount"` is the path of its value in the element (without it, the element is the value), and
+  `"text": "{mount} ({type})"` what it shows. `"from": "history:filesystems/mount"` lists the values a
+  [history key](#history-tables) had over the dashboard's time range. Values from the data are text (an index `0` is
+  `"0"`, which a path reads as well), and a saved value that's no longer in the list takes the default.
+
+The *Edit* dialog shows a form of the options, its lists filled from the card's feed. A viewer's choices are kept per
+card in their browser, also on public dashboards and wall screens, as they change only what that viewer sees. A
+choice with the same key as an option starts from the card's option. Reports draw the card's options, and the
+choices' defaults.
+
+In a layout:
+
+- In any text, path or key, `{opt.style}` is replaced by the value before it's read: `"text": "Style {opt.style}"`,
+  `"value": "gpus.{opt.gpu}.busy"`, `"rows": "{opt.list}"`, a series' `"key": "{opt.metric}"` or `"where": { "mount":
+  "{opt.disk}" }`. A list's values are joined by `, `; a format works as in texts (`{opt.limit|0}`); a missing one is
+  `—`.
+- As a path, `opt.<key>` is the value itself: `"when": "opt.details"` for a switch, `"value": "opt.limit"`, `"when":
+  { "opt.style": ["gauges", "tiles"] }`.
+- `"series": { "keys": "opt.metrics" }` (or such an object in the list of series) is a series of each key in that
+  list, in its order, each labeled by `"labels": { "cpu": "CPU" }`, else by the option's list. Its other options
+  (`unit`, `tone`, `where`…) go to each.
+- `unidash module check` warns about an `opt.` that no option or choice declares.
+
+A disk widget with a style set in the *Edit* dialog, a disk picked in the corner menu, and a chart of every disk:
+
+```json
+"tables": { "filesystems": { "from": "filesystems", "columns": { "mount": "text", "type": "text", "used": "int", "size": "int" } } },
+"history": { "key": ["filesystems/mount"] },
+"widgets": [{
+  "name": "disks", "label": "Disks",
+  "options": [{ "key": "style", "label": "Style", "options": [["list", "List"], ["table", "Table"]], "default": "list" }],
+  "choices": [{ "key": "disk", "label": "Disk", "show": "menu", "from": "filesystems", "value": "mount", "text": "{mount} ({type})" }],
+  "layout": [
+    { "element": "list", "rows": "filesystems", "item": { "label": "{mount}", "value": "{used|bytes}" }, "when": { "opt.style": "list" } },
+    { "element": "table", "rows": "filesystems", "columns": [{ "key": "mount" }, { "key": "used", "format": "bytes" }], "when": { "opt.style": "table" } },
+    { "element": "chart", "series": [{ "key": "filesystems/used", "where": { "mount": "{opt.disk}" }, "label": "Used on {opt.disk}" }] },
+    { "element": "chart", "series": [{ "key": "filesystems/used", "each": "mount", "label": "{mount}" }] }
+  ]
+}]
+```
 
 ## Talking to UniDash
 
@@ -712,6 +790,8 @@ A module gets `$UNIDASH_STATE`, a private folder of its own, for whatever it kee
 
 `GET $UNIDASH_URL/api/history?feed=desk/system&from=<unix time>&to=<unix time>&points=300&fields=cpu` returns the feed's numbers in about that many points, each field as `[average, lowest, highest, readings]`, and `fields`: every number its recent rows have (rows of several shapes, like the probe's checks, each fill their own) and its averaged points. Without `fields=`, it gives all of them.
 
+With `&keys=filesystems/mount` (up to 4 [history keys](#history-tables), comma separated) it gives the fields asked for split by the keys' values instead, each value's named as the history keeps it, `filesystems/used{"filesystems/mount":"/home"}`, and `keys`: every value each key had in the range, up to 256, `{"filesystems/mount": ["/", "/home"]}`. Without `fields=`, only `keys`.
+
 ### What a module may do
 
 each server source gets its own `$UNIDASH_TOKEN`. With *Runs as* set to a user in the source's settings, it may read and press only what that user may; without it, it has full access. If that user is deleted, the source stops ("runs as a deleted user", which *Server sources* shows on its *stopped* badge) and its key reads nothing until an admin picks who it runs as; it never falls back to full access, nor passes to a new user of that name. Either way, what it presses is recorded in the audit log. With [organizations](organizations.md) on, a source and its token belong to the organization it was made in: it reads, queries, follows and presses only that organization's feeds, and *Runs as* must be one of its members (a server admin only when a server admin sets it). In an organization other than 1, a server source runs only if a server admin allowed its module for organizations (*Server settings → Organizations*), since it runs as the server's own user. Its queries count against the organization's [limits](organizations.md#limits); a query over one answers *429* (or *400* for its range) saying which. Agents' modules can read and refresh feeds as long as the *Rules* allow it, but not press buttons, and never read the audit feed `server/audit`. A module named `audit` is admin-only for the same reason.
@@ -730,6 +810,23 @@ numbers), `real` (decimals), `text` or `bool`. The time and the feed are added o
 - `tables` adds more tables, named `<module>/<name>` (`load/disks`); a message goes to one by naming it in its `"table"`
   key, and to `table` otherwise. Their fields are named apart in charts (`disks/used`) and queries (`disks_used`), so
   they never mix with the main table's.
+- A table **from an array** saves a row for each element of an array in every message, its columns being paths into
+  the element, while `table` still gets the message's own columns. So one message carries every disk, and stays the
+  latest message that layouts read:
+
+```json
+"table": { "cpu": "real" },
+"tables": { "filesystems": { "from": "filesystems", "columns": { "mount": "text", "used": "int", "size": "int" } } },
+"history": { "key": ["filesystems/mount"] }
+```
+
+```json
+{ "cpu": 12.5, "filesystems": [{ "mount": "/", "used": 41000000, "size": 98000000 }, { "mount": "/home", "used": 7, "size": 9 }] }
+```
+
+  A message saves up to 256 elements of each (`module test` warns about more), and an element of the wrong type keeps
+  the whole message from being saved, saying which (`filesystems.1.used must be int`). Their rows don't come back
+  into the kept messages after a restart, as other keys that aren't columns don't.
 - A new version can add columns; columns it no longer declares keep their data. A column whose type changes loses its
   saved values (a migrator is planned), so update every machine together when a type changes.
 
@@ -741,9 +838,12 @@ apart, and each value keeps its own points:
 "history": { "key": ["check"] }
 ```
 
-Up to 4 text columns of its tables (a table without one ignores it). Queries then filter and group on them for as long
-as history is kept (`{feed="desk/probe"} | check="site"`, `… by (check)`, `sum by (check) (…)`), while `/api/history` still averages all of
-them into each field, as it does the rows. A manifest without `history` leaves the keys as they were, so machines
+Up to 4 text columns for each table: `check` is that column of any table that has one, `filesystems/mount` only that
+table's. Queries then filter and group on them for as long as history is kept (`{feed="desk/probe"} | check="site"`,
+`… by (check)`, `sum by (check) (…)`), layouts draw one value's history or a series of each with `where` and `each`
+([Layouts](#layouts)), and lists from `history:filesystems/mount` offer the values. `/api/history` averages them all
+into each field, as it does the rows, unless asked with `keys` ([Reading history](#reading-history)). A manifest
+without `history` leaves the keys as they were, so machines
 still running an older version don't undo them; `"key": []` removes them. Points averaged before a key was declared
 stay as they were.
 
@@ -1086,7 +1186,8 @@ who may send is up to a firewall or the listen address.
 `unidash module check [-strict] DIR...` reads each module without running it, by the rules the server loads modules
 with (a module with an error there doesn't load) and an author's: keys `module.json` doesn't have (errors from
 `"api": 1` on, warnings before), texts and sizes the server would cut, layout options and paths (what a chart draws
-should be a number column of its tables, a button's action one of its actions), `run`'s `#!` line (no carriage
+should be a number column of its tables, a button's action one of its actions, an `opt.` one of the widget's options
+or choices, a `where` or `each` one of the history's keys), options and choices, tables from arrays, `run`'s `#!` line (no carriage
 return, an interpreter that's there and listed in `requires`) and the scripts it names, what `widget.js` exports and
 imports (only `widget.js` itself is served), and `module.sig` when there is one. Each line names the file and the key;
 it exits with 1 on an error, and with `-strict` on a warning too.
@@ -1096,8 +1197,8 @@ it exits with 1 on an error, and with `-strict` on a warning too.
 API with its own feed (what it printed so far), its own actions, empty history and query answers, and a stream with
 nothing new; other feeds answer 404. It checks what it printed: messages fit its tables, or are log lines with a time
 and level UniDash reads, or spans and profiles the log store takes; its layouts' paths are in them; it stops within 3
-seconds of SIGTERM. It lists the API calls it made, draws its widgets into `preview.png` as a report would, and runs
-the cases in `test.json`.
+seconds of SIGTERM. It lists the API calls it made, draws its widgets into `preview.png` as a report would (with
+their options' and choices' defaults, and the history of each key's values), and runs the cases in `test.json`.
 
 | Flag | |
 |---|---|

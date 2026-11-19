@@ -11,6 +11,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -511,15 +512,23 @@ func testTables(m *Module) *logDB {
 	if len(m.Table) > 0 {
 		tabs[""] = newTableDef(m.ID, m.Table, false)
 	}
-	for name, cols := range m.Tables {
-		if len(cols) > 0 {
-			tabs[name] = newTableDef(m.ID+"/"+name, cols, false)
+	from := map[string]string{}
+	for name, t := range m.Tables {
+		if len(t.Columns) > 0 {
+			tabs[name] = newTableDef(m.ID+"/"+name, t.Columns, false)
+		}
+		if t.From != "" {
+			from[name] = t.From
 		}
 	}
 	if len(tabs) == 0 {
 		return nil
 	}
-	return &logDB{tables: map[string]map[string]*tableDef{m.ID: tabs}}
+	var keys []string
+	if m.History != nil {
+		keys = m.History.Key
+	}
+	return &logDB{tables: map[string]map[string]*tableDef{m.ID: tabs}, from: map[string]map[string]string{m.ID: from}, keys: map[string][]string{m.ID: keys}}
 }
 
 // checkMessages checks messages as the server takes them: spans and profiles, log lines, rows of the tables. notes
@@ -536,19 +545,31 @@ func checkMessages(m *Module, msgs [][]byte) (f *findings, notes []string) {
 		case m.Logs != nil:
 			checkLogMessage(m.Logs, msg, now, labels, add)
 		case db != nil:
-			td, args, err := db.row(m.ID, msg)
+			recs, err := db.rows(m.ID, msg)
 			if err != nil {
 				add(false, "not saved: %v", err)
 				break
 			}
-			empty := true
-			for j, c := range td.cols {
-				if args[2+j] != nil {
-					empty, filled[td.field(c)] = false, true
+			for _, r := range recs {
+				empty := true
+				for j, c := range r.td.cols {
+					if r.args[2+j] != nil {
+						empty, filled[r.td.field(c)] = false, true
+					}
+				}
+				if empty && r.td.extra == "" {
+					add(true, "has none of its table's columns: it saves an empty row")
+				} else if empty {
+					add(true, "has elements with none of table %s's columns: they save empty rows", r.td.extra)
 				}
 			}
-			if empty {
-				add(true, "has none of its table's columns: it saves an empty row")
+			var obj any
+			json.Unmarshal(msg, &obj)
+			for name, path := range db.from[m.ID] {
+				v, _ := lookup(obj, strings.Split(path, "."))
+				if l, _ := v.([]any); len(l) > maxRowsPerTable {
+					add(true, "%s has %d elements: table %s saves the first %d", path, len(l), name, maxRowsPerTable)
+				}
 			}
 		case msg[0] == '"':
 			add(true, "isn't a JSON object: it's shown as text")
@@ -719,8 +740,11 @@ func (t *tester) layoutMisses(data []any) {
 				return false
 			}
 			layoutRefs(el, func(path, rows string, hist bool) {
-				if _, col, ok := strings.Cut(path, "/"); hist && ok {
-					path = col // another table's field: table/column
+				if table, col, ok := strings.Cut(path, "/"); hist && ok {
+					path = col // another table's field: table/column, in the objects of its array for a table from one
+					if f := m.Tables[table].From; f != "" {
+						rows = f
+					}
 				}
 				if seen[rows+" "+path] || has(path, rows) {
 					return
@@ -749,6 +773,7 @@ func (t *tester) preview(res *runResult) error {
 	db := testTables(m)
 	var frames []json.RawMessage
 	var points []map[string]any
+	keyVals := map[string][]string{}
 	keep := func(msg []byte) {
 		f, _ := json.Marshal(map[string]any{"f": feed, "d": json.RawMessage(msg)})
 		frames = append(frames, f)
@@ -774,18 +799,48 @@ func (t *tester) preview(res *runResult) error {
 		if db == nil {
 			continue
 		}
-		if td, args, err := db.row(m.ID, msg); err == nil {
-			v := map[string][]float64{}
-			for j, c := range td.cols {
-				switch x := args[2+j].(type) {
-				case int64:
-					v[td.field(c)] = []float64{float64(x)}
-				case float64:
-					v[td.field(c)] = []float64{x}
+		recs, err := db.rows(m.ID, msg)
+		if err != nil {
+			continue
+		}
+		v, n := map[string][]float64{}, map[string]float64{} // as /api/history gives them: a field's average over its rows, and each key's value's
+		for _, r := range recs {
+			kc := r.td.keyCols(db.keys[m.ID])
+			kv := make([]sql.NullString, len(kc))
+			for j, i := range kc {
+				kv[j].String, kv[j].Valid = r.args[2+i].(string)
+			}
+			key := r.td.pointKey(kc, kv)
+			var vals map[string]string
+			json.Unmarshal([]byte(key), &vals)
+			for k, x := range vals {
+				if !slices.Contains(keyVals[k], x) {
+					keyVals[k] = append(keyVals[k], x)
 				}
 			}
-			points = append(points, map[string]any{"t": float64(res.at[i].UnixMilli()) / 1000, "v": v})
+			for j, c := range r.td.cols {
+				x, ok := r.args[2+j].(float64)
+				if n, isInt := r.args[2+j].(int64); isInt {
+					x, ok = float64(n), true
+				}
+				if !ok {
+					continue
+				}
+				f := r.td.field(c)
+				if n[f]++; v[f] != nil {
+					v[f][0] += (x - v[f][0]) / n[f]
+				} else {
+					v[f] = []float64{x}
+				}
+				if key != "" {
+					v[f+key] = []float64{x}
+				}
+			}
 		}
+		points = append(points, map[string]any{"t": float64(res.at[i].UnixMilli()) / 1000, "v": v})
+	}
+	for _, list := range keyVals {
+		slices.Sort(list)
 	}
 	frames = frames[max(0, len(frames)-m.Keep):]
 	var ws []Widget
@@ -797,7 +852,7 @@ func (t *tester) preview(res *runResult) error {
 	if err != nil {
 		return err
 	}
-	hist, _ := json.Marshal(map[string]any{"points": points})
+	hist, _ := json.Marshal(map[string]any{"points": points, "keys": keyVals})
 	to, from := time.Now(), time.Now().Add(-res.took)
 	if len(res.at) > 0 {
 		from = res.at[0].Add(-time.Second)

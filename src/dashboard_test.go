@@ -67,7 +67,8 @@ func TestShippedModules(t *testing.T) {
 	}
 	for _, id := range []string{"system", "weather", "power", "logs", "scheduler"} {
 		m := mods[id]
-		if m == nil || !m.Widget || !filepath.IsAbs(m.Dir) {
+		drawn := m != nil && (m.Widget || len(m.Layout) > 0 || slices.ContainsFunc(m.Widgets, func(w WidgetKind) bool { return len(w.Layout) > 0 }))
+		if !drawn || !filepath.IsAbs(m.Dir) {
 			t.Errorf("module %s didn't load with an absolute path and a widget: %+v", id, m)
 		}
 	}

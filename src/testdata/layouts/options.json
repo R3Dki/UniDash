@@ -1,0 +1,183 @@
+[
+  {
+    "name": "options in texts and paths",
+    "options": [
+      { "key": "style", "options": [["bars", "Bars"], ["gauges", "Gauges"]], "default": "bars" },
+      { "key": "gpu", "from": "gpus", "value": "index", "text": "{name}" },
+      { "key": "limit", "type": "number", "default": 80 },
+      { "key": "list", "options": [["gpus", "GPUs"], ["disks", "Disks"]], "default": "disks" },
+      { "key": "metric", "options": ["cpu", "mem"] },
+      { "key": "title", "type": "text" },
+      { "key": "big", "type": "number" }
+    ],
+    "layout": [
+      { "element": "text", "text": "Style {opt.style}, limit {opt.limit|0}%, {opt.title}" },
+      { "element": "bar", "label": "GPU {opt.gpu}", "value": "gpus.{opt.gpu}.busy", "detail": "{gpus.{opt.gpu}.name}" },
+      { "element": "stat", "value": "opt.limit", "label": "{opt.missing} {opt.big}" },
+      { "element": "table", "rows": "{opt.list}", "columns": [{ "key": "name" }] },
+      { "element": "chart", "series": [{ "key": "{opt.metric}", "label": "{opt.metric|upper}" }] },
+      { "element": "row", "items": [{ "element": "text", "text": "{opt.style} in a row" }] }
+    ],
+    "data": {
+      "values": { "gpu": "1", "limit": 90.4, "style": "nope", "title": "Mine", "big": "12" },
+      "history": { "points": [{ "t": 100, "v": { "cpu": [5], "mem": [7] } }] },
+      "msgs": [{ "gpus": [{ "index": 0, "name": "A", "busy": 10 }, { "index": 1, "name": "B", "busy": 55 }], "disks": [{ "name": "sda" }] }]
+    },
+    "opts": { "style": "bars", "gpu": "1", "limit": 90.4, "list": "disks", "metric": "cpu", "title": "Mine", "big": null },
+    "lists": {
+      "style": [["bars", "Bars"], ["gauges", "Gauges"]], "gpu": [["0", "A"], ["1", "B"]], "limit": [], "list": [["gpus", "GPUs"], ["disks", "Disks"]],
+      "metric": [["cpu", "cpu"], ["mem", "mem"]], "title": [], "big": []
+    },
+    "expect": [
+      { "element": "text", "text": "Style bars, limit 90%, Mine" },
+      { "element": "bar", "label": "GPU 1", "value": 55, "detail": "B" },
+      { "element": "stat", "value": 90.4, "label": "— —" },
+      { "element": "table", "columns": [{ "key": "name", "label": "name", "unit": "", "type": "" }], "rows": [{ "name": "sda" }] },
+      { "element": "chart", "series": [{ "label": "CPU", "points": [[100000, 5]] }] },
+      { "element": "row", "items": [{ "element": "text", "text": "bars in a row" }] }
+    ]
+  },
+  {
+    "name": "when: a value equals, or is one of",
+    "options": [
+      { "key": "style", "options": ["bars", "gauges", "tiles"], "default": "gauges" },
+      { "key": "metrics", "options": ["cpu", "mem", "temp"], "multiple": true, "default": ["cpu", "mem"] },
+      { "key": "details", "type": "bool" },
+      { "key": "disk", "from": "disks", "value": "name" }
+    ],
+    "layout": [
+      { "element": "text", "text": "A", "when": { "opt.style": "bars" } },
+      { "element": "text", "text": "B", "when": { "opt.style": ["gauges", "tiles"] } },
+      { "element": "text", "text": "C", "when": { "state": "up", "opt.style": "gauges" } },
+      { "element": "text", "text": "D", "when": { "state": "down", "opt.style": "gauges" } },
+      { "element": "text", "text": "E", "when": { "opt.metrics": "mem" } },
+      { "element": "text", "text": "F", "when": { "opt.metrics": ["temp", "x"] } },
+      { "element": "text", "text": "G", "when": "opt.details" },
+      { "element": "text", "text": "H", "when": { "count": 3, "ok": true } },
+      { "element": "text", "text": "I", "when": { "nothing": null } },
+      { "element": "text", "text": "J", "when": { "disks.0.name": "{opt.disk}" } },
+      { "element": "row", "when": { "opt.style": "bars" }, "items": [{ "element": "text", "text": "K" }] },
+      { "element": "col", "when": { "opt.style": "gauges" }, "items": [{ "element": "text", "text": "L", "when": { "opt.details": false } }] }
+    ],
+    "data": { "msgs": [{ "state": "up", "count": 3, "ok": true, "disks": [{ "name": "sda" }, { "name": "sdb" }] }] },
+    "opts": { "style": "gauges", "metrics": ["cpu", "mem"], "details": false, "disk": "sda" },
+    "expect": [
+      { "element": "text", "text": "B" },
+      { "element": "text", "text": "C" },
+      { "element": "text", "text": "E" },
+      { "element": "text", "text": "H" },
+      { "element": "text", "text": "I" },
+      { "element": "text", "text": "J" },
+      { "element": "col", "items": [{ "element": "text", "text": "L" }] }
+    ]
+  },
+  {
+    "name": "a chart's series from a multiple option",
+    "options": [
+      { "key": "metrics", "options": [["cpu", "CPU"], ["mem", "Memory"], ["temp", "Temperature"]], "multiple": true, "default": ["cpu"] },
+      { "key": "fields", "options": ["cpu", "mem"], "multiple": true }
+    ],
+    "layout": [
+      { "element": "chart", "unit": "%", "series": { "keys": "opt.metrics", "tone": "accent" } },
+      { "element": "chart", "series": [{ "keys": "opt.metrics", "labels": { "cpu": "Processor" } }, { "key": "temp", "label": "T" }] },
+      { "element": "chart", "series": { "keys": "opt.fields" } },
+      { "element": "chart", "series": { "keys": "names" } }
+    ],
+    "data": {
+      "values": { "metrics": ["mem", "cpu"], "fields": ["cpu", "bogus"] },
+      "history": { "points": [{ "t": 100, "v": { "cpu": [5], "mem": [7], "temp": [40] } }, { "t": 200, "v": { "cpu": [6] } }] },
+      "msgs": [{ "names": ["temp"] }]
+    },
+    "opts": { "metrics": ["mem", "cpu"], "fields": [] },
+    "expect": [
+      { "element": "chart", "type": "line", "series": [
+        { "label": "Memory", "tone": "accent", "points": [[100000, 7]] },
+        { "label": "CPU", "tone": "accent", "points": [[100000, 5], [200000, 6]] }
+      ] },
+      { "element": "chart", "series": [
+        { "label": "Memory", "points": [[100000, 7]] },
+        { "label": "Processor", "points": [[100000, 5], [200000, 6]] },
+        { "label": "T", "points": [[100000, 40]] }
+      ] },
+      { "element": "chart", "series": [] },
+      { "element": "chart", "series": [{ "label": "temp", "points": [[100000, 40]] }] }
+    ]
+  },
+  {
+    "name": "where and each: a key's own history",
+    "options": [{ "key": "disk", "from": "history:filesystems/mount" }],
+    "layout": [
+      { "element": "chart", "series": [{ "key": "filesystems/used", "where": { "mount": "{opt.disk}" }, "label": "Used on {opt.disk}" }] },
+      { "element": "chart", "series": [{ "key": "filesystems/used", "each": "mount" }] },
+      { "element": "chart", "unit": "B", "series": [{ "key": "filesystems/used", "each": "mount", "label": "Disk {mount}", "tone": "warn" }, "filesystems/used"] },
+      { "element": "chart", "series": [{ "key": "filesystems/used", "where": { "mount": "/nowhere" } }, { "key": "filesystems/used", "each": "nokey" }] },
+      { "element": "sparkline", "value": "filesystems/used", "where": { "mount": "/" } },
+      { "element": "statusHistory", "value": "filesystems/used", "where": { "mount": "/" }, "label": "Root" },
+      { "element": "histogram", "value": "filesystems/used", "where": { "mount": "{opt.disk}" } },
+      { "element": "chart", "series": [{ "key": "checks", "each": "site", "where": { "zone": "eu" } }] }
+    ],
+    "data": {
+      "values": { "disk": "/home" },
+      "history": {
+        "keys": { "filesystems/mount": ["/", "/home"] },
+        "points": [
+          { "t": 100, "v": { "filesystems/used": [15], "filesystems/used{\"filesystems/mount\":\"/home\"}": [20], "filesystems/used{\"filesystems/mount\":\"/\"}": [10],
+            "checks{\"site\":\"b\",\"zone\":\"eu\"}": [2], "checks{\"site\":\"a\",\"zone\":\"eu\"}": [1], "checks{\"site\":\"c\",\"zone\":\"us\"}": [3] } },
+          { "t": 200, "v": { "filesystems/used{\"filesystems/mount\":\"/\"}": [11] } }
+        ]
+      }
+    },
+    "opts": { "disk": "/home" },
+    "lists": { "disk": [["/", "/"], ["/home", "/home"]] },
+    "keys": { "keys": ["filesystems/mount", "filesystems/nokey", "zone", "site"], "fields": ["filesystems/used", "checks"] },
+    "expect": [
+      { "element": "chart", "series": [{ "label": "Used on /home", "points": [[100000, 20]] }] },
+      { "element": "chart", "series": [{ "label": "/", "points": [[100000, 10], [200000, 11]] }, { "label": "/home", "points": [[100000, 20]] }] },
+      { "element": "chart", "series": [
+        { "label": "Disk /", "tone": "warn", "points": [[100000, 10], [200000, 11]] },
+        { "label": "Disk /home", "tone": "warn", "points": [[100000, 20]] },
+        { "label": "filesystems/used", "points": [[100000, 15]] }
+      ] },
+      { "element": "chart", "series": [{ "label": "filesystems/used", "points": [] }] },
+      { "element": "sparkline", "points": [[100000, 10], [200000, 11]] },
+      { "element": "statusHistory", "buckets": [100000, 200000], "rows": [{ "label": "Root", "values": [10, 11] }] },
+      { "element": "histogram", "values": [20] },
+      { "element": "chart", "series": [{ "label": "a", "points": [[100000, 1]] }, { "label": "b", "points": [[100000, 2]] }] }
+    ]
+  },
+  {
+    "name": "each: up to 32 series, saying how many more",
+    "layout": [{ "element": "chart", "series": [{ "key": "x", "each": "k" }] }],
+    "data": { "history": { "points": [{ "t": 100, "v": {"x{\"k\":\"v00\"}":[0],"x{\"k\":\"v01\"}":[1],"x{\"k\":\"v02\"}":[2],"x{\"k\":\"v03\"}":[3],"x{\"k\":\"v04\"}":[4],"x{\"k\":\"v05\"}":[5],"x{\"k\":\"v06\"}":[6],"x{\"k\":\"v07\"}":[7],"x{\"k\":\"v08\"}":[8],"x{\"k\":\"v09\"}":[9],"x{\"k\":\"v10\"}":[10],"x{\"k\":\"v11\"}":[11],"x{\"k\":\"v12\"}":[12],"x{\"k\":\"v13\"}":[13],"x{\"k\":\"v14\"}":[14],"x{\"k\":\"v15\"}":[15],"x{\"k\":\"v16\"}":[16],"x{\"k\":\"v17\"}":[17],"x{\"k\":\"v18\"}":[18],"x{\"k\":\"v19\"}":[19],"x{\"k\":\"v20\"}":[20],"x{\"k\":\"v21\"}":[21],"x{\"k\":\"v22\"}":[22],"x{\"k\":\"v23\"}":[23],"x{\"k\":\"v24\"}":[24],"x{\"k\":\"v25\"}":[25],"x{\"k\":\"v26\"}":[26],"x{\"k\":\"v27\"}":[27],"x{\"k\":\"v28\"}":[28],"x{\"k\":\"v29\"}":[29],"x{\"k\":\"v30\"}":[30],"x{\"k\":\"v31\"}":[31],"x{\"k\":\"v32\"}":[32],"x{\"k\":\"v33\"}":[33]} }] } },
+    "keys": { "keys": ["k"], "fields": ["x"] },
+    "expect": [{ "element": "chart", "cut": 2 }]
+  },
+  {
+    "name": "lists from the data",
+    "options": [
+      { "key": "disk", "from": "filesystems", "value": "mount", "text": "{mount} ({type})" },
+      { "key": "part", "from": "parts" },
+      { "key": "past", "from": "history:filesystems/mount", "text": "was {mount}" },
+      { "key": "check", "from": "history:check" },
+      { "key": "none", "from": "nothing" },
+      { "key": "some", "from": "filesystems", "value": "mount", "multiple": true }
+    ],
+    "layout": [{ "element": "text", "text": "{opt.disk} {opt.part} {opt.past} {opt.check} {opt.none} [{opt.some}]" }],
+    "data": {
+      "values": { "disk": "/gone", "part": "2", "some": ["/boot", "/"] },
+      "history": { "keys": { "filesystems/mount": ["/a", "/b"], "check": ["web"] }, "points": [] },
+      "msgs": [{ "filesystems": [{ "mount": "/", "type": "ext4" }, { "mount": "/boot", "type": "vfat" }, { "mount": "/", "type": "dup" }, { "type": "no mount" }, "x"], "parts": ["a", 2, null, true, { "o": 1 }] }]
+    },
+    "opts": { "disk": "/", "part": "2", "past": "/a", "check": "web", "none": null, "some": ["/boot", "/"] },
+    "lists": {
+      "disk": [["/", "/ (ext4)"], ["/boot", "/boot (vfat)"]],
+      "part": [["a", "a"], ["2", "2"], ["true", "true"]],
+      "past": [["/a", "was /a"], ["/b", "was /b"]],
+      "check": [["web", "web"]],
+      "none": [],
+      "some": [["/", "/"], ["/boot", "/boot"]]
+    },
+    "keys": { "keys": ["filesystems/mount", "check"], "fields": [] },
+    "expect": [{ "element": "text", "text": "/ 2 /a web — [/boot, /]" }]
+  }
+]

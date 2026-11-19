@@ -2,139 +2,708 @@
   {
     "name": "paths, templates and formats",
     "layout": [
-      { "element": "bar", "label": "CPU", "value": "cpu", "detail": "{cpu|0}% · load {load.0}" },
-      { "element": "text", "text": "{memUsed|kb} / {memTotal|kb}" },
-      { "element": "text", "text": "{disk.free|bytes} free, up {uptime|duration}" },
-      { "element": "text", "text": "{name|upper} at {boot|time} ({boot|day})" },
-      { "element": "text", "text": "{missing} and {load.5} and {cpu|1}" },
-      { "element": "stat", "label": "Load", "value": "load.1", "unit": "{units}", "sub": "of {cores} cores" },
-      { "element": "text", "text": "{big} {small|2} {neg|0} {str} {pi} {whole} {numstr|1} {flag} {short|duration} {tiny|bytes}" }
+      {
+        "element": "bar",
+        "label": "CPU",
+        "value": "cpu",
+        "detail": "{cpu|0}% · load {load.0}"
+      },
+      {
+        "element": "text",
+        "text": "{memUsed|kb} / {memTotal|kb}"
+      },
+      {
+        "element": "text",
+        "text": "{disk.free|bytes} free, up {uptime|duration}"
+      },
+      {
+        "element": "text",
+        "text": "{name|upper} at {boot|time} ({boot|day})"
+      },
+      {
+        "element": "text",
+        "text": "{missing} and {load.5} and {cpu|1}"
+      },
+      {
+        "element": "stat",
+        "label": "Load",
+        "value": "load.1",
+        "unit": "{units}",
+        "sub": "of {cores} cores"
+      },
+      {
+        "element": "text",
+        "text": "{big} {small|2} {neg|0} {str} {pi} {whole} {numstr|1} {flag} {short|duration} {tiny|bytes}"
+      }
     ],
     "data": {
       "msgs": [
         {
-          "host": "desk", "cpu": 42.37, "load": [1.5, 1.25], "memUsed": 3145728, "memTotal": 8388608, "disk": { "free": 1610612736 },
-          "uptime": 356400, "name": "web", "boot": 1763283600, "cores": 8, "big": 1234567.891, "small": 0.125, "neg": -2.5,
-          "str": "abc", "pi": 3.14159, "whole": 7, "numstr": "2.25", "flag": true, "short": 3700, "tiny": 512
+          "host": "desk",
+          "cpu": 42.37,
+          "load": [
+            1.5,
+            1.25
+          ],
+          "memUsed": 3145728,
+          "memTotal": 8388608,
+          "disk": {
+            "free": 1610612736
+          },
+          "uptime": 356400,
+          "name": "web",
+          "boot": 1763283600,
+          "cores": 8,
+          "big": 1234567.891,
+          "small": 0.125,
+          "neg": -2.5,
+          "str": "abc",
+          "pi": 3.14159,
+          "whole": 7,
+          "numstr": "2.25",
+          "flag": true,
+          "short": 3700,
+          "tiny": 512
         }
       ]
     },
     "expect": [
-      { "element": "bar", "label": "CPU", "value": 42.37, "detail": "42% · load 1.5" },
-      { "element": "text", "text": "3.0 GB / 8.0 GB" },
-      { "element": "text", "text": "1.5 GB free, up 4d 3h" },
-      { "element": "text", "text": "WEB at Nov 16 09:00 (Sun)" },
-      { "element": "text", "text": "— and — and 42.4" },
-      { "element": "stat", "label": "Load", "value": 1.25, "unit": "—", "sub": "of 8 cores" },
-      { "element": "text", "text": "1,234,568 0.13 -3 abc 3.1 7 2.3 true 1h 1m 512 B" }
+      {
+        "element": "bar",
+        "label": "CPU",
+        "value": 42.37,
+        "detail": "42% · load 1.5"
+      },
+      {
+        "element": "text",
+        "text": "3.0 GB / 8.0 GB"
+      },
+      {
+        "element": "text",
+        "text": "1.5 GB free, up 4d 3h"
+      },
+      {
+        "element": "text",
+        "text": "WEB at Nov 16 09:00 (Sun)"
+      },
+      {
+        "element": "text",
+        "text": "— and — and 42.4"
+      },
+      {
+        "element": "stat",
+        "label": "Load",
+        "value": 1.25,
+        "unit": "—",
+        "sub": "of 8 cores"
+      },
+      {
+        "element": "text",
+        "text": "1,234,568 0.13 -3 abc 3.1 7 2.3 true 1h 1m 512 B"
+      }
     ]
   },
   {
     "name": "map, tones and when",
     "layout": [
-      { "element": "text", "value": "code", "map": { "0": "Clear", "1-2": "Partly cloudy", "58-67": "Rain", "*": "Storm" } },
-      { "element": "text", "value": "level", "map": { "0": "Clear", "*": "Other" } },
-      { "element": "badge", "value": "state", "tones": { "running": "good", "*": "bad" } },
-      { "element": "badge", "value": "state", "map": { "running": "Up" } },
-      { "element": "indicator", "value": "on", "tones": { "true": "good", "false": "off" }, "map": { "good": "Online", "off": "Offline" } },
-      { "element": "indicator", "value": "on", "label": "Power {state}", "map": { "true": "ignored" } },
-      { "element": "stat", "value": "level", "tones": { "0-40": "good", "41-80": "warn", "*": "bad" } },
-      { "element": "stat", "value": "level", "map": { "47": "forty-seven" } },
-      { "element": "text", "value": "level", "map": { "1": "one" }, "text": "unmapped" },
-      { "element": "text", "text": "zero", "when": "zero" },
-      { "element": "text", "text": "empty", "when": "empty" },
-      { "element": "text", "text": "null", "when": "none" },
-      { "element": "text", "text": "object", "when": "obj" },
-      { "element": "text", "text": "array", "when": "arr" },
-      { "element": "text", "text": "false", "when": "f" },
-      { "element": "text", "text": "missing", "when": "nope" },
-      { "element": "text", "text": "true", "when": "on" }
+      {
+        "element": "text",
+        "value": "code",
+        "map": {
+          "0": "Clear",
+          "1-2": "Partly cloudy",
+          "58-67": "Rain",
+          "*": "Storm"
+        }
+      },
+      {
+        "element": "text",
+        "value": "level",
+        "map": {
+          "0": "Clear",
+          "*": "Other"
+        }
+      },
+      {
+        "element": "badge",
+        "value": "state",
+        "tones": {
+          "running": "good",
+          "*": "bad"
+        }
+      },
+      {
+        "element": "badge",
+        "value": "state",
+        "map": {
+          "running": "Up"
+        }
+      },
+      {
+        "element": "indicator",
+        "value": "on",
+        "tones": {
+          "true": "good",
+          "false": "off"
+        },
+        "map": {
+          "good": "Online",
+          "off": "Offline"
+        }
+      },
+      {
+        "element": "indicator",
+        "value": "on",
+        "label": "Power {state}",
+        "map": {
+          "true": "ignored"
+        }
+      },
+      {
+        "element": "stat",
+        "value": "level",
+        "tones": {
+          "0-40": "good",
+          "41-80": "warn",
+          "*": "bad"
+        }
+      },
+      {
+        "element": "stat",
+        "value": "level",
+        "map": {
+          "47": "forty-seven"
+        }
+      },
+      {
+        "element": "text",
+        "value": "level",
+        "map": {
+          "1": "one"
+        },
+        "text": "unmapped"
+      },
+      {
+        "element": "text",
+        "text": "zero",
+        "when": "zero"
+      },
+      {
+        "element": "text",
+        "text": "empty",
+        "when": "empty"
+      },
+      {
+        "element": "text",
+        "text": "null",
+        "when": "none"
+      },
+      {
+        "element": "text",
+        "text": "object",
+        "when": "obj"
+      },
+      {
+        "element": "text",
+        "text": "array",
+        "when": "arr"
+      },
+      {
+        "element": "text",
+        "text": "false",
+        "when": "f"
+      },
+      {
+        "element": "text",
+        "text": "missing",
+        "when": "nope"
+      },
+      {
+        "element": "text",
+        "text": "true",
+        "when": "on"
+      }
     ],
     "data": {
       "msgs": [
-        { "code": 0, "level": 3 },
-        { "code": 61, "state": "running", "on": true, "zero": 0, "empty": "", "none": null, "obj": {}, "arr": [], "f": false, "level": 47 }
+        {
+          "code": 0,
+          "level": 3
+        },
+        {
+          "code": 61,
+          "state": "running",
+          "on": true,
+          "zero": 0,
+          "empty": "",
+          "none": null,
+          "obj": {},
+          "arr": [],
+          "f": false,
+          "level": 47
+        }
       ]
     },
     "expect": [
-      { "element": "text", "text": "Rain" },
-      { "element": "text", "text": "Other" },
-      { "element": "badge", "text": "running", "tone": "good" },
-      { "element": "badge", "text": "Up" },
-      { "element": "indicator", "value": "good", "tone": "good", "label": "Online" },
-      { "element": "indicator", "value": true, "label": "Power running" },
-      { "element": "stat", "value": 47, "tone": "warn" },
-      { "element": "stat", "value": "forty-seven" },
-      { "element": "text", "text": "unmapped" },
-      { "element": "text", "text": "zero" },
-      { "element": "text", "text": "array" },
-      { "element": "text", "text": "true" }
+      {
+        "element": "text",
+        "text": "Rain"
+      },
+      {
+        "element": "text",
+        "text": "Other"
+      },
+      {
+        "element": "badge",
+        "text": "running",
+        "tone": "good"
+      },
+      {
+        "element": "badge",
+        "text": "Up"
+      },
+      {
+        "element": "indicator",
+        "value": "good",
+        "tone": "good",
+        "label": "Online"
+      },
+      {
+        "element": "indicator",
+        "value": true,
+        "label": "Power running"
+      },
+      {
+        "element": "stat",
+        "value": 47,
+        "tone": "warn"
+      },
+      {
+        "element": "stat",
+        "value": "forty-seven"
+      },
+      {
+        "element": "text",
+        "text": "unmapped"
+      },
+      {
+        "element": "text",
+        "text": "zero"
+      },
+      {
+        "element": "text",
+        "text": "array"
+      },
+      {
+        "element": "text",
+        "text": "true"
+      }
     ]
   },
   {
     "name": "rows, columns and grids",
     "layout": [
-      { "element": "row", "items": [
-        { "element": "text", "text": "{a}" },
-        { "element": "text", "text": "hidden", "when": "nope" },
-        { "element": "col", "items": [{ "element": "label", "text": "L {b|0}" }] }
-      ] },
-      { "element": "grid", "n": 2, "when": "nope", "items": [{ "element": "text", "text": "x" }] },
-      { "element": "grid", "n": 2, "items": [{ "element": "divider" }, { "element": "empty", "text": "None for {a}" }] }
+      {
+        "element": "row",
+        "items": [
+          {
+            "element": "text",
+            "text": "{a}"
+          },
+          {
+            "element": "text",
+            "text": "hidden",
+            "when": "nope"
+          },
+          {
+            "element": "col",
+            "items": [
+              {
+                "element": "label",
+                "text": "L {b|0}"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "element": "grid",
+        "n": 2,
+        "when": "nope",
+        "items": [
+          {
+            "element": "text",
+            "text": "x"
+          }
+        ]
+      },
+      {
+        "element": "grid",
+        "n": 2,
+        "items": [
+          {
+            "element": "divider"
+          },
+          {
+            "element": "empty",
+            "text": "None for {a}"
+          }
+        ]
+      }
     ],
-    "data": { "msgs": [{ "a": "A", "b": 2.5 }] },
+    "data": {
+      "msgs": [
+        {
+          "a": "A",
+          "b": 2.5
+        }
+      ]
+    },
     "expect": [
-      { "element": "row", "items": [{ "element": "text", "text": "A" }, { "element": "col", "items": [{ "element": "label", "text": "L 3" }] }] },
-      { "element": "grid", "items": [{ "element": "divider" }, { "element": "empty", "text": "None for A" }] }
+      {
+        "element": "row",
+        "items": [
+          {
+            "element": "text",
+            "text": "A"
+          },
+          {
+            "element": "col",
+            "items": [
+              {
+                "element": "label",
+                "text": "L 3"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "element": "grid",
+        "items": [
+          {
+            "element": "divider"
+          },
+          {
+            "element": "empty",
+            "text": "None for A"
+          }
+        ]
+      }
     ]
   },
   {
     "name": "key-value lists",
     "layout": [
-      { "element": "keyValue", "items": [["CPU", "{temps.cpu|0}°C"], ["Fan", 1200]] },
-      { "element": "keyValue", "items": { "b": "{cpu|1}", "a": "x" } },
-      { "element": "keyValue", "value": "temps", "format": "0", "unit": "°C" },
-      { "element": "keyValue", "value": "missing" }
+      {
+        "element": "keyValue",
+        "items": [
+          [
+            "CPU",
+            "{temps.cpu|0}°C"
+          ],
+          [
+            "Fan",
+            1200
+          ]
+        ]
+      },
+      {
+        "element": "keyValue",
+        "items": {
+          "b": "{cpu|1}",
+          "a": "x"
+        }
+      },
+      {
+        "element": "keyValue",
+        "value": "temps",
+        "format": "0",
+        "unit": "°C"
+      },
+      {
+        "element": "keyValue",
+        "value": "missing"
+      }
     ],
-    "data": { "msgs": [{ "temps": { "gpu": 61.4, "cpu": 55.25 }, "cpu": 55.25 }] },
+    "data": {
+      "msgs": [
+        {
+          "temps": {
+            "gpu": 61.4,
+            "cpu": 55.25
+          },
+          "cpu": 55.25
+        }
+      ]
+    },
     "expect": [
-      { "element": "keyValue", "rows": [{ "label": "CPU", "value": "55°C" }, { "label": "Fan", "value": "1200" }] },
-      { "element": "keyValue", "rows": [{ "label": "a", "value": "x" }, { "label": "b", "value": "55.3" }] },
-      { "element": "keyValue", "rows": [{ "label": "cpu", "value": "55°C" }, { "label": "gpu", "value": "61°C" }] },
-      { "element": "keyValue", "rows": [] }
+      {
+        "element": "keyValue",
+        "rows": [
+          {
+            "label": "CPU",
+            "value": "55°C"
+          },
+          {
+            "label": "Fan",
+            "value": "1200"
+          }
+        ]
+      },
+      {
+        "element": "keyValue",
+        "rows": [
+          {
+            "label": "a",
+            "value": "x"
+          },
+          {
+            "label": "b",
+            "value": "55.3"
+          }
+        ]
+      },
+      {
+        "element": "keyValue",
+        "rows": [
+          {
+            "label": "cpu",
+            "value": "55°C"
+          },
+          {
+            "label": "gpu",
+            "value": "61°C"
+          }
+        ]
+      },
+      {
+        "element": "keyValue",
+        "rows": []
+      }
     ]
   },
   {
     "name": "no data yet",
     "layout": [
-      { "element": "bar", "label": "CPU {cpu|0}%", "value": "cpu" },
-      { "element": "text", "text": "waiting", "when": "cpu" },
-      { "element": "table", "rows": "*", "columns": [{ "key": "cpu" }] }
+      {
+        "element": "bar",
+        "label": "CPU {cpu|0}%",
+        "value": "cpu"
+      },
+      {
+        "element": "text",
+        "text": "waiting",
+        "when": "cpu"
+      },
+      {
+        "element": "table",
+        "rows": "*",
+        "columns": [
+          {
+            "key": "cpu"
+          }
+        ]
+      }
     ],
-    "data": { "msgs": [] },
+    "data": {
+      "msgs": []
+    },
     "expect": [
-      { "element": "bar", "label": "CPU —%" },
-      { "element": "table", "columns": [{ "key": "cpu", "label": "cpu" }], "rows": [] }
+      {
+        "element": "bar",
+        "label": "CPU —%"
+      },
+      {
+        "element": "table",
+        "columns": [
+          {
+            "key": "cpu",
+            "label": "cpu"
+          }
+        ],
+        "rows": []
+      }
     ]
   },
   {
     "name": "big and small numbers, objects and lists as text",
     "layout": [
-      { "element": "text", "text": "{big} | {big|2} | {huge} | {small} | {small|3}" },
-      { "element": "text", "text": "{obj} {arr}" },
-      { "element": "keyValue", "items": [["big", 1e21], ["small", 1.5e-7], ["list", [1, "x"]]] },
-      { "element": "text", "value": "big", "map": { "1e+21": "huge", "*": "other" } },
-      { "element": "badge", "value": "small" },
-      { "element": "list", "rows": "arr" }
+      {
+        "element": "text",
+        "text": "{big} | {big|2} | {huge} | {small} | {small|3}"
+      },
+      {
+        "element": "text",
+        "text": "{obj} {arr}"
+      },
+      {
+        "element": "keyValue",
+        "items": [
+          [
+            "big",
+            1e+21
+          ],
+          [
+            "small",
+            1.5e-07
+          ],
+          [
+            "list",
+            [
+              1,
+              "x"
+            ]
+          ]
+        ]
+      },
+      {
+        "element": "text",
+        "value": "big",
+        "map": {
+          "1e+21": "huge",
+          "*": "other"
+        }
+      },
+      {
+        "element": "badge",
+        "value": "small"
+      },
+      {
+        "element": "list",
+        "rows": "arr"
+      }
     ],
-    "data": { "msgs": [{ "big": 1e21, "huge": 1.5e22, "small": 1.5e-7, "obj": { "b": 2, "a": "<x> & y" }, "arr": [1, "x", true] }] },
+    "data": {
+      "msgs": [
+        {
+          "big": 1e+21,
+          "huge": 1.5e+22,
+          "small": 1.5e-07,
+          "obj": {
+            "b": 2,
+            "a": "<x> & y"
+          },
+          "arr": [
+            1,
+            "x",
+            true
+          ]
+        }
+      ]
+    },
     "expect": [
-      { "element": "text", "text": "1,000,000,000,000,000,000,000 | 1,000,000,000,000,000,000,000.00 | 15,000,000,000,000,000,000,000 | 0.0 | 0.000" },
-      { "element": "text", "text": "{\"a\":\"<x> & y\",\"b\":2} [1,\"x\",true]" },
-      { "element": "keyValue", "rows": [{ "label": "big", "value": "1e+21" }, { "label": "small", "value": "1.5e-7" }, { "label": "list", "value": "[1,\"x\"]" }] },
-      { "element": "text", "text": "huge" },
-      { "element": "badge", "text": "0.0" },
-      { "element": "list", "rows": [{ "label": "1" }, { "label": "x" }, { "label": "true" }] }
+      {
+        "element": "text",
+        "text": "1,000,000,000,000,000,000,000 | 1,000,000,000,000,000,000,000.00 | 15,000,000,000,000,000,000,000 | 0.0 | 0.000"
+      },
+      {
+        "element": "text",
+        "text": "{\"a\":\"<x> & y\",\"b\":2} [1,\"x\",true]"
+      },
+      {
+        "element": "keyValue",
+        "rows": [
+          {
+            "label": "big",
+            "value": "1e+21"
+          },
+          {
+            "label": "small",
+            "value": "1.5e-7"
+          },
+          {
+            "label": "list",
+            "value": "[1,\"x\"]"
+          }
+        ]
+      },
+      {
+        "element": "text",
+        "text": "huge"
+      },
+      {
+        "element": "badge",
+        "text": "0.0"
+      },
+      {
+        "element": "list",
+        "rows": [
+          {
+            "label": "1"
+          },
+          {
+            "label": "x"
+          },
+          {
+            "label": "true"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "a list joined",
+    "layout": [
+      {
+        "element": "text",
+        "text": "DNS {dns|join}; none {empty|join}; mixed {mixed|join}; not a list {host|join}"
+      },
+      {
+        "element": "table",
+        "rows": "net",
+        "columns": [
+          {
+            "key": "name"
+          },
+          {
+            "key": "ipv4",
+            "format": "join"
+          }
+        ]
+      }
+    ],
+    "data": {
+      "msgs": [
+        {
+          "host": "desk",
+          "dns": [
+            "1.1.1.1",
+            "8.8.8.8"
+          ],
+          "empty": [],
+          "mixed": [
+            "a",
+            2,
+            true,
+            2.5
+          ],
+          "net": [
+            {
+              "name": "eth0",
+              "ipv4": [
+                "192.168.1.2/24",
+                "10.0.0.2/8"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "expect": [
+      {
+        "element": "text",
+        "text": "DNS 1.1.1.1, 8.8.8.8; none —; mixed a, 2, true, 2.5; not a list desk"
+      },
+      {
+        "element": "table",
+        "rows": [
+          {
+            "name": "eth0",
+            "ipv4": "192.168.1.2/24, 10.0.0.2/8"
+          }
+        ]
+      }
     ]
   }
 ]

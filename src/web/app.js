@@ -4,6 +4,7 @@
 
 import * as ui from './ui.js';
 import { h, icon, field, PRESETS } from './ui.js';
+import { modData } from './layout-data.js';
 export { h, addStyle, icon, fill, field } from './ui.js';
 
 const main = document.getElementById('main');
@@ -785,7 +786,7 @@ function card(w) {
     : mod.widget ? tagFor(w.module, kind.name) : layoutOf(mod, kind.name)?.length ? 'w-layout' : 'w-json';
   const el = Object.assign(document.createElement(tag), {
     feed, kind: kind.name || '', manifest: { ...mod, actions: mod.actions?.filter(a => !a.hidden) }, canControl: cur.d.canControl, dashboard: cur.d.slug, // hidden actions get no button
-    act: (a, args) => runAction(w, a, args), refresh: () => refreshWidget(w), size: { w: w.w, h: w.h, width: 0, height: 0 },
+    act: (a, args) => runAction(w, a, args), refresh: () => refreshWidget(w), size: { w: w.w, h: w.h, width: 0, height: 0 }, cardId: w.id, // a viewer's choices are kept by it
     options: structuredClone(w.options || {}), range: { ...cur.range }, vars: { ...cur.vars },
   });
   const status = h('p', { class: 'status' }, tag === 'w-json' && w.feed === 'query' ? 'The query panel isn’t installed on this server.'
@@ -1010,12 +1011,15 @@ async function widgetDialog(w) {
       cls = code && (kind.value && code[kind.value] || code.default);
     }
     if (key !== shown) return; // picked another meanwhile
+    const o = structuredClone(f.module === (w.module || '') && kind.value === (w.kind || '') ? w.options || {} : {});
+    const decls = isPanel ? [] : kindOf(f.manifest || {}, kind.value).options || [];
     try {
-      editor = typeof cls?.editor === 'function' ? cls.editor(structuredClone(f.module === (w.module || '') && kind.value === (w.kind || '') ? w.options || {} : {})) : null;
+      editor = typeof cls?.editor === 'function' ? cls.editor(o) : decls.length ? await optionsEditor(decls, f.id, o) : null;
     } catch (e) {
       console.error(e);
       editor = null;
     }
+    if (key !== shown) return;
     optsBox.replaceChildren(...editor ? [h('h3', { class: 'label' }, 'Options'), editor] : []);
   };
   const kinds = () => {
@@ -1070,6 +1074,22 @@ async function widgetDialog(w) {
   }, libNote, !isPanel && [field('Data', sel), kindField], field('Title', title, cur.d.variables?.length ? 'It can use variables, like $' + cur.d.variables[0].name : null), optsBox,
   buttons(cancel(() => d), !w.lib && me.user && h('button', { type: 'button', onclick: e => { toLib = true; e.target.form.requestSubmit(); } }, 'Apply and save to the library'),
     h('button', { class: 'primary' }, 'Apply'))));
+}
+
+// optionsEditor is the Edit dialog's form for the options a widget declares in module.json (when its class has no
+// editor of its own), its lists filled from its feed's latest message and history. Its value keeps what it doesn't
+// change, and only what was changed is saved, so the others follow the module's defaults.
+async function optionsEditor(decls, feed, o) {
+  const id = resolve(feed), keys = decls.filter(d => String(d.from).startsWith('history:')).map(d => d.from.slice(8));
+  let msgs = [], history;
+  if (id && !id.startsWith('*/')) {
+    msgs = (await api('/feeds/' + id).catch(() => null))?.data?.slice(-1) || [];
+    const q = { feed: id, keys: keys.join(), from: Math.floor(cur.range.from / 1000), to: Math.ceil(cur.range.to / 1000) };
+    if (keys.length) history = await api('/history?' + new URLSearchParams(q)).catch(() => undefined);
+  }
+  const changed = {}, md = modData({ msgs, history, options: decls, values: o });
+  const el = ui.col(...ui.optionFields(decls, md, md.opts, (k, v) => { changed[k] = v; }));
+  return Object.defineProperty(el, 'value', { get: () => ({ ...o, ...changed }) });
 }
 
 function removeWidget(w) {
@@ -1938,6 +1958,7 @@ customElements.define('w-layout', class extends HTMLElement {
   connectedCallback() { this.view || this.append(this.view = ui.layout(layoutOf(this.manifest, this.kind), this)); }
   push(data, feed) { this.connectedCallback(); this.view.push(data, feed); }
   range(r) { this.view?.range(r); }
+  options(o) { this.view?.options(o); }
 });
 
 // The fallback widget for modules without a widget.js or a layout: shows the latest message.

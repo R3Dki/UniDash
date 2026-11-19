@@ -39,6 +39,7 @@ type logDB struct {
 	tmu    sync.RWMutex
 	tables map[string]map[string]*tableDef // module → table name ("" for its main table) → table
 	keys   map[string][]string             // module → its history's key columns (Manifest.History), kept in _histkeys
+	from   map[string]map[string]string    // module → table → the array its rows are the elements of (TableSpec.From), kept in _histfrom
 	loaded time.Time                       // when tables was last read from PostgreSQL
 
 	mu      sync.Mutex
@@ -63,6 +64,7 @@ CREATE TABLE IF NOT EXISTS _feeds (feed TEXT PRIMARY KEY, module TEXT NOT NULL) 
 CREATE TABLE IF NOT EXISTS _points (feed TEXT NOT NULL, field TEXT NOT NULL, every INTEGER NOT NULL, t INTEGER NOT NULL,
 	avg REAL NOT NULL, min REAL NOT NULL, max REAL NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (feed, field, every, t)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS _histkeys (module TEXT PRIMARY KEY, keys TEXT NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS _histfrom (name TEXT PRIMARY KEY, path TEXT NOT NULL) WITHOUT ROWID;
 `
 
 const schema = historySchema + `
@@ -274,8 +276,29 @@ func (db *logDB) loadTables() error {
 		}
 		rows.Close()
 	}
-	db.tables, db.keys, db.loaded = tables, keys, time.Now()
+	from := map[string]map[string]string{} // so is which tables are from arrays, for replaying before agents connect
+	if rows, err := db.hist.Query("SELECT name, path FROM _histfrom"); err == nil {
+		for rows.Next() {
+			var name, path string
+			if rows.Scan(&name, &path) == nil {
+				module, extra, _ := strings.Cut(name, "/")
+				if from[module] == nil {
+					from[module] = map[string]string{}
+				}
+				from[module][extra] = path
+			}
+		}
+		rows.Close()
+	}
+	db.tables, db.keys, db.from, db.loaded = tables, keys, from, time.Now()
 	return nil
+}
+
+// fromOf is the array whose elements are the rows of a module's table extra, or "" for a table of messages.
+func (db *logDB) fromOf(module, extra string) string {
+	db.tmu.RLock()
+	defer db.tmu.RUnlock()
+	return db.from[module][extra]
 }
 
 // keysOf returns the key columns of a module's history.
@@ -336,14 +359,36 @@ func (db *logDB) defineAs(module string, m *Manifest, byAgent bool) error {
 	if len(m.Table) > 0 {
 		want[""] = m.Table
 	}
-	for name, cols := range m.Tables {
-		if len(cols) > 0 {
-			want[name] = cols
+	for name, t := range m.Tables {
+		if len(t.Columns) > 0 {
+			want[name] = t.Columns
 		}
 	}
 	db.tmu.Lock()
 	defer db.tmu.Unlock()
 	var errs []error
+	for _, name := range slices.Sorted(maps.Keys(want)) { // tables from arrays: their rows aren't messages to replay
+		path, was := m.Tables[name].From, db.from[module][name]
+		if name == "" || path == was || byAgent && path == "" {
+			continue
+		}
+		var err error
+		if path == "" {
+			_, err = db.hist.Exec("DELETE FROM _histfrom WHERE name = ?", module+"/"+name)
+		} else {
+			_, err = db.hist.Exec("INSERT INTO _histfrom (name, path) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET path = excluded.path", module+"/"+name, path)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("table %s/%s: %w", module, name, err))
+			continue
+		}
+		from := maps.Clone(db.from[module]) // readers hold the old map without the lock
+		if from == nil {
+			from = map[string]string{}
+		}
+		from[name] = path
+		db.from[module] = from
+	}
 	for _, extra := range slices.Sorted(maps.Keys(want)) {
 		name := module
 		if extra != "" {
@@ -509,38 +554,73 @@ func (db *logDB) allTables() (out []*tableDef) {
 	return out
 }
 
-// row turns a message into a row of its module's table: t and feed left for the caller, then a
-// value per column, checked against its type. A module without tables saves nothing (nil, nil).
-func (db *logDB) row(module string, msg []byte) (*tableDef, []any, error) {
+// rows turns a message into rows of its module's tables, t and feed left for the caller, then a value per column,
+// checked against its type: a row of its main table (or of the table its "table" key names), and a row of each table
+// from an array for each element there, up to maxRowsPerTable. A module without tables saves nothing (nil, nil).
+func (db *logDB) rows(module string, msg []byte) ([]record, error) {
 	db.tmu.RLock()
-	tabs := db.tables[module]
+	tabs, from := db.tables[module], db.from[module]
 	db.tmu.RUnlock()
 	if len(tabs) == 0 {
-		return nil, nil, nil
+		return nil, nil
 	}
 	dec := json.NewDecoder(bytes.NewReader(msg))
 	dec.UseNumber()
 	var m map[string]any
 	if dec.Decode(&m) != nil || m == nil {
-		return nil, nil, errors.New("only JSON objects can be saved")
+		return nil, errors.New("only JSON objects can be saved")
 	}
 	td := tabs[""]
-	if name, ok := m["table"].(string); ok && name != "" && tabs[name] != nil {
+	if name, ok := m["table"].(string); ok && name != "" && tabs[name] != nil && from[name] == "" {
 		td = tabs[name]
 	}
-	if td == nil {
-		return nil, nil, errors.New(`no table for this message: name one in its "table" key`)
+	var out []record
+	if td != nil {
+		args, err := td.values(m)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, record{td, args})
+	} else if len(from) == 0 {
+		return nil, errors.New(`no table for this message: name one in its "table" key`)
 	}
+	for _, name := range slices.Sorted(maps.Keys(from)) {
+		path, td := from[name], tabs[name]
+		v, _ := lookup(m, strings.Split(path, "."))
+		list, ok := v.([]any)
+		if td == nil {
+			continue
+		}
+		if v != nil && !ok {
+			return nil, fmt.Errorf("%s must be a list, for table %s", path, name)
+		}
+		for i, el := range list[:min(len(list), maxRowsPerTable)] {
+			obj, ok := el.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("%s.%d must be an object, for table %s", path, i, name)
+			}
+			args, err := td.values(obj)
+			if err != nil {
+				return nil, fmt.Errorf("%s.%d.%w", path, i, err)
+			}
+			out = append(out, record{td, args})
+		}
+	}
+	return out, nil
+}
+
+// values is a row of td from m: t and feed left for the caller.
+func (td *tableDef) values(m map[string]any) ([]any, error) {
 	args := make([]any, 2+len(td.cols))
 	for i, c := range td.cols {
 		v, _ := lookup(m, td.paths[i]) // shortcut: a key with a dot in it can't be reached
 		v, err := convert(v, td.types[i])
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s %w", c, err)
+			return nil, fmt.Errorf("%s %w", c, err)
 		}
 		args[2+i] = v
 	}
-	return td, args, nil
+	return args, nil
 }
 
 // convert checks a value against its column's type. A missing value or null is NULL; an int
@@ -668,22 +748,24 @@ const (
 	maxPendingRows = 50_000
 )
 
-// append saves a message as a row of its module's table, or says why it can't. It blocks while
+// append saves a message as rows of its module's tables, or says why it can't. It blocks while
 // too much is waiting to be written.
 func (db *logDB) append(f *feed, msg []byte) error {
-	td, args, err := db.row(f.module, msg)
-	if td == nil {
+	recs, err := db.rows(f.module, msg)
+	if len(recs) == 0 {
 		return err
 	}
-	args[0], args[1] = time.Now().UnixNano(), f.id
-	r := record{td, args}
+	now := time.Now().UnixNano()
+	for _, r := range recs {
+		r.args[0], r.args[1] = now, f.id
+	}
 	db.mu.Lock()
 	for (db.size > maxPending || len(db.pending) >= maxPendingRows) && !db.closed {
 		db.cond.Wait()
 	}
 	if !db.closed {
-		db.pending = append(db.pending, r)
-		db.size += len(msg) + 64
+		db.pending = append(db.pending, recs...)
+		db.size += len(msg) + 64*len(recs)
 	}
 	db.mu.Unlock()
 	if len(db.wake) == 0 {
@@ -822,7 +904,8 @@ func (s *Server) replaceLogDB(src string) error {
 }
 
 // replay refills each feed with the messages it keeps (one for most, hundreds for logs), newest
-// last, rebuilt from its module's tables: fields that aren't columns don't come back. An
+// last, rebuilt from its module's tables: fields that aren't columns (and arrays saved to tables
+// of their own) don't come back. An
 // agent's feed learns how many its module keeps when the agent connects.
 func (s *Server) replay() {
 	db := s.hub.db.Load()
@@ -855,6 +938,9 @@ func (s *Server) replay() {
 		}
 		var msgs []stamped
 		for _, td := range db.tablesOf(mod) {
+			if db.fromOf(mod, td.extra) != "" { // parts of messages, not messages
+				continue
+			}
 			rows, err := db.hist.Query("SELECT t, "+td.list+" FROM "+td.table+" WHERE feed = ? ORDER BY t DESC LIMIT ?", id, keep)
 			if err != nil {
 				log.Printf("log database: %v", err)

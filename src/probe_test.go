@@ -408,11 +408,11 @@ func TestShippedProbeAndLoad(t *testing.T) {
 			t.Errorf("module %s didn't load with a widget and a table: %+v", id, m)
 		}
 	}
-	if m := mods["load"]; m != nil && (!m.hasAction("start") || !m.hasAction("stop") || len(m.Tables["runs"]) == 0) {
+	if m := mods["load"]; m != nil && (!m.hasAction("start") || !m.hasAction("stop") || len(m.Tables["runs"].Columns) == 0) {
 		t.Errorf("load needs start, stop and a runs table: %+v", m.Manifest)
 	}
 	// the seconds and the runs both carry their scenario, so queries pick one and history keeps them apart
-	if m := mods["load"]; m != nil && (m.Table["scenario"] != "text" || m.Tables["runs"]["scenario"] != "text" || m.History == nil || !slices.Contains(m.History.Key, "scenario")) {
+	if m := mods["load"]; m != nil && (m.Table["scenario"] != "text" || m.Tables["runs"].Columns["scenario"] != "text" || m.History == nil || !slices.Contains(m.History.Key, "scenario")) {
 		t.Errorf("load's tables don't both carry the scenario as a history key: %+v %+v", m.Table, m.History)
 	}
 }

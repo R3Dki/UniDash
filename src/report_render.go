@@ -387,6 +387,11 @@ func moduleCard(sn *snapshot, bv *boardView, w Widget, vars map[string]string, m
 		list = msgs[feed]
 	}
 	md := newModData(list, sn.History[feed], sn.From, sn.To, m.Logs != nil)
+	if k := widgetKind(m, w.Kind); k != nil { // the card's options, and the choices' defaults: reports have no viewer
+		var values map[string]any
+		json.Unmarshal(w.Options, &values)
+		md.setOpts(append(slices.Clone(k.Options), k.Choices...), values)
+	}
 	layout := m.Layout
 	for _, k := range m.Widgets {
 		if k.Name == w.Kind && len(k.Layout) > 0 || w.Kind == "" && len(m.Widgets) > 0 && k.Name == m.Widgets[0].Name && len(k.Layout) > 0 {
@@ -397,7 +402,7 @@ func moduleCard(sn *snapshot, bv *boardView, w Widget, vars map[string]string, m
 	if len(layout) == 0 {
 		return fallbackElems(md)
 	}
-	if len(md.msgs) == 0 && len(md.hist) == 0 {
+	if len(md.msgs) == 0 && len(md.hist) == 0 && len(md.keyed) == 0 {
 		return []*elem{{kind: "empty", o: map[string]any{"text": "No data in this time range"}}}
 	}
 	return moduleElems(layout, md)

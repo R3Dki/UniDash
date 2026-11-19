@@ -16,16 +16,21 @@ import (
 )
 
 type layoutCase struct {
-	Name   string           `json:"name"`
-	Layout []map[string]any `json:"layout"`
-	Data   struct {
+	Name    string           `json:"name"`
+	Layout  []map[string]any `json:"layout"`
+	Options []WidgetOption   `json:"options"` // the widget's options and choices, as module.json declares them
+	Data    struct {
 		Msgs    []any           `json:"msgs"`
 		History json.RawMessage `json:"history"`
 		From    int64           `json:"from"`
 		To      int64           `json:"to"`
 		Logs    bool            `json:"logs"`
+		Values  map[string]any  `json:"values"` // the card's options and a viewer's choices
 	} `json:"data"`
-	Expect []any `json:"expect"`
+	Expect []any          `json:"expect"`
+	Opts   map[string]any `json:"opts"`  // the options and choices they make, when given
+	Lists  map[string]any `json:"lists"` // what each option's list offers, [value, text] pairs, when given
+	Keys   map[string]any `json:"keys"`  // the history keys and fields the layout reads, when given
 }
 
 func TestLayoutConformance(t *testing.T) {
@@ -52,21 +57,43 @@ func TestLayoutConformance(t *testing.T) {
 					hist = c.Data.History
 				}
 				md := newModData(c.Data.Msgs, hist, c.Data.From, c.Data.To, c.Data.Logs)
+				md.setOpts(c.Options, c.Data.Values)
 				var got []any
 				for _, e := range moduleElems(c.Layout, md) {
 					got = append(got, elemTree(e))
 				}
-				b, err := json.Marshal(got) // as the browser's elements would be: JSON
-				if err != nil {
-					t.Fatal(err)
+				lists := map[string]any{}
+				for i := range c.Options {
+					l := []any{}
+					for _, it := range md.optList(&c.Options[i]) {
+						l = append(l, []any{it.value, it.text})
+					}
+					lists[c.Options[i].Key] = l
 				}
-				var norm any
-				json.Unmarshal(b, &norm)
-				if norm == nil {
-					norm = []any{}
-				}
-				if err := matchTree(screenOnly(c.Expect), norm, "elements"); err != nil {
-					t.Error(err)
+				keys, fields := md.historyKeys(c.Layout)
+				for _, x := range []struct {
+					want, got any
+					what      string
+				}{{c.Expect, got, "elements"}, {c.Opts, md.opts, "opts"}, {c.Lists, lists, "lists"}, {c.Keys, map[string]any{"keys": keys, "fields": fields}, "keys"}} {
+					if x.what != "elements" && x.want == nil {
+						continue
+					}
+					b, err := json.Marshal(x.got) // as the browser's would be: JSON
+					if err != nil {
+						t.Fatal(err)
+					}
+					var norm any
+					json.Unmarshal(b, &norm)
+					if norm == nil {
+						norm = []any{}
+					}
+					want := x.want
+					if x.what == "elements" {
+						want = screenOnly(c.Expect)
+					}
+					if err := matchTree(want, norm, x.what); err != nil {
+						t.Error(err)
+					}
 				}
 			})
 		}
@@ -182,6 +209,9 @@ func elemTree(e *elem) map[string]any {
 		m["series"] = list
 		if e.labels != nil {
 			m["labels"] = e.labels
+		}
+		if n, ok := e.o["cut"]; ok {
+			m["cut"] = n
 		}
 	case "sparkline":
 		m["points"] = pts(e.series[0].pts)

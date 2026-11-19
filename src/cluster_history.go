@@ -123,13 +123,13 @@ func copyHistory(db *logDB, name string) (int, error) {
 		}
 		m := mods[module]
 		if m == nil {
-			m = &Manifest{Tables: map[string]Columns{}}
+			m = &Manifest{Tables: map[string]TableSpec{}}
 			mods[module] = m
 		}
 		if extra == "" {
 			m.Table = want
 		} else {
-			m.Tables[extra] = want
+			m.Tables[extra] = TableSpec{Columns: want}
 		}
 	}
 	for module, m := range mods {
@@ -157,6 +157,10 @@ func copyHistory(db *logDB, name string) (int, error) {
 	}
 	if err == nil { // the key columns too, where PostgreSQL has none yet (defines there may have set newer ones)
 		n, err = copyRows(db.sql, tx, "_histkeys", "_histkeys", []string{"module", "keys"}, " ON CONFLICT DO NOTHING")
+		total += n
+	}
+	if err == nil {
+		n, err = copyRows(db.sql, tx, "_histfrom", "_histfrom", []string{"name", "path"}, " ON CONFLICT DO NOTHING")
 		total += n
 	}
 	for table, cols := range local {
@@ -332,40 +336,50 @@ type peerHistoryAsk struct {
 	Feed            string
 	From, To, Width int64
 	Fields          []string
+	Keys            []string // split by these history keys' values (logDB.keyed)
 }
 
 type historyAnswer struct {
-	Fields []string `json:"fields"`
-	Points []*point `json:"points"`
+	Fields []string            `json:"fields"`
+	Points []*point            `json:"points"`
+	Keys   map[string][]string `json:"keys,omitempty"` // asked with keys: every value each had
 }
 
 // feedHistory is db.feedHistory for the whole cluster: in local storage, every live member's answer is added in,
 // bucket by bucket.
-func (s *Server) feedHistory(ctx context.Context, feed string, from, to, width int64, want []string) ([]string, map[int64]*point, error) {
-	have, buckets := map[string]bool{}, map[int64]*point{}
-	if from = max(from, s.historySince(feed)); from >= to { // orgs.go: an agent of that name in another organization left it
-		return []string{}, buckets, nil
+func (s *Server) feedHistory(ctx context.Context, ask peerHistoryAsk) ([]string, map[int64]*point, map[string][]string, error) {
+	have, buckets, values := map[string]bool{}, map[int64]*point{}, map[string][]string{}
+	if ask.From = max(ask.From, s.historySince(ask.Feed)); ask.From >= ask.To { // orgs.go: an agent of that name in another organization left it
+		return []string{}, buckets, nil, nil
 	}
-	db := s.hub.db.Load()
-	if db != nil {
-		fields, b, err := db.feedHistory(feed, from, to, width, want)
-		if err != nil {
-			return nil, nil, err
-		}
+	merge := func(fields []string, vals map[string][]string) {
 		for _, f := range fields {
 			have[f] = true
 		}
+		for k, vs := range vals {
+			for _, v := range vs {
+				if !slices.Contains(values[k], v) && len(values[k]) < maxKeyValues {
+					values[k] = append(values[k], v)
+				}
+			}
+		}
+	}
+	db := s.hub.db.Load()
+	if db != nil {
+		fields, b, vals, err := db.feedHistory(ask)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		merge(fields, vals)
 		buckets = b
 	}
 	if s.historyOnPeers(db) {
-		s.askPeers(ctx, "/api/cluster/history", peerHistoryAsk{feed, from, to, width, want}, func(r io.Reader) error {
+		s.askPeers(ctx, "/api/cluster/history", ask, func(r io.Reader) error {
 			var in historyAnswer
 			if err := json.NewDecoder(r).Decode(&in); err != nil {
 				return err
 			}
-			for _, f := range in.Fields {
-				have[f] = true
-			}
+			merge(in.Fields, in.Keys)
 			for _, p := range in.Points {
 				if mine := buckets[p.T]; mine != nil {
 					mine.add(p.V)
@@ -376,7 +390,13 @@ func (s *Server) feedHistory(ctx context.Context, feed string, from, to, width i
 			return nil
 		})
 	}
-	return append([]string{}, slices.Sorted(maps.Keys(have))...), buckets, nil
+	if len(ask.Keys) == 0 {
+		values = nil
+	}
+	for _, list := range values {
+		slices.Sort(list)
+	}
+	return append([]string{}, slices.Sorted(maps.Keys(have))...), buckets, values, nil
 }
 
 func (s *Server) postPeerHistory(w http.ResponseWriter, r *http.Request) {
@@ -390,12 +410,12 @@ func (s *Server) postPeerHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	out := historyAnswer{Fields: []string{}, Points: []*point{}}
 	if db := s.hub.db.Load(); db != nil {
-		fields, buckets, err := db.feedHistory(in.Feed, in.From, in.To, in.Width, in.Fields)
+		fields, buckets, values, err := db.feedHistory(in)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		out.Fields, out.Points = fields, slices.AppendSeq(out.Points, maps.Values(buckets))
+		out.Fields, out.Points, out.Keys = fields, slices.AppendSeq(out.Points, maps.Values(buckets)), values
 	}
 	writeJSON(w, out)
 }

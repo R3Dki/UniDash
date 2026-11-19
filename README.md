@@ -294,7 +294,7 @@ For any other module, *Only send these fields* makes the agent send just the nam
 
 ## Writing a module
 
-A module is a folder with a `module.json` (its name, settings, buttons, widgets and what to save), an executable `run` that prints one JSON message per line, and optionally a `widget.js` that draws it from the standard UI elements. A module can offer several widgets, each with its own size and minimum size, that zoom or fill their card as it's resized.
+A module is a folder with a `module.json` (its name, settings, buttons, widgets and what to save), an executable `run` that prints one JSON message per line, and optionally a `widget.js` that draws it from the standard UI elements. A module can offer several widgets, each with its own size and minimum size, that zoom or fill their card as it's resized, with options set in each card's *Edit* dialog and choices each viewer picks, declared in `module.json`.
 
 `unidash module new NAME` writes a working module to start from, and `unidash module dev ./NAME` runs it in a throwaway UniDash on 127.0.0.1 that reloads it, and the page, on every save; `unidash module check` and `test` check it for CI.
 
