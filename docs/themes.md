@@ -81,6 +81,7 @@ from them.
 | `--bg` | the page background: any CSS background, such as a color, gradients, or `url(…)` of an image |
 | `--card` | cards. Keep some transparency so the blur shows what's behind |
 | `--blur` | how much cards blur what's behind them, like `16px` (`0` for none) |
+| `--card-line` | cards' border (default `--line`). With `--card` and `--card-line` `transparent` and `--blur: 0px`, widgets have no cards and stand on the page's background, as *Widgets on cards* turned off does |
 | `--good`, `--warn`, `--bad` | values that are fine, high and critical: bars, gauges, badges, indicators, errors |
 | `--weekend` | Saturdays and Sundays in calendars |
 | `--radius` | cards and dialogs |
@@ -125,8 +126,8 @@ From the bottom up, each layer winning over the ones below it:
 
 1. **UniDash's own look**, `src/web/theme.css` (the template) for the variables and `src/web/style.css` for everything else.
 2. **The imported theme**, if the dashboard has one.
-3. **The style settings** in *Dashboard settings*: the preset, accent, card opacity, corners, blur, font, background,
-   and the text and card colors. Each only applies once you set it, and is set on the page itself, so it wins over a
+3. **The style settings** in *Dashboard settings*: the preset, accent, *Widgets on cards*, card opacity, corners,
+   blur, font, background, and the text and card colors. Each only applies once you set it, and is set on the page itself, so it wins over a
    theme's `:root` variables.
 4. **Custom CSS**, in *Dashboard settings → Advanced*, for one dashboard's tweaks. Its rules win over the theme's.
    (Variables set in custom CSS on `:root` still lose to the style settings, like a theme's.)

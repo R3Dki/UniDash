@@ -24,9 +24,12 @@
   --bg: radial-gradient(circle at 100% 0%, color-mix(in srgb, var(--accent) 14%, transparent), transparent 45%),
     radial-gradient(circle at 20% 0%, #1f2b47, #0a0d14 65%);
 
-  /* Cards: their color (keep some transparency for the blur to show) and how much they blur what's behind. */
+  /* Cards: their color (keep some transparency for the blur to show), how much they blur what's behind, and their
+     border (a mix of the text color by default). For widgets without cards, on the page's own background:
+     --card: transparent; --card-line: transparent; --blur: 0px. */
   --card: rgb(18 24 38 / 0.72);
   --blur: 16px;
+  --card-line: color-mix(in srgb, var(--text) 10%, transparent);
 
   /* Tones: values that are fine, high and critical, and the weekend in calendars. */
   --good: #4ade80;

@@ -660,3 +660,23 @@ func TestReportLayoutMaps(t *testing.T) {
 		t.Errorf("series: %v", rows)
 	}
 }
+
+// TestReportThemeFlat: without cards (the style setting, or a theme that makes them transparent), reports draw none.
+func TestReportThemeFlat(t *testing.T) {
+	if themeOf(map[string]string{}, "").flat {
+		t.Error("cards are off by default")
+	}
+	if !themeOf(map[string]string{"cards": "off"}, "").flat {
+		t.Error("Widgets on cards off still draws cards")
+	}
+	if err := checkDashboard(&Dashboard{Slug: "d", Name: "D", Theme: map[string]string{"cards": "off"}}); err != nil {
+		t.Errorf("a dashboard without cards isn't saved: %v", err)
+	}
+	sheet := ":root { --card: transparent; --card-line: transparent; --blur: 0px; }"
+	if !themeOf(map[string]string{"sheet": sheet}, "").flat {
+		t.Error("a theme without cards still draws them")
+	}
+	if themeOf(map[string]string{"sheet": ":root { --card: transparent; }"}, "").flat {
+		t.Error("a transparent card with a border is still a card")
+	}
+}

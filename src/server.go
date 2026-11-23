@@ -451,7 +451,7 @@ var (
 	idRe      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,40}$`)
 	themeKeys = map[string]bool{"bg": true, "accent": true, "text": true, "cardColor": true, "cardOpacity": true,
 		"blur": true, "radius": true, "gap": true, "row": true, "font": true,
-		"preset": true, "base": true, "good": true, "warn": true, "bad": true, "cols": true, "showGrid": true,
+		"preset": true, "base": true, "good": true, "warn": true, "bad": true, "cols": true, "showGrid": true, "cards": true,
 		"bgType": true, "bgShape": true, "bgA": true, "bgB": true, "bgPos": true, "shader": true, "video": true,
 		"sheet": true, "sheetName": true} // an imported theme: its stylesheet and name
 	backgroundTypes = map[string]bool{"image/png": true, "image/jpeg": true, "image/gif": true, "image/webp": true,

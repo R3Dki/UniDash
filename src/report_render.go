@@ -230,12 +230,14 @@ func (d *dc) header(b rect, title string, sn *snapshot) {
 
 // card draws a widget's card: its background, its title and its elements, cut at its edges.
 func (d *dc) card(cd *card, seeThrough bool) {
-	col := d.th.card
-	if seeThrough {
-		col.A = 225
+	if !d.th.flat {
+		col := d.th.card
+		if seeThrough {
+			col.A = 225
+		}
+		d.c.fill(box(cd.b, d.th.radius), col)
+		d.c.stroke(box(cd.b, d.th.radius), d.th.line, 1)
 	}
-	d.c.fill(box(cd.b, d.th.radius), col)
-	d.c.stroke(box(cd.b, d.th.radius), d.th.line, 1)
 	in := rect{cd.b.x + 16, cd.b.y + 14, cd.b.w - 32, cd.b.h - 28}
 	if cd.title != "" {
 		d.say(rect{in.x, in.y, in.w, 18}, strings.ToUpper(cd.title), d.bold(11), d.th.muted, 0)

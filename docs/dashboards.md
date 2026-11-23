@@ -120,7 +120,8 @@ mode, **Done** saves at once; while editing, the settings are saved with the wid
 - **Background**: a solid color, a gradient, an animated shader (three built in, or your own GLSL), an image, or a
   video. Uploaded images and videos can be up to 20 MB.
 - **Style**: a preset (Midnight, Daylight, Ember, Forest, Mono), a theme file (*Import…*, *Export*, *Template*: see
-  [Themes](themes.md)), the accent color, card opacity, corner radius, card blur and font.
+  [Themes](themes.md)), the accent color, *Widgets on cards* (off: widgets stand on the page's background, with no card behind them;
+  while editing they still show a dashed outline to drag), card opacity, corner radius, card blur and font.
 - **Versions**: its earlier versions, to compare and restore (see [below](#versions)).
 - **Advanced**: the text and card colors, custom CSS for this dashboard, and *Delete dashboard*.
 

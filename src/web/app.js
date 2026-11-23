@@ -418,14 +418,16 @@ function bgFrom(t) {
   return t.bgType === 'image' ? t.bg : b;
 }
 
-// themeVars are the CSS variables a dashboard's style settings set, on top of its imported theme.
+// themeVars are the CSS variables a dashboard's style settings set, on top of its imported theme. Without cards,
+// widgets stand on the page's background: no card color, border or blur.
 function themeVars(t) {
-  const px = v => v && v + 'px';
+  const px = v => v && v + 'px', flat = t.cards === 'off';
   return {
     '--bg': t.bg, '--base': t.base, '--accent': t.accent, '--text': t.text, '--font': t.font,
     '--good': t.good, '--warn': t.warn, '--bad': t.bad, '--panel': t.cardColor,
-    '--card': (t.cardColor || t.cardOpacity) && `rgb(${rgb(t.cardColor || '#121826').join(' ')} / ${(t.cardOpacity || 72) / 100})`,
-    '--blur': px(t.blur), '--radius': px(t.radius), '--gap': px(t.gap), '--row': px(t.row), '--cols': t.cols,
+    '--card': flat ? 'transparent' : (t.cardColor || t.cardOpacity) && `rgb(${rgb(t.cardColor || '#121826').join(' ')} / ${(t.cardOpacity || 72) / 100})`,
+    '--card-line': flat && 'transparent',
+    '--blur': flat ? '0px' : px(t.blur), '--radius': px(t.radius), '--gap': px(t.gap), '--row': px(t.row), '--cols': t.cols,
     'color-scheme': t.base && (light(t.base) ? 'light' : 'dark'),
   };
 }
@@ -1515,6 +1517,7 @@ function settingsPanel() {
               for (const s of swatches) s.setAttribute('aria-pressed', 'false');
             },
           })))),
+        ui.toggle('Widgets on cards', t.cards !== 'off', v => set('cards', v ? '' : 'off')),
         slider('Card opacity', 'cardOpacity', 0, 100, 72, '%'),
         slider('Corner radius', 'radius', 0, 32, themePx('--radius'), 'px'),
         slider('Card blur', 'blur', 0, 40, themePx('--blur'), 'px'),

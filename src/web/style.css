@@ -1212,7 +1212,7 @@ dialog.drawer > div { display: flex; flex-direction: column; gap: 4px; height: 1
   padding: 14px 16px;
   background: var(--card);
   backdrop-filter: blur(var(--blur)); -webkit-backdrop-filter: blur(var(--blur));
-  border: 1px solid var(--line); border-radius: var(--radius);
+  border: 1px solid var(--card-line, var(--line)); border-radius: var(--radius);
 }
 .card > header { display: flex; align-items: center; gap: 6px; min-height: 18px; }
 .card > header h2 {

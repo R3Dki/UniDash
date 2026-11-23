@@ -242,6 +242,7 @@ type theme struct {
 	series                                                             [8]color.NRGBA
 	light                                                              bool
 	radius                                                             float64
+	flat                                                               bool // no cards: widgets on the page's background
 	cols, row, gap                                                     float64
 }
 
@@ -258,7 +259,7 @@ var themePresets = map[string]map[string]string{
 var seriesColors = [8][2]string{{"#2a78d6", "#3987e5"}, {"#eb6834", "#d95926"}, {"#1baf7a", "#199e70"}, {"#eda100", "#c98500"},
 	{"#e87ba4", "#d55181"}, {"#008300", "#008300"}, {"#6250d6", "#9085e9"}, {"#e34948", "#e66767"}}
 
-var sheetVar = regexp.MustCompile(`--(base|text|accent|panel|card|good|warn|bad|radius)\s*:\s*([^;}]+)`)
+var sheetVar = regexp.MustCompile(`--(base|text|accent|panel|card-line|card|good|warn|bad|radius)\s*:\s*([^;}]+)`)
 
 // themeOf works out the colors of a dashboard's theme settings (Dashboard.Theme), or of a preset by name instead.
 // An imported theme's sheet gives its variables first; the style settings go on top, as in the browser.
@@ -319,6 +320,7 @@ func themeOf(t map[string]string, preset string) *theme {
 	}
 	th.row, th.gap = max(20, px("row", 80)), px("gap", 12)
 	th.cols = max(4, px("cols", 12))
+	th.flat = t["cards"] == "off" || strings.TrimSpace(vars["card-line"]) == "transparent" && strings.TrimSpace(vars["card"]) == "transparent"
 	return th
 }
 
