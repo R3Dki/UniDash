@@ -572,7 +572,8 @@ func (s *Server) liveRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/cluster/stream", s.clusterStream)
 	mux.HandleFunc("PUT /api/cluster/stream", s.watchStream)
 	mux.HandleFunc("POST /api/cluster/who", s.clusterWho)
-	mux.HandleFunc("GET /api/cluster/agents", s.clusterAgents) // cluster_agents.go
+	mux.HandleFunc("GET /api/cluster/agents", s.clusterAgents)                 // cluster_agents.go
+	mux.HandleFunc("POST /api/cluster/records", s.fromPeer(s.postPeerRecords)) // records.go: a change of records, for the viewers here
 }
 
 // clusterStream is another member's stream from this instance, of what it asks for with PUT: each feed this

@@ -348,8 +348,9 @@ A provisioned report's schedule starts when the file is first read.
 A settings file sets some of the server's settings, each by its name in `state.json`:
 
 - `rules`: *Server settings → Rules*. A `profile` (`small`, `server` or `cluster`) fills in its log store, trace and
-  push limits (`pushItems`, `pushOutput` in bytes, `pushReading`, `pushDecoding`, `pushBodyTime` in seconds), as
-  picking it in the UI does; keys after it change single limits.
+  push limits (`pushItems`, `pushOutput` in bytes, `pushReading`, `pushDecoding`, `pushBodyTime` in seconds) and
+  `maxRecords` (rows each feed keeps in each of a module's [records](modules.md#records) tables), as picking it in the
+  UI does; keys after it change single limits.
 - `history`: *History*: `raw`, `stages`, `delete`, `logs` (seconds), `rules`, the exceptions by module or feed, and `streams`, the label rules
   (`[{"match": "{feed=\"desk/logs\", unit=\"noisy.service\"}", "logs": 86400}]`).
 - `backup`: *Backups*: `enabled`, `every` (`daily`, `weekly`, `monthly` or `custom`), `interval`, `maxAge` and

@@ -118,6 +118,31 @@ and the world map's land: `--land`, and with `highlight` the target in `--land-l
 .ui-map { --land: rgb(255 255 255 / 0.09); --land-lit: rgb(255 255 255 / 0.2); --land-dim: rgb(255 255 255 / 0.03); }
 ```
 
+and network maps' lines. Each kind of link (`cable`, `wifi`, `vpn`, `virtual`) has its own look, set by
+`--<kind>-…` (`--wifi-curve`), with `--link-…` for every kind at once (a kind's own variable wins):
+
+| Variable | | Default |
+|---|---|---|
+| `-curve` | how far the line bends, as a share of its length: upward for a line read left to right (`0` straight, negative the other way) | `0.2` for Wi-Fi, `0` for the rest |
+| `-dash` | its dash pattern, as SVG's `stroke-dasharray` (`5 4`, `1 4` for dots), or `none` | `5 4` for VPN, `1 4` for virtual, `none` for the rest |
+| `-march` | seconds for the dashes to move one pattern along the line; `0` keeps them still | `0.9` for Wi-Fi (once it's dashed), `0` for the rest |
+| `-dots` | the radius of the dots that flow along busy links; `0` for none | `2.5` |
+| `-dot-gap` | pixels of line for each dot, at the busiest link (quieter ones have fewer) | `60` |
+| `-dot-speed` | pixels a second the dots run, at the busiest link (quieter ones go down to 40 % of it) | `60` |
+| `-dot-color` | the dots' color | the line's |
+
+Dashes stand still and dots stop for reduced motion, and dashes stop past 200 moving lines in sight. Besides those:
+`--link-dot-max`, how many of the busiest links in sight get dots (`40`); `--link-guess`, how faint a guessed link is
+(an opacity, `0.5`); and a glow around every line, `--link-glow` (its size, none by default), in the line's tone, else
+the accent, or in `--link-glow-color`. Reports draw curves, dashes, guesses and the glow (not the moving dots). The
+glow costs some speed on maps with hundreds of lines. Once `.ui-network` has a glow, each kind of link can have its
+own, with the kind's class (`.k-cable`, `.k-wifi`, `.k-vpn`, `.k-virtual`):
+
+```css
+.ui-network { --link-glow: 3px; --link-guess: 0.4; --wifi-curve: 0.3; --wifi-dash: 6 3; --wifi-march: 1.5; --link-dots: 2; --link-dot-color: var(--accent); }
+.ui-network .k-wifi { --link-glow-color: var(--accent); }
+```
+
 The grid's own variables, `--cols`, `--row` and `--gap`, belong to each dashboard's *Grid* settings, not to themes.
 
 ## How the look is put together

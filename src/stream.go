@@ -22,9 +22,9 @@ import (
 )
 
 // stream sends the feeds in ?feeds= (comma separated; "*/<module>" is that module on every
-// machine) as they change, one JSON object per line: {"f":feed,"m":module,"d":message} for data
-// and {"f","m","off","e"} when a feed goes offline or starts or stops failing. It starts with what
-// each feed has kept. Empty lines are heartbeats. A reader too slow to keep up loses the oldest
+// machine, "self/<module>" a module's own) as they change, one JSON object per line: {"f":feed,"m":module,"d":message}
+// for data, {"f","m","off","e"} when a feed goes offline or starts or stops failing, and {"f","m","records"} when one
+// of its records tables changed (records.go). It starts with what each feed has kept. Empty lines are heartbeats. A reader too slow to keep up loses the oldest
 // lines and gets {"dropped":n}.
 func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	var feeds []*feed
@@ -32,6 +32,9 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	org := s.orgOf(r) // its organization's feeds (orgs.go); 0, the server itself: every one's
 	for _, id := range strings.Split(r.URL.Query().Get("feeds"), ",") {
 		id = strings.TrimSpace(id)
+		if rest, ok := strings.CutPrefix(id, "self/"); ok && s.selfFeed(r, rest) != "" { // a module's own feed (records.go)
+			id = s.selfFeed(r, rest)
+		}
 		src, name, _ := strings.Cut(id, "/")
 		mod := s.moduleOf(id)
 		switch {

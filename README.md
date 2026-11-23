@@ -91,7 +91,7 @@ sudo ./uninstall.sh server
 - **Dashboard settings**: name, sharing, the grid (columns, row height, gap), the background (a color, a gradient, an animated shader, an image or a video) and the style: a preset (Midnight, Daylight, Ember, Forest, Mono), a theme file, accent color, widgets on cards or on the page itself, card opacity, corners, blur and font. Changes preview live behind the panel.
 - **Themes**: *Dashboard settings → Style* imports a theme (a CSS file), exports the dashboard's look as one, and downloads the template to make your own. See [docs/themes.md](docs/themes.md).
 - **Server settings → Agents → Configure**: turn an agent's modules on or off and change their settings from here. Changes reach the agent as soon as it's online, and it remembers them while the server is unreachable.
-- **Server settings → Rules**: failsafe limits per agent (upload rate, largest message, how much recent data to keep).
+- **Server settings → Rules**: failsafe limits per agent (upload rate, largest message, how much recent data to keep, rows each feed keeps in a module's [records](docs/modules.md#records)).
 
 ## Installing modules
 
@@ -225,7 +225,7 @@ For example, with [Garage](https://garagehq.deuxfleurs.fr) on a NAS, once its qu
 
 *Server settings → Backups* backs up on a schedule: daily, weekly, monthly or every so many minutes, hours or days. It also sets how long backups are kept, and how many: with a limit of 3, the fourth backup replaces the oldest. *Back up now* makes one immediately.
 
-Each backup holds the history, the log store, the availability log and the settings (with object storage, the log store's part is the lines still on local disk and the list of chunks in the bucket, not the bucket's chunks themselves: those stay in the bucket, so turn on its versioning or replication to protect them; restoring an older backup can't bring back chunks deleted from the bucket since, because their time was up; chunks in the bucket that only the data replaced by a restore had stay while the backup made before the restore does, so that one can be restored in turn, and are deleted once it's pruned): users, dashboards and their backgrounds, sources, agents, rules, and the server's HTTPS key (so agents still trust a server restored on a new machine). They're kept in `/var/lib/unidash/backups`; copy that folder elsewhere to survive a broken disk.
+Each backup holds the history, modules' [records](docs/modules.md#records), the log store, the availability log and the settings (with object storage, the log store's part is the lines still on local disk and the list of chunks in the bucket, not the bucket's chunks themselves: those stay in the bucket, so turn on its versioning or replication to protect them; restoring an older backup can't bring back chunks deleted from the bucket since, because their time was up; chunks in the bucket that only the data replaced by a restore had stay while the backup made before the restore does, so that one can be restored in turn, and are deleted once it's pruned): users, dashboards and their backgrounds, sources, agents, rules, and the server's HTTPS key (so agents still trust a server restored on a new machine). They're kept in `/var/lib/unidash/backups`; copy that folder elsewhere to survive a broken disk.
 
 *Restore* always rolls back the log data. Tick *Also restore the settings* to roll those back too: devices signed in now stay signed in if their user existed then, agents added since have to be added again, and the server restarts to load them. Before restoring, it backs up the current data and settings, so a restore can be undone. Backups made before module tables (including all from before SQLite) can't be restored.
 
@@ -298,7 +298,8 @@ A module is a folder with a `module.json` (its name, settings, buttons, widgets 
 
 `unidash module new NAME` writes a working module to start from, and `unidash module dev ./NAME` runs it in a throwaway UniDash on 127.0.0.1 that reloads it, and the page, on every save; `unidash module check` and `test` check it for CI.
 
-[docs/modules.md](docs/modules.md) covers all of it, starting with a guide to those commands: how modules run, every `module.json` field, widgets, sizes and scaling, the UI elements and charts, the API modules use to read other feeds and press buttons, and history tables. Open `/static/ui.html` on your server to see every UI element live.
+[docs/modules.md](docs/modules.md) covers all of it, starting with a guide to those commands: how modules run, every `module.json` field, widgets, sizes and scaling, the UI elements and charts, the API modules use to read other feeds and press buttons, history tables, and records:
+tables of rows people edit, like a network map's devices. Open `/static/ui.html` on your server to see every UI element live.
 
 ## The scheduler
 

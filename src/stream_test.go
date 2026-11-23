@@ -53,6 +53,11 @@ func TestStreamAndSourceKeys(t *testing.T) {
 	if status != 1 || data < 3 {
 		t.Fatalf("want the status and a stream of data, got %d status and %d data lines", status, data)
 	}
+	if resp, sc := open("self/probe", full); resp.StatusCode != 200 || !sc.Scan() || !strings.HasPrefix(sc.Text(), `{"f":"server/p","m":"probe"`) {
+		t.Errorf("a source follows its own feed as self/<module>: %s %s", resp.Status, sc.Text())
+	} else {
+		resp.Body.Close()
+	}
 	for q, want := range map[string]int{"": 400, "server/nope": 400, "bad": 400} {
 		if resp, _ := open(q, full); resp.StatusCode != want {
 			t.Errorf("stream %q: %d, want %d", q, resp.StatusCode, want)

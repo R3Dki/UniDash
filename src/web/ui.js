@@ -139,7 +139,7 @@ export const ICONS = {
   'camera-dome': '<path d="M3 5h18M5 5v3a7 7 0 0 0 14 0V5"/><circle cx="12" cy="10" r="2"/>',
   sbc: '<rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 7.5h.01M8.5 7.5h.01M11 7.5h.01M13.5 7.5h.01M16 7.5h.01M22 11.5h-5v5h5"/><rect x="6" y="11" width="6" height="6" rx="1"/>',
   tv: '<rect x="2" y="7" width="20" height="13" rx="2"/><path d="m7 2 5 5 5-5"/>',
-  globe: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20M12 2c-2.7 2.7-4 6-4 10s1.3 7.3 4 10c2.7-2.7 4-6 4-10s-1.3-7.3-4-10Z"/>',
+  globe: '<circle cx="12" cy="12" r="10"/><path d="M2 12h20M3.4 7h17.2M3.4 17h17.2M12 2c-2.7 2.7-4 6-4 10s1.3 7.3 4 10c2.7-2.7 4-6 4-10s-1.3-7.3-4-10Z"/>', // the internet, as a wireframe globe
   antenna: '<path d="M12 10 7 22M12 10l5 12M8.6 18h6.8M8 4a6 6 0 0 0 0 8M16 4a6 6 0 0 1 0 8M5 1.5a10 10 0 0 0 0 13M19 1.5a10 10 0 0 1 0 13M12 8h.01"/>',
   memory: '<rect x="2" y="6" width="20" height="10" rx="1"/><path d="M6 9.5v3M10 9.5v3M14 9.5v3M18 9.5v3M5 16v3M8 16v3M11 16v3M14 16v3M17 16v3M20 16v3"/>',
 };

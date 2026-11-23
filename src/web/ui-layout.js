@@ -6,8 +6,12 @@
 //   view.push(message, feed);                          // a message came: values follow it
 //   view.range({ from, to });                          // history-backed elements load the range's history
 //   view.options(o);                                   // the card's options changed
+//
+// A layout that reads records:<table> loads those rows with ctx.records (app.js gives widgets one: list, put, remove,
+// batch, canWrite, onChange) and loads a table again when the event stream says it changed.
 import * as ui from './ui.js';
-import { modData, build, shows, msgTime, toNum, fmtVal, optList, historyKeys, CONTAINERS, INTERACTIVE } from './layout-data.js';
+import { modData, build, shows, msgTime, toNum, fmtVal, optList, historyKeys, recordTables, CONTAINERS, INTERACTIVE } from './layout-data.js';
+import { netElement } from './ui-netedit.js';
 
 const HISTORY = new Set(['chart', 'sparkline', 'statusHistory', 'histogram']);
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -40,13 +44,16 @@ const kindOf = ctx => ctx.manifest?.widgets?.find(k => k.name === (ctx.kind || '
 
 // layout draws spec, a list of elements (or one), for ctx: the widget it's in, or anything with its feed, its
 // module (the id) and manifest (keep, logs, actions, widgets with their options and choices), kind, options (the
-// card's), canControl, act(name, args, feed) (feed: another of the module's, for a button that names one) and range. The element it returns has push(message, feed) for each message, range(r)
+// card's), canControl, act(name, args, feed) (feed: another of the module's, for a button that names one), range and
+// records. The element it returns has push(message, feed) for each message, range(r)
 // when the time range changes, options(o) when the card's options do, and set(data) to show data of your own:
-// { msgs, history, from, to } as layout-data.js's modData takes it.
+// { msgs, history, records, from, to } as layout-data.js's modData takes it.
 export function layout(spec, ctx = {}) {
   spec = [].concat(spec || []).filter(isObj);
   const feeds = new Map(); // feed → its kept messages, oldest first
   let given = null, history = null, keyed = null, need = '', fields = new Set(), live = [], range = null, queued = 0, seq = 0, kseq = 0;
+  let recs = {}; // table → the feed's rows of it, once loaded
+  const heard = new Set(), rseq = {}; // the tables it follows; the latest load of each
   const env = { ctx, notes: null, charts: new Set() }; // notes: the dashboard's annotations, for the time charts drawn
   const top = spec.map(s => slot(s, env, [new Map()]));
   const el = ui.col(...top.map(s => s.node));
@@ -63,6 +70,7 @@ export function layout(spec, ctx = {}) {
     try { localStorage.setItem(store, JSON.stringify(picks)); } catch { /* kept until the page closes */ }
     later();
   };
+  env.pick = (key, v) => choices.some(d => d.key === key) && pick(key, v); // a network's view picked on it, when a choice picks it
   const bar = ui.row(), menu = ui.col(), corner = ui.button('', null, { icon: 'sliders', title: 'Choices', small: true });
   bar.classList.add('ui-choices');
   corner.classList.add('ui-choice-menu');
@@ -103,13 +111,21 @@ export function layout(spec, ctx = {}) {
       options: decls, values: values(), ...given || {
         msgs: [...feeds.values()].flat(), from: r.from, to: r.to, logs: !!ctx.manifest?.logs,
         history: (history || keyed) && { points: [...history ? [...history.points || [], ...live] : [], ...keyed?.points || []], keys: { ...history?.keys, ...keyed?.keys } },
+        records: recs,
       },
     });
     drawChoices(md);
+    env.md = md; // a network element reads it again with its own records' rows
     const n = JSON.stringify(historyKeys(spec, md));
     if (n !== need) {
       need = n;
       loadKeyed();
+    }
+    for (const t of given || !ctx.records ? [] : recordTables(spec, md)) {
+      if (heard.has(t)) continue;
+      heard.add(t);
+      ctx.records.onChange(t, () => loadRecords(t));
+      loadRecords(t);
     }
     for (const s of top) s.update(md);
   };
@@ -152,6 +168,18 @@ export function layout(spec, ctx = {}) {
       later();
     } catch {
       // no history: those series stay empty
+    }
+  };
+  // Records, for records:<table>: all of the feed's rows of a table, again whenever it changes.
+  const loadRecords = async t => {
+    const mine = rseq[t] = (rseq[t] || 0) + 1;
+    try {
+      const rows = await ctx.records.list(t);
+      if (mine !== rseq[t]) return;
+      recs = { ...recs, [t]: rows };
+      later();
+    } catch {
+      // not allowed, or the log database is off: the rows stay as they were
     }
   };
   el.push = (msg, feed = '') => {
@@ -239,7 +267,7 @@ function slot(spec, env, forms) {
     let n = build(spec, md);
     if (INTERACTIVE.has(n?.element) && !(ctx.canControl && (n.element !== 'button' || pressable(ctx, n)))) n = null; // only for viewers who may press
     const k = JSON.stringify(n);
-    if (k === key) return;
+    if (k === key && n?.element !== 'network') return; // a network reads the data again with its records' rows: what it shows may change all the same
     key = k;
     if (!n) {
       last = null;
@@ -375,6 +403,8 @@ const KINDS = {
   statusHistory: { make: n => ui.statusHistory(n.rows, fill(n)) },
   worldMap: { make: n => ui.worldMap(n.regions ?? n.points ?? {}, fill(n)), live: ['regions', 'points'], set: (el, n) => el.set(n.regions ?? n.points ?? {}) },
   flame: { make: n => n.value ? ui.flame(n.value, fill(n)) : ui.empty('No profile'), live: ['value'], set: (el, n) => n.value && el.set ? void el.set(n.value) : false },
+  // a network keeps its zoom, its groups opened and an edit going as its data changes (ui-netedit.js)
+  network: { make: (n, spec, env) => netElement(n, spec, env), live: ['nodes', 'links', 'hidden', 'views', 'view'], set: (el, n) => void el.update(n) },
   logs: {
     make: n => ui.logs(KINDS.logs.lines(n), { ...fill(n), source: undefined }), live: ['lines'], set: (el, n) => el.set(KINDS.logs.lines(n)),
     lines: n => n.lines.map(l => ({ time: l.t || undefined, level: l.level || undefined, source: l.source || undefined, text: l.text })),

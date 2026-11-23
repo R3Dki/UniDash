@@ -24,7 +24,7 @@ import (
 var layoutElements = map[string]bool{"text": true, "label": true, "stat": true, "bar": true, "stackedBar": true, "gauge": true,
 	"indicator": true, "badge": true, "keyValue": true, "table": true, "list": true, "chart": true, "sparkline": true, "columns": true,
 	"logs": true, "markdown": true, "stateTimeline": true, "statusHistory": true, "histogram": true, "worldMap": true, "flame": true,
-	"alertList": true, "divider": true, "empty": true, "row": true, "col": true, "grid": true}
+	"alertList": true, "divider": true, "empty": true, "row": true, "col": true, "grid": true, "network": true}
 
 var interactiveElements = map[string]bool{"button": true, "select": true, "input": true}
 
@@ -71,9 +71,10 @@ type modData struct {
 	keyVals map[string][]string      // every value each history key had (/api/history with keys)
 	from    int64
 	to      int64
-	logs    bool           // a log module: messages are lines
-	opts    map[string]any // its options and choices, by key (setOpts): opt.<key> in its layout
-	decls   []WidgetOption // the options and choices they are
+	logs    bool             // a log module: messages are lines
+	opts    map[string]any   // its options and choices, by key (setOpts): opt.<key> in its layout
+	decls   []WidgetOption   // the options and choices they are
+	records map[string][]any // its feed's rows of its module's records tables, by table: records:<table> in its layout
 }
 
 // keyedPoints are a field's points for one value of its history keys: key holds them by their fields
@@ -89,7 +90,7 @@ type keyedPoints struct {
 // it (nil for none), with keys or without: the messages' times from their ts, time or t, a log module's lines in time
 // order.
 func newModData(msgs []any, history []byte, from, to int64, logs bool) *modData {
-	md := &modData{from: from, to: to, logs: logs, hist: map[string][][2]float64{}, keyed: map[string][]keyedPoints{}, opts: map[string]any{}}
+	md := &modData{from: from, to: to, logs: logs, hist: map[string][][2]float64{}, keyed: map[string][]keyedPoints{}, opts: map[string]any{}, records: map[string][]any{}}
 	for _, msg := range msgs {
 		t := int64(0)
 		if obj, ok := msg.(map[string]any); ok {
@@ -150,10 +151,17 @@ func newModData(msgs []any, history []byte, from, to int64, logs bool) *modData 
 	return md
 }
 
-// get reads a path: opt.<key> from the options and choices, anything else from the latest message.
+// get reads a path: opt.<key> from the options and choices, records:<table> the feed's rows of that table, anything
+// else from the latest message.
 func (md *modData) get(path string) (any, bool) {
 	if rest, ok := strings.CutPrefix(path, "opt."); ok {
 		return lookup(md.opts, strings.Split(rest, "."))
+	}
+	if t, ok := strings.CutPrefix(path, "records:"); ok {
+		if rows, ok := md.records[t]; ok {
+			return rows, true
+		}
+		return nil, false
 	}
 	return lookup(md.latest(), strings.Split(path, "."))
 }
@@ -194,7 +202,7 @@ func (md *modData) optList(d *WidgetOption) (out []optItem) {
 		}
 		d = &WidgetOption{Value: col, Text: d.Text}
 	} else if d.From != "" {
-		v, _ := lookup(md.latest(), strings.Split(d.From, "."))
+		v, _ := md.get(d.From)
 		list, _ = v.([]any)
 	}
 	seen := map[string]bool{}
@@ -832,6 +840,8 @@ func (md *modData) build(spec map[string]any) *elem {
 		}
 	case "logs":
 		md.logLines(e, spec)
+	case "network":
+		e.net = md.graph(spec)
 	}
 	return e
 }

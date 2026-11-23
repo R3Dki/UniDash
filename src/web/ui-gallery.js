@@ -110,6 +110,21 @@ const networks = [['AS13335', 'Cloudflare', 9.4], ['AS16509', 'Amazon', 8.1], ['
   ['AS24940', 'Hetzner', 4.1], ['AS16276', 'OVH', 3.7], ['AS4134', 'Chinanet', 3.2], ['AS9009', 'M247', 2.4], ['AS63949', 'Akamai Linode', 2.1], ['AS45102', 'Alibaba', 1.6],
   ['AS20473', 'Vultr', 1.4], ['AS51167', 'Contabo', 1.1], ['AS7922', 'Comcast', 0.6], ['AS3320', 'Deutsche Telekom', 0.5], ['AS701', 'Verizon', 0.4], ['AS6939', 'Hurricane', 0.3]]
   .map(([label, sub, value]) => ({ label, sub, value }));
+// a network map: an ISP, a firewall, switches with hosts (grouped behind each switch), an access point and a VPN
+const lan = (() => {
+  const nodes = [{ id: 'isp', label: 'ISP', kind: 'isp', icon: 'globe' }, { id: 'fw', label: 'firewall', sub: '10.0.0.1', icon: 'firewall', stats: [{ label: 'WAN', value: '84 Mb/s' }, { label: 'Loss', value: '1.4%', tone: 'warn' }] },
+    { id: 'ap', label: 'office-ap', icon: 'access-point' }, { id: 'branch', label: 'branch', icon: 'globe' }];
+  const links = [{ from: 'isp', to: 'fw', value: 84, label: 'wan' }, { from: 'fw', to: 'branch', kind: 'vpn', value: 3 }];
+  ['core', 'office', 'lab'].forEach((sw, s) => {
+    nodes.push({ id: sw, label: sw, sub: `10.0.${s}.2`, icon: 'switch' });
+    links.push({ from: 'fw', to: sw, value: 40 - s * 12 });
+    for (let i = 0; i < [40, 24, 12][s]; i++) nodes.push({ id: `${sw}${i}`, label: `host-${s}${i}`, sub: `10.0.${s}.${i + 10}`, icon: 'desktop', tone: s === 2 && i === 4 ? 'bad' : undefined });
+    for (let i = 0; i < [40, 24, 12][s]; i++) links.push({ from: sw, to: `${sw}${i}`, value: (i * 7) % 10 });
+  });
+  links.push({ from: 'core', to: 'ap', value: 6 }, { from: 'core', to: 'office', kind: 'virtual' });
+  for (let i = 0; i < 3; i++) nodes.push({ id: 'ph' + i, label: 'phone-' + i, icon: 'smartphone' }), links.push({ from: 'ap', to: 'ph' + i, kind: 'wifi', value: 2 });
+  return { nodes, links };
+})();
 const services = {
   nodes: [
     { id: 'gw', label: 'api-gateway', icon: 'cloud', stats: { Requests: 288, Errors: 0, p95: '42 ms' } },
@@ -483,6 +498,8 @@ document.getElementById('main').append(
       ui.treemap(networks, { color: 'value', unit: '%', min: 0, max: 10, other: 0.01, label: 'DDoS attack share by network', detail: true })),
     wide('Network', "ui.network({ nodes: [{ id: 'gw', label: 'api-gateway', icon: 'cloud',\n  stats: { Requests: 288, Errors: 0 } }, …],\n  links: [{ from: 'gw', to: 'auth', value: 120 }, …] }, { unit: 'req/s' })\n// wheel or +/− to zoom, drag to pan or move a node",
       ui.network(services, { unit: 'req/s', label: 'Services', detail: true, height: 340 })),
+    wide('Network map', "ui.network({ nodes: [{ id: 'fw', label: 'firewall', sub: '10.0.0.1', icon: 'firewall',\n  stats: [{ label: 'Loss', value: '1.4%', tone: 'warn' }] }, …],\n  links: [{ from: 'ap', to: 'phone', kind: 'wifi' }, …] }, { layout: 'tree' })\n// top down from the ISP; a switch's hosts are one node (click to open); the search button finds a node by name or IP, ⌂ fits it back;\n// names and stats show as there's room, so zoom in for more. Quick with thousands of nodes",
+      ui.network(lan, { layout: 'tree', unit: 'Mb/s', label: 'Office network', detail: true, height: 380, group: 8 })),
     wide('Trace waterfall', "ui.waterfall(spans, { onSelect: span => … })  // spans as /api/spans/trace/{id} gives them\n// ▸ or ← → fold, + unfolds all under a span, − folds it; click or Enter selects\nwf.set(spans)  // keeps what's folded and selected",
       (() => {
         const picked = ui.text('Click a span: it shows here.', { muted: true, size: 'sm' });

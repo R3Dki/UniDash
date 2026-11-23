@@ -747,8 +747,8 @@ func (t *tester) layoutMisses(data []any) {
 						rows = f
 					}
 				}
-				if seen[rows+" "+path] || has(path, rows) {
-					return
+				if seen[rows+" "+path] || has(path, rows) || strings.HasPrefix(path, "records:") || strings.HasPrefix(rows, "records:") {
+					return // records aren't in messages: they're the module's own tables
 				}
 				seen[rows+" "+path] = true
 				if rows == "" {
@@ -1070,13 +1070,14 @@ func failedAs(what string, err error, re *regexp.Regexp) []string {
 const testAgent = "test"
 
 // fakeAPI is the little of UniDash's API module test answers, so a module's calls to $UNIDASH_URL (curl, unidash api,
-// unidash watch) get sensible answers: its own feed and actions, no history, no query results, and a stream with
-// nothing new. Other feeds aren't there. It counts every call for the report.
+// unidash watch) get sensible answers: its own feed, actions and records (kept in memory for the run), no history, no
+// query results, and a stream with nothing new. Other feeds aren't there. It counts every call for the report.
 type fakeAPI struct {
 	m           *Module
 	feed, token string
 	url         string
 	srv         *http.Server
+	recs        *sqlDB
 
 	mu    sync.Mutex
 	env   []string // the module's, for its actions
@@ -1090,7 +1091,13 @@ func startFakeAPI(m *Module, feed string) (*fakeAPI, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &fakeAPI{m: m, feed: feed, token: rand.Text(), url: localURL(ln.Addr()), calls: map[string]int{}}
+	recs, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		ln.Close()
+		return nil, err
+	}
+	recs.SetMaxOpenConns(1) // each connection would have a database of its own
+	a := &fakeAPI{m: m, feed: feed, token: rand.Text(), url: localURL(ln.Addr()), calls: map[string]int{}, recs: &sqlDB{DB: recs}}
 	own := func(w http.ResponseWriter, r *http.Request) bool {
 		if r.PathValue("src")+"/"+r.PathValue("name") == a.feed {
 			return true
@@ -1120,6 +1127,28 @@ func startFakeAPI(m *Module, feed string) (*fakeAPI, error) {
 			a.action(w, r)
 		}
 	})
+	records := func(w http.ResponseWriter, r *http.Request) { // as the module itself writes them (records.go)
+		if r.PathValue("src") != "self" || r.PathValue("name") != m.ID { // self/<module>: its own feed, as the server takes it
+			if !own(w, r) {
+				return
+			}
+		}
+		rt, ok := m.Records[r.PathValue("table")]
+		if !ok {
+			http.Error(w, fmt.Sprintf("%s has no records table %q", a.feed, clip(r.PathValue("table"), 64)), http.StatusNotFound)
+			return
+		}
+		q, err := openRecords(a.recs, m.ID, r.PathValue("table"), a.feed, rt, defaultRules.MaxRecords)
+		if err != nil {
+			http.Error(w, "records: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		serveRecords(w, r, q, true)
+	}
+	for _, p := range []string{"GET {table}", "POST {table}", "GET {table}/{key}", "PUT {table}/{key}", "DELETE {table}/{key}"} {
+		method, rest, _ := strings.Cut(p, " ")
+		mux.HandleFunc(method+" /api/feeds/{src}/{name}/records/"+rest, records)
+	}
 	mux.HandleFunc("GET /api/history", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, historyAnswer{Fields: []string{}, Points: []*point{}})
 	})
@@ -1133,14 +1162,17 @@ func startFakeAPI(m *Module, feed string) (*fakeAPI, error) {
 		<-r.Context().Done()
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "not in unidash module test's API: it has the feeds, history, query and stream", http.StatusNotFound)
+		http.Error(w, "not in unidash module test's API: it has the feeds, records, history, query and stream", http.StatusNotFound)
 	})
 	a.srv = &http.Server{Handler: a.count(mux), ReadHeaderTimeout: 10 * time.Second}
 	go a.srv.Serve(ln)
 	return a, nil
 }
 
-func (a *fakeAPI) close() { a.srv.Close() }
+func (a *fakeAPI) close() {
+	a.srv.Close()
+	a.recs.Close()
+}
 
 func (a *fakeAPI) setEnv(env []string) {
 	a.mu.Lock()

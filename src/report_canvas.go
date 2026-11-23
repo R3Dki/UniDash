@@ -244,6 +244,9 @@ type theme struct {
 	radius                                                             float64
 	flat                                                               bool // no cards: widgets on the page's background
 	cols, row, gap                                                     float64
+	linkGlow, linkGuess                                                float64           // network links: the theme's --link-glow (px) and --link-guess (opacity)
+	linkGlowColor                                                      *color.NRGBA      // --link-glow-color; nil: each line's own
+	linkVars                                                           map[string]string // --<kind or link>-curve and -dash, as the sheet writes them
 }
 
 // themePresets are ui.js's PRESETS (their glow isn't drawn).
@@ -259,7 +262,10 @@ var themePresets = map[string]map[string]string{
 var seriesColors = [8][2]string{{"#2a78d6", "#3987e5"}, {"#eb6834", "#d95926"}, {"#1baf7a", "#199e70"}, {"#eda100", "#c98500"},
 	{"#e87ba4", "#d55181"}, {"#008300", "#008300"}, {"#6250d6", "#9085e9"}, {"#e34948", "#e66767"}}
 
-var sheetVar = regexp.MustCompile(`--(base|text|accent|panel|card-line|card|good|warn|bad|radius)\s*:\s*([^;}]+)`)
+var (
+	sheetVar = regexp.MustCompile(`--(base|text|accent|panel|card-line|card|good|warn|bad|radius|link-glow-color|link-glow|link-guess)\s*:\s*([^;}]+)`)
+	linkVar  = regexp.MustCompile(`--([\w-]+-(?:curve|dash))\s*:\s*([^;}]+)`) // network links' look: --wifi-curve, --link-dash…
+)
 
 // themeOf works out the colors of a dashboard's theme settings (Dashboard.Theme), or of a preset by name instead.
 // An imported theme's sheet gives its variables first; the style settings go on top, as in the browser.
@@ -321,6 +327,20 @@ func themeOf(t map[string]string, preset string) *theme {
 	th.row, th.gap = max(20, px("row", 80)), px("gap", 12)
 	th.cols = max(4, px("cols", 12))
 	th.flat = t["cards"] == "off" || strings.TrimSpace(vars["card-line"]) == "transparent" && strings.TrimSpace(vars["card"]) == "transparent"
+	th.linkGuess = 0.5
+	if n, err := strconv.ParseFloat(strings.TrimSpace(vars["link-guess"]), 64); err == nil && n >= 0 && n <= 1 {
+		th.linkGuess = n
+	}
+	if n, err := strconv.ParseFloat(strings.TrimSuffix(strings.TrimSpace(vars["link-glow"]), "px"), 64); err == nil && n > 0 {
+		th.linkGlow = min(n, 40)
+	}
+	if c, ok := cssColor(strings.TrimSpace(vars["link-glow-color"])); ok {
+		th.linkGlowColor = &c
+	}
+	th.linkVars = map[string]string{}
+	for _, m := range linkVar.FindAllStringSubmatch(t["sheet"], -1) {
+		th.linkVars[m[1]] = strings.TrimSpace(m[2])
+	}
 	return th
 }
 

@@ -86,20 +86,21 @@ func (s *Server) snapshotRoutes(mux *http.ServeMux) {
 
 // snapshot is what a snapshot's page gets.
 type snapshot struct {
-	Name       string                     `json:"name"`
-	By         string                     `json:"by"`
-	Created    int64                      `json:"created"`
-	Expires    int64                      `json:"expires"` // unix seconds; 0 = never
-	From       int64                      `json:"from"`    // the time range, unix ms
-	To         int64                      `json:"to"`
-	Vars       map[string][]string        `json:"vars"`
-	Dashboard  json.RawMessage            `json:"dashboard"`            // GET /api/dashboards/{slug}, as its maker got it but read-only
-	Frames     []json.RawMessage          `json:"frames"`               // what the event stream sent first
-	History    map[string]json.RawMessage `json:"history"`              // feed → GET /api/history for the range
-	Queries    map[string]answer          `json:"queries"`              // query panel answers, by "q:<query>" or "s:<source> <query>"
-	APIs       map[string]answer          `json:"apis,omitempty"`       // other built-in widgets' API answers, by path and query (incidents.go)
-	Notes      []annotation               `json:"annotations"`          // GET /api/annotations for the range and the dashboard, about its feeds or none
-	Background string                     `json:"background,omitempty"` // its uploaded background's type, at /api/snapshots/{key}/background
+	Name       string                                `json:"name"`
+	By         string                                `json:"by"`
+	Created    int64                                 `json:"created"`
+	Expires    int64                                 `json:"expires"` // unix seconds; 0 = never
+	From       int64                                 `json:"from"`    // the time range, unix ms
+	To         int64                                 `json:"to"`
+	Vars       map[string][]string                   `json:"vars"`
+	Dashboard  json.RawMessage                       `json:"dashboard"`            // GET /api/dashboards/{slug}, as its maker got it but read-only
+	Frames     []json.RawMessage                     `json:"frames"`               // what the event stream sent first
+	History    map[string]json.RawMessage            `json:"history"`              // feed → GET /api/history for the range
+	Records    map[string]map[string]json.RawMessage `json:"records,omitempty"`    // feed → table → the rows its cards' layouts read (records.go)
+	Queries    map[string]answer                     `json:"queries"`              // query panel answers, by "q:<query>" or "s:<source> <query>"
+	APIs       map[string]answer                     `json:"apis,omitempty"`       // other built-in widgets' API answers, by path and query (incidents.go)
+	Notes      []annotation                          `json:"annotations"`          // GET /api/annotations for the range and the dashboard, about its feeds or none
+	Background string                                `json:"background,omitempty"` // its uploaded background's type, at /api/snapshots/{key}/background
 }
 
 // answer is a query panel's answer: its data, or why there is none.
@@ -236,7 +237,7 @@ func (s *Server) takeSnapshot(r *http.Request, d *Dashboard, key string, from, t
 	for _, k := range []string{"edit", "admin", "share", "canControl"} { // read-only: no buttons, no editing
 		view[k] = json.RawMessage("false")
 	}
-	for _, k := range []string{"owner", "savedBy", "provisioned", "editable"} { // anyone with the link: no account names
+	for _, k := range []string{"owner", "savedBy", "provisioned", "editable", "writes"} { // anyone with the link: no account names, nor records to write
 		delete(view, k)
 	}
 	sn.Dashboard, _ = json.Marshal(view)
@@ -278,7 +279,7 @@ func (s *Server) takeSnapshot(r *http.Request, d *Dashboard, key string, from, t
 			sn.History[f] = t.body.Bytes()
 		}
 		// and split by the history keys its module's cards read so (where, each, lists from history:), in the same answer
-		var keys, fields []string
+		var keys, fields, tables []string
 		for _, w := range widgets {
 			m := mods[w.Module]
 			if w.Module != mod[f] || m == nil {
@@ -294,7 +295,25 @@ func (s *Server) takeSnapshot(r *http.Request, d *Dashboard, key string, from, t
 					layout = m.Layout
 				}
 				ks, fs := md.historyKeys(layout)
-				keys, fields = append(keys, ks...), append(fields, fs...)
+				keys, fields, tables = append(keys, ks...), append(fields, fs...), append(tables, md.recordTables(layout)...)
+			}
+		}
+		slices.Sort(tables)
+		for _, tb := range slices.Compact(tables) { // shortcut: the first page of each, 5,000 rows; page on if layouts ever read more
+			src, name, _ := strings.Cut(f, "/")
+			t, err := c.run(s.feedRecords, "GET", "/api/feeds/"+f+"/records/"+tb+"?limit=5000", nil, "src", src, "name", name, "table", tb)
+			if err != nil {
+				return nil, nil, err
+			}
+			var page struct{ Rows json.RawMessage }
+			if t.code == http.StatusOK && json.Unmarshal(t.body.Bytes(), &page) == nil {
+				if sn.Records == nil {
+					sn.Records = map[string]map[string]json.RawMessage{}
+				}
+				if sn.Records[f] == nil {
+					sn.Records[f] = map[string]json.RawMessage{}
+				}
+				sn.Records[f][tb] = page.Rows
 			}
 		}
 		slices.Sort(keys)

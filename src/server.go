@@ -312,6 +312,11 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/feeds/{src}/{name}", s.getFeed)
 	mux.HandleFunc("POST /api/feeds/{src}/{name}/refresh", s.refreshFeed)
 	mux.HandleFunc("POST /api/feeds/{src}/{name}/actions/{action}", s.feedAction)
+	mux.HandleFunc("GET /api/feeds/{src}/{name}/records/{table}", s.feedRecords) // records.go
+	mux.HandleFunc("POST /api/feeds/{src}/{name}/records/{table}", s.feedRecords)
+	mux.HandleFunc("GET /api/feeds/{src}/{name}/records/{table}/{key}", s.feedRecords)
+	mux.HandleFunc("PUT /api/feeds/{src}/{name}/records/{table}/{key}", s.feedRecords)
+	mux.HandleFunc("DELETE /api/feeds/{src}/{name}/records/{table}/{key}", s.feedRecords)
 
 	mux.HandleFunc("GET /api/modules", s.admin(s.listModules))
 	mux.HandleFunc("GET /api/instances", s.admin(s.listInstances))
@@ -818,9 +823,10 @@ func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request) {
 		CanControl bool                 `json:"canControl"`
 		Guest      bool                 `json:"guest,omitempty"` // a visitor of a public dashboard: buttons on its widgets' own feeds only
 		Modules    map[string]*Manifest `json:"modules"`
+		Writes     map[string][]string  `json:"writes,omitempty"` // module → its records tables this viewer may write (records.go)
 		Agents     []string             `json:"agents,omitempty"` // the choices of "agent" variables
 	}{Dashboard: d, Widgets: []Widget{}, Admin: u.Admin, Edit: access == "edit" && d.locked() == nil, Share: !guest && (u.Admin || d.Owner == name),
-		CanControl: !guest || d.OpenControls, Guest: guest, Modules: map[string]*Manifest{}}
+		CanControl: !guest || d.OpenControls, Guest: guest, Modules: map[string]*Manifest{}, Writes: map[string][]string{}}
 	vals := s.varValues(d, r.URL.Query(), guest)
 	s.st.view(func(st *State) {
 		if !slices.ContainsFunc(d.Variables, func(v *Variable) bool { return v.Kind == "agent" }) {
@@ -849,6 +855,11 @@ func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request) {
 			mc := *m // shared, so filter a copy
 			mc.Actions = slices.DeleteFunc(slices.Clone(m.Actions), func(a Action) bool { return a.Hidden || !u.canRun(c.Module, a.Name) })
 			v.Modules[c.Module] = &mc
+			for _, t := range slices.Sorted(maps.Keys(m.Records)) { // a write action is often hidden, so it's said apart
+				if w := m.Records[t].Write; !guest && w != "" && u.canRun(c.Module, w) && !slices.Contains(v.Writes[c.Module], t) {
+					v.Writes[c.Module] = append(v.Writes[c.Module], t)
+				}
+			}
 		}
 		v.Widgets = append(v.Widgets, c)
 	}
@@ -1732,6 +1743,10 @@ func (s *Server) sourceGone(name string) {
 				os.RemoveAll(s.stateDir(name))
 			}
 		}
+		var back bool
+		if s.st.view(func(st *State) { back = st.Instances[name] != nil }); !back {
+			s.dropRecords("server/" + name) // records.go
+		}
 		gone()
 		time.AfterFunc(6*time.Second, gone)
 	}
@@ -1831,6 +1846,7 @@ func (s *Server) deleteAgent(w http.ResponseWriter, r *http.Request) {
 	if c != nil {
 		c.kick()
 	}
+	s.dropRecords(name + "/") // records.go
 	w.WriteHeader(http.StatusNoContent)
 }
 

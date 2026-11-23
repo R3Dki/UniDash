@@ -1,0 +1,57 @@
+[
+  {
+    "name": "a table and a list of the feed's records, without messages",
+    "layout": [
+      {
+        "element": "table",
+        "rows": "records:elements",
+        "columns": [
+          { "key": "name", "label": "Name" },
+          { "key": "ip", "label": "IP" },
+          { "key": "up", "label": "Up", "type": "check" }
+        ]
+      },
+      { "element": "list", "rows": "records:links", "item": { "label": "{from} → {to}", "value": "{speed|0} Mb/s" } },
+      { "element": "badge", "text": "has links", "when": "records:links" },
+      { "element": "badge", "text": "views loaded", "when": "records:views" }
+    ],
+    "data": {
+      "records": {
+        "elements": [
+          { "id": "sw1", "name": "Core switch", "ip": "10.0.0.2", "up": true },
+          { "id": "ap1", "name": "Attic AP", "up": false }
+        ],
+        "links": [{ "id": "l1", "from": "sw1", "to": "ap1", "speed": 1000 }]
+      }
+    },
+    "expect": [
+      {
+        "element": "table",
+        "columns": [
+          { "key": "name", "label": "Name", "unit": "", "type": "" },
+          { "key": "ip", "label": "IP", "unit": "", "type": "" },
+          { "key": "up", "label": "Up", "type": "check" }
+        ],
+        "rows": [
+          { "name": "Core switch", "ip": "10.0.0.2", "up": true },
+          { "name": "Attic AP", "ip": null, "up": false }
+        ]
+      },
+      { "element": "list", "rows": [{ "label": "sw1 → ap1", "value": "1,000 Mb/s" }] },
+      { "element": "badge", "text": "has links" }
+    ],
+    "tables": ["elements", "links", "views"]
+  },
+  {
+    "name": "records of the table an option picks",
+    "options": [{ "key": "table", "label": "Table", "options": ["elements", "links"], "default": "links" }],
+    "layout": [{ "element": "list", "rows": "records:{opt.table}", "item": { "label": "{id}" } }],
+    "data": {
+      "msgs": [{ "up": true }],
+      "records": { "elements": [{ "id": "sw1" }, { "id": "ap1" }], "links": [{ "id": "l1" }] },
+      "values": { "table": "elements" }
+    },
+    "expect": [{ "element": "list", "rows": [{ "label": "sw1" }, { "label": "ap1" }] }],
+    "tables": ["elements"]
+  }
+]

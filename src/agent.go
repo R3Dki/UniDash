@@ -214,16 +214,25 @@ func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	names := slices.Sorted(maps.Keys(c.mods))
+	var removed []string // modules it no longer has at all, not those it has but this server refuses
 	s.st.update(func(st *State) error {
 		a := st.Agents[name]
 		if a == nil || slices.Equal(a.Modules, names) {
 			return errUnchanged
+		}
+		for _, m := range a.Modules {
+			if _, ok := hello.Modules[m]; !ok {
+				removed = append(removed, m)
+			}
 		}
 		na := *a
 		na.Modules = names
 		st.Agents[name] = &na
 		return nil
 	})
+	for _, m := range removed {
+		s.dropRecords(name + "/" + m) // records.go
+	}
 
 	s.mu.Lock()
 	if old := s.agents[name]; old != nil {

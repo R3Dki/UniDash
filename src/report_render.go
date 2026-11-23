@@ -389,6 +389,12 @@ func moduleCard(sn *snapshot, bv *boardView, w Widget, vars map[string]string, m
 		list = msgs[feed]
 	}
 	md := newModData(list, sn.History[feed], sn.From, sn.To, m.Logs != nil)
+	for t, rows := range sn.Records[feed] { // records:<table> (records.go)
+		var list []any
+		if json.Unmarshal(rows, &list) == nil {
+			md.records[t] = list
+		}
+	}
 	if k := widgetKind(m, w.Kind); k != nil { // the card's options, and the choices' defaults: reports have no viewer
 		var values map[string]any
 		json.Unmarshal(w.Options, &values)
@@ -404,7 +410,7 @@ func moduleCard(sn *snapshot, bv *boardView, w Widget, vars map[string]string, m
 	if len(layout) == 0 {
 		return fallbackElems(md)
 	}
-	if len(md.msgs) == 0 && len(md.hist) == 0 && len(md.keyed) == 0 {
+	if len(md.msgs) == 0 && len(md.hist) == 0 && len(md.keyed) == 0 && len(md.records) == 0 {
 		return []*elem{{kind: "empty", o: map[string]any{"text": "No data in this time range"}}}
 	}
 	return moduleElems(layout, md)

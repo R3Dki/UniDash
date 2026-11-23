@@ -445,6 +445,9 @@ func (s *Server) audited(next http.Handler) http.Handler {
 			return
 		}
 		name, _ := s.who(r)
+		if strings.Contains(p, "/records/") { // what a write of module records did, as feedRecords says (records.go)
+			r = r.WithContext(context.WithValue(r.Context(), recordsNoteKey{}, new(string)))
+		}
 		var body []byte // small JSON bodies some descriptions need; never passwords, which aren't read here
 		if p == "/api/dashboards" || p == "/api/agents" || p == "/api/org/invites" || strings.HasPrefix(p, "/api/me/invites/") || strings.Contains(p, "/actions/") || strings.HasSuffix(p, "/restore") {
 			body, _ = io.ReadAll(io.LimitReader(r.Body, 64<<10))
@@ -598,6 +601,11 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 			return "", ""
 		}
 		return s.pressed(feed, v("action"), in.Args), "feed:" + feed
+	case "PUT /api/feeds/{src}/{name}/records/{table}/{key}", "DELETE /api/feeds/{src}/{name}/records/{table}/{key}", "POST /api/feeds/{src}/{name}/records/{table}":
+		if note, _ := r.Context().Value(recordsNoteKey{}).(*string); note != nil && *note != "" {
+			return "Edited records of " + v("src") + "/" + v("name") + ": " + *note, "feed:" + v("src") + "/" + v("name")
+		}
+		return "", "" // the module's own: its source's key
 	case "PUT /api/instances/{name}":
 		return "Saved source " + v("name"), "feed:server/" + v("name")
 	case "DELETE /api/instances/{name}":

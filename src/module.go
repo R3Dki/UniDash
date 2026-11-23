@@ -76,6 +76,17 @@ type Manifest struct {
 	// Push says its server sources take pushes from devices (devpush.go): "message" makes each one a message as it
 	// is, "stdin" hands each one to the run script as a JSON line on its standard input.
 	Push string `json:"push,omitempty"`
+	// Records are tables of rows that are edited rather than appended, like a network map's devices: each feed of
+	// the module has its own rows in each (records.go).
+	Records map[string]RecordTable `json:"records,omitempty"`
+}
+
+// RecordTable is one of a module's "records": its columns' types (text, int, real, bool or json), the text column
+// that keys its rows, and the action whose permission lets dashboard users write it ("": only the module writes).
+type RecordTable struct {
+	Key     string            `json:"key"`
+	Write   string            `json:"write,omitempty"`
+	Columns map[string]string `json:"columns"`
 }
 
 // HistorySpec is a module's "history": Key names text columns, like a probe's check, whose every value keeps its own
@@ -269,8 +280,12 @@ func (m *Manifest) checkOptions(list []WidgetOption, key string, bad func(key, f
 			if !m.isHistoryKey(hist) {
 				bad(k+".from", "%s isn't one of the history's keys (history.key)", hist)
 			}
+		} else if rec, ok := strings.CutPrefix(o.From, "records:"); ok {
+			if _, has := m.Records[rec]; !has {
+				bad(k+".from", "%s isn't one of its records tables", rec)
+			}
 		} else if o.From != "" && (len(o.From) > 200 || !columnRe.MatchString(o.From)) {
-			bad(k+".from", "a path to an array in the messages, like filesystems, or history:<table>/<key>")
+			bad(k+".from", "a path to an array in the messages, like filesystems, records:<table>, or history:<table>/<key>")
 		}
 		if o.Value != "" && !columnRe.MatchString(o.Value) {
 			bad(k+".value", "a path into each element, like mount")
@@ -574,6 +589,32 @@ func (m *Manifest) check(id string) error {
 			if !text {
 				bad(fmt.Sprintf("history.key[%d]", i), "key %q isn't a text column of its table or tables (one table's is table/column)", k)
 			}
+		}
+	}
+	if len(m.Records) > 10 {
+		bad("records", "more than 10 tables")
+	}
+	for _, name := range slices.Sorted(maps.Keys(m.Records)) {
+		rt, k := m.Records[name], "records."+name
+		if !keyRe.MatchString(name) {
+			bad(k, "bad table name %q: lowercase letters, digits and _", name)
+		}
+		if len(rt.Columns) == 0 || len(rt.Columns) > 32 {
+			bad(k+".columns", "1 to 32 columns")
+		}
+		for _, c := range slices.Sorted(maps.Keys(rt.Columns)) {
+			switch typ := rt.Columns[c]; {
+			case !keyRe.MatchString(c) || c == "feed" || c == "key" && rt.Key != "key":
+				bad(k+".columns."+c, "bad column name: lowercase letters, digits and _, not feed, and key only for the key column")
+			case !slices.Contains(recordTypes, typ):
+				bad(k+".columns."+c, "type must be text, int, real, bool or json, not %q", typ)
+			}
+		}
+		if rt.Columns[rt.Key] != "text" {
+			bad(k+".key", "%q isn't a text column of the table", rt.Key)
+		}
+		if rt.Write != "" && !m.hasAction(rt.Write) {
+			bad(k+".write", "%q isn't one of the module's actions", rt.Write)
 		}
 	}
 	seen := map[string]bool{}

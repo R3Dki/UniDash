@@ -7,7 +7,7 @@ import { h } from './ui.js';
 import { api, attempt, toast, bytes } from '/static/app.js';
 
 // freeze makes every request the page makes to the API answered by snapshot snap, so nothing asks the server for
-// data: history, query panels' answers, annotations and feeds' latest messages come from it, and anything else isn't in
+// data: history, records, query panels' answers, annotations and feeds' latest messages come from it, and anything else isn't in
 // it. The event stream isn't a fetch: app.js plays the snapshot's frames to the widgets instead.
 export function freeze(snap) {
   const real = window.fetch.bind(window);
@@ -46,6 +46,8 @@ function answer(snap, u, init) {
     return { data: (snap.annotations || []).filter(a => a.time <= to && (a.end || a.time) >= from && (!board || !a.dashboard || a.dashboard === board)
       && (!feed || !a.feed || a.feed === feed) && tags.every(t => a.tags?.includes(t))) };
   }
+  const rec = /^\/api\/feeds\/([^/]+\/[^/]+)\/records\/([^/]+)$/.exec(p); // the rows its cards' layouts read, as one page
+  if (rec && (init.method || 'GET') === 'GET') return { data: { rows: snap.records?.[rec[1]]?.[decodeURIComponent(rec[2])] || [], next: null } };
   const feed = /^\/api\/feeds\/([^/]+\/[^/]+)(\/actions\/query)?$/.exec(p);
   if (feed?.[2]) {
     let args = {};

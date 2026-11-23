@@ -271,7 +271,8 @@ func init() {
 		unique columns item parts series type stacked min max zones warn bad curve legend labels labelFormat x xFormat
 		source n height size muted format digits decimals align color colors gradient log mono striped weight axis
 		rightUnit states marks annotations buckets pointColor start end from to schedule at lat lon key name icon trend
-		steps values gap style action args confirm options placeholder arg kind small where feed`) {
+		steps values gap style action args confirm options placeholder arg kind small where feed nodes links positions view
+		node link nodeStats linkStats nodeFields linkFields flow edit layout group`) {
 		layoutOptions[k] = true
 	}
 }
@@ -419,6 +420,25 @@ func layoutRefs(el map[string]any, report func(path, rows string, hist bool)) {
 			s, _ := v.(string)
 			tpl(s, in)
 		}
+	case "network": // paths into the message, and the templates of what they hold; records: tables aren't in messages
+		for _, k := range []string{"nodes", "links", "positions", "nodeStats", "linkStats"} {
+			if p := optS(el, k); p != "" && !strings.HasPrefix(p, "records:") {
+				fn(p, "", false)
+			}
+		}
+		for k, rows := range map[string]string{"node": optS(el, "nodes"), "link": optS(el, "links")} {
+			t, _ := el[k].(map[string]any)
+			if rows == "" || strings.HasPrefix(rows, "records:") {
+				continue
+			}
+			for _, f := range slices.Sorted(maps.Keys(t)) {
+				if s, _ := t[f].(string); f == "hidden" && s != "" {
+					fn(s, rows, false)
+				} else if f != "tones" {
+					tpl(s, rows)
+				}
+			}
+		}
 	}
 }
 
@@ -504,7 +524,11 @@ func layoutIssues(list []map[string]any, key string, m *Manifest, decls []Widget
 		rowButtons(el, func(bk string, b map[string]any) { typos(k+bk, b) })
 		optRefs(el, k, m, decls, add)
 		layoutRefs(el, func(path, rows string, hist bool) {
-			switch {
+			switch t, isRec := strings.CutPrefix(path, "records:"); {
+			case isRec && rows == "":
+				if _, ok := m.Records[t]; !ok {
+					add(true, "module.json", k, "reads %s, which isn't one of the module's records tables", path)
+				}
 			case !layoutPathRe.MatchString(path):
 				add(true, "module.json", k, "%q isn't a path: keys joined by dots, like temps.cpu or load.0", path)
 			case !hist || m.Logs != nil:

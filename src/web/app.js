@@ -789,6 +789,7 @@ function card(w) {
   const el = Object.assign(document.createElement(tag), {
     feed, module: w.module, kind: kind.name || '', manifest: { ...mod, actions: mod.actions?.filter(a => !a.hidden) }, canControl: cur.d.canControl, guest: !!cur.d.guest, dashboard: cur.d.slug, // hidden actions get no button
     act: (a, args, to) => runAction(w, a, args, to), refresh: () => refreshWidget(w), size: { w: w.w, h: w.h, width: 0, height: 0 }, cardId: w.id, // a viewer's choices are kept by it
+    records: feed && w.feed !== 'query' && !feed.startsWith('*/') ? recordsClient(feed, w.module) : undefined,
     options: structuredClone(w.options || {}), range: { ...cur.range }, vars: { ...cur.vars },
   });
   const status = h('p', { class: 'status' }, tag === 'w-json' && w.feed === 'query' ? 'The query panel isn’t installed on this server.'
@@ -829,6 +830,39 @@ function place(c) {
   c.style.setProperty('--zoom', Math.min(3, Math.max(0.5, z)).toFixed(3));
 }
 
+// recordsClient is a widget's ctx.records: its feed's rows of its module's records tables (docs/modules.md, Records),
+// read and written as the viewer may. changed(table) is for connect, which hears of changes in the event stream.
+function recordsClient(feed, module) {
+  const path = (t, key) => `/feeds/${feed}/records/${encodeURIComponent(t)}${key == null ? '' : '/' + encodeURIComponent(key)}`;
+  const heard = new Map(); // table → its onChange functions
+  const client = {
+    async list(table, { where } = {}) { // every page
+      const rows = [];
+      for (let after = null; ;) {
+        const q = new URLSearchParams({ limit: 5000 });
+        if (after != null) q.set('after', after);
+        for (const [k, v] of Object.entries(where || {})) q.append('where', `${k}:${v}`);
+        const page = await api(`${path(table)}?${q}`);
+        rows.push(...page.rows);
+        if (page.next == null) return rows;
+        after = page.next;
+      }
+    },
+    put: (table, key, cols) => api(path(table, key), { method: 'PUT', body: cols }),
+    async remove(table, key) { await api(path(table, key), { method: 'DELETE' }); },
+    batch: (table, { upsert = [], delete: keys = [] } = {}) => api(path(table), { method: 'POST', body: { upsert, delete: keys } }),
+    canWrite: table => !cur.d.guest && !cur.snap && !!cur.d.writes?.[module]?.includes(table),
+    onChange(table, fn) {
+      if (!heard.has(table)) heard.set(table, new Set());
+      heard.get(table).add(fn);
+      return () => heard.get(table).delete(fn);
+    },
+  };
+  return Object.defineProperty(client, 'changed', {
+    value: table => heard.get(table)?.forEach(fn => { try { fn(); } catch (err) { console.error(err); } }),
+  });
+}
+
 // connect gives the widgets their feeds' messages from the event stream, or in a snapshot from the frames it kept.
 function connect() {
   const mine = cur;
@@ -838,6 +872,7 @@ function connect() {
     if (m.reload) return cur.editing || reload();
     if (m.dev) return devNote(m.dev);
     if (m.dropped) return dropped(m.dropped);
+    if (m.records) return (byFeed.get(m.f) || []).forEach(c => c.el.records?.changed(m.records)); // records.go: read that table again
     for (const c of [...(byFeed.get(m.f) || []), ...(byFeed.get('*/' + m.m) || [])]) {
       const many = c.el.feed.startsWith('*/');
       if ('d' in m) {
@@ -1893,7 +1928,8 @@ async function rulesSection() {
     ['maxSpanRate', num(r.maxSpanRate, { step: 1 }, 1), 1], ['maxProfile', num(r.maxProfile, { max: 64 }), MB], ['maxSpansRead', num(r.maxSpansRead, { step: 1 }, 1), 1],
     ['pushItems', num(r.pushItems, { min: 1, step: 1 }, 1), 1], ['pushOutput', num(r.pushOutput, { min: 1 }), MB],
     ['pushReading', num(r.pushReading, { min: 1, max: 4096, step: 1 }, 1), 1], ['pushDecoding', num(r.pushDecoding, { min: 1, max: 4096, step: 1 }, 1), 1],
-    ['pushBodyTime', num(r.pushBodyTime, { min: 1, max: 3600, step: 1 }, 1), 1], ['sourcePushRate', num(r.sourcePushRate, { step: 1 }, 1), 1]];
+    ['pushBodyTime', num(r.pushBodyTime, { min: 1, max: 3600, step: 1 }, 1), 1], ['sourcePushRate', num(r.sourcePushRate, { step: 1 }, 1), 1],
+    ['maxRecords', num(r.maxRecords, { min: 1, max: 10000000, step: 1 }, 1), 1]];
   const logIn = Object.fromEntries(logs.map(([k, el]) => [k, el]));
   const cacheUrl = h('input', { value: r.queryCacheUrl || '', placeholder: 'redis://user:password@host:6379/0 or memcached://user:password@host:11211' });
   const durability = h('select', {}, h('option', { value: 'safe', selected: r.logDurability !== 'fast' }, 'Safe: on disk before a push is answered'),
@@ -1921,6 +1957,7 @@ async function rulesSection() {
     field('Largest message (MB)', msg, 'Bigger messages are dropped and shown as an error.'),
     field('Recent data kept per feed (MB)', keep, 'Sent to a widget when it opens. Modules also set how many messages they keep.'),
     field('History storage limit (GB)', logdb, 'Disk space for stored history: readings and other module tables. The oldest goes first. 0 means no limit. Default 2.'),
+    field('Records per feed and table', logIn.maxRecords, 'Rows each source or agent keeps in each records table of its module, like a network map\'s devices. Writes past it are refused. The profile below fills it in.'),
     h('label', { class: 'check' }, read, "Agents' modules can read and refresh other machines' data"),
     h('fieldset', {}, h('legend', {}, 'Logs'),
       h('p', { class: 'hint' }, 'For modules that write logs, like the journal. A profile fills these in for the machine; each can still be changed.'),

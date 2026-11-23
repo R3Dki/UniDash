@@ -7,9 +7,10 @@ const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 // modData is a widget's data, as Go's newModData makes it: its kept messages, oldest first, with their times from
 // ts, time or t (0 when they don't say), a log module's in time order, its history as /api/history answers it (with
-// keys or without: a field's points split by its history keys' values are keyed, by field), and its options and
-// choices (options, as module.json declares them) from values: the card's options with a viewer's choices over them.
-export function modData({ msgs = [], history, from = 0, to = 0, logs = false, options = [], values = {} } = {}) {
+// keys or without: a field's points split by its history keys' values are keyed, by field), its feed's records (rows
+// by table, read as records:<table>), and its options and choices (options, as module.json declares them) from
+// values: the card's options with a viewer's choices over them.
+export function modData({ msgs = [], history, from = 0, to = 0, logs = false, records = {}, options = [], values = {} } = {}) {
   let list = msgs.map(m => [m, msgTime(m)]);
   if (logs) list = list.map((x, i) => [...x, i]).sort((a, b) => a[1] - b[1] || a[2] - b[2]);
   const hist = {}, split = {}, keyed = {};
@@ -21,13 +22,26 @@ export function modData({ msgs = [], history, from = 0, to = 0, logs = false, op
     const short = Object.fromEntries(Object.entries(key).map(([k, v]) => [k.includes('/') ? k.slice(k.indexOf('/') + 1) : k, v]));
     (keyed[f.slice(0, i)] ||= []).push({ field: f, key, short, pts: split[f] });
   }
-  const md = { msgs: list.map(x => x[0]), times: list.map(x => x[1]), hist, keyed, keyVals: history?.keys || {}, from, to, logs, opts: {}, decls: options };
+  const md = { msgs: list.map(x => x[0]), times: list.map(x => x[1]), hist, keyed, keyVals: history?.keys || {}, from, to, logs, records: isObj(records) ? records : {}, opts: {}, decls: options };
   setOpts(md, options, values);
   return md;
 }
 
-// read reads a path, [value, found]: opt.<key> from the options and choices, anything else from the latest message.
-const read = (md, path) => String(path).startsWith('opt.') ? lookup(md.opts, String(path).slice(4)) : lookup(latest(md), path);
+// read reads a path, [value, found]: opt.<key> from the options and choices, records:<table> the feed's rows of that
+// table, anything else from the latest message.
+const read = (md, path) => {
+  const p = String(path);
+  if (p.startsWith('records:')) return Object.hasOwn(md.records, p.slice(8)) ? [md.records[p.slice(8)], true] : [undefined, false];
+  return p.startsWith('opt.') ? lookup(md.opts, p.slice(4)) : lookup(latest(md), path);
+};
+
+// recordTables are the records tables a layout reads (records:<table>, also as an option picks it), sorted: what a
+// widget loads, as Go's recordTables records for snapshots and reports.
+export function recordTables(layout, md) {
+  const out = new Set();
+  for (const el of (layout || []).filter(isObj)) for (const m of JSON.stringify(withOpts(el, md.opts)).matchAll(/"records:([a-z0-9_]{1,64})"/g)) out.add(m[1]);
+  return [...out].sort();
+}
 
 const scalar = v => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
 const item = it => Array.isArray(it) && it.length === 2 ? [it[0], String(it[1])] : [it, raw(it)];
@@ -42,7 +56,7 @@ export function optList(d, md) {
     list = (md.keyVals[key] || []).map(v => ({ [col]: v }));
     value = col;
   } else if (d.from) {
-    const v = lookup(latest(md), d.from)[0];
+    const v = read(md, d.from)[0];
     list = Array.isArray(v) ? v : [];
   }
   const out = [], seen = new Set();
@@ -260,9 +274,9 @@ export function shows(spec, md) {
     });
   }
   if (typeof when !== 'string') return true;
-  const [v, found] = read(md, when);
-  return !(!found || v == null || v === false || v === '' || isObj(v) && !Object.keys(v).length);
+  return there(...read(md, when));
 }
+const there = (v, found) => !(!found || v == null || v === false || v === '' || isObj(v) && !Object.keys(v).length);
 
 const TEXT_KEYS = ['text', 'label', 'detail', 'sub', 'unit', 'empty', 'title'];
 export const CONTAINERS = new Set(['row', 'col', 'grid']);
@@ -371,6 +385,9 @@ export function build(spec, md) {
       break;
     case 'logs':
       e.lines = logLines(spec, md);
+      break;
+    case 'network':
+      Object.assign(e, graph(spec, md));
       break;
     case 'button':
       e.args = Object.fromEntries(Object.entries(isObj(spec.args) ? spec.args : {}).map(([k, v]) => [k, typeof v === 'string' ? fillTpl(v, msg) : raw(v)]));
@@ -558,4 +575,114 @@ function logLines(spec, md) {
       source: src && isObj(obj?.labels) ? raw(obj.labels[src] ?? '') : '',
     };
   }).map((l, i) => [l, i]).sort((a, b) => a[0].t - b[0].t || a[1] - b[1]).map(x => x[0]);
+}
+
+// KIND_ICONS are the icons of a network's nodes by their kind, when they name none.
+export const KIND_ICONS = {
+  router: 'router', switch: 'switch', ap: 'access-point', firewall: 'firewall', server: 'server', pc: 'desktop', laptop: 'laptop',
+  printer: 'printer', phone: 'smartphone', iot: 'cpu', nas: 'nas', camera: 'camera', isp: 'globe', unknown: 'help',
+};
+// NODE and LINK are what a network's nodes and links read from their rows, unless its node and link say otherwise.
+export const NODE = { id: '{id}', label: '{name}', sub: '{ip}', icon: '{icon}', kind: '{kind}', tone: '{tone}', hidden: 'hidden', feed: '{tied}' }; // feed: the feed a node is tied to (records keep "feed" for their own)
+export const LINK = { id: '{id}', from: '{from}', to: '{to}', label: '', kind: '{kind}', tone: '{tone}', hidden: 'hidden', guess: 'guess', fromPort: '{from_port}', toPort: '{to_port}' };
+export const MAIN_VIEW = 'Main';
+
+// itemVal is a node's or link's value from its row by a template: one {path} is the value itself, as text ('' when
+// missing), so ids keep their digits; anything else is filled in as texts are ('' for a lone —).
+export function itemVal(tpl, row) {
+  if (typeof tpl !== 'string' || !tpl) return '';
+  const one = /^\{([\w.@-]+)\}$/.exec(tpl);
+  if (one) {
+    const [v, ok] = lookup(row, one[1]);
+    return !ok || v == null ? '' : raw(v);
+  }
+  const s = fillTpl(tpl, row);
+  return s === '—' ? '' : s;
+}
+// isTrue is how a hidden column reads: true, 1 or "true".
+export const isTrue = v => v === true || v === 1 || v === 'true';
+
+// levelOf is the tone a value has passed by a field's warn and bad, as ui.level: higher is worse, unless bad is
+// below warn.
+function levelOf(v, f) {
+  const [n, ok] = toNum(v), warn = num(f.warn), bad = num(f.bad);
+  if (!ok || typeof v === 'boolean') return '';
+  const up = !(warn != null && bad != null && bad < warn), past = t => t != null && (up ? n >= t : n <= t);
+  return past(bad) ? 'bad' : past(warn) ? 'warn' : '';
+}
+const worst = tones => tones.includes('bad') ? 'bad' : tones.includes('warn') ? 'warn' : '';
+
+// graph is a network element's nodes and links (docs/modules.md, Layouts): rows read by the node and link templates,
+// with the positions of its view, the stat lines of its fields from the metrics' rows by id, and the hidden nodes and
+// the views there are. own holds rows by path that replace what the path reads (the browser's records, fresher).
+// spec has its {opt.…} filled in already. Go's graph makes the same.
+export function graph(spec, md, own) {
+  const rowsOf = p => (own?.has(p) ? own.get(p) : array(md, p)).filter(isObj);
+  const T = { ...NODE, ...isObj(spec.node) ? spec.node : {} }, L = { ...LINK, ...isObj(spec.link) ? spec.link : {} };
+  const view = str(spec.view) && str(spec.view) !== '—' ? str(spec.view) : MAIN_VIEW;
+  const at = new Map(), hide = new Set(), views = [];
+  for (const r of rowsOf(spec.positions)) {
+    const v = raw(r.view ?? ''), id = raw(r.element ?? '');
+    if (v && !views.includes(v)) views.push(v);
+    if (v !== view || !id) continue;
+    const [x, okx] = toNum(r.x), [y, oky] = toNum(r.y);
+    if (isTrue(r.hidden)) hide.add(id);
+    else if (okx && oky && typeof r.x !== 'boolean' && typeof r.y !== 'boolean') at.set(id, [Math.min(1, Math.max(0, x)), Math.min(1, Math.max(0, y))]);
+  }
+  const byId = p => {
+    const m = new Map();
+    for (const r of rowsOf(p)) if (r.id != null && !m.has(raw(r.id))) m.set(raw(r.id), r);
+    return m;
+  };
+  const fields = list => (Array.isArray(list) ? list : []).filter(f => isObj(f) && str(f.key) && shows(f, md));
+  const from = (key, ...rows) => rows.find(x => x && lookup(x, key)[0] != null); // the metrics' row, else the item's own
+  const line = (f, ...rows) => { // a field's stat line, or null without a value
+    const r = from(str(f.key), ...rows);
+    if (!r) return null;
+    const v = lookup(r, str(f.key))[0], tone = levelOf(v, f);
+    return { label: str(f.label) || str(f.key), text: withUnit(formatAs(v, str(f.format)), str(f.unit)), ...tone && { tone } };
+  };
+  const toned = (tpl, r) => {
+    const t = itemVal(tpl.tone, r), m = mapped(tpl.tones, t);
+    return m !== undefined ? m : t;
+  };
+  const nstats = byId(spec.nodeStats), nfields = fields(spec.nodeFields), nodes = [], hidden = [], seen = new Set();
+  for (const r of rowsOf(spec.nodes)) {
+    const id = itemVal(T.id, r);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const n = { id, label: itemVal(T.label, r) || id };
+    for (const k of ['sub', 'kind', 'icon']) if (itemVal(T[k], r)) n[k] = itemVal(T[k], r);
+    if (!n.icon && n.kind) n.icon = KIND_ICONS[n.kind] || KIND_ICONS.unknown;
+    const gone = typeof T.hidden === 'string' && T.hidden && isTrue(lookup(r, T.hidden)[0]);
+    if (gone || hide.has(id)) {
+      hidden.push({ id, label: n.label, why: gone ? 'deleted' : 'view' });
+      continue;
+    }
+    if (at.has(id)) [n.x, n.y] = at.get(id);
+    n.stats = nfields.map(f => line(f, nstats.get(id), r)).filter(Boolean);
+    const tone = toned(T, { ...r, ...nstats.get(id) }) || worst(n.stats.map(s => s.tone)); // its metrics' values win, like a state
+    if (tone) n.tone = tone;
+    nodes.push(n);
+  }
+  const lstats = byId(spec.linkStats), lfields = fields(spec.linkFields), flow = str(spec.flow), links = [], shown = new Set(nodes.map(n => n.id));
+  for (const r of rowsOf(spec.links)) {
+    const a = itemVal(L.from, r), b = itemVal(L.to, r);
+    if (a === b || !shown.has(a) || !shown.has(b) || typeof L.hidden === 'string' && L.hidden && isTrue(lookup(r, L.hidden)[0])) continue;
+    const l = { id: itemVal(L.id, r) || `${a}|${b}`, from: a, to: b }, st = lstats.get(l.id);
+    const ls = lfields.map(f => [f, line(f, st, r)]).filter(x => x[1]); // a link's stat lines are its label, each with its field's label, if it has one
+    const label = [itemVal(L.label, r), ...ls.filter(([f]) => f.tip !== true).map(([f, x]) => str(f.label) ? `${x.label} ${x.text}` : x.text)].filter(Boolean).join(' · ');
+    if (label) l.label = label;
+    const tips = ls.filter(([f]) => f.tip === true).map(x => x[1]); // fields only the hover readout shows
+    if (tips.length) l.tips = tips;
+    if (itemVal(L.kind, r)) l.kind = itemVal(L.kind, r);
+    if (typeof L.guess === 'string' && L.guess && isTrue(lookup(r, L.guess)[0])) l.guess = true; // its kind is only likely
+    const tone = toned(L, { ...r, ...st }) || worst(ls.map(x => x[1].tone));
+    if (tone) l.tone = tone;
+    const fr = flow && from(flow, st, r), [v, ok] = fr ? toNum(lookup(fr, flow)[0]) : [0, false];
+    if (ok && typeof lookup(fr, flow)[0] !== 'boolean') l.value = v;
+    links.push(l);
+  }
+  if (!views.includes(view)) views.push(view);
+  return { view, views, nodes, links, hidden };
 }

@@ -19,6 +19,7 @@ new`, `dev`, `check` and `test`), then is the reference.
 - [Layouts](#layouts)
 - [Talking to UniDash](#talking-to-unidash)
 - [History tables](#history-tables)
+- [Records](#records)
 - [Log modules](#log-modules)
 - [Trace and profile modules](#trace-and-profile-modules)
 - [Pushes from devices](#pushes-from-devices)
@@ -258,6 +259,7 @@ built-in `unidash probe` and `unidash load` do (see [docs/security.md](security.
 | `actions` | its buttons (below) |
 | `table`, `tables` | what its history saves; a table `from` an array saves a row per element (see [History tables](#history-tables)) |
 | `history` | `{"key": ["check"]}`: text columns whose values keep points of their own as history is averaged, `disks/name` for one table's (see [Keys](#history-tables)) |
+| `records` | tables of rows that are edited rather than appended, like a network map's devices, each feed with its own (see [Records](#records)) |
 | `options`, `choices` | what a card's *Edit* dialog sets, and what each viewer picks, read by its layout as `opt.<key>` (see [Options and choices](#options-and-choices)); also on each of `widgets` |
 | `logs` | its messages are log lines, kept in the log store (see [Log modules](#log-modules)); not with `table` |
 | `traces`, `profiles` | it may print spans and profiles, kept in the log store too (see [Trace and profile modules](#trace-and-profile-modules)); not with `table` |
@@ -311,6 +313,7 @@ UniDash sets these before the element is added to the page, so they're ready in 
 | `this.range` | the dashboard's time range: `{ from, to }` in milliseconds. For a range like *Last 6 hours* it moves on every minute |
 | `this.vars` | the dashboard's variables: `{ host: 'desk' }`, an array for a variable with several values picked |
 | `this.options` | the card's own options (`{}` if none), set in its *Edit* dialog with your [editor](#options) |
+| `this.records` | the feed's [records](#records), to read and write as the viewer may: `list(table, { where })`, `put(table, key, cols)`, `remove(table, key)`, `batch(table, { upsert, delete })`, `canWrite(table)` and `onChange(table, fn)` (see [Records](#records)); not on `*/` feeds |
 
 And calls these, if the class has them:
 
@@ -485,7 +488,7 @@ Every function in `/static/ui.js` returns a plain element that follows the dashb
 | Menus and help | `menu(text, items)` (items `{ label, icon, onclick, checked, danger, disabled, items }`, `items` being a submenu, or `'-'`; no text makes a ⋯ button) · `splitButton(text, onclick, items)` · `tip(text)` (a ? button with an explanation, to put by a label: `field(['Every', tip('…')], control)`) · `tooltip(element, text)` (shown on hover and keyboard focus) |
 | Outputs | `bar(value, { label, max, unit, detail, warn, bad })` (`null` shows it busy) · `stackedBar(parts, { size, vertical, share })` (thick with `size`, standing up with `vertical`, shares in the legend) · `gauge(value, { label, max, unit, warn, bad, zones })` (a thin ring shows the levels: fine, high, critical) · `indicator(state, { shape, icon, label, pulse })` (shape `dot`, `square`, `ring`, `led`, `bar` or `icon`; state a tone, or `true`/`false`) · `badge(text, tone, { icon })` · `stat(value, { label, unit, sub, trend })` · `sparkline(values)` (and `.push(v)`) · `columns(values, { labels })` · `chart(rows, options)` (below; `annotations` marks events on time charts, `ui.annotations(from, to)` loads them) · `keyValue(object)` · `table(columns, rows, { sort, striped })` (column `type: 'check'` shows ✓ Yes and ✕ No badges, only ✓ and ✕ when the table is narrow; `type: 'badge'` a badge, `href(row)` a link; a table that still doesn't fit scrolls sideways) · `list(items)` (rows of `{ label, sub, icon, tone, value, onclick }`) · `output(text)` (read-only text with copy and open-larger buttons; `.push(line)` adds a line) · `steps(names, current, { failed, running })` (how far a process has got; `set(i)` moves it on one step after another, and `running` turns a ring around the current step) · `image(url, { caption, ratio, refresh })` (a click opens it over the page, to zoom and move around) · `carousel(elements, { auto })` (goes round, after the last comes the first) · `browser(url)` (a web page inside the widget; many public sites refuse it, devices on your network usually don't) · `spinner(label, { kind, size })` (kind `ring`, `dots`, `scan` (a dot going back and forth along a row), `spokes`) · `empty(text)` |
 | Panels | `stateTimeline(rows, { states, start, end, detail })` (states over time as colored bands, a row each: rows `{ label, points: [{ t, state }], end }`, each state lasting until the next point; `states: { online: 'good' }` gives tones or CSS colors, others take chart colors; hover shows the state, start, end and how long, and a legend lists them, or `legend: [[tone, text], …]` instead) · `statusHistory(rows, { buckets, warn, bad, colors, states })` (a grid of cells, rows by time, like uptime by day: rows `{ label, values }`, `buckets` the columns' times; numbers colored by `warn` and `bad` or a `colors` ramp, other values as states, `null` no data; `legend` as in `stateTimeline`) · `histogram(values, { buckets, min, max, marks, unit })` (values, or `{ value, weight }`, in bars of round widths, or `buckets` of them; `marks: [50, 95, 99]` draws those percentiles; bars past `warn` and `bad` take those tones) · `markdown(text, { links })` (headings, lists, code, tables, quotes and links; HTML stays text, only http, https and relative links work, `links: false` shows them as text) · `alertList(alerts, { group, empty })` (alerts `{ name, state, since, labels, value, severity }`, firing first, with how long and labels as chips; `group: 'host'` puts them under a heading per host) · `dashboardList(list, { search, starred })` (dashboards `{ slug, name, tags, starred }` linked to `/d/<slug>`, with search and tag chips, starred first; `onstar(d)` adds a star button to each, for you to save and `set()` again) |
-| Maps and graphs | `worldMap(data, { links, flow, view, zoom, highlight, detail })` (countries lit up by value, or points at `{ lat, lon }`, with animated links between countries or points; zoom with the wheel, pinch or `zoomTo('europe' \| 'IT' \| [lon0, lat0, lon1, lat1])`, or keep it static; hover shows the value and its share of the total; [options below](#world-maps)) · `sankey(links, { nodes, columns })` (flows from sources to targets) · `treemap(items, { color, other })` (parts of a whole, nested in groups, or colored by value; click a group to open it) · `network({ nodes, links })` (services and the calls between them, with stats and flowing dots) · `chart3d(data, { type })` (3D `bars`, `surface` or `scatter`; drag to turn) · `logs(lines, { numbers, wrap })` (a log viewer: colors by level, filters, search, follow, download, and a larger live view) |
+| Maps and graphs | `worldMap(data, { links, flow, view, zoom, highlight, detail })` (countries lit up by value, or points at `{ lat, lon }`, with animated links between countries or points; zoom with the wheel, pinch or `zoomTo('europe' \| 'IT' \| [lon0, lat0, lon1, lat1])`, or keep it static; hover shows the value and its share of the total; [options below](#world-maps)) · `sankey(links, { nodes, columns })` (flows from sources to targets) · `treemap(items, { color, other })` (parts of a whole, nested in groups, or colored by value; click a group to open it) · `network({ nodes, links }, { layout, group, onclick, onmove })` (machines or services and the links between them, with stats and flowing dots; `layout: 'tree'` hangs a network top down from its ISP, router or busiest node; a node with many leaves shows them as one, "24 hosts", opened with a click; names and stats show as there's room, zoom in for more; search by name or IP, ⌂ fits it back; links of `kind` `cable` straight, `wifi` curved, `vpn` dashed, `virtual` dotted, fainter with `guess: true`, each kind's curve, dashes and dots set by the theme; quick with thousands of nodes; [as a layout element](#network-maps)) · `chart3d(data, { type })` (3D `bars`, `surface` or `scatter`; drag to turn) · `logs(lines, { numbers, wrap })` (a log viewer: colors by level, filters, search, follow, download, and a larger live view) |
 | Traces and profiles | `waterfall(spans, { onSelect })` (a trace's spans as a tree on a time axis: a row each under its parent, bars colored by service with a legend, errors marked, events as marks on the bars, the durations and a time ruler; spans as `/api/spans/trace/<id>` gives them, `{ span_id, parent_id, start, dur, name, resource: { 'service.name' }, status, … }` with times in nanoseconds; ▸ or ← → fold, + unfolds all under a span and − folds it, a click or Enter calls `onSelect(span)`; only the rows in sight are drawn, so thousands of spans stay quick) · `flame(tree, { base, icicle, unit })` (a flame graph from `/api/profiles/merge`'s JSON, or `/diff`'s, or nested `{ name, self, total, children }`; click to zoom, a search box, hover for self, total and share; `base` (another tree) or a diff tree colors by change, red grew and green shrank; `icicle: true` hangs it from the top; `find(text)` searches and `functions()` lists self and total by function; drawn on a canvas) · `duration(ns)` (nanoseconds as `1.25 ms`) · `spanColor(service)` (the color a service's spans have on the page) |
 | Messages | `toast(text, { tone, action })` (a few seconds at the bottom of the page, above everything) · `alert(text, { tone, title, actions, onclose })` (a box at the top of a widget or page) |
 | Text and layout | `label(text, icon)` · `text(text, { size, tone, muted, mono })` · `field(label, control, hint)` · `tabs([{ label, icon, content }])` (one page at a time; anything outside the tabs stays on every page) · `col(...)` · `row(...)` · `spread(...)` (to both ends) · `grid(n, ...)` · `divider()` · `icon(name, size)` (names in `ICONS`: general ones, and devices like `router`, `switch`, `firewall`, `nas` or `smartphone`; most devices also have a `-net` variant drawn as network diagrams do, like `router-net`; the gallery shows them all) · `format(value, { unit, digits })` · `level(value, { warn, bad })` · `h(tag, attrs, ...children)` |
@@ -613,7 +616,8 @@ report's dashboard has it, for the report's range.
   `"badge"`, or `"time"`, which is the `time` format), a list's
   `"item"` is `{ "label", "sub", "value", "tone" }` with `{key}` placeholders from each object. A table can instead
   take a path to an array for each column, `{ "label": "High", "value": "daily.max", "unit": "°" }`: row *i* has item
-  *i* of each. On a dashboard, lists of kept messages grow as they come.
+  *i* of each. On a dashboard, lists of kept messages grow as they come. `"rows": "records:elements"` lists the
+  feed's rows of one of its module's [records](#records) tables; that path works wherever a list of rows does.
 - `logs` shows the kept log lines (`{ ts, line, level, labels }`), with `"source"` naming the label shown before each
   line, like `"container"`.
 
@@ -625,8 +629,9 @@ alphabetical order; or `value`: a path to an object in the message, its keys in 
 `where` and `each`, above, and `keys`, in [Options and choices](#options-and-choices)), `sparkline`,
 `columns` (`value` and `labels`: paths to arrays), `logs`, `markdown`, `stateTimeline` (`value` and `states`),
 `statusHistory`, `histogram`, `worldMap` (`value`: a path to `{ "IT": 12 }` or to points `[{ lat, lon, value }]`;
-drawn simplified), `flame` (`value`: a path to a flame graph's JSON), `alertList` (`rows`), `divider`, `empty`, and
-`row`, `col` and `grid` (`n` columns) holding more in `"items"`.
+drawn simplified), `flame` (`value`: a path to a flame graph's JSON), `alertList` (`rows`), `network` (below, in
+[Network maps](#network-maps)), `divider`, `empty`, and `row`, `col` and `grid` (`n` columns) holding more in
+`"items"`.
 
 **Buttons and inputs** are drawn only on dashboards; reports leave them out, and tables their columns of buttons.
 
@@ -679,13 +684,14 @@ range(r) { this.view.range(r); }
 options(o) { this.view.options(o); }
 ```
 
-`view.set({ msgs, history, from, to })` shows data of your own instead: messages oldest first, `history` as
-`/api/history` answers.
+`view.set({ msgs, history, records, from, to })` shows data of your own instead: messages oldest first, `history` as
+`/api/history` answers, `records` as rows by table.
 
 **One meaning, two renderers**: reports read layouts in Go (`src/report_module.go`), dashboards in JavaScript
 (`src/web/layout-data.js`, drawn by `src/web/ui-layout.js`). The cases in `src/testdata/layouts` (a layout, a feed's
 messages and history, the widget's options and choices with a card's values, and the elements they must make: names,
-texts, values, tones, rows and series; and the options' values, their lists and the history keys read) run against
+texts, values, tones, rows and series; and the options' values, their lists, the history keys and the records tables
+read; a case's `records` are the feed's rows by table) run against
 both, in `go test -run TestLayoutConformance ./src/` (which runs `node --test src/layout_conformance_test.mjs` too,
 when node is installed). A change to what a layout means changes both renderers and adds a case there.
 
@@ -695,9 +701,120 @@ keys that are numbers (`{"10": …, "9": …}`) are in another order as text; im
 as the next ones on a dashboard and not at all in a report.
 
 **Sizes**: text, values, bars and gauges take the height they need; charts, tables, lists, logs, timelines,
-histograms, maps and flame graphs share what's left of the card, unless `"height"` says how many pixels (at the
+histograms, maps, network maps and flame graphs share what's left of the card, unless `"height"` says how many pixels (at the
 dashboard's scale). An element that doesn't fit is cut at the card's edge; a table or list says how many rows it left
 out.
+
+### Network maps
+
+`network` draws nodes and the links between them, as `ui.network` does: devices, ports and links a scan found, or
+services and their calls. Its nodes and links are rows, like a table's: a path to an array in the message
+(`"nodes": "devices"`), or a module's records (`"nodes": "records:elements"`), each row read by templates. On a
+dashboard it can be **edited** by hand, and it has **views**: the same graph laid out differently, like *Floor 1* and
+*Rack*. Every option but `element` and `nodes` is optional:
+
+```json
+{
+  "element": "network",
+  "nodes": "records:elements", "links": "records:links", "positions": "records:views", "view": "{opt.view}",
+  "node": { "id": "{id}", "label": "{name}", "sub": "{ip}", "icon": "{icon}", "kind": "{kind}", "tone": "{state}", "tones": { "down": "bad", "*": "" }, "hidden": "hidden" },
+  "link": { "id": "{id}", "from": "{from}", "to": "{to}", "label": "{from_port}", "kind": "{kind}", "tone": "{tone}", "hidden": "hidden", "guess": "guess" },
+  "nodeStats": "metrics.nodes",
+  "nodeFields": [
+    { "key": "rx", "label": "RX", "format": "bytes", "when": { "opt.fields": "rx" } },
+    { "key": "loss", "label": "Loss", "unit": "%", "warn": 1, "bad": 5, "when": { "opt.fields": "loss" } }
+  ],
+  "linkStats": "metrics.links",
+  "linkFields": [{ "key": "bps", "format": "bytes" }, { "key": "loss", "label": "Loss", "unit": "%", "warn": 1, "bad": 5 }],
+  "flow": "bps",
+  "layout": "tree", "group": 8, "edit": true, "label": "Office network", "height": 400
+}
+```
+
+- `nodes`, `links`: paths to arrays of objects. `node` and `link` say what each row is, with `{path}` templates as a
+  list's `item`; the values above are the defaults, but for `tone` (`{tone}`) and the link's `label` (none). A template
+  that is one `{path}` alone takes the value as it is, so ids keep their digits (`12345`, not `12,345`). A row without
+  an id, or whose link names an end that isn't there, is left out; of two rows with one id, the first counts.
+- `node.kind`: `router`, `switch`, `ap`, `firewall`, `server`, `pc`, `laptop`, `printer`, `phone`, `iot`, `nas`,
+  `camera`, `isp` or `unknown`. A node without an `icon` (one of [ui.js's icons](#standard-ui-elements)) gets its
+  kind's; `isp` is a globe, an unknown kind a question mark. `link.kind`: `cable` (a straight line), `wifi` (a curve),
+  `vpn` (dashed) or `virtual` (dotted); anything else is straight. The theme can change each kind's curve, dashes
+  (and have them march along) and flowing dots. `tones` turns a node's or link's `tone` into a tone, as a list item's do.
+- `hidden`: a path in the row; `true`, `1` or `"true"` there leaves the node (or link) out, and its links with it.
+- `link.guess`: a path in the row too; `true`, `1` or `"true"` there draws the link fainter, as only likely (a
+  medium guessed from a device's maker, say), and its readout says so. Themes set how faint (`--link-guess`), each
+  kind's curve, dashes and dots, and a glow around the lines ([Themes](themes.md#the-variables)); a report draws them
+  the same, but for the moving dots.
+- `positions`, `view`: rows `{ id, view, element, x, y, hidden }` place the node whose id is `element` at `x`, `y`
+  (0 to 1, left to right, top to bottom) in the view named `view`; `hidden: true` leaves it out of that view. `view`
+  picks the view, usually a choice (`"{opt.view}"`); without one, or with an option that has no value yet, it's
+  `Main`. Nodes without a place in the view are laid out automatically.
+- `nodeStats`, `linkStats`: paths to arrays of rows by `id`, like `[{ "id": "router", "rx": 1200, "loss": 0.4 }]`
+  (a link's id is its `id`, else `<from>|<to>`), usually metrics in the latest message while the nodes are records.
+  `nodeFields` are the stat lines beside each node: a field's `key` is read from its row there, else from the node's
+  own row; `format` as after `|` in texts, `unit`, `label`, and `warn` and `bad` give its value a tone (the node takes
+  its worst, unless it has a tone of its own). A field with `when` shows only while it holds, so options or choices
+  pick the fields (`"when": { "opt.fields": "loss" }`). `linkFields` are written on the link's line after its own
+  label, with their labels, but those with `"tip": true` show only when the link is hovered, under its kind (a
+  link's speed, say); `flow` is the key whose value sets how fast the dots flow along it.
+- `layout`: `tree` (the default) hangs the graph top down from its ISP, else a firewall or router, else the node with
+  the most links, whichever way links point; `flow` lays it out left to right along the links, for services and
+  calls. `group`: a node with this many leaves (nodes linked to it alone) or more shows them as one node, "24 hosts",
+  which a click opens; default 8 when there are more than 40 nodes, `0` never.
+- On a dashboard, names, second lines and stats show as there's room for them: zoom in (the wheel, + and −) for more,
+  ⌂ fits it back, the search button finds a node by name or IP (opening its group), and hovering or a tap shows a
+  node's or link's readout. A viewer picks a view from the list over the graph when there are several, and picks the
+  choice too when `view` is one. A report draws it still, as it starts on a dashboard: the view's places, the tree or
+  flow layout for the rest, rings with their names and stats where there's room (no icons), lines curved and dashed by kind,
+  guesses fainter, glowing as the theme says.
+- `unidash module check` checks the paths into the message and the templates of what they hold; `records:` tables
+  aren't in messages.
+
+**Editing**: with `"edit": true`, a viewer who may write the records tables gets *Edit* over the graph (see
+[Dashboards](dashboards.md#network-maps)). Writes go through the records, to the tables `nodes`, `links` and
+`positions` name (`records:<table>`); a template that is one `{column}` (`"label": "{hostname}"`) is the column an
+edit of it writes, else `name`, `kind`, `icon`, `ip` for nodes and `from`, `to`, `kind` for links, and the node's tied feed and the
+link's ports by `node.feed` (default `{tied}`; records keep the name `feed` for their own) and `link.fromPort` and
+`link.toPort` (default `{from_port}` and `{to_port}`).
+
+| Action | What it writes |
+|---|---|
+| Move a node | `positions`: `put("<view>|<id>", { view, element: id, x, y, hidden: false })` |
+| Add a node | `nodes`: `put(<new id>, { name, kind, icon, ip, tied, found: "manual", edited: [the columns given] })` |
+| Edit a node | `nodes`: `put(id, { …its row, …the changed columns, edited: [its edited, and those] })` |
+| Delete a node | found by a scan: `put(id, { …its row, hidden: true, edited: [… "hidden"] })`; added by hand: `remove` it, its links added by hand and its places, and show again the links it took over (those whose `edited` has `under:<id>`), a `batch` per table |
+| Hide it in this view | `positions`: `put("<view>|<id>", { view, element: id, hidden: true })` |
+| Show a hidden node | `put` it back with `hidden: false`, in `nodes` or in `positions` |
+| Link two nodes | `links`: `put(<new id>, { from, to, from_port, to_port, kind, found: "manual", edited: […] })` (by the columns its templates name) |
+| Edit a link, unlink | as editing and deleting a node (unlinking one added by hand also shows again the links it took over); changing a guessed link's kind also writes its `guess` column (`link.guess`, when it's one column) `false` |
+| Confirm a guessed link | `links`: `put(id, { …its row, kind, guess: false, edited: [… "kind", "guess"] })` |
+| Put devices behind it (a switch, access point, router or firewall) | `links`: one from it to each node picked (their old kind, still a guess if it was), and each one's links to this node's other neighbours unlinked, a scan's marked `under:<its id>`; unlinking the new link gives those back |
+| Add a node between | `nodes`: a new node `{ name, kind, found: "manual", edited }`; `links`: one from the node clicked to it (`kind: "cable"`), one from it to each node picked (their old kind, still a guess if it was), and the old links unlinked, a scan's marked `under:<new id>` in their `edited`; a `batch` per table |
+| New view | `positions`: a row for each node shown, where it is now, in one `batch` |
+| Rename, delete a view | its rows moved to the new name, or removed, in one `batch` |
+
+`edited` lists the columns a person changed, so the module's scans can leave them as they are: a scan that finds a
+node again should only write the columns not in its `edited`, and leave a hidden one hidden. New ids start with `m-`.
+Another viewer's edits, and a scan's, show as they're saved, without losing the zoom or an edit going on.
+
+A network map widget: devices and links found by scans in records, its views a choice in the corner, and traffic
+from the latest message:
+
+```json
+"choices": [
+  { "key": "view", "label": "View", "show": "menu", "from": "records:views", "value": "view" },
+  { "key": "fields", "label": "Show", "show": "menu", "multiple": true, "options": [["rx", "Traffic"], ["loss", "Loss"]], "default": ["rx", "loss"] }
+],
+"layout": [{
+  "element": "network", "nodes": "records:elements", "links": "records:links", "positions": "records:views", "view": "{opt.view}",
+  "nodeStats": "metrics.nodes", "linkStats": "metrics.links", "flow": "bps", "edit": true,
+  "nodeFields": [
+    { "key": "rx", "label": "RX", "format": "bytes", "when": { "opt.fields": "rx" } },
+    { "key": "loss", "label": "Loss", "unit": "%", "warn": 1, "bad": 5, "when": { "opt.fields": "loss" } }
+  ],
+  "linkFields": [{ "key": "bps", "format": "bytes" }]
+}]
+```
 
 ### Options and choices
 
@@ -718,7 +835,8 @@ setting can move from one to the other without touching the layout. Declare them
 - A choice also has `"show"`: `"bar"` (the default) draws it at the top of the widget, `"menu"` behind a small button
   in its corner, for tablets and small cards. In the bar, a choice of several is one button saying what's picked
   (`Values: CPU, Memory`), which opens its buttons, so a long list doesn't push the widget's content out of its card.
-- **Lists from the data**: `"from": "filesystems"` is a path to an array in the latest message, each element an item:
+- **Lists from the data**: `"from": "filesystems"` is a path to an array in the latest message (or any path a layout
+  reads, like `records:views`), each element an item:
   `"value": "mount"` is the path of its value in the element (without it, the element is the value), and
   `"text": "{mount} ({type})"` what it shows. `"from": "history:filesystems/mount"` lists the values a
   [history key](#history-tables) had over the dashboard's time range. Values from the data are text (an index `0` is
@@ -800,7 +918,7 @@ instead of asking again and again, a module can follow feeds as they change. `$U
 done
 ```
 
-It's the same as reading `$UNIDASH_URL/api/stream?feeds=desk/system,*/logs` with the token. Lines like `{"f":...,"off":true,"e":"..."}` say a feed went offline or started failing.
+It's the same as reading `$UNIDASH_URL/api/stream?feeds=desk/system,*/logs` with the token. Lines like `{"f":...,"off":true,"e":"..."}` say a feed went offline or started failing, and `{"f":...,"records":"elements"}` that one of its [records](#records) tables changed. `self/<module>` is the module's own feed, its source's or its agent's copy.
 
 `watch -tick SECONDS desk/system` (1 to 3600 seconds) also prints `{"tick":<unix seconds>}` that often, on a line of its own, also while it reconnects, so a script can give up waiting without a timer of its own:
 
@@ -826,7 +944,7 @@ With `&keys=filesystems/mount` (up to 4 [history keys](#history-tables), comma s
 
 ### What a module may do
 
-each server source gets its own `$UNIDASH_TOKEN`. With *Runs as* set to a user in the source's settings, it may read and press only what that user may; without it, it has full access. If that user is deleted, the source stops ("runs as a deleted user", which *Server sources* shows on its *stopped* badge) and its key reads nothing until an admin picks who it runs as; it never falls back to full access, nor passes to a new user of that name. Either way, what it presses is recorded in the audit log. With [organizations](organizations.md) on, a source and its token belong to the organization it was made in: it reads, queries, follows and presses only that organization's feeds, and *Runs as* must be one of its members (a server admin only when a server admin sets it). In an organization other than 1, a server source runs only if a server admin allowed its module for organizations (*Server settings → Organizations*), since it runs as the server's own user. Its queries count against the organization's [limits](organizations.md#limits); a query over one answers *429* (or *400* for its range) saying which. Agents' modules can read and refresh feeds as long as the *Rules* allow it, but not press buttons, and never read the audit feed `server/audit`. A module named `audit` is admin-only for the same reason.
+each server source gets its own `$UNIDASH_TOKEN`. With *Runs as* set to a user in the source's settings, it may read and press only what that user may; without it, it has full access. If that user is deleted, the source stops ("runs as a deleted user", which *Server sources* shows on its *stopped* badge) and its key reads nothing until an admin picks who it runs as; it never falls back to full access, nor passes to a new user of that name. Either way, what it presses is recorded in the audit log. With [organizations](organizations.md) on, a source and its token belong to the organization it was made in: it reads, queries, follows and presses only that organization's feeds, and *Runs as* must be one of its members (a server admin only when a server admin sets it). In an organization other than 1, a server source runs only if a server admin allowed its module for organizations (*Server settings → Organizations*), since it runs as the server's own user. Its queries count against the organization's [limits](organizations.md#limits); a query over one answers *429* (or *400* for its range) saying which. Agents' modules can read and refresh feeds as long as the *Rules* allow it, but not press buttons, and never read the audit feed `server/audit`. A module named `audit` is admin-only for the same reason. Either token reads and writes only its own feed's [records](#records), whoever the source runs as.
 
 ## History tables
 
@@ -883,6 +1001,95 @@ stay as they were.
 How long history is kept, and how it's compressed as it ages, is set in *Server settings → History* (see the
 [README](../README.md#history-and-backups)), or for an organization with settings of its own in *Organization
 settings → History* (see [Organizations](organizations.md#history-and-deleting-log-lines)).
+
+## Records
+
+History tables keep what a module sends as it comes, to chart it over time. **Records** are for what's edited
+instead: a network map's devices and links and where someone dragged them, an inventory. A module declares tables of
+them, and each of its feeds (a server source, or an agent's copy of the module) has its own rows in each, which the
+module, its widgets and the API read and change. A row stays until it's deleted, or until its source or agent is
+removed, or the module is removed from the agent.
+
+```json
+"actions": [{ "name": "edit", "label": "Edit the map", "hidden": true }],
+"records": {
+  "elements": { "key": "id", "write": "edit", "columns": { "id": "text", "kind": "text", "name": "text", "ip": "text", "info": "json", "hidden": "bool", "first": "int", "x": "real" } },
+  "views":    { "key": "id", "write": "edit", "columns": { "id": "text", "view": "text", "element": "text", "x": "real", "y": "real" } }
+}
+```
+
+- Up to 10 tables, named with lowercase letters, digits and `_`, each with 1 to 32 columns named the same way (not
+  `feed`, and `key` only for the key column). Types: `text` (up to 1 KB), `int`, `real`, `bool` and `json` (any JSON
+  value, up to 8 KB as JSON).
+- `key` names the text column that tells rows apart. A key is 1 to 1024 bytes, without `\u0000`. Keep the same key
+  column in later versions.
+- `write` names one of the module's actions: dashboard users who may press it on the feed may change the table (what
+  *Server settings → Users* allows them, as for its button; a `hidden` action works, and shows no button). Without
+  `write`, only the module changes it.
+- A new version can add columns, and change a column's type: values that don't fit the new type read as empty, and
+  come back if it changes back. Columns no longer declared keep their values, unread.
+- `unidash module check` checks all of it, and warns about a layout reading a table the module doesn't declare.
+
+**The API** is under `/api/feeds/<feed>/records/<table>`. A run script names its own feed `self/<module>` (its
+source's on the server, its agent's copy on an agent), and sends requests with `"$UNIDASH_BIN" api` (see
+[Talking to UniDash](#talking-to-unidash)):
+
+```sh
+"$UNIDASH_BIN" api PUT /api/feeds/self/netmap/records/elements/sw1 '{"kind": "switch", "name": "Core switch", "ip": "10.0.0.2", "info": {"ports": 24}}'
+"$UNIDASH_BIN" api GET '/api/feeds/self/netmap/records/elements?where=kind:switch&limit=100'
+"$UNIDASH_BIN" api POST /api/feeds/self/netmap/records/elements '{"upsert": [{"id": "ap1", "kind": "ap"}], "delete": ["old-pc"]}'
+"$UNIDASH_BIN" api DELETE /api/feeds/self/netmap/records/elements/sw1
+```
+
+| Request | |
+|---|---|
+| `GET …/<table>?limit=&after=&where=` | `{"rows": [...], "next": "<key>"}`, in key order: up to `limit` rows (1000 by default, at most 5000), after the key `after`; `next` is the key to go on `after`, `null` at the end. `where=column:value` (up to 8, all must match) keeps the rows whose column has that value, as text after the `:` (a `json` column's as JSON) |
+| `GET …/<table>/<key>` | the row, or *404* |
+| `PUT …/<table>/<key>` | `{"column": value, …}`: sets those columns, making the row if it's new; `null` empties one, and the others stay as they were. It answers with the row |
+| `DELETE …/<table>/<key>` | deletes the row: *204*, also when there was none |
+| `POST …/<table>` | `{"upsert": [rows, each with its key], "delete": [keys]}`: up to 1000 of them, the upserts as `PUT`s and then the deletes, all or none. It answers `{"upserted": 3, "deleted": 1}` |
+
+A row is `{"id": "sw1", "name": "Core switch", …}`: the key and every column with a value. A column the table
+doesn't have, or a value of the wrong type, gets *400* saying which (`x must be real, not "far"`). Keys with `/` or
+other special characters go in the path escaped (`a%2Fb`). A body is at most 1 MB for `PUT` and 16 MB for `POST`.
+
+**Who may**: a server source's own token reads and writes its own feed's records only, an agent's token its own
+copies'. Users read a feed's records when they may see its module (in its organization, as for its data), and change
+a table only with its `write` action; visitors of a public dashboard don't get records, as they don't get history.
+Users' changes are in the audit log, like *Edited records of server/home: elements/sw1 (info changed, name="Core
+switch")*, values as JSON, those over 40 bytes by their column alone; the module's own aren't.
+
+**Limits**: each feed keeps up to *Records per feed and table* rows in each table (*Server settings → Rules*: 5,000
+with the Small profile, 50,000 with Server, 500,000 with Cluster). A write that would make more answers *409*, saying
+so; changing rows already there still works.
+
+**Changes** reach the feed's dashboards, and `unidash watch` of it (`"$UNIDASH_BIN" watch self/netmap` from its own
+run script), as `{"f": "server/home", "m": "netmap", "records": "elements"}`, after every write that changed
+something, so they read the table again; the feed's kept messages stay as they were.
+
+**In layouts**, `records:<table>` is the feed's rows of that table, wherever a list of rows goes: a table's or a
+list's `rows`, a chart's rows, a `when`. On a dashboard a widget loads the tables its layout reads, all their rows,
+and loads one again when it changes; reports and snapshots draw the rows they hold, the first 5000 of each table. A
+`widget.js` reads and writes them with `this.records`: `list(table, { where })` reads every row (`where` as
+`{ kind: "switch" }`), `put`, `remove` and `batch(table, { upsert, delete })` write as the API does, `canWrite(table)`
+says whether the viewer may, and `onChange(table, fn)` calls `fn` on each change, returning a function that stops
+it:
+
+```js
+connectedCallback() {
+  this.off ||= this.records.onChange('elements', () => this.load());
+  this.load();
+}
+async load() { this.draw(await this.records.list('elements')); }
+async moved(id, x, y) { if (this.records.canWrite('elements')) await this.records.put('elements', id, { x, y }); }
+```
+
+**Where they're kept**: in the log database, `logdb.sqlite`, as a table per module table, `_rec/<module>/<table>`:
+so backups hold them and restoring one brings them back, as for dashboard versions and annotations. With `-db`, and so
+in a cluster, they're in PostgreSQL instead, as `unidash_rec/<module>/<table>`, which every instance reads and writes;
+a backup copies them into its `logdb.sqlite`, and restoring it copies them back. Every column but the key holds its
+value as JSON text, which is why a type can change without anything to migrate. `unidash module test` keeps a
+module's records in memory for the run.
 
 ## Log modules
 

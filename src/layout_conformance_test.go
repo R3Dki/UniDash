@@ -21,17 +21,19 @@ type layoutCase struct {
 	Layout  []map[string]any `json:"layout"`
 	Options []WidgetOption   `json:"options"` // the widget's options and choices, as module.json declares them
 	Data    struct {
-		Msgs    []any           `json:"msgs"`
-		History json.RawMessage `json:"history"`
-		From    int64           `json:"from"`
-		To      int64           `json:"to"`
-		Logs    bool            `json:"logs"`
-		Values  map[string]any  `json:"values"` // the card's options and a viewer's choices
+		Msgs    []any            `json:"msgs"`
+		History json.RawMessage  `json:"history"`
+		From    int64            `json:"from"`
+		To      int64            `json:"to"`
+		Logs    bool             `json:"logs"`
+		Records map[string][]any `json:"records"` // the feed's records, rows by table
+		Values  map[string]any   `json:"values"`  // the card's options and a viewer's choices
 	} `json:"data"`
 	Expect []any          `json:"expect"`
-	Opts   map[string]any `json:"opts"`  // the options and choices they make, when given
-	Lists  map[string]any `json:"lists"` // what each option's list offers, [value, text] pairs, when given
-	Keys   map[string]any `json:"keys"`  // the history keys and fields the layout reads, when given
+	Opts   map[string]any `json:"opts"`   // the options and choices they make, when given
+	Lists  map[string]any `json:"lists"`  // what each option's list offers, [value, text] pairs, when given
+	Keys   map[string]any `json:"keys"`   // the history keys and fields the layout reads, when given
+	Tables any            `json:"tables"` // the records tables the layout reads, when given
 }
 
 func TestLayoutConformance(t *testing.T) {
@@ -58,6 +60,7 @@ func TestLayoutConformance(t *testing.T) {
 					hist = c.Data.History
 				}
 				md := newModData(c.Data.Msgs, hist, c.Data.From, c.Data.To, c.Data.Logs)
+				maps.Copy(md.records, c.Data.Records)
 				md.setOpts(c.Options, c.Data.Values)
 				var got []any
 				for _, e := range moduleElems(c.Layout, md) {
@@ -75,7 +78,8 @@ func TestLayoutConformance(t *testing.T) {
 				for _, x := range []struct {
 					want, got any
 					what      string
-				}{{c.Expect, got, "elements"}, {c.Opts, md.opts, "opts"}, {c.Lists, lists, "lists"}, {c.Keys, map[string]any{"keys": keys, "fields": fields}, "keys"}} {
+				}{{c.Expect, got, "elements"}, {c.Opts, md.opts, "opts"}, {c.Lists, lists, "lists"}, {c.Keys, map[string]any{"keys": keys, "fields": fields}, "keys"},
+					{c.Tables, md.recordTables(c.Layout), "tables"}} {
 					if x.what != "elements" && x.want == nil {
 						continue
 					}
@@ -276,6 +280,8 @@ func elemTree(e *elem) map[string]any {
 			}
 			m["points"] = list
 		}
+	case "network":
+		e.net.tree(m)
 	case "logs":
 		list := []any{}
 		for _, l := range e.lines {

@@ -52,8 +52,8 @@ function frame(cls, o, height, copy) {
 
   const at = e => {
     if (f.busy) return;
-    const t = e.target.closest?.('[data-i]');
-    f.show(t ? +t.dataset.i : null);
+    const t = e.target.closest?.('[data-i]'), i = t ? +t.dataset.i : null;
+    if (i !== f.cur) f.show(i); // the same item: nothing to change
   };
   plot.addEventListener('pointermove', at);
   plot.addEventListener('pointerdown', at);
@@ -421,7 +421,7 @@ export function treemap(items, o = {}) {
 }
 
 // spring lays out a graph with loops by forces: linked nodes pull together, all push apart. It starts from a circle,
-// so the same graph always comes out the same. Positions are 0–1.
+// so the same graph always comes out the same. Positions are 0–1. It's O(n²) a step, so only for small graphs.
 function spring(ids, links) {
   const n = ids.length, at = new Map(ids.map((id, i) => [id, i])), K = Math.sqrt(1 / Math.max(1, n));
   const P = ids.map((_, i) => [0.5 + 0.4 * Math.cos(2 * Math.PI * i / n), 0.5 + 0.4 * Math.sin(2 * Math.PI * i / n)]);
@@ -442,11 +442,11 @@ function spring(ids, links) {
   return new Map(ids.map((id, i) => [id, [x1 > x0 ? (P[i][0] - x0) / (x1 - x0) : 0.5, y1 > y0 ? (P[i][1] - y0) / (y1 - y0) : 0.5]]));
 }
 
-// place lays nodes out in 0–1: left to right in layers along the links, ordered to cross less, or by spring when the
-// links go round in a loop.
+// place lays nodes out in 0–1: left to right in layers along the links, ordered to cross less. Links that go round in
+// a loop are spread by spring in a small graph; in a big one they're left out of the layers instead.
 function place(ids, links) {
   const { depth, back } = layers(ids, links);
-  if (back.size) return spring(ids, links);
+  if (back.size && ids.length <= 150) return spring(ids, links);
   const cols = [];
   for (const id of ids) (cols[depth.get(id)] ||= []).push(id);
   untangle(cols, links);
@@ -455,43 +455,285 @@ function place(ids, links) {
   return out;
 }
 
-// network draws services (or machines) and the calls (or traffic) between them: rings with an icon, a name and a few
+// LINK_KINDS are how a network's readout names its links' kinds.
+const LINK_KINDS = { cable: 'Cable', wifi: 'Wi-Fi', vpn: 'VPN', virtual: 'Virtual' };
+// LINK_LOOK is how links look unless the theme says otherwise, and KIND_LOOK each kind's own (report_network.go has the same).
+const LINK_LOOK = { curve: 0, dash: 'none', march: 0, dots: 2.5, 'dot-gap': 60, 'dot-speed': 60, 'dot-color': '' };
+const KIND_LOOK = { wifi: { curve: 0.2, march: 0.9 }, vpn: { dash: '5 4' }, virtual: { dash: '1 4' } };
+// lookOf is a kind's look in the theme's computed style cs: its own variable, else every link's, else its default
+function lookOf(cs, kind) {
+  const d = { ...LINK_LOOK, ...KIND_LOOK[kind] }, out = {};
+  for (const [name, def] of Object.entries(d)) {
+    const v = (kind && /^[\w-]+$/.test(kind) && cs.getPropertyValue(`--${kind}-${name}`).trim()) || cs.getPropertyValue(`--link-${name}`).trim();
+    if (typeof def === 'string') out[name] = v || def;
+    else {
+      const n = parseFloat(v);
+      out[name] = !v || !Number.isFinite(n) ? def : name === 'march' && /ms$/.test(v) ? n / 1000 : n;
+    }
+  }
+  const nums = out.dash === 'none' ? [] : out.dash.split(/[\s,]+/).map(Number).filter(n => n >= 0);
+  out.period = nums.length && nums.some(n => n > 0) ? nums.reduce((a, b) => a + b, 0) * (nums.length % 2 ? 2 : 1) : 0; // one whole pattern
+  if (!out.period) out.dash = 'none';
+  return out;
+}
+
+// ROOTS are the kinds a network's tree hangs from, the first there is.
+const ROOTS = ['isp', 'firewall', 'router'];
+
+// tree lays a network out top down as a tidy tree, whichever way its links point: from its root (an ISP, else a
+// firewall or a router, else the node with the most links), each node over its children, leaves side by side.
+// Links that close a loop are left out of that; other parts go beside it, nodes with no links on a row under all.
+function tree(nodes, links) {
+  const nb = new Map(nodes.map(n => [n.id, []]));
+  for (const l of links) {
+    nb.get(l.from).push(l.to);
+    nb.get(l.to).push(l.from);
+  }
+  const rank = n => (ROOTS.indexOf(n.kind) + 1 || ROOTS.length + 1);
+  const order = nodes.map((_, i) => i).sort((a, b) => rank(nodes[a]) - rank(nodes[b]) || nb.get(nodes[b].id).length - nb.get(nodes[a].id).length || a - b);
+  const depth = new Map(), kids = new Map(), roots = [], alone = [];
+  let deepest = 0;
+  for (const i of order) {
+    const id = nodes[i].id;
+    if (depth.has(id)) continue;
+    if (!nb.get(id).length) {
+      alone.push(id);
+      continue;
+    }
+    roots.push(id);
+    depth.set(id, 0);
+    for (let q = [id], j = 0; j < q.length; j++) { // breadth first, so each node hangs from the nearest way to the root
+      const u = q[j], d = depth.get(u) + 1;
+      kids.set(u, []);
+      for (const v of nb.get(u)) {
+        if (depth.has(v)) continue;
+        depth.set(v, d);
+        deepest = Math.max(deepest, d);
+        kids.get(u).push(v);
+        q.push(v);
+      }
+    }
+  }
+  const x = new Map();
+  let slot = 0;
+  for (const r of roots) { // after its children (depth first, without recursion): a leaf takes the next slot, a parent sits over its children
+    for (const stack = [[r, 0]]; stack.length;) {
+      const top = stack.at(-1), [u, i] = top, c = kids.get(u);
+      if (i < c.length) {
+        top[1]++;
+        stack.push([c[i], 0]);
+        continue;
+      }
+      stack.pop();
+      x.set(u, c.length ? (x.get(c[0]) + x.get(c.at(-1))) / 2 : slot++);
+    }
+  }
+  const rows = deepest + (alone.length && roots.length ? 1 : 0), out = new Map();
+  for (const [id, d] of depth) out.set(id, [(x.get(id) + 0.5) / slot, rows ? d / rows : 0.5]);
+  alone.forEach((id, i) => out.set(id, [(i + 0.5) / alone.length, roots.length ? 1 : 0.5]));
+  return out;
+}
+
+// nearest is the distance from each point to the nearest other one (Infinity for a single point), found in a grid of
+// cells about one point big, so it takes about as long as there are points.
+function nearest(pts, cell) {
+  const grid = new Map(), key = (x, y) => x * 1e6 + y;
+  pts.forEach(([x, y], i) => {
+    const k = key(Math.floor(x / cell), Math.floor(y / cell));
+    (grid.get(k) || grid.set(k, []).get(k)).push(i);
+  });
+  return pts.map(([x, y], i) => {
+    const cx = Math.floor(x / cell), cy = Math.floor(y / cell);
+    let best = Infinity;
+    for (let r = 0; r < 64 && best > (r - 1) * cell; r++) { // rings of cells outwards, until none can hold a nearer one
+      for (let gx = cx - r; gx <= cx + r; gx++) {
+        for (let gy = cy - r; gy <= cy + r; gy += gx === cx - r || gx === cx + r ? 1 : 2 * r) {
+          for (const j of grid.get(key(gx, gy)) || []) if (j !== i) best = Math.min(best, Math.hypot(pts[j][0] - x, pts[j][1] - y));
+        }
+      }
+    }
+    return best;
+  });
+}
+
+// crosses says whether the line from (ax, ay) to (bx, by) passes through the box x0, y0 to x1, y1 (Liang–Barsky).
+function crosses(ax, ay, bx, by, x0, y0, x1, y1) {
+  let t0 = 0, t1 = 1;
+  const dx = bx - ax, dy = by - ay;
+  for (const [p, q] of [[-dx, ax - x0], [dx, x1 - ax], [-dy, ay - y0], [dy, y1 - ay]]) {
+    if (p === 0) {
+      if (q < 0) return false;
+    } else if (p < 0) t0 = Math.max(t0, q / p);
+    else t1 = Math.min(t1, q / p);
+    if (t0 > t1) return false;
+  }
+  return true;
+}
+
+const cut = (s, w) => { // s cut with an … to about w pixels of 11px text
+  const n = Math.floor((w - 2) / 6.4);
+  return s.length <= n ? s : n > 3 ? s.slice(0, n - 1) + '…' : '';
+};
+const ARROW = 7;
+
+// network draws machines (or services) and the links (or calls) between them: rings with an icon, a name and a few
 // numbers, joined by lines with dots flowing from → to.
 //   ui.network({ nodes: [{ id: 'api', label: 'api-gateway', icon: 'server', stats: { Requests: 288, Errors: 0 } }, …],
 //                links: [{ from: 'api', to: 'auth', value: 120, label: '120 req/s' }, …] })
-// Nodes: { id, label, icon (a ui icon name), stats ({ name: value } lines beside it), tone, x, y }. A node with a stat
-// named like errors above 0, or tone 'bad', shows red. x and y (0–1) place it; otherwise nodes go left to right along
-// the links, or are spread by forces when the links loop. Links: { from, to, label, value, tone }; the label (or the
-// value) sits on the line, and more value means more and faster dots (still for reduced motion).
+// Nodes: { id, label, sub (a second line, like an IP), icon (a ui icon name), tone, stats, x, y }. stats are lines
+// beside it: { name: value } (a stat named like errors above 0 shows red), or [{ label, value, tone }] with values
+// written already. A node with tone 'bad', or a stat in a tone, takes it. x and y (0–1) place it; otherwise nodes go
+// left to right along the links (spread by forces when the links loop in a small graph), or top down as a tree with
+// layout: 'tree'. Links: { from, to, label, value, tone, kind, guess, tips }; tips ([{ label, text, tone }]) show in
+// the readout only; the label (or the value) sits on the line, more
+// value means faster dots (still for reduced motion). Kind 'cable' is a solid line, 'wifi' a solid curve, 'vpn' dashed,
+// 'virtual' dotted; guess: true (the kind is only likely) draws it fainter. Themes set the look, for each kind
+// (--wifi-curve) or every link (--link-curve): -curve (how far a line bends, a share of its length; 0 straight), -dash
+// (an SVG dash pattern, or none), -march (seconds for its dashes to move one pattern along; 0 still, and still for
+// reduced motion or past 200 marching links in sight), -dots (the flowing dots' radius; 0 none), -dot-gap (line per
+// dot at full traffic), -dot-speed (px a second at full traffic), -dot-color; and --link-dot-max (the busiest links
+// with dots), --link-guess (a guess's opacity), --link-glow and --link-glow-color (a glow around every line, none by
+// default; its tone, else the accent).
 // Options:
+//   layout   'tree': top down from the root (an ISP, else a firewall or router, else the node with most links), as
+//            network maps are drawn, whichever way links point; nodes' kind names the root. Without arrowheads
+//   group    a node with this many leaves (nodes linked to it alone) or more shows them as one node, "24 hosts", which
+//            a click opens; Group again closes them. Default 8, in graphs of more than 40 nodes; 0 never
+//   tools    elements put in a row over the graph (hidden while none of them shows)
+//   onclick(item)          a node or link was clicked, tapped, or picked with Enter (not a group: that opens)
+//   onmove(node, x, y)     a node was dragged and dropped at x, y (0–1)
 //   detail   a button that opens a larger copy
 //   unit and digits for link values, height (px, default 320) and label (for screen readers and the larger view)
-// Zoom with + and −, or the mouse wheel; drag to pan when zoomed in; drag a node to move it. Hovering a node lights
-// its links. set(graph) updates it, keeping the layout, zoom and moved nodes while the nodes and links stay the same.
+// Zoom with + and −, or the mouse wheel, ⌂ fits it back; drag to pan when zoomed in; drag a node to move it; the
+// search button finds a node by its name, second line or id. Names, second lines and stats show as there's room for
+// them, so zooming in shows more; the readout has them all. Hovering a node lights its links. set(graph) updates it,
+// keeping the layout, zoom and moved nodes while the nodes and links stay the same, and doing nothing when nothing
+// changed. Big graphs stay quick: only what's in sight is drawn when zoomed in, details only where there's room,
+// dots only on the busiest links, on a layer of their own.
 export function network(graph, o = {}) {
-  const f = frame('ui-network', o, 320, p => network(snapshot(), p)), { plot, box } = f, RING = 18;
-  const fv = v => format(v, { unit: o.unit ?? '', digits: o.digits });
-  let N = [], E = [], pos = new Map(), moved = new Set(), shape = '', k = 1, tx = 0, ty = 0;
-  let world = null, geo = null, nodeEls = [], edgeEls = [], at = [], mids = [], flows = [], raf = 0, seen = false, drag = null;
-  const statsOf = n => Object.entries(n.stats || {});
-  const isBad = n => n.tone === 'bad' || statsOf(n).some(([key, v]) => /error|fail/i.test(key) && +v > 0);
-  const nodeColor = n => isBad(n) ? 'var(--bad)' : _.paint(n.tone, 0, 1)[0];
+  const f = frame('ui-network', o, 320, p => network(snapshot(), p)), { plot, box } = f;
+  const beads = _.svg('svg', { class: 'beads', 'aria-hidden': 'true' });
+  plot.after(beads);
+  const fv = v => format(v, { unit: o.unit ?? '', digits: o.digits }), arrows = o.arrows ?? o.layout !== 'tree';
+  let N0 = [], E0 = [], N = [], E = [], index = new Map(), adj = new Map(), groupOf = new Map(), expanded = new Set();
+  let pos = new Map(), moved = new Set(), givens = new Map(), shape = '', look = '', geo = null, at = [], room = [], kMax = 5;
+  let k = 1, tx = 0, ty = 0, kd = 1, txd = 0, tyd = 0, world = null, layer = null, nodeEls = [], edgeEls = [], flows = new Map();
+  let raf = 0, seen = false, drag = null, dragged = false, later = 0, sight = () => true, taken = null, pending = null, marching = true, lineLook = () => lookOf({ getPropertyValue: () => '' });
+
+  // stats as [label, text, tone] lines; tone is the node's own, else its worst stat's
+  const statsOf = n => Array.isArray(n.stats) ? n.stats.filter(s => s && s.label != null).map(s => [String(s.label), String(s.value ?? '—'), s.tone])
+    : Object.entries(n.stats || {}).map(([key, v]) => [key, format(v, { digits: o.digits }), /error|fail/i.test(key) && +v > 0 ? 'bad' : undefined]);
+  const toneOf = n => {
+    if (n.tone) return n.tone;
+    const t = statsOf(n).map(s => s[2]);
+    return t.includes('bad') ? 'bad' : t.includes('warn') ? 'warn' : undefined;
+  };
+  const nodeColor = n => _.paint(toneOf(n), 0, 1)[0];
   const edgeColor = l => l.tone ? _.TONES[l.tone] || l.tone : null;
-  const snapshot = () => ({ nodes: N.map(n => ({ ...n, x: pos.get(n.id)[0], y: pos.get(n.id)[1] })), links: E });
+  const name = n => String(n.label ?? n.id);
+  const snapshot = () => ({ nodes: N0.map(n => pos.has(n.id) ? { ...n, x: pos.get(n.id)[0], y: pos.get(n.id)[1] } : n), links: E0 });
+
+  // regroup makes the nodes and links shown: those given, a node's leaves as one node unless it's opened
+  const regroup = () => {
+    const min = o.group === false ? 0 : o.group ?? (N0.length > 40 ? 8 : 0), nb = new Map(N0.map(n => [n.id, new Set()]));
+    for (const l of E0) {
+      nb.get(l.from).add(l.to);
+      nb.get(l.to).add(l.from);
+    }
+    const under = new Map();
+    if (min > 0) {
+      for (const n of N0) {
+        const s = nb.get(n.id), p = s.size === 1 && [...s][0];
+        if (p != null && p !== false && nb.get(p).size > 1) (under.get(p) || under.set(p, []).get(p)).push(n);
+      }
+    }
+    groupOf = new Map();
+    const groups = [];
+    for (const [p, kids] of under) {
+      if (kids.length < min) continue;
+      kids.forEach(n => groupOf.set(n.id, p));
+      if (expanded.has(p)) continue;
+      const one = key => kids.every(n => n[key] === kids[0][key]) ? kids[0][key] : undefined, tones = kids.map(toneOf);
+      groups.push({
+        id: '\u0001' + p, parent: p, group: kids, label: `${kids.length} hosts`, icon: one('icon'),
+        tone: tones.includes('bad') ? 'bad' : tones.includes('warn') ? 'warn' : undefined,
+      });
+    }
+    const hid = id => groupOf.has(id) && !expanded.has(groupOf.get(id));
+    N = [...N0.filter(n => !hid(n.id)), ...groups];
+    E = E0.filter(l => !hid(l.from) && !hid(l.to));
+    for (const g of groups) {
+      const ls = E0.filter(l => groupOf.get(l.from) === g.parent && l.to === g.parent || groupOf.get(l.to) === g.parent && l.from === g.parent);
+      E.push({ from: g.parent, to: g.id, value: ls.some(l => l.value != null) ? sum(ls, l => +l.value || 0) : undefined, kind: ls.every(l => l.kind === ls[0].kind) ? ls[0].kind : undefined, group: g });
+    }
+    index = new Map(N.map((n, i) => [n.id, i]));
+    adj = new Map(N.map(n => [n.id, []]));
+    E.forEach((l, j) => {
+      adj.get(l.from).push(j);
+      adj.get(l.to).push(j);
+    });
+  };
+
+  // relayout places the nodes shown: where they were moved to, else where they're given, else automatically (a group
+  // under its node when that one has a place of its own); a node given a new place follows it
+  const relayout = () => {
+    const auto = o.layout === 'tree' ? tree(N, E) : place(N.map(n => n.id), E), given = n => Number.isFinite(n.x) && Number.isFinite(n.y);
+    for (const n of N0) {
+      const g = given(n) ? n.x + ',' + n.y : '';
+      if (givens.get(n.id) !== g) moved.delete(n.id);
+      givens.set(n.id, g);
+    }
+    const old = pos;
+    pos = new Map();
+    for (const n of N) {
+      const set = moved.has(n.id) && old.get(n.id) || (given(n) ? [n.x, n.y] : null);
+      if (set || !n.group) pos.set(n.id, set || auto.get(n.id));
+    }
+    for (const n of N) {
+      if (pos.has(n.id)) continue;
+      const p = (moved.has(n.parent) || given(N0.find(m => m.id === n.parent) || {})) && pos.get(n.parent);
+      pos.set(n.id, p ? [p[0], p[1] > 0.8 ? p[1] - 0.15 : p[1] + 0.15] : auto.get(n.id));
+    }
+    geo = null;
+  };
 
   f.el.set = g => {
-    N = (g?.nodes || []).filter(n => n?.id != null);
-    const ids = N.map(n => n.id), known = new Set(ids);
-    E = (g?.links || []).filter(l => l && known.has(l.from) && known.has(l.to) && l.from !== l.to);
-    const s = JSON.stringify([N.map(n => [n.id, n.x, n.y]), E.map(l => [l.from, l.to])]);
+    if (drag?.moving) { // a node being dragged keeps its place in the list until it's dropped
+      pending = g;
+      return f.el;
+    }
+    N0 = (g?.nodes || []).filter(n => n?.id != null);
+    const known = new Set(N0.map(n => n.id));
+    E0 = (g?.links || []).filter(l => l && known.has(l.from) && known.has(l.to) && l.from !== l.to);
+    for (const p of expanded) if (!known.has(p)) expanded.delete(p);
+    const s = JSON.stringify([N0.map(n => [n.id, n.x, n.y]), E0.map(l => [l.from, l.to]), [...expanded]]), lk = JSON.stringify([N0, E0]);
+    if (s === shape && lk === look) return f.el; // nothing changed: no layout, no drawing
+    look = lk;
+    regroup();
     if (s !== shape) {
       shape = s;
-      const auto = place(ids, E), given = n => Number.isFinite(n.x) && Number.isFinite(n.y);
-      pos = new Map(N.map(n => [n.id, moved.has(n.id) && pos.get(n.id) || (given(n) ? [n.x, n.y] : auto.get(n.id))]));
+      relayout();
     }
+    regroupTools();
     f.draw();
     return f.el;
   };
+
+  // geometry: each node's place in pixels at zoom 1 (at), and how far its nearest neighbour is (room), which decides
+  // how big it's drawn and what it shows
+  const measure = (W, H) => {
+    const pw = Math.min(W / 4, Math.max(0, ...N.slice(0, 200).map(n => _.textW(name(n)) + 12)) / 2);
+    const sw = N.length <= 60 ? Math.max(0, ...N.map(n => Math.max(0, ...statsOf(n).map(([key, v]) => _.textW(`${key} ${v}`))))) : 0;
+    const left = Math.max(26, pw + 6), right = Math.max(44, pw + 6, sw ? Math.min(W / 4, sw + 30) : 0), top = 26, bottom = 46;
+    const w = Math.max(1, W - left - right), h = Math.max(1, H - top - bottom);
+    geo = { W, H, w, h, x: u => left + u * w, y: v => top + v * h };
+    at = N.map(n => [geo.x(pos.get(n.id)[0]), geo.y(pos.get(n.id)[1])]);
+    room = nearest(at, Math.max(4, Math.sqrt(w * h / Math.max(1, N.length))));
+    const least = Math.min(...room.filter(Number.isFinite));
+    kMax = Number.isFinite(least) ? _.clamp(90 / least, 5, 200) : 5; // far enough in for the closest ones' names
+  };
+  const space = i => Math.min(room[i], 400) * k; // pixels to the nearest node, at this zoom
+  const radius = i => _.clamp(space(i) * 0.3, 4, 18);
 
   const pill = (parent, x, y, t, cls, ht = 18) => {
     const w = _.textW(t) + 12, g = put(parent, 'g', { class: 'pill ' + cls });
@@ -499,71 +741,140 @@ export function network(graph, o = {}) {
     put(g, 'text', { x, y: y + 4, 'text-anchor': 'middle' }, t);
   };
 
+  // looks is what node i shows at this zoom, as there's room for it: its ring's radius, name, second line and stats
+  const looks = i => {
+    const n = N[i], s = space(i), r = radius(i), t = cut(name(n), Math.min(s, 240) - 16), rows = statsOf(n);
+    const sub = t && s >= 70 && n.sub != null && cut(String(n.sub), Math.min(s, 240) - 8);
+    const sw = rows.length ? Math.max(...rows.map(([key, v]) => _.textW(`${key} ${v}`))) : 0;
+    return { n, r, t, sub, rows: rows.length && s >= Math.max(110, r + 30 + sw) ? rows : [], sw };
+  };
+  // room taken, by nodes and the links' labels drawn: a label that would cover another, or a node, is left out
+  const free = b => {
+    if (!taken) return true;
+    if (taken.some(a => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3])) return false;
+    taken.push(b);
+    return true;
+  };
+  const block = i => {
+    const { r, t, sub, rows, sw } = looks(i), x = k * at[i][0], y = k * at[i][1], w = Math.max(r, t ? (_.textW(t) + 12) / 2 : 0, sub ? _.textW(sub) / 2 : 0);
+    taken.push([x - w, y - r, x + (rows.length ? r + 8 + sw : w), y + r + (sub ? 38 : t ? 22 : 0)]);
+  };
+
+  // drawNode draws node i: a ring, and its icon, name, second line and stats as there's room for them
+  const drawNode = i => {
+    const { n, r, t, sub, rows } = looks(i);
+    const g = _.svg('g', { class: 'node' + (n.group ? ' group' : ''), 'data-i': i, transform: `translate(${r1(k * at[i][0])} ${r1(k * at[i][1])})`, style: `--c: ${nodeColor(n)}` });
+    if (n.group) put(g, 'circle', { class: 'stack', cx: r1(r * 0.3), cy: r1(-r * 0.3), r });
+    put(g, 'circle', { class: 'ring', r, style: r < 12 ? `stroke-width: ${r1(Math.max(1, r * 0.14))}px` : null });
+    if (n.group && r >= 9) put(g, 'text', { class: 'count', y: 4 }, String(n.group.length));
+    else if (n.icon && r >= 10) {
+      const z = Math.round(r), ic = icon(n.icon, z);
+      ic.setAttribute('x', -z / 2);
+      ic.setAttribute('y', -z / 2);
+      g.append(ic);
+    } else if (r >= 6) put(g, 'circle', { class: 'core', r: r1(r * 0.28) });
+    if (t) pill(g, 0, r + 12, t, 'name');
+    if (sub) put(g, 'text', { class: 'sub', y: r + 34, 'text-anchor': 'middle' }, sub);
+    if (rows.length) {
+      const tt = put(g, 'text', { class: 'stats', y: r1(4 - (rows.length - 1) * 6.5) });
+      rows.forEach(([key, v, tone], j) => {
+        put(tt, 'tspan', { class: 'k', x: r + 8, dy: j ? 13 : 0 }, key);
+        put(tt, 'tspan', { class: 'v' + (tone ? ' ' + tone : ''), dx: 5 }, v);
+      });
+    }
+    return g;
+  };
+
+  // drawEdge draws link j: in a crowd a plain line, else with a wider line for the pointer, an arrowhead and its label;
+  // its dots, if it has them, follow it
+  const drawEdge = j => {
+    const l = E[j], ia = index.get(l.from), ib = index.get(l.to), c = edgeColor(l), lk = lineLook(l.kind);
+    const ax = k * at[ia][0], ay = k * at[ia][1], bx = k * at[ib][0], by = k * at[ib][1], d = Math.hypot(bx - ax, by - ay) || 1, ux = (bx - ax) / d, uy = (by - ay) / d;
+    const ra = radius(ia) + 3, rb = radius(ib) + 3;
+    // a curve bends the same way whichever way the link points: upward, read left to right
+    const sgn = ax < bx || ax === bx && ay <= by ? -1 : 1, bend = lk.curve * d;
+    const cx = (ax + bx) / 2 - uy * sgn * bend, cy = (ay + by) / 2 + ux * sgn * bend;
+    const dir = (x, y, px, py) => { const n = Math.hypot(px - x, py - y) || 1; return [(px - x) / n, (py - y) / n]; };
+    const [sx, sy] = bend ? dir(ax, ay, cx, cy) : [ux, uy], [ex, ey] = bend ? dir(cx, cy, bx, by) : [ux, uy]; // leaving a, reaching b
+    const x0 = r1(ax + sx * ra), y0 = r1(ay + sy * ra), x1 = r1(bx - ex * rb), y1 = r1(by - ey * rb), qx = r1(cx), qy = r1(cy);
+    const path = bend ? `M${x0} ${y0}Q${qx} ${qy} ${x1} ${y1}` : `M${x0} ${y0}L${x1} ${y1}`;
+    const marches = lk.march > 0 && lk.dash !== 'none';
+    const st = [c && `--c: ${c}`, marches && `--march: ${lk.march}s; --march-to: -${lk.period}px`].filter(Boolean).join('; ');
+    const g = _.svg('g', { class: 'edge' + (l.kind ? ' k-' + l.kind : '') + (l.guess ? ' guess' : '') + (marches ? ' marches' : ''), 'data-i': N.length + j, style: st || null });
+    const len = Math.hypot(x1 - x0, y1 - y0), crowd = Math.min(space(ia), space(ib)) < 40;
+    if (!crowd) put(g, 'path', { class: 'hit', d: path });
+    put(g, 'path', { class: 'ln', d: path, 'stroke-dasharray': lk.dash !== 'none' ? lk.dash : null });
+    if (arrows && !crowd && len > 2 * ARROW) {
+      const hx = x1 - ARROW * ex, hy = y1 - ARROW * ey; // the arrowhead's back, along the line's end
+      put(g, 'path', { class: 'head', d: `M${x1} ${y1}L${r1(hx - 4 * ey)} ${r1(hy + 4 * ex)}L${r1(hx + 4 * ey)} ${r1(hy - 4 * ex)}Z` });
+    }
+    // the label goes midway along the part of the line past the source's stats, where it covers nothing else; on a
+    // curve, at its middle
+    const t = l.label ?? (l.value != null ? fv(+l.value) : null), src = looks(ia), sw = src.rows.length ? src.r + 12 + src.sw : 0;
+    const s0 = !bend && sw && ux > 0.2 ? _.clamp(sw / ux - ra, 0, len * 0.6) : 0, tw = t == null ? 0 : _.textW(String(t)) + 12;
+    const mx = r1(bend ? (x0 + 2 * qx + x1) / 4 : x0 + ux * (s0 + len) / 2), my = r1(bend ? (y0 + 2 * qy + y1) / 4 : y0 + uy * (s0 + len) / 2);
+    if (!crowd && t != null && sight(mx, my) && len - s0 > tw + (s0 ? 8 : 40) && free([mx - tw / 2, my - 8, mx + tw / 2, my + 8])) pill(g, mx, my, String(t), 'tag', 16);
+    const fl = flows.get(j);
+    if (fl) Object.assign(fl, { x0, y0, x1, y1, len, qx: bend ? qx : null, qy });
+    return g;
+  };
+
+  const redraw = (els, i, make) => {
+    const el = make(i);
+    els[i]?.replaceWith(el);
+    els[i] = el;
+  };
+
   f.paint = (W, H) => {
-    const name = o.label ?? 'Network';
+    const title = o.label ?? 'Network';
     nodeEls = [];
     edgeEls = [];
-    flows = [];
+    flows = new Map();
+    beads.replaceChildren();
     if (!N.length) {
-      world = null;
+      world = layer = null;
       put(plot, 'text', { class: 'none', x: W / 2, y: H / 2, 'text-anchor': 'middle' }, 'No data yet');
-      return name + ': no data yet';
+      return title + ': no data yet';
     }
-    // stats sit to the right of each ring when the columns leave room for them; else only the readout has them
-    const swOf = n => Math.max(0, ...statsOf(n).map(([key, v]) => _.textW(`${key} ${format(v, { digits: o.digits })}`))), sw = Math.max(0, ...N.map(swOf));
-    const pw = Math.max(...N.map(n => _.textW(n.label ?? n.id) + 12)), left = Math.max(RING, pw / 2) + 6;
-    const cols = new Set(N.map(n => Math.round(pos.get(n.id)[0] * 20))).size;
-    const roomy = sw > 0 && (W - left - RING - 10 - sw) / Math.max(1, cols - 1) >= sw + 2 * RING + 16;
-    // the zoom buttons are on the right
-    const w = Math.max(1, W - left - (roomy ? RING + 10 + sw : Math.max(left, RING + 40))), ht = Math.max(1, H - 2 * RING - 36);
-    geo = { w, h: ht, x: u => r1(left + u * w), y: v => r1(RING + 8 + v * ht) };
+    if (geo?.W !== W || geo?.H !== H) measure(W, H);
     tx = _.clamp(tx, W - W * k, 0);
     ty = _.clamp(ty, H - H * k, 0);
-    world = put(plot, 'g', { class: 'world', transform: `translate(${tx} ${ty}) scale(${k})` });
+    [kd, txd, tyd] = [k, tx, ty];
+    world = put(plot, 'g', { class: 'world', transform: `translate(${tx} ${ty})` });
+    layer = put(beads, 'g', { transform: `translate(${tx} ${ty})` });
     const edgesG = put(world, 'g', {}), nodesG = put(world, 'g', {});
-    at = N.map(n => [geo.x(pos.get(n.id)[0]), geo.y(pos.get(n.id)[1])]);
-    const index = new Map(N.map((n, i) => [n.id, i])), most = Math.max(0, ...E.map(l => +l.value || 0));
-    mids = E.map((l, j) => {
-      const [ax, ay] = at[index.get(l.from)], [bx, by] = at[index.get(l.to)], d = Math.hypot(bx - ax, by - ay) || 1, ux = (bx - ax) / d, uy = (by - ay) / d;
-      const x0 = r1(ax + ux * (RING + 3)), y0 = r1(ay + uy * (RING + 3)), x1 = r1(bx - ux * (RING + 3)), y1 = r1(by - uy * (RING + 3)), c = edgeColor(l);
-      const g = put(edgesG, 'g', { class: 'edge', 'data-i': N.length + j, style: c ? `--c: ${c}` : null });
-      put(g, 'line', { class: 'hit', x1: x0, y1: y0, x2: x1, y2: y1 });
-      put(g, 'line', { class: 'ln', x1: x0, y1: y0, x2: x1, y2: y1 });
-      const hx = x1 - 7 * ux, hy = y1 - 7 * uy; // the arrowhead's back
-      put(g, 'path', { class: 'head', d: `M${x1} ${y1}L${r1(hx - 4 * uy)} ${r1(hy + 4 * ux)}L${r1(hx + 4 * uy)} ${r1(hy - 4 * ux)}Z` });
-      const share = most ? (+l.value || 0) / most : 0.5, len = Math.hypot(x1 - x0, y1 - y0), count = Math.max(1, Math.round(len * (0.4 + share) / 60));
-      flows.push({ x0, y0, x1, y1, len, speed: 24 + 36 * share, dots: Array.from({ length: count }, () => put(g, 'circle', { class: 'bead', r: 2.5 })) });
-      // the label goes midway along the part of the line past the source's stats
-      const t = l.label ?? (l.value != null ? fv(+l.value) : null);
-      const s0 = roomy && ux > 0.2 ? _.clamp((RING + 12 + swOf(N[index.get(l.from)])) / ux - RING - 3, 0, len * 0.6) : 0;
-      if (t != null && len - s0 > _.textW(t) + (s0 ? 20 : 2 * RING + 16)) pill(g, r1(x0 + ux * (s0 + len) / 2), r1(y0 + uy * (s0 + len) / 2), String(t), 'tag', 16);
-      edgeEls.push(g);
-      return [(x0 + x1) / 2, (y0 + y1) / 2];
-    });
-    N.forEach((n, i) => {
-      const g = put(nodesG, 'g', { class: 'node', 'data-i': i, transform: `translate(${at[i][0]} ${at[i][1]})`, style: `--c: ${nodeColor(n)}` });
-      put(g, 'circle', { class: 'ring', r: RING });
-      if (n.icon) {
-        const ic = icon(n.icon, 18);
-        ic.setAttribute('x', -9);
-        ic.setAttribute('y', -9);
-        g.append(ic);
-      } else put(g, 'circle', { class: 'core', r: 5 });
-      pill(g, 0, RING + 14, String(n.label ?? n.id), 'name');
-      const rows = roomy ? statsOf(n) : [];
-      if (rows.length) {
-        const t = put(g, 'text', { class: 'stats', y: r1(4 - (rows.length - 1) * 6.5) });
-        rows.forEach(([key, v], j) => {
-          put(t, 'tspan', { class: 'k', x: RING + 8, dy: j ? 13 : 0 }, key);
-          put(t, 'tspan', { class: 'v' + (/error|fail/i.test(key) && +v > 0 ? ' bad' : ''), dx: 5 }, format(v, { digits: o.digits }));
-        });
-      }
-      nodeEls.push(g);
-    });
+    // what's in sight, and half a box more each way, so panning has something to show until the next drawing
+    const X0 = -tx - W / 2, X1 = -tx + W * 1.5, Y0 = -ty - H / 2, Y1 = -ty + H * 1.5;
+    const sees = (x, y) => x >= X0 && x <= X1 && y >= Y0 && y <= Y1;
+    const drawn = E.map((l, j) => j).filter(j => crosses(k * at[index.get(E[j].from)][0], k * at[index.get(E[j].from)][1], k * at[index.get(E[j].to)][0], k * at[index.get(E[j].to)][1], X0, Y0, X1, Y1));
+    sight = sees;
+    // each kind's look from the theme, read once a drawing; dashes march while in sight and few enough not to slow
+    // it; a theme's glow is a filter per line, only when it sets one
+    const cs = getComputedStyle(f.el), kinds = new Map();
+    lineLook = kind => kinds.get(kind) || kinds.set(kind, lookOf(cs, kind)).get(kind);
+    marching = drawn.filter(j => lineLook(E[j].kind).march > 0 && lineLook(E[j].kind).dash !== 'none').length <= 200;
+    plot.classList.toggle('march', seen && marching);
+    plot.classList.toggle('glow', parseFloat(cs.getPropertyValue('--link-glow')) > 0);
+    // dots on the busiest links in sight with room for them, at most --link-dot-max (40), as their kinds' looks say
+    const most = Math.max(0, ...E.map(l => +l.value || 0)), cap = parseFloat(cs.getPropertyValue('--link-dot-max'));
+    drawn.filter(j => lineLook(E[j].kind).dots > 0 && Math.min(space(index.get(E[j].from)), space(index.get(E[j].to))) >= 40)
+      .sort((a, b) => (+E[b].value || 0) - (+E[a].value || 0)).slice(0, Number.isFinite(cap) && cap >= 0 ? cap : 40).forEach(j => {
+        const share = most ? (+E[j].value || 0) / most : 0.5, lk = lineLook(E[j].kind), c = lk['dot-color'] || edgeColor(E[j]);
+        flows.set(j, { share, speed: lk['dot-speed'] * (0.4 + 0.6 * share), gap: Math.max(4, lk['dot-gap']), r: lk.dots, g: put(layer, 'g', { style: c ? `--c: ${c}` : null }) });
+      });
+    taken = [];
+    N.forEach((n, i) => sees(k * at[i][0], k * at[i][1]) && block(i));
+    for (const j of drawn) edgesG.append(edgeEls[j] = drawEdge(j));
+    taken = null; // while a node is dragged, its links' labels show wherever they are
+    for (const fl of flows.values()) {
+      const count = Math.min(200, Math.max(1, Math.round(fl.len * (0.4 + fl.share) / fl.gap)));
+      fl.dots = Array.from({ length: count }, () => put(fl.g, 'circle', { class: 'bead', r: fl.r }));
+    }
+    N.forEach((n, i) => sees(k * at[i][0], k * at[i][1]) && nodesG.append(nodeEls[i] = drawNode(i)));
     f.n = N.length + E.length;
     run();
-    const bad = N.filter(isBad).map(n => n.label ?? n.id);
-    return `${name}: ${N.length} nodes, ${E.length} links` + (bad.length ? `; trouble at ${bad.join(', ')}` : '');
+    const bad = N.filter(n => toneOf(n) === 'bad').map(name);
+    return `${title}: ${N0.length} nodes, ${E0.length} links` + (bad.length ? `; trouble at ${bad.slice(0, 10).join(', ')}${bad.length > 10 ? ` and ${bad.length - 10} more` : ''}` : '');
   };
 
   // the dots: each link's run along it, spaced evenly, faster for more value; standing still for reduced motion
@@ -571,16 +882,19 @@ export function network(graph, o = {}) {
     raf = 0;
     if (!seen || !f.el.isConnected) return;
     const still = _.still();
-    for (const fl of flows) fl.dots.forEach((c, j) => {
-      const p = still ? (j + 0.5) / fl.dots.length : (time / 1000 * fl.speed / Math.max(1, fl.len) + j / fl.dots.length) % 1;
-      c.setAttribute('cx', r1(fl.x0 + (fl.x1 - fl.x0) * p));
-      c.setAttribute('cy', r1(fl.y0 + (fl.y1 - fl.y0) * p));
+    for (const fl of flows.values()) fl.dots?.forEach((c, j) => {
+      const p = still ? (j + 0.5) / fl.dots.length : (time / 1000 * fl.speed / Math.max(1, fl.len) + j / fl.dots.length) % 1, q = 1 - p;
+      const [x, y] = fl.qx == null ? [fl.x0 + (fl.x1 - fl.x0) * p, fl.y0 + (fl.y1 - fl.y0) * p] // along the line, or the curve
+        : [q * q * fl.x0 + 2 * q * p * fl.qx + p * p * fl.x1, q * q * fl.y0 + 2 * q * p * fl.qy + p * p * fl.y1];
+      c.setAttribute('cx', r1(x));
+      c.setAttribute('cy', r1(y));
     });
-    if (!still) raf = requestAnimationFrame(tick);
+    if (!still && flows.size) raf = requestAnimationFrame(tick);
   };
   const run = () => raf || (raf = requestAnimationFrame(tick));
   new IntersectionObserver(([e]) => {
     seen = e.isIntersecting;
+    plot.classList.toggle('march', seen && marching);
     if (seen) return run();
     cancelAnimationFrame(raf);
     raf = 0;
@@ -591,49 +905,59 @@ export function network(graph, o = {}) {
     plot.classList.add('focus');
     if (i < N.length) {
       const n = N[i], [x, y] = toBox(at[i]), c = nodeColor(n), stats = statsOf(n);
-      nodeEls[i].classList.add('on');
-      E.forEach((l, j) => {
-        if (l.from !== n.id && l.to !== n.id) return;
-        edgeEls[j].classList.add('on');
-        nodeEls[N.findIndex(m => m.id === (l.from === n.id ? l.to : l.from))].classList.add('on');
-      });
-      const deg = E.filter(l => l.from === n.id || l.to === n.id).length;
-      return {
-        x: x + RING * k, y, title: n.label ?? n.id,
-        lines: stats.length ? stats.map(([key, v]) => [/error|fail/i.test(key) && +v > 0 ? 'var(--bad)' : c, format(v, { digits: o.digits }), key])
-          : [[c, String(deg), deg === 1 ? 'link' : 'links']],
-      };
+      nodeEls[i]?.classList.add('on');
+      for (const j of adj.get(n.id)) {
+        edgeEls[j]?.classList.add('on');
+        nodeEls[index.get(E[j].from === n.id ? E[j].to : E[j].from)]?.classList.add('on');
+      }
+      const deg = adj.get(n.id).length, title = name(n) + (n.sub != null && n.sub !== '' ? ' · ' + n.sub : '');
+      const lines = n.group ? [[c, String(n.group.length), 'hosts, a click opens them'], ...n.group.slice(0, 6).map(m => [nodeColor(m), name(m), m.sub != null ? String(m.sub) : null]),
+        ...n.group.length > 6 ? [[null, `${n.group.length - 6} more`, null]] : []]
+        : stats.length ? stats.map(([key, v, tone]) => [tone ? _.TONES[tone] || c : c, v, key]) : [[c, String(deg), deg === 1 ? 'link' : 'links']];
+      return { x: x + radius(i), y, title, lines };
     }
-    const j = i - N.length, l = E[j], [x, y] = toBox(mids[j]), name = id => N.find(n => n.id === id)?.label ?? id;
-    edgeEls[j].classList.add('on');
-    nodeEls.forEach((g, m) => (N[m].id === l.from || N[m].id === l.to) && g.classList.add('on'));
+    const j = i - N.length, l = E[j], a = at[index.get(l.from)], b = at[index.get(l.to)], [x, y] = toBox([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]);
+    edgeEls[j]?.classList.add('on');
+    nodeEls[index.get(l.from)]?.classList.add('on');
+    nodeEls[index.get(l.to)]?.classList.add('on');
     const v = l.value != null ? fv(+l.value) : null;
     const line = [edgeColor(l) || 'var(--accent)', v ?? l.label ?? '', v != null && l.label !== v ? l.label : null];
-    return { x, y, title: `${name(l.from)} → ${name(l.to)}`, lines: [line] };
+    const kind = l.kind ? [[null, LINK_KINDS[l.kind] || l.kind, l.guess ? 'a guess' : null]] : [];
+    const tips = (l.tips || []).map(s => [s.tone ? _.TONES[s.tone] || null : null, s.text, s.label]);
+    return { x, y, title: `${name(N[index.get(l.from)])} → ${name(N[index.get(l.to)])}`, lines: [...line[1] !== '' ? [line] : [], ...kind, ...tips] };
   };
   f.clear = () => {
     plot.classList.remove('focus');
     plot.querySelectorAll('.on').forEach(e => e.classList.remove('on'));
   };
 
-  // zoom and pan: zooming keeps the point under the pointer (or the middle) still, and the view stays on the graph
+  // zoom and pan move what's drawn at once, and draw it again sharp, with what came into sight, once they stop: a
+  // zoom after a moment, a pan when it has gone half a box from where it was drawn
   const apply = () => {
     const W = box.clientWidth, H = box.clientHeight;
     tx = _.clamp(tx, W - W * k, 0);
     ty = _.clamp(ty, H - H * k, 0);
-    world?.setAttribute('transform', `translate(${tx} ${ty}) scale(${k})`);
+    const t = `translate(${tx} ${ty}) scale(${k / kd})`;
+    world?.setAttribute('transform', t);
+    layer?.setAttribute('transform', t);
     if (f.cur != null) f.show(f.cur);
+    clearTimeout(later);
+    if (k !== kd) later = setTimeout(f.draw, 150);
+    else if (Math.abs(tx - txd) > W / 2 || Math.abs(ty - tyd) > H / 2) f.draw();
   };
   const zoomBy = (z, [cx, cy] = [box.clientWidth / 2, box.clientHeight / 2]) => {
-    const k2 = _.clamp(k * z, 1, 5);
+    const k2 = _.clamp(k * z, 1, kMax);
     tx = cx - (cx - tx) * k2 / k;
     ty = cy - (cy - ty) * k2 / k;
     k = k2;
     apply();
   };
+  const now = fn => () => (fn(), clearTimeout(later), f.draw()); // the buttons draw it sharp at once
+  const fit = () => [k, tx, ty] = [1, 0, 0];
   box.append(h('div', { class: 'zoom' },
-    button('', () => zoomBy(1.4), { icon: 'plus', title: 'Zoom in', small: true }),
-    button('', () => zoomBy(1 / 1.4), { icon: 'minus', title: 'Zoom out', small: true })));
+    button('', now(() => zoomBy(1.4)), { icon: 'plus', title: 'Zoom in', small: true }),
+    button('', now(() => zoomBy(1 / 1.4)), { icon: 'minus', title: 'Zoom out', small: true }),
+    button('', now(fit), { icon: 'home', title: 'Fit to view', small: true })));
   plot.addEventListener('wheel', e => {
     if (e.ctrlKey || !e.deltaY || e.deltaY > 0 && k <= 1) return; // ctrl zooms the page; fully out, the page scrolls on
     e.preventDefault();
@@ -641,9 +965,70 @@ export function network(graph, o = {}) {
     zoomBy(Math.exp(-_.clamp(e.deltaY * (e.deltaMode ? 40 : 1), -100, 100) / 300), [e.clientX - b.left, e.clientY - b.top]);
   }, { passive: false });
 
+  // find: a node by its name, second line or id (the whole of it first, else a part), opening its group, zoomed in
+  // to where its name shows
+  const search = h('input', { type: 'search', placeholder: 'Name or IP', 'aria-label': 'Find a node', hidden: true, list: 'ui-net' + Math.random().toString(36).slice(2) });
+  const names = h('datalist', { id: search.getAttribute('list') });
+  const find = text => {
+    const t = text.trim().toLowerCase(), says = (n, whole) => [n.label, n.sub, n.id].some(s => s != null && (whole ? String(s).toLowerCase() === t : String(s).toLowerCase().includes(t)));
+    const n = t && (N0.find(n => says(n, true)) || N0.find(n => says(n, false)));
+    search.setAttribute('aria-invalid', String(!n));
+    search.title = n ? '' : 'Not found';
+    if (!n) return;
+    if (groupOf.has(n.id) && !expanded.has(groupOf.get(n.id))) {
+      expanded.add(groupOf.get(n.id));
+      shape = '';
+      f.el.set({ nodes: N0, links: E0 });
+    }
+    const i = index.get(n.id), W = box.clientWidth, H = box.clientHeight;
+    if (!geo) measure(W, H);
+    k = _.clamp(Math.max(k, 90 / Math.min(room[i], 400)), 1, kMax);
+    tx = W / 2 - k * at[i][0];
+    ty = H / 2 - k * at[i][1];
+    clearTimeout(later);
+    f.draw();
+    f.show(i);
+  };
+  search.addEventListener('change', () => find(search.value));
+  search.addEventListener('keydown', e => {
+    if (e.key === 'Enter') find(search.value);
+    if (e.key === 'Escape' && search.value === '') search.hidden = true;
+  });
+  const opener = button('', () => {
+    search.hidden = !search.hidden;
+    if (search.hidden) return;
+    names.replaceChildren(...N0.slice(0, 2000).flatMap(n => [h('option', { value: name(n) }), n.sub != null && n.sub !== '' && h('option', { value: String(n.sub) })]).filter(Boolean));
+    search.focus();
+  }, { icon: 'search', title: 'Find a node', small: true });
+  const regroupBtn = button('Group again', () => {
+    expanded.clear();
+    f.el.set({ nodes: N0, links: E0 });
+  }, { small: true });
+  const regroupTools = () => (regroupBtn.hidden = !expanded.size);
+  box.append(h('div', { class: 'tools' }, opener, search, names, regroupBtn));
+  f.el.prepend(h('div', { class: 'ui-row bar' }, o.tools));
+
+  // a click or tap, or Enter on the readout's item: a group opens, anything else goes to onclick
+  const pick = i => {
+    const n = N[i];
+    if (n?.group) {
+      expanded.add(n.parent);
+      f.hide();
+      return f.el.set({ nodes: N0, links: E0 });
+    }
+    o.onclick?.(n || E[i - N.length]);
+  };
+  plot.addEventListener('click', e => {
+    const t = e.target.closest('[data-i]');
+    if (t && !dragged) pick(+t.dataset.i);
+    dragged = false;
+  });
+  box.addEventListener('keydown', e => e.key === 'Enter' && e.target === box && f.cur != null && pick(f.cur));
+
   plot.addEventListener('pointerdown', e => {
     if (e.button || !world) return;
     const g = e.target.closest('.node'), i = g ? +g.dataset.i : -1;
+    dragged = false;
     drag = i < 0 && k === 1 ? null : { i, x: e.clientX, y: e.clientY, t: [tx, ty], p: i < 0 ? null : pos.get(N[i].id), id: e.pointerId, moving: false };
   });
   plot.addEventListener('pointermove', e => {
@@ -651,7 +1036,7 @@ export function network(graph, o = {}) {
     const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
     if (!drag.moving) {
       if (Math.hypot(dx, dy) < 4) return;
-      drag.moving = f.busy = true;
+      drag.moving = f.busy = dragged = true;
       plot.setPointerCapture(drag.id);
       box.classList.add('dragging');
     }
@@ -659,17 +1044,33 @@ export function network(graph, o = {}) {
       [tx, ty] = [drag.t[0] + dx, drag.t[1] + dy];
       return apply();
     }
-    const id = N[drag.i].id;
-    pos.set(id, [_.clamp(drag.p[0] + dx / k / geo.w, 0, 1), _.clamp(drag.p[1] + dy / k / geo.h, 0, 1)]);
+    // a moved node is drawn again where it is, with its links; the rest stays as it was until it's dropped
+    const i = drag.i, id = N[i].id, p = [_.clamp(drag.p[0] + dx / k / geo.w, 0, 1), _.clamp(drag.p[1] + dy / k / geo.h, 0, 1)];
+    pos.set(id, p);
     moved.add(id);
-    f.draw();
+    at[i] = [geo.x(p[0]), geo.y(p[1])];
+    if (kd !== k) return;
+    redraw(nodeEls, i, drawNode);
+    for (const j of adj.get(id)) redraw(edgeEls, j, drawEdge);
+    if (f.cur != null) f.show(f.cur);
   });
   const end = () => {
+    const d = drag;
     drag = null;
     f.busy = false;
     box.classList.remove('dragging');
+    if (!d?.moving) return;
+    if (d.i >= 0) {
+      geo = null; // the nodes' room changed
+      f.draw();
+      o.onmove?.(N[d.i], ...pos.get(N[d.i].id));
+    } else if (k > 1) f.draw();
+    const g = pending;
+    pending = null;
+    if (g) f.el.set(g);
   };
   plot.addEventListener('pointerup', end);
   plot.addEventListener('pointercancel', end);
+  f.el.positions = () => Object.fromEntries(N0.filter(n => pos.has(n.id)).map(n => [n.id, pos.get(n.id)]));
   return f.el.set(graph);
 }

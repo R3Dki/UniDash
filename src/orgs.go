@@ -969,6 +969,9 @@ func (s *Server) deleteOrg(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.Unlock()
+	for _, k := range agents {
+		s.dropRecords(k + "/") // records.go
+	}
 	for _, k := range slugs {
 		s.st.putFile("backgrounds/"+k, nil)
 		s.dropVersions(k)

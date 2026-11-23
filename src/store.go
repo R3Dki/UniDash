@@ -314,6 +314,8 @@ type Rules struct {
 	PushBodyTime int64 `json:"pushBodyTime"` // seconds to send a push's body in
 
 	SourcePushRate int64 `json:"sourcePushRate"` // pushes from devices a second each server source takes (devpush.go); 0 = no limit
+
+	MaxRecords int `json:"maxRecords"` // rows each feed keeps in each of its module's records tables (records.go)
 }
 
 // push are the Rules' limits on pushes.
@@ -342,13 +344,13 @@ func (r *Rules) usePush() {
 var logProfiles = map[string]Rules{
 	"small": {MaxLogStore: 2 << 30, MaxLogMemory: 32 << 20, LogChunk: 256 << 10, LogChunkAge: 1800, LogFastFor: 3600, LogDurability: "safe", MaxLogRate: 2_000, MaxLogLine: 16 << 10, MaxStreams: 1_000, AgentSpool: 64 << 20,
 		QuerySplit: 6 * 3600, QueryParallel: 2, QueryCache: 16 << 20, QueryRecent: 4 << 20, MaxSpanRate: 2_000, MaxProfile: 1 << 20, MaxSpansRead: 100_000,
-		PushItems: 20_000, PushOutput: 16 << 20, PushReading: 4, PushDecoding: 2, PushBodyTime: 30, SourcePushRate: 10},
+		PushItems: 20_000, PushOutput: 16 << 20, PushReading: 4, PushDecoding: 2, PushBodyTime: 30, SourcePushRate: 10, MaxRecords: 5_000},
 	"server": {MaxLogStore: 10 << 30, MaxLogMemory: 256 << 20, LogChunk: 1 << 20, LogChunkAge: 3600, LogFastFor: 7200, LogDurability: "safe", MaxLogRate: 20_000, MaxLogLine: 64 << 10, MaxStreams: 5_000, AgentSpool: 256 << 20,
 		QuerySplit: 3600, QueryParallel: 8, QueryCache: 256 << 20, QueryRecent: 64 << 20, MaxSpanRate: 50_000, MaxProfile: 4 << 20, MaxSpansRead: 5_000_000,
-		PushItems: 100_000, PushOutput: 64 << 20, PushReading: 16, PushDecoding: 4, PushBodyTime: 30, SourcePushRate: 50}, // rcvDefaultLimits
+		PushItems: 100_000, PushOutput: 64 << 20, PushReading: 16, PushDecoding: 4, PushBodyTime: 30, SourcePushRate: 50, MaxRecords: 50_000}, // rcvDefaultLimits
 	"cluster": {MaxLogStore: 100 << 30, MaxLogMemory: 2 << 30, LogChunk: 2 << 20, LogChunkAge: 7200, LogFastFor: 6 * 3600, LogDurability: "safe", MaxLogRate: 100_000, MaxLogLine: 256 << 10, MaxStreams: 20_000, AgentSpool: 1 << 30,
 		QuerySplit: 3600, QueryParallel: 32, QueryCache: 1 << 30, QueryRecent: 256 << 20, MaxSpanRate: 200_000, MaxProfile: 4 << 20, MaxSpansRead: 20_000_000,
-		PushItems: 500_000, PushOutput: 256 << 20, PushReading: 64, PushDecoding: 16, PushBodyTime: 60, SourcePushRate: 200},
+		PushItems: 500_000, PushOutput: 256 << 20, PushReading: 64, PushDecoding: 16, PushBodyTime: 60, SourcePushRate: 200, MaxRecords: 500_000},
 }
 
 var defaultRules = func() Rules {
@@ -380,6 +382,8 @@ func (r *Rules) check() error {
 		return errors.New("label combinations per feed must be between 1 and 1,000,000")
 	case r.LogDurability != "safe" && r.LogDurability != "fast":
 		return errors.New(`durability is "safe" or "fast"`)
+	case r.MaxRecords < 1 || r.MaxRecords > 10_000_000:
+		return errors.New("records each feed keeps in a table must be between 1 and 10,000,000")
 	case r.Profile != "" && logProfiles[r.Profile].LogChunk == 0:
 		return errors.New(`the profile is "small", "server" or "cluster"`)
 	case r.QuerySplit != 0 && (r.QuerySplit < 60 || r.QuerySplit > 31*24*3600):
@@ -503,6 +507,9 @@ func parseState(b []byte) (*State, error) {
 		}
 		if !bytes.Contains(b, []byte(`"queryRecent"`)) && p.LogChunk != 0 {
 			s.Rules.QueryRecent = p.QueryRecent // and before the newest parts' counts
+		}
+		if !bytes.Contains(b, []byte(`"maxRecords"`)) && p.LogChunk != 0 {
+			s.Rules.MaxRecords = p.MaxRecords // and before module records
 		}
 	}
 	if s.Users == nil {

@@ -1,0 +1,191 @@
+[
+  {
+    "name": "a network from the message: templates, a view's positions, stats by id, hidden nodes and links",
+    "options": [
+      { "key": "view", "label": "View", "from": "views", "value": "view" },
+      { "key": "fields", "label": "Fields", "options": ["rx", "loss"], "multiple": true, "default": ["rx", "loss"] }
+    ],
+    "layout": [
+      {
+        "element": "network",
+        "nodes": "devices",
+        "links": "cables",
+        "positions": "views",
+        "view": "{opt.view}",
+        "node": { "id": "{mac}", "label": "{host}", "sub": "{addr}", "kind": "{type}", "icon": "{icon}", "tone": "{state}", "tones": { "down": "bad", "up": "" }, "hidden": "gone" },
+        "link": { "id": "{id}", "from": "{a}", "to": "{b}", "label": "{port}", "kind": "{medium}", "hidden": "gone" },
+        "nodeStats": "metrics.nodes",
+        "nodeFields": [
+          { "key": "rx", "label": "RX/s", "format": "bytes", "when": { "opt.fields": "rx" } },
+          { "key": "loss", "label": "Loss", "unit": "%", "warn": 1, "bad": 5, "when": { "opt.fields": "loss" } },
+          { "key": "temp", "label": "Temp", "unit": "°C", "when": { "opt.fields": "temp" } }
+        ],
+        "linkStats": "metrics.links",
+        "linkFields": [{ "key": "bps", "format": "bytes" }, { "key": "loss", "label": "Loss", "unit": "%", "warn": 1, "bad": 5 },
+          { "key": "speed", "label": "Link", "unit": "Mb/s", "tip": true }, { "key": "band", "label": "Band", "tip": true }, { "key": "vlan", "tip": "yes" }],
+        "flow": "bps",
+        "edit": true
+      }
+    ],
+    "data": {
+      "values": { "view": "Rack" },
+      "msgs": [{
+        "devices": [
+          { "mac": "aa", "host": "isp", "type": "isp" },
+          { "mac": "bb", "host": "router", "addr": "10.0.0.1", "type": "router", "state": "up" },
+          { "mac": "cc", "host": "nas", "addr": "10.0.0.5", "type": "nas", "icon": "database", "state": "down" },
+          { "mac": "dd", "host": "old-pc", "type": "pc", "gone": true },
+          { "mac": "ee", "host": "printer", "type": "printer" },
+          { "mac": 12345, "host": "cam", "type": "toaster" },
+          { "mac": "bb", "host": "router again" },
+          { "host": "no id" }
+        ],
+        "cables": [
+          { "id": "c1", "a": "aa", "b": "bb", "port": "wan" },
+          { "id": "c2", "a": "bb", "b": "cc", "port": "eth1", "medium": "cable", "speed": 1000, "vlan": 10 },
+          { "id": "c3", "a": "bb", "b": "dd" },
+          { "id": "c4", "a": "bb", "b": "ee", "medium": "wifi", "gone": true },
+          { "a": "bb", "b": 12345, "medium": "wifi", "band": "5 GHz" },
+          { "id": "c6", "a": "cc", "b": "cc" },
+          { "id": "c7", "a": "bb", "b": "zz" }
+        ],
+        "views": [
+          { "id": "Rack|bb", "view": "Rack", "element": "bb", "x": 0.5, "y": 0.1 },
+          { "id": "Rack|cc", "view": "Rack", "element": "cc", "x": 1.4, "y": "0.25" },
+          { "id": "Rack|ee", "view": "Rack", "element": "ee", "hidden": true },
+          { "id": "Main|bb", "view": "Main", "element": "bb", "x": 0.2, "y": 0.2 },
+          { "id": "Rack|aa", "view": "Rack", "element": "aa", "x": true, "y": 0.5 }
+        ],
+        "metrics": {
+          "nodes": [{ "id": "bb", "rx": 1572864, "loss": 0.4 }, { "id": "cc", "rx": 2048, "loss": 7 }, { "id": "bb", "rx": 1 }],
+          "links": [{ "id": "c2", "bps": 125000, "loss": 2 }, { "id": "bb|12345", "bps": "900" }]
+        }
+      }]
+    },
+    "opts": { "view": "Rack", "fields": ["rx", "loss"] },
+    "lists": { "view": [["Rack", "Rack"], ["Main", "Main"]] },
+    "expect": [
+      {
+        "element": "network",
+        "view": "Rack",
+        "views": ["Rack", "Main"],
+        "nodes": [
+          { "id": "aa", "label": "isp", "kind": "isp", "icon": "globe", "stats": [] },
+          { "id": "bb", "label": "router", "sub": "10.0.0.1", "kind": "router", "icon": "router", "x": 0.5, "y": 0.1,
+            "stats": [{ "label": "RX/s", "text": "1.5 MB" }, { "label": "Loss", "text": "0.4%" }] },
+          { "id": "cc", "label": "nas", "sub": "10.0.0.5", "kind": "nas", "icon": "database", "x": 1, "y": 0.25, "tone": "bad",
+            "stats": [{ "label": "RX/s", "text": "2.0 KB" }, { "label": "Loss", "text": "7%", "tone": "bad" }] },
+          { "id": "12345", "label": "cam", "kind": "toaster", "icon": "help", "stats": [] }
+        ],
+        "links": [
+          { "id": "c1", "from": "aa", "to": "bb", "label": "wan" },
+          { "id": "c2", "from": "bb", "to": "cc", "label": "eth1 · 122.1 KB · Loss 2% · 10", "kind": "cable", "tone": "warn", "value": 125000,
+            "tips": [{ "label": "Link", "text": "1,000 Mb/s" }] },
+          { "id": "bb|12345", "from": "bb", "to": "12345", "label": "900 B", "kind": "wifi", "value": 900, "tips": [{ "label": "Band", "text": "5 GHz" }] }
+        ],
+        "hidden": [{ "id": "dd", "label": "old-pc", "why": "deleted" }, { "id": "ee", "label": "printer", "why": "view" }]
+      }
+    ]
+  },
+  {
+    "name": "a network with the default templates and no view: the main one, a field turned off by an option",
+    "options": [{ "key": "fields", "label": "Fields", "options": ["rx", "loss"], "multiple": true, "default": ["loss"] }],
+    "layout": [
+      {
+        "element": "network", "nodes": "nodes", "links": "links", "positions": "pos",
+        "nodeFields": [{ "key": "rx", "when": { "opt.fields": "rx" } }, { "key": "loss", "warn": 1, "bad": 5, "when": { "opt.fields": "loss" } }]
+      }
+    ],
+    "data": {
+      "msgs": [{
+        "nodes": [
+          { "id": "r", "name": "router", "ip": "192.168.1.1", "kind": "router", "loss": 1.5, "rx": 10 },
+          { "id": "s", "kind": "switch", "tone": "accent" },
+          { "id": "x", "name": "gone", "hidden": "true" }
+        ],
+        "links": [{ "id": "l1", "from": "r", "to": "s", "kind": "vpn", "tone": "good" }, { "id": "l2", "from": "r", "to": "x" }],
+        "pos": [{ "view": "Main", "element": "s", "x": 0, "y": 1 }, { "view": "Other", "element": "r", "x": 0.3, "y": 0.3 }]
+      }]
+    },
+    "expect": [
+      {
+        "element": "network",
+        "view": "Main",
+        "views": ["Main", "Other"],
+        "nodes": [
+          { "id": "r", "label": "router", "sub": "192.168.1.1", "kind": "router", "icon": "router", "tone": "warn", "stats": [{ "label": "loss", "text": "1.5", "tone": "warn" }] },
+          { "id": "s", "label": "s", "kind": "switch", "icon": "switch", "tone": "accent", "x": 0, "y": 1, "stats": [] }
+        ],
+        "links": [{ "id": "l1", "from": "r", "to": "s", "kind": "vpn", "tone": "good" }],
+        "hidden": [{ "id": "x", "label": "gone", "why": "deleted" }]
+      }
+    ]
+  },
+  {
+    "name": "a network with nothing to show, and a view named by a missing option",
+    "options": [{ "key": "view", "label": "View", "from": "views", "value": "view" }],
+    "layout": [{ "element": "network", "nodes": "devices", "view": "{opt.view}" }],
+    "data": { "msgs": [{}] },
+    "lists": { "view": [] },
+    "expect": [{ "element": "network", "view": "Main", "views": ["Main"], "nodes": [], "links": [], "hidden": [] }]
+  },
+  {
+    "name": "tones from the metrics: a node down, a link toned by its stats row",
+    "layout": [
+      {
+        "element": "network", "nodes": "els", "links": "lks", "nodeStats": "m.nodes", "linkStats": "m.links",
+        "node": { "tone": "{state}", "tones": { "down": "bad", "*": "" } },
+        "link": { "from": "{a}", "to": "{b}", "tone": "{state}", "tones": { "slow": "warn", "*": "" } }
+      }
+    ],
+    "data": {
+      "msgs": [{
+        "els": [{ "id": "r", "name": "router" }, { "id": "h", "name": "host" }],
+        "lks": [{ "id": "l1", "a": "r", "b": "h" }],
+        "m": { "nodes": [{ "id": "h", "state": "down" }, { "id": "r", "state": "up" }], "links": [{ "id": "l1", "state": "slow" }] }
+      }]
+    },
+    "expect": [{
+      "element": "network",
+      "nodes": [{ "id": "r", "label": "router" }, { "id": "h", "label": "host", "tone": "bad" }],
+      "links": [{ "id": "l1", "from": "r", "to": "h", "tone": "warn" }]
+    }]
+  },
+  {
+    "name": "kinds and guesses: a sure cable, a guessed Wi-Fi link (true, 1 or \"true\"), a guess flag at a path of its own",
+    "layout": [
+      { "element": "network", "nodes": "els", "links": "lks", "link": { "from": "{a}", "to": "{b}" } },
+      { "element": "network", "nodes": "els", "links": "lks", "link": { "from": "{a}", "to": "{b}", "guess": "how.unsure" } }
+    ],
+    "data": {
+      "msgs": [{
+        "els": [{ "id": "r", "name": "router" }, { "id": "h", "name": "host" }, { "id": "p", "name": "phone" }, { "id": "t", "name": "tv" }],
+        "lks": [
+          { "id": "l1", "a": "r", "b": "h", "kind": "cable", "guess": false },
+          { "id": "l2", "a": "r", "b": "p", "kind": "wifi", "guess": true },
+          { "id": "l3", "a": "r", "b": "t", "kind": "wifi", "guess": "true", "how": { "unsure": 1 } }
+        ]
+      }]
+    },
+    "expect": [
+      {
+        "element": "network",
+        "nodes": [{ "id": "r", "label": "router" }, { "id": "h", "label": "host" }, { "id": "p", "label": "phone" }, { "id": "t", "label": "tv" }],
+        "links": [
+          { "id": "l1", "from": "r", "to": "h", "kind": "cable" },
+          { "id": "l2", "from": "r", "to": "p", "kind": "wifi", "guess": true },
+          { "id": "l3", "from": "r", "to": "t", "kind": "wifi", "guess": true }
+        ]
+      },
+      {
+        "element": "network",
+        "nodes": [{ "id": "r", "label": "router" }, { "id": "h", "label": "host" }, { "id": "p", "label": "phone" }, { "id": "t", "label": "tv" }],
+        "links": [
+          { "id": "l1", "from": "r", "to": "h", "kind": "cable" },
+          { "id": "l2", "from": "r", "to": "p", "kind": "wifi" },
+          { "id": "l3", "from": "r", "to": "t", "kind": "wifi", "guess": true }
+        ]
+      }
+    ]
+  }
+]

@@ -169,13 +169,13 @@ func (st *store) moveIn() error {
 		return nil
 	})
 	if err == nil && moved {
-		log.Printf("moved %s into PostgreSQL: state.json, dashboard backgrounds, versions, snapshots, annotations and incidents", st.dir)
+		log.Printf("moved %s into PostgreSQL: state.json, dashboard backgrounds, versions, snapshots, annotations, incidents and module records", st.dir)
 	}
 	return err
 }
 
-// copyDashData copies the dashboard data between PostgreSQL and path, an SQLite log database: into the file for a
-// backup, out of it for a restore or when moving in.
+// copyDashData copies the dashboard data, and modules' records, between PostgreSQL and path, an SQLite log database:
+// into the file for a backup, out of it for a restore or when moving in.
 func copyDashData(pg *sql.DB, path string, intoFile bool) error {
 	f, err := openSQLite(path, dashSchema)
 	if err != nil {
@@ -191,7 +191,7 @@ func copyDashData(pg *sql.DB, path string, intoFile bool) error {
 			return fmt.Errorf("%s: %w", t, err)
 		}
 	}
-	return nil
+	return copyRecords(src, dst) // records.go
 }
 
 // pgUpdate is update with PostgreSQL. The advisory lock is taken before st.mu, so waiting for another instance

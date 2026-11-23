@@ -68,4 +68,12 @@
    map's land (with highlight, the target is --land-lit and the rest is grayed out in --land-dim):
 .ui-logs { --lv-error: var(--bad); --lv-warn: var(--warn); --lv-info: var(--accent); --lv-debug: var(--muted); }
 .ui-map { --land: color-mix(in srgb, var(--text) 9%, transparent); --land-lit: color-mix(in srgb, var(--text) 20%, transparent); --land-dim: color-mix(in srgb, var(--text) 4%, transparent); }
+   Network maps' lines, each kind's (cable, wifi, vpn, virtual) as --<kind>-…, every kind's as --link-…: how far it
+   bends (a share of its length), its dash pattern (or none) and how many seconds its dashes take to march one pattern
+   along (0: still), and its flowing dots' radius (0: none), line per dot, speed (px a second) and color; then how many
+   links get dots, a guessed link's opacity, and a glow around every line (its size, none by default; in the line's
+   tone, else the accent, unless --link-glow-color says one):
+.ui-network { --wifi-curve: 0.2; --link-curve: 0; --vpn-dash: 5 4; --virtual-dash: 1 4; --wifi-march: 0.9;
+  --link-dots: 2.5; --link-dot-gap: 60; --link-dot-speed: 60; --link-dot-color: var(--accent); --link-dot-max: 40;
+  --link-guess: 0.5; --link-glow: 0px; --link-glow-color: var(--accent); }
 */

@@ -4,7 +4,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
-import { modData, resolve, optList, historyKeys } from './web/layout-data.js';
+import { modData, resolve, optList, historyKeys, recordTables } from './web/layout-data.js';
 
 process.env.TZ = 'UTC'; // times without a zone, and written times, as a report in UTC writes them
 
@@ -33,6 +33,7 @@ for (const f of readdirSync(dir).filter(f => f.endsWith('.json')).sort()) {
       if (c.opts) match(c.opts, json(md.opts), 'opts');
       if (c.lists) match(c.lists, json(Object.fromEntries((c.options || []).map(d => [d.key, optList(d, md)]))), 'lists');
       if (c.keys) match(c.keys, json(historyKeys(c.layout, md)), 'keys');
+      if (c.tables) match(c.tables, recordTables(c.layout, md), 'tables');
     });
   }
 }

@@ -94,6 +94,51 @@ Widgets can't be made smaller than their module allows (its minimum size), so th
 data. Bigger is always fine: widgets adapt, by zooming, by charts filling the card, or by changing their layout,
 depending on how the module made them.
 
+## Network maps
+
+A network map (a module's [network element](modules.md#network-maps), or anything drawn as one, like services and
+their calls) is a graph of rings and lines you can move around in: the mouse wheel or **+** and **−** zoom, dragging
+the empty space pans, **⌂** fits it all back, and the search button finds a node by its name or IP and zooms to it.
+Names, addresses and numbers show as there's room for them, so zooming in shows more; pointing at a node or a link,
+or tapping it, shows all it has. A switch with many hosts behind it shows them as one ring, "24 hosts", until you click
+it; **Group again** closes them. Dragging a node moves it, for you only, until the page reloads.
+
+Lines say how things are connected: a **straight** line is a cable, a **curved** one Wi-Fi, a dashed one a VPN, a
+dotted one virtual. A **fainter** line is a guess: the module thinks it's a cable, or Wi-Fi, or that a device is behind
+a switch, but nothing said so for sure. Pointing at a line says which, and whether it's a guess, and what's known of
+it: the network map module adds the link's speed (a Wi-Fi link's sending rate) and its band (2.4 or 5 GHz) when something reports them
+(a switch's port, or the machine itself through its agent). Dots run along the
+busiest lines, faster for more traffic (still when your system asks for reduced motion). A theme sets how much
+lines bend, their dashes, the dots and a glow ([Themes](themes.md#the-variables)).
+
+**Views** are the same map laid out differently, like *Floor 1* and *Rack*: when there are several, pick one from the
+list over the map (or in the widget's choices, when its module put the view there). Your pick is yours, like other
+choices.
+
+**Editing**, when the module allows it and you may change its records: press **Edit** over the map (it's a button, so
+it works on touch screens too). While it's pressed:
+
+- Drag a node to move it in this view; its place is saved for everyone.
+- **Node** adds one (a name, its kind, an icon, an IP address and the feed it shows the data of). Click (or tap) a node
+  to edit it, delete it, hide it in this view only, link it to another, or take away one of its links.
+- **Link** joins two nodes, with the ports at each end and its kind (cable, Wi-Fi, VPN, virtual); for a network, put
+  the node nearer the router *From* and the one plugged into it *To*. Click a link to change or remove it. A guessed link has **Confirm**, to say the guess is right; picking another kind and saving
+  corrects it. Either way it's drawn as sure from then on, and the next scan leaves it so.
+- **Put devices behind it…**, on a switch, access point, router or firewall, links the devices you tick to it, and
+  their links to its gateway (and its other neighbours) move to it: for a switch the map found but can't see into.
+  Unlinking one puts it back.
+- **Add a node between…**, on a node with links, puts a new node in front of some of them: for a switch without an
+  address (an unmanaged one, which no scan can find), click the router or switch it's plugged into, pick the devices
+  plugged into it, and they move behind the new switch; deleting the switch puts them back. A device linked by hand
+  loses the link the scan only guessed for it (to its gateway), so the map shows your wiring, not the guess.
+- **Hidden** lists the nodes deleted or hidden in this view, to bring them back.
+- The **⋯** menu makes a new view (starting from where the nodes are now), renames this one or deletes it (its nodes
+  stay; their places in it go).
+
+A node the module found by scanning stays deleted (it's kept, hidden, so the next scan doesn't bring it back), and what
+you changed by hand stays as you set it. Others see your changes as you save them, and you see theirs, and a scan's,
+without the map losing its zoom or what you're doing.
+
 ## The grid
 
 The grid has 12 columns by default, as wide as the window, and rows 80 pixels tall, with 12 pixels between cells.
@@ -238,7 +283,8 @@ Who sees a dashboard depends on the user and the dashboard (the README's
   their own: a widget that passes something to its button (like the scheduler's rule) works only for people logged
   in. An *agent* variable lets visitors pick any of the organization's agents. A table's row buttons that press on
   another feed than the widget's (like the power module's list of PCs) don't show for visitors, and the server
-  refuses them: open buttons are the widgets' own. Visitors aren't told who owns or saved it.
+  refuses them: open buttons are the widgets' own. Visitors don't get the history of charts, nor a module's
+  [records](modules.md#records), like a network map's devices. Visitors aren't told who owns or saved it.
 - Within a dashboard, each user only sees the widgets of modules they're allowed, and only the buttons they may press.
   Nobody can add a widget of a feed they may not see, by editing, importing or a library widget.
 
@@ -303,7 +349,8 @@ A snapshot is a dashboard frozen with its data for a time range, at a link anyon
 the time range and variables shown, and lists the dashboard's snapshots, for whoever may change it.
 
 - **What it holds**: the dashboard as its maker sees it, with each widget's latest messages, each feed's history for
-  the range, each query panel's answer for the range, the [SLO](slo.md) and [Incidents](incidents.md) widgets'
+  the range, the [records](modules.md#records) its widgets' layouts read (the first 5000 rows of each table), each
+  query panel's answer for the range, the [SLO](slo.md) and [Incidents](incidents.md) widgets'
   answers as they were, and the [annotations](../README.md#searching-logs) in the range
   its charts may show: this dashboard's and those for every dashboard, about none of its feeds or one of them,
   without who added them. It's taken as its maker, so it never holds more than they may see: widgets of modules they
@@ -408,7 +455,8 @@ size. Dragging and resizing widgets needs a bigger screen; the settings work eve
 
 Dashboards, library widgets, playlists and each user's stars and home are saved in the server's state file, in its data folder
 (`/var/lib/unidash`), with uploaded backgrounds next to it. Dashboards' versions and snapshots and the data widgets show are in
-`logdb.sqlite` (history) and `logs.sqlite` (log lines; with object storage, older lines are in a bucket and only
-listed there). Backups include them all (*Server settings → Backups*), except the bucket's own contents. In a cluster
-with shared storage, the history is in PostgreSQL instead: see [chart history](cluster.md#chart-history).
+`logdb.sqlite` (history, and modules' [records](modules.md#records)) and `logs.sqlite` (log lines; with object
+storage, older lines are in a bucket and only listed there). Backups include them all (*Server settings → Backups*), except the bucket's own contents. In a cluster
+with shared storage, the history is in PostgreSQL instead: see [chart history](cluster.md#chart-history); records
+are in PostgreSQL whenever the state is (`-db`).
 The module code for widgets comes from the modules installed on the server.

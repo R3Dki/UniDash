@@ -24,6 +24,10 @@ func (s *Server) stateChanged(changes []stateChange) {
 		case "agents":
 			s.agentMoved(c.Key) // orgs.go
 			s.agentChanged(c.Key)
+			var gone bool
+			if s.st.view(func(st *State) { gone = st.Agents[c.Key] == nil }); gone {
+				s.dropRecords(c.Key + "/") // records.go: deleted by a provisioning file, or on another instance
+			}
 		case "installed": // a module installed from a catalog on another instance (catalog.go)
 			s.wakeCatalogs()
 		case "slos": // their alert rules, in their scheduler sources (slo.go)

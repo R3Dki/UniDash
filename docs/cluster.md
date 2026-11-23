@@ -394,6 +394,14 @@ the others' own starts and stops show as *server* and the instance's name.
 leaves that as it is: back it up with `pg_dump`, as the rest of the database. The backups still hold the instance's
 module and availability logs, and restore them.
 
+### Records
+
+Modules' [records](modules.md#records) are in PostgreSQL in both storage modes, as dashboard versions and annotations
+are, in a `unidash_rec/<module>/<table>` table per module table, so any instance reads and writes them, whichever
+holds the feed's agent or runs its source. After a write, the instance that took it tells the feed's viewers on every
+live instance to read the table again. A table or column one instance adds is there for the others at once. Backups
+copy the records into their `logdb.sqlite`, and restoring one puts them back in PostgreSQL for every instance.
+
 ## Settings → Cluster
 
 In cluster mode, admins find *Server settings → Cluster*. It shows:

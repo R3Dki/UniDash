@@ -35,6 +35,7 @@ type elem struct {
 	flame   *flameGraph // flame
 	regions map[string]float64
 	points  []mapPoint
+	net     *netGraph // network
 }
 
 type series struct {
@@ -344,7 +345,7 @@ func fills(e *elem) bool {
 		return false
 	}
 	switch e.kind {
-	case "chart", "table", "list", "logs", "stateTimeline", "statusHistory", "histogram", "worldMap", "flame", "alertList", "empty":
+	case "chart", "table", "list", "logs", "stateTimeline", "statusHistory", "histogram", "worldMap", "flame", "alertList", "empty", "network":
 		return true
 	case "panelGrid":
 		return true
@@ -535,6 +536,8 @@ func (d *dc) draw(e *elem, b rect) {
 		d.worldMap(e, b)
 	case "flame":
 		d.flameGraph(e, b)
+	case "network":
+		d.netDraw(e, b)
 	case "divider":
 		d.c.fill(box(rect{b.x, b.y + 4, b.w, 1}, 0), d.th.line)
 	case "empty":

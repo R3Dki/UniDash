@@ -500,6 +500,24 @@ Devices that can't run an agent push to a server source at `/api/push/<source>` 
   run script that doesn't read its pushes holds at most 64 of them and 16 MB, then pushes get *503*. Pushes run the
   source's module as it runs anyway, with its *Runs as*, organization and outbound restrictions.
 
+### 13. Module records (built)
+
+Modules' [records](modules.md#records), rows people edit like a network map's devices, are written through
+`/api/feeds/<feed>/records/<table>`:
+
+- **The module** writes its own feed's only: a server source's key its source's feed, whoever it runs as, and an
+  agent's token its own copies of modules. Neither reads or writes another feed's records.
+- **Users** read them when they may read the feed (its module, in its organization; another organization's answers
+  *not found*), and write a table only when it names a `write` action and they may press that action, the same
+  check as pressing it. Read-only API tokens can't write. Visitors of a public dashboard neither read nor write them,
+  and snapshots hold no way to write them.
+- **The audit log** records every write by a user, allowed or not: the table, the key and what changed, values over
+  40 bytes by their column alone, so a long secret isn't copied there. The module's own writes aren't recorded.
+- **Limits**: tables, columns and their types are fixed by `module.json` and checked on every write, unknown columns
+  refused; text is at most 1 KB, JSON 8 KB, a key 1 KB, a batch 1000 changes, a body 1 or 16 MB, a page 5000 rows,
+  and each feed keeps at most *Records per feed and table* rows in each table (*Rules*). SQL names only tables and
+  columns from `module.json`, checked to be lowercase letters, digits and `_`; every value is a parameter.
+
 ## What's next
 
 1. **With the first remote module**:
