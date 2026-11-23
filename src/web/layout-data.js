@@ -281,12 +281,14 @@ export function build(spec, md) {
   delete e.value;
   for (const k of TEXT_KEYS) if (typeof spec[k] === 'string') e[k] = fillTpl(spec[k], msg);
   let value = path ? read(md, path)[0] : undefined;
-  const tone = mapped(spec.tones, value);
+  const given = value; // the text is the value's (an indicator's becomes its tone below), else its tone's
+  const tone = mapped(spec.tones, given);
   if (tone !== undefined) {
     e.tone = tone;
     if (kind === 'indicator') value = tone;
   }
-  const text = mapped(spec.map, value);
+  let text = mapped(spec.map, given);
+  if (text === undefined && kind === 'indicator' && tone !== undefined) text = mapped(spec.map, tone);
   if (text !== undefined) {
     if (kind === 'indicator') { if (!('label' in spec)) e.label = text; }
     else if (kind === 'badge' || kind === 'text') e.text = text;
@@ -372,6 +374,7 @@ export function build(spec, md) {
       break;
     case 'button':
       e.args = Object.fromEntries(Object.entries(isObj(spec.args) ? spec.args : {}).map(([k, v]) => [k, typeof v === 'string' ? fillTpl(v, msg) : raw(v)]));
+      for (const k of ['confirm', 'feed']) if (typeof spec[k] === 'string') e[k] = fillTpl(spec[k], msg);
       break;
   }
   return e;
@@ -504,7 +507,7 @@ function table(e, spec, md) {
   e.columns = cols.map((c, i) => {
     const m = isObj(c) ? c : {};
     if (str(m.value)) parallel = Math.max(parallel, array(md, m.value).length);
-    return { key: str(m.key) || 'c' + i, label: str(m.label) || str(m.key), unit: str(m.unit), type: str(m.type), ...num(m.digits) != null && { digits: num(m.digits) } };
+    return { key: str(m.key) || 'c' + i, label: str(m.label) || str(m.key), unit: str(m.unit), type: Array.isArray(m.buttons) ? 'buttons' : str(m.type), ...num(m.digits) != null && { digits: num(m.digits) } };
   });
   if (!cols.length && isObj(rows[0])) e.columns = Object.keys(rows[0]).sort().map(k => ({ key: k, label: k, unit: '', type: '' }));
   const cell = (c, m, v) => {
@@ -527,9 +530,20 @@ function table(e, spec, md) {
       return row;
     });
   } else {
-    e.rows = rows.map(r => Object.fromEntries(e.columns.map((c, i) => [c.key, cell(c, isObj(cols[i]) ? cols[i] : null, get(r, c.key))])));
+    e.rows = rows.map(r => Object.fromEntries(e.columns.map((c, i) => [c.key, Array.isArray(cols[i]?.buttons) ? rowButtons(cols[i].buttons, r, md) : cell(c, isObj(cols[i]) ? cols[i] : null, get(r, c.key))])));
+    e.columns.forEach((c, i) => { // a badge's tone by its value (a layout's tones), kept by the text it shows
+      if (!isObj(cols[i]?.tones)) return;
+      rows.forEach((r, j) => {
+        const t = mapped(cols[i].tones, get(r, c.key)), s = e.rows[j][c.key];
+        if (t !== undefined && s != null) (c.tones ||= {})[String(s)] = t; // as ui.table looks it up
+      });
+    });
   }
 }
+
+// rowButtons are a row's buttons, in a table's column of them: their texts, args and "when" read the row (opt.<key>
+// still the options).
+const rowButtons = (list, r, md) => list.filter(isObj).map(b => build({ ...b, element: 'button' }, { ...md, msgs: [r], times: [0] })).filter(Boolean);
 
 const LEVELS = { critical: 'error', error: 'error', warn: 'warn', warning: 'warn', info: 'info', debug: 'debug', trace: 'debug' };
 

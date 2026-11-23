@@ -816,10 +816,11 @@ func (s *Server) getDashboard(w http.ResponseWriter, r *http.Request) {
 		Edit       bool                 `json:"edit"`
 		Share      bool                 `json:"share"` // may choose who sees it: its owner and admins
 		CanControl bool                 `json:"canControl"`
+		Guest      bool                 `json:"guest,omitempty"` // a visitor of a public dashboard: buttons on its widgets' own feeds only
 		Modules    map[string]*Manifest `json:"modules"`
 		Agents     []string             `json:"agents,omitempty"` // the choices of "agent" variables
 	}{Dashboard: d, Widgets: []Widget{}, Admin: u.Admin, Edit: access == "edit" && d.locked() == nil, Share: !guest && (u.Admin || d.Owner == name),
-		CanControl: !guest || d.OpenControls, Modules: map[string]*Manifest{}}
+		CanControl: !guest || d.OpenControls, Guest: guest, Modules: map[string]*Manifest{}}
 	vals := s.varValues(d, r.URL.Query(), guest)
 	s.st.view(func(st *State) {
 		if !slices.ContainsFunc(d.Variables, func(v *Variable) bool { return v.Kind == "agent" }) {
@@ -1209,6 +1210,14 @@ func (s *Server) widgetOp(w http.ResponseWriter, r *http.Request) {
 	var id string
 	if i >= 0 {
 		id = resolveFeed(d.Widgets[i].Feed, s.varValues(d, r.URL.Query(), guest)) // ?var-<name>=, like the events
+	}
+	if to := r.URL.Query().Get("feed"); to != "" && id != "" && r.PathValue("action") != "" { // a table row's button, on another feed of the widget's module
+		// Not for visitors: a public dashboard's open buttons are its widgets', not every feed of their modules.
+		if m := s.moduleOf(to); m != "" && m == s.moduleOf(id) && (!guest || to == id) {
+			id = to
+		} else {
+			id = ""
+		}
 	}
 	if !validFeed(id) || strings.HasPrefix(id, "*/") || !sameOrg(orgID(d.Org), s.feedOrg(id)) {
 		http.NotFound(w, r)

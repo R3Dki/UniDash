@@ -222,7 +222,7 @@ func TestShippedTables(t *testing.T) {
 		"weather": `{"place":"Berlin","forecast":{"current_units":{"temperature_2m":"°C"},"current":{"time":"2026-11-09T12:00",` +
 			`"temperature_2m":8.4,"apparent_temperature":5.1,"relative_humidity_2m":81,"weather_code":3,"wind_speed_10m":12.2,"is_day":1},` +
 			`"daily":{"time":["2026-11-09"],"weather_code":[3],"temperature_2m_max":[9.1],"temperature_2m_min":[2.0]}}}`,
-		"power": `{"online":true,"ips":["192.168.1.5/24"]}`,
+		"power": `{"online":true,"state":"on","since":1,"for":5,"ips":["192.168.1.5/24"]}`,
 	} {
 		if mods[mod] == nil {
 			t.Fatalf("module %s didn't load", mod)

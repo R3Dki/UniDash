@@ -21,5 +21,68 @@
       ] },
       { "element": "button", "label": "Probe", "action": "probe", "args": {} }
     ]
+  },
+  {
+    "name": "a table's column of buttons: each row's, read from the row, on screens only",
+    "layout": [
+      { "element": "table", "rows": "pcs", "columns": [
+        { "key": "name", "label": "PC" },
+        { "key": "state", "label": "State", "map": { "on": "On", "off": "Off", "*": "Unknown" } },
+        { "label": "", "buttons": [
+          { "label": "Turn on {name}", "action": "on", "feed": "{feed}", "args": { "pc": "{name}", "after": "{for|duration}" }, "small": true, "when": { "state": ["off", "unknown"] } },
+          { "label": "Shut down", "action": "shutdown", "feed": "{feed}", "small": true, "tone": "bad", "confirm": "Shut down {name}?", "when": { "opt.buttons": "shutdown", "state": "on" } },
+          { "label": "Wake ({opt.mode})", "action": "wake", "confirm": true, "when": "mac" }
+        ] },
+        { "key": "for", "label": "For", "format": "duration" }
+      ] }
+    ],
+    "options": [
+      { "key": "buttons", "options": ["shutdown", "restart"], "multiple": true },
+      { "key": "mode", "type": "text" }
+    ],
+    "data": {
+      "msgs": [{ "pcs": [
+        { "name": "desk", "feed": "server/desk", "state": "on", "for": 3600, "mac": "aa:bb" },
+        { "name": "nas", "feed": "server/nas", "state": "off", "for": 90 },
+        { "name": "tv", "feed": "tv/power", "state": "unknown" }
+      ] }],
+      "values": { "buttons": ["shutdown"], "mode": "quiet" }
+    },
+    "expect": [
+      { "element": "table",
+        "columns": [
+          { "key": "name", "label": "PC", "type": "" },
+          { "key": "state", "label": "State", "type": "" },
+          { "key": "c2", "label": "", "type": "buttons" },
+          { "key": "for", "label": "For", "type": "" }
+        ],
+        "rows": [
+          { "name": "desk", "state": "On", "for": "1h 0m", "c2": [
+            { "element": "button", "label": "Shut down", "action": "shutdown", "feed": "server/desk", "confirm": "Shut down desk?", "tone": "bad", "small": true, "args": {} },
+            { "element": "button", "label": "Wake (quiet)", "action": "wake", "confirm": true, "args": {} }
+          ] },
+          { "name": "nas", "state": "Off", "for": "1m", "c2": [
+            { "element": "button", "label": "Turn on nas", "action": "on", "feed": "server/nas", "args": { "pc": "nas", "after": "1m" }, "small": true }
+          ] },
+          { "name": "tv", "state": "Unknown", "for": null, "c2": [
+            { "element": "button", "label": "Turn on tv", "action": "on", "feed": "tv/power", "args": { "pc": "tv", "after": "—" } }
+          ] }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "a table's column of buttons without the options that show them: rows without buttons",
+    "layout": [
+      { "element": "table", "rows": "pcs", "columns": [
+        { "key": "name" },
+        { "label": "", "buttons": [{ "label": "Shut down", "action": "shutdown", "feed": "{feed}", "when": { "opt.buttons": "shutdown", "state": "on" } }] }
+      ] }
+    ],
+    "options": [{ "key": "buttons", "options": ["shutdown", "restart"], "multiple": true }],
+    "data": { "msgs": [{ "pcs": [{ "name": "desk", "feed": "server/desk", "state": "on" }] }] },
+    "expect": [
+      { "element": "table", "columns": [{ "key": "name", "label": "name" }, { "key": "c1", "type": "buttons" }], "rows": [{ "name": "desk", "c1": [] }] }
+    ]
   }
 ]

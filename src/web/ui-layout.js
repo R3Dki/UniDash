@@ -2,7 +2,7 @@
 // What each element shows comes from layout-data.js, the same reading reports make; this file only draws it.
 // ui.js re-exports this file, and this file imports ui.js back, so it only uses those imports inside functions.
 //
-//   const view = ui.layout(manifest.layout, widget);   // widget: { feed, manifest, kind, options, canControl, act, range }
+//   const view = ui.layout(manifest.layout, widget);   // widget: { feed, module, manifest, kind, options, canControl, act, range }
 //   view.push(message, feed);                          // a message came: values follow it
 //   view.range({ from, to });                          // history-backed elements load the range's history
 //   view.options(o);                                   // the card's options changed
@@ -39,8 +39,8 @@ export function optionFields(decls, md, values, set) {
 const kindOf = ctx => ctx.manifest?.widgets?.find(k => k.name === (ctx.kind || '')) || ctx.manifest?.widgets?.[0] || {};
 
 // layout draws spec, a list of elements (or one), for ctx: the widget it's in, or anything with its feed, its
-// module's manifest (keep, logs, actions, widgets with their options and choices), kind, options (the card's),
-// canControl, act(name, args) and range. The element it returns has push(message, feed) for each message, range(r)
+// module (the id) and manifest (keep, logs, actions, widgets with their options and choices), kind, options (the
+// card's), canControl, act(name, args, feed) (feed: another of the module's, for a button that names one) and range. The element it returns has push(message, feed) for each message, range(r)
 // when the time range changes, options(o) when the card's options do, and set(data) to show data of your own:
 // { msgs, history, from, to } as layout-data.js's modData takes it.
 export function layout(spec, ctx = {}) {
@@ -196,6 +196,22 @@ export function layout(spec, ctx = {}) {
 // may says whether the viewer may press one of the module's actions: the dashboard sends only those.
 const may = (ctx, name) => !!ctx.canControl && ctx.manifest?.actions?.some(a => a.name === name);
 
+// pressable says whether the viewer may press a button: one of the module's actions, on the widget's feed or on
+// another of the module's that it names (a table row's). An agent's feed is named after its module; a server
+// source's the server checks. Others are left out, said once on the console.
+const refused = new Set();
+function pressable(ctx, b) {
+  const f = b.feed;
+  if (!may(ctx, b.action)) return false;
+  if (f == null || f === ctx.feed) return true;
+  if (ctx.guest) return false; // a public dashboard's visitor presses its widgets' own buttons only (the server says so too)
+  const [src, name] = String(f).split('/');
+  if (/^[a-z0-9][a-z0-9-]{0,63}\/[a-z0-9][a-z0-9-]{0,63}$/.test(f) && (src === 'server' || !ctx.module || name === ctx.module)) return true;
+  if (!refused.has(f)) console.warn(`${b.action}: ${f} isn't a feed of the widget's module`);
+  refused.add(f);
+  return false;
+}
+
 // slot is one element of a layout where it stands on the page: update(md) draws it again when its data changed, in
 // place when only its values did, and leaves a placeholder while its "when" is false. forms are the inputs of the
 // rows, columns and grids it's in, by their arg, which feed the buttons there.
@@ -221,7 +237,7 @@ function slot(spec, env, forms) {
   let last = null, key;
   s.update = md => {
     let n = build(spec, md);
-    if (INTERACTIVE.has(n?.element) && !(ctx.canControl && (n.element !== 'button' || may(ctx, n.action)))) n = null; // only for viewers who may press
+    if (INTERACTIVE.has(n?.element) && !(ctx.canControl && (n.element !== 'button' || pressable(ctx, n)))) n = null; // only for viewers who may press
     const k = JSON.stringify(n);
     if (k === key) return;
     key = k;
@@ -271,8 +287,28 @@ const listItem = r => ({
 
 // A table's columns: plain ones (and time ones, written already) write their cells as reports do, with their unit.
 const columnsOf = n => n.columns.map(c => ({
-  ...c, label: c.label || c.key, ...!c.type || c.type === 'time' ? { format: v => fmtVal(v, c.digits ?? -1, c.unit) } : {},
+  ...c, label: c.type === 'buttons' ? c.label : c.label || c.key, ...!c.type || c.type === 'time' ? { format: v => fmtVal(v, c.digits ?? -1, c.unit) } : {},
 }));
+
+// rowButtons draws the buttons in a table's rows, those the viewer may press, keeping each row's while they'd show
+// the same, so one being pressed stays busy as messages come.
+function rowButtons(n, env, forms) {
+  const keys = n.columns.filter(c => c.type === 'buttons').map(c => c.key);
+  let kept = new Map(); // what a row's buttons show → their elements
+  return rows => {
+    const next = new Map(), out = rows.map(r => {
+      const row = { ...r };
+      for (const k of keys) {
+        const list = (r[k] || []).filter(b => pressable(env.ctx, b)), key = JSON.stringify(list);
+        row[k] = kept.get(key)?.pop() || (list.length ? ui.row(...list.map(b => KINDS.button.make(b, null, env, forms))) : '');
+        next.set(key, [...next.get(key) || [], row[k]]);
+      }
+      return row;
+    });
+    kept = next;
+    return out;
+  };
+}
 
 // input is a select or an input: its value feeds the buttons of the rows, columns and grids it's in. It follows its
 // "value" path until the viewer changes it.
@@ -308,7 +344,13 @@ const KINDS = {
     make: n => ui.keyValue(KINDS.keyValue.obj(n)), live: ['rows'], set: (el, n) => el.set(KINDS.keyValue.obj(n)),
     obj: n => Object.fromEntries(n.rows.map(r => [r.label, r.value])),
   },
-  table: { make: n => ui.table(columnsOf(n), n.rows, n), live: ['rows'], set: (el, n) => el.set(n.rows) },
+  table: {
+    make: (n, spec, env, forms) => {
+      const buttons = rowButtons(n, env, forms);
+      return Object.assign(ui.table(columnsOf(n).filter(c => c.type !== 'buttons' || env.ctx.canControl), buttons(n.rows), n), { buttons });
+    },
+    live: ['rows'], set: (el, n) => el.set(el.buttons(n.rows)),
+  },
   list: { make: n => ui.list(n.rows.map(listItem), n), live: ['rows'], set: (el, n) => el.set(n.rows.map(listItem)) },
   chart: {
     make: (n, spec, env) => {
@@ -347,7 +389,7 @@ const KINDS = {
       const b = ui.button(text(n), () => {
         if (cur.confirm && !a.confirm && !confirm(typeof cur.confirm === 'string' ? cur.confirm : `${text(cur)}?`)) return; // an action that asks itself asks once
         const args = Object.fromEntries([...form].map(([k, get]) => [k, String(get() ?? '')]));
-        return ctx.act(cur.action, { ...args, ...cur.args });
+        return ctx.act(cur.action, { ...args, ...cur.args }, cur.feed);
       }, { kind: n.kind || { bad: 'danger', accent: 'primary' }[n.tone], icon: n.icon, small: n.small });
       b.follow = m => {
         cur = m;

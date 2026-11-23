@@ -550,6 +550,9 @@ func checkMessages(m *Module, msgs [][]byte) (f *findings, notes []string) {
 				add(false, "not saved: %v", err)
 				break
 			}
+			if len(m.Table) > 0 && !slices.ContainsFunc(recs, func(r record) bool { return r.td.extra == "" }) {
+				add(true, "has none of its table's columns: it isn't saved")
+			}
 			for _, r := range recs {
 				empty := true
 				for j, c := range r.td.cols {
@@ -557,9 +560,7 @@ func checkMessages(m *Module, msgs [][]byte) (f *findings, notes []string) {
 						empty, filled[r.td.field(c)] = false, true
 					}
 				}
-				if empty && r.td.extra == "" {
-					add(true, "has none of its table's columns: it saves an empty row")
-				} else if empty {
+				if empty && r.td.extra != "" {
 					add(true, "has elements with none of table %s's columns: they save empty rows", r.td.extra)
 				}
 			}

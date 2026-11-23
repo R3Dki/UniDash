@@ -50,6 +50,7 @@ type column struct {
 	key, label, unit, typ string
 	digits                int // -1: automatic
 	right                 bool
+	tones                 map[string]string // a badge's tone by the text it shows, from its value's (a layout's tones)
 }
 
 // cell is a table value with its own text and tone, like a threshold's color.
@@ -1003,7 +1004,8 @@ func (d *dc) table(e *elem, b rect) {
 			}
 		}
 		if c.typ == "badge" {
-			return fmtVal(v, c.digits, c.unit), "neutral"
+			s := fmtVal(v, c.digits, c.unit)
+			return s, cmp.Or(c.tones[s], "neutral")
 		}
 		if ms, ok := v.(float64); ok && c.typ == "time" {
 			return time.UnixMilli(int64(ms)).In(d.loc).Format("Jan 2 15:04:05"), ""

@@ -705,5 +705,57 @@
         ]
       }
     ]
+  },
+  {
+    "name": "an indicator with tones and map",
+    "layout": [
+      {
+        "element": "indicator",
+        "value": "state",
+        "map": {
+          "on": "On",
+          "off": "Off",
+          "*": "Unknown"
+        },
+        "tones": {
+          "on": "good",
+          "off": "bad",
+          "*": "off"
+        }
+      },
+      {
+        "element": "indicator",
+        "value": "gone",
+        "map": {
+          "on": "On",
+          "*": "Unknown"
+        },
+        "tones": {
+          "on": "good",
+          "*": "off"
+        }
+      }
+    ],
+    "data": {
+      "msgs": [
+        {
+          "state": "on"
+        }
+      ]
+    },
+    "expect": [
+      {
+        "element": "indicator",
+        "value": "good",
+        "tone": "good",
+        "label": "On"
+      },
+      {
+        "element": "indicator",
+        "value": "off",
+        "tone": "off",
+        "label": "Unknown"
+      }
+    ]
   }
 ]

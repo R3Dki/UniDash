@@ -785,8 +785,8 @@ function card(w) {
   const tag = w.feed === 'query' ? (customElements.get(kind.tag || 'w-panel') ? kind.tag || 'w-panel' : 'w-json')
     : mod.widget ? tagFor(w.module, kind.name) : layoutOf(mod, kind.name)?.length ? 'w-layout' : 'w-json';
   const el = Object.assign(document.createElement(tag), {
-    feed, kind: kind.name || '', manifest: { ...mod, actions: mod.actions?.filter(a => !a.hidden) }, canControl: cur.d.canControl, dashboard: cur.d.slug, // hidden actions get no button
-    act: (a, args) => runAction(w, a, args), refresh: () => refreshWidget(w), size: { w: w.w, h: w.h, width: 0, height: 0 }, cardId: w.id, // a viewer's choices are kept by it
+    feed, module: w.module, kind: kind.name || '', manifest: { ...mod, actions: mod.actions?.filter(a => !a.hidden) }, canControl: cur.d.canControl, guest: !!cur.d.guest, dashboard: cur.d.slug, // hidden actions get no button
+    act: (a, args, to) => runAction(w, a, args, to), refresh: () => refreshWidget(w), size: { w: w.w, h: w.h, width: 0, height: 0 }, cardId: w.id, // a viewer's choices are kept by it
     options: structuredClone(w.options || {}), range: { ...cur.range }, vars: { ...cur.vars },
   });
   const status = h('p', { class: 'status' }, tag === 'w-json' && w.feed === 'query' ? 'The query panel isn’t installed on this server.'
@@ -871,13 +871,13 @@ function dropped(n) {
   toast(`This browser can't keep up: skipped ${n} updates`, true);
 }
 
-// runAction presses a widget's button. An action that returns data (returns: json) gives it back
-// to the widget, with no notice; errors still show.
-async function runAction(w, name, args) {
+// runAction presses a widget's button, on its feed or on another of its module's (to: a table row's). An action that
+// returns data (returns: json) gives it back to the widget, with no notice; errors still show.
+async function runAction(w, name, args, to) {
   const a = cur.d.modules[w.module]?.actions?.find(x => x.name === name);
   const label = a?.label || name;
   if (a?.confirm && !confirm(`${label}?`)) return;
-  const call = () => api(`/dashboards/${cur.d.slug}/widgets/${w.id}/actions/${name}?${varQuery(cur.vars)}`, { method: 'POST', body: args ? { args } : undefined });
+  const call = () => api(`/dashboards/${cur.d.slug}/widgets/${w.id}/actions/${name}?${to ? new URLSearchParams({ feed: to }) + '&' : ''}${varQuery(cur.vars)}`, { method: 'POST', body: args ? { args } : undefined });
   if (a?.returns === 'json') return attempt(call);
   const out = await attempt(call);
   if (out !== undefined) toast(out.trim() || `${label}: done`);

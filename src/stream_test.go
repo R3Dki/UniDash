@@ -4,8 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -102,11 +107,43 @@ func TestWatchFollow(t *testing.T) {
 	ctx, cancel := context.WithTimeout(g.ctx, 2*time.Second)
 	defer cancel()
 	var buf bytes.Buffer
-	out := bufio.NewWriter(&buf)
 	done := make(chan error, 1)
-	go func() { done <- follow(ctx, g.url+"/api/stream?feeds=server/p", g.s.sourceKey("p"), out) }()
+	go func() {
+		done <- follow(ctx, g.url+"/api/stream?feeds=server/p", g.s.sourceKey("p"), func(b []byte) { buf.Write(b); buf.WriteByte('\n') })
+	}()
 	<-done
 	if n := strings.Count(buf.String(), `"d":{"role":"server"`); n < 2 || strings.Contains(buf.String(), "\n\n") {
 		t.Fatalf("watch should print one line per message, no heartbeats: %q", buf.String())
+	}
+}
+
+// TestWatchTick: with a tick, watch prints {"tick":...} lines among the stream's, whole, also while it waits to
+// reconnect.
+func TestWatchTick(t *testing.T) {
+	t.Parallel()
+	var n atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "{\"f\":\"a/b\",\"d\":%d}\n\n", n.Add(1)) // one message and a heartbeat, then the connection drops
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 1500*time.Millisecond) // the first reconnect waits a second
+	defer cancel()
+	var buf bytes.Buffer
+	watch(ctx, srv.URL+"/api/stream?feeds=a/b", "key", 100*time.Millisecond, &buf)
+	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
+	first, second, ticks := slices.Index(lines, `{"f":"a/b","d":1}`), slices.Index(lines, `{"f":"a/b","d":2}`), 0
+	for i, l := range lines {
+		var v struct{ Tick int64 }
+		switch {
+		case json.Unmarshal([]byte(l), &v) != nil:
+			t.Fatalf("line %d isn't JSON: %q", i, l)
+		case v.Tick != 0 && (v.Tick < time.Now().Unix()-5 || v.Tick > time.Now().Unix()):
+			t.Errorf("a tick is the time in Unix seconds: %q", l)
+		case v.Tick != 0 && i > first && i < second:
+			ticks++
+		}
+	}
+	if first < 0 || second < first || ticks < 5 {
+		t.Fatalf("want the first message, ticks while reconnecting, then the second message:\n%s", buf.String())
 	}
 }

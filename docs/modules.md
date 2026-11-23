@@ -581,7 +581,7 @@ report's dashboard has it, for the report's range.
 - `"value"` is a path into the feed's latest message: `"cpu"`, `"temps.cpu"`, `"load.0"` (an array's first item). On a
   dashboard each message updates the values in place.
 - Text options (`text`, `label`, `detail`, `sub`, `unit`, `empty`, `title`, the values in `items` and a button's
-  `args`) fill in `{path}` from the latest message, with an optional format after `|`: a number of decimals
+  `args`, `confirm` and `feed`) fill in `{path}` from the latest message, with an optional format after `|`: a number of decimals
   (`{cpu|0}`), `bytes` or `kb` (a size in bytes or kibibytes, written as `1.5 GB`), `duration` (seconds, as `3d 4h`),
   `time` (Unix seconds or milliseconds, or ISO text, as a date and time: `Nov 16 09:00`), `day` (the same, as a
   weekday: `Mon`), `upper`, `series` (a series' labels as data sources name it: `name{host="desk"}`), `join` (a
@@ -628,7 +628,7 @@ alphabetical order; or `value`: a path to an object in the message, its keys in 
 drawn simplified), `flame` (`value`: a path to a flame graph's JSON), `alertList` (`rows`), `divider`, `empty`, and
 `row`, `col` and `grid` (`n` columns) holding more in `"items"`.
 
-**Buttons and inputs** are drawn only on dashboards; reports leave them out.
+**Buttons and inputs** are drawn only on dashboards; reports leave them out, and tables their columns of buttons.
 
 ```json
 { "element": "row", "items": [
@@ -648,6 +648,26 @@ drawn simplified), `flame` (`value`: a path to a flame graph's JSON), `alertList
   they're at its top), under that name; a button's own `args` win. `"value"` is a path they start from and follow
   until the viewer changes them, like the current mode; `label` shows above them. They show only to viewers who may
   press buttons.
+- A `table` of objects can have a column of buttons, `{ "label": "", "buttons": [...] }`: each row's, read from the
+  row, so `{path}` in their `label`, `args` and `confirm` and the paths in their `when` are the row's (`opt.<key>`
+  is still the widget's options and choices). A button's `"feed"` presses its action on that feed instead of the
+  widget's, only one of the widget's module (an agent's `<agent>/<module>`, a server source of the module; the
+  dashboard leaves out any other, saying so on the browser's console, and the server refuses it), with the
+  permissions and audit log of that feed. On a dashboard the rows follow the messages; a row's buttons are drawn
+  again only when what they show changes, so one being pressed stays busy. `unidash module check` checks them as
+  other buttons: their actions, their options, the row's paths, and that `feed` is a feed's id or `{path}`s making
+  one. A module with a server source per PC and one listing them all, with an option of which buttons to show:
+
+```json
+{ "element": "table", "rows": "pcs", "columns": [
+  { "key": "name", "label": "PC" },
+  { "key": "state", "label": "State" },
+  { "label": "", "buttons": [
+    { "label": "Turn on", "action": "on", "feed": "{feed}", "small": true, "when": { "state": ["off", "unknown"] } },
+    { "label": "Shut down", "action": "shutdown", "feed": "{feed}", "small": true, "tone": "bad", "confirm": "Shut down {name}?", "when": { "opt.buttons": "shutdown", "state": "on" } }
+  ] }
+] }
+```
 
 **In widget.js**: `ui.layout(spec, this)` draws a layout (a list of elements, or one) inside a widget, with the
 widget's feed, manifest, permissions, range, options and choices. Pass it the widget's messages, range and options:
@@ -782,6 +802,18 @@ done
 
 It's the same as reading `$UNIDASH_URL/api/stream?feeds=desk/system,*/logs` with the token. Lines like `{"f":...,"off":true,"e":"..."}` say a feed went offline or started failing.
 
+`watch -tick SECONDS desk/system` (1 to 3600 seconds) also prints `{"tick":<unix seconds>}` that often, on a line of its own, also while it reconnects, so a script can give up waiting without a timer of its own:
+
+```sh
+deadline=$(( $(date +%s) + 180 ))
+"$UNIDASH_BIN" watch -tick 10 server/desk | while read -r line; do
+	case $line in
+	'{"tick":'*) t=${line#*:}; [ "${t%\}}" -ge "$deadline" ] && { echo "desk didn't come up" >&2; break; } ;;
+	*'"state":"on"'*) echo "desk is up"; break ;;
+	esac
+done
+```
+
 ### Keeping things
 
 A module gets `$UNIDASH_STATE`, a private folder of its own, for whatever it keeps between runs (the scheduler keeps its last runs there, the journal where it stopped reading). A server source's is in the server's data directory; it lasts through restarts of the source and the server, and goes when the source is removed. In a cluster it moves with the source: the instance running it copies the folder to the database when its files change (it looks every second, and copies only the files that changed) and once the source has stopped, and the next instance writes it back before starting the source. So write it often enough that losing the last second is fine, and keep it under 64 MB (*Largest source folder copied* under Settings → Cluster): a bigger folder isn't copied, and an instance the source moves to starts with what it last got of it. On an agent it's in the agent's state folder (`/var/lib/unidash-agent/modules/<module>`), when the agent runs as a service; check that it's set before using it.
@@ -802,7 +834,8 @@ A module that declares a `table` has every message saved, so it survives restart
 key of its messages, or a path into them (`temps.cpu`, `load.0` for the first of a list), with its type: `int` (whole
 numbers), `real` (decimals), `text` or `bool`. The time and the feed are added on their own.
 
-- Every column can be empty: a message without that key leaves it so.
+- Every column can be empty: a message without that key leaves it so. A message with none of them isn't saved, as a
+  panel source of a module whose other sources fill the table might send.
 - Types are enforced: a message with `"load": "n/a"` is still shown but not saved, and the widget says why until a
   message is saved again.
 - Keys that aren't columns are shown but not saved, so a module can send more than it keeps, like the weather forecast.

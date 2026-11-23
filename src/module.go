@@ -428,12 +428,31 @@ func (m *Manifest) check(id string) error {
 			bad(key, "%v", err)
 			return
 		}
+		button := func(k string, el map[string]any) {
+			if !m.hasAction(optS(el, "action")) {
+				bad(k+".action", "%q isn't one of the module's actions", optS(el, "action"))
+			}
+			if f, ok := el["feed"]; ok && !buttonFeed(f) {
+				bad(k+".feed", "is a feed of the module, like desk/power, or {path}s making one, like {feed}")
+			}
+		}
 		walkLayout(list, key, func(k string, el map[string]any) bool { // inputs need the module's actions and args
 			switch name := optS(el, "element"); {
-			case name == "button" && !m.hasAction(optS(el, "action")):
-				bad(k+".action", "%q isn't one of the module's actions", optS(el, "action"))
+			case name == "button":
+				button(k, el)
 			case (name == "select" || name == "input") && !keyRe.MatchString(optS(el, "arg")):
 				bad(k+".arg", "a %s needs the argument it fills, named with lowercase letters, digits and _", name)
+			case name == "table":
+				cols, _ := el["columns"].([]any)
+				for i, c := range cols {
+					c, _ := c.(map[string]any)
+					if b, ok := c["buttons"]; ok {
+						if _, ok := b.([]any); !ok {
+							bad(fmt.Sprintf("%s.columns[%d].buttons", k, i), "is a list of buttons")
+						}
+					}
+				}
+				rowButtons(el, func(bk string, b map[string]any) { button(k+bk, b) })
 			}
 			return true
 		})
@@ -719,6 +738,29 @@ func (m *Manifest) missing() (out []string) {
 		}
 	}
 	return out
+}
+
+// rowButtons calls fn with each button in a table's columns of buttons, and its key in the table.
+func rowButtons(el map[string]any, fn func(k string, b map[string]any)) {
+	if optS(el, "element") != "table" {
+		return
+	}
+	cols, _ := el["columns"].([]any)
+	for i, c := range cols {
+		c, _ := c.(map[string]any)
+		list, _ := c["buttons"].([]any)
+		for j, b := range list {
+			m, _ := b.(map[string]any)
+			fn(fmt.Sprintf(".columns[%d].buttons[%d]", i, j), m)
+		}
+	}
+}
+
+// buttonFeed says whether a button's feed is a feed's id, or {path}s that can make one: {feed}, {host}/power.
+func buttonFeed(f any) bool {
+	s, _ := f.(string)
+	id := tplRe.ReplaceAllString(s, "x")
+	return s != "" && (tplRe.FindString(s) == s || validFeed(id) && !strings.HasPrefix(id, "*/"))
 }
 
 func (m *Manifest) hasAction(name string) bool {

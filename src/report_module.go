@@ -654,14 +654,20 @@ func (md *modData) build(spec map[string]any) *elem {
 		e.value, _ = md.get(path)
 	}
 	// map and tones: a value's text and tone
-	pick := func(m any) (string, bool) { return mapped(m, e.value) }
-	if t, ok := pick(spec["tones"]); ok {
-		e.o["tone"] = t
+	given := e.value // the text is the value's (an indicator's becomes its tone below), else its tone's
+	pick := func(m any) (string, bool) { return mapped(m, given) }
+	tone, toned := pick(spec["tones"])
+	if toned {
+		e.o["tone"] = tone
 		if kind == "indicator" {
-			e.value = t
+			e.value = tone
 		}
 	}
-	if t, ok := pick(spec["map"]); ok {
+	t, ok := pick(spec["map"])
+	if !ok && kind == "indicator" && toned {
+		t, ok = mapped(spec["map"], tone)
+	}
+	if ok {
 		switch kind {
 		case "indicator":
 			if _, set := spec["label"]; !set {
@@ -971,11 +977,15 @@ func (md *modData) table(e *elem, spec map[string]any) {
 	cols, _ := spec["columns"].([]any)
 	rows := md.rows(spec)
 	parallel := 0
+	var buttons []string // the keys of columns of buttons, which are for screens
 	for i, c := range cols {
 		m, _ := c.(map[string]any)
 		col := column{key: cmp.Or(optS(m, "key"), "c"+strconv.Itoa(i)), label: cmp.Or(optS(m, "label"), optS(m, "key")), unit: optS(m, "unit"), typ: optS(m, "type"), digits: -1}
 		if d, ok := optF(m, "digits"); ok {
 			col.digits = int(d)
+		}
+		if _, ok := m["buttons"].([]any); ok {
+			buttons = append(buttons, col.key)
 		}
 		e.cols = append(e.cols, col)
 		if p := optS(m, "value"); p != "" {
@@ -1038,8 +1048,20 @@ func (md *modData) table(e *elem, spec map[string]any) {
 				}
 				v, _ := lookup(r, strings.Split(c.key, "."))
 				row[c.key] = cell(c, m, v)
+				if t, ok := mapped(m["tones"], v); ok && row[c.key] != nil { // its tone by its value, kept by the text it shows
+					if e.cols[i].tones == nil {
+						e.cols[i].tones = map[string]string{}
+					}
+					e.cols[i].tones[fmtVal(row[c.key], c.digits, c.unit)] = t
+				}
 			}
 			e.rows = append(e.rows, row)
+		}
+	}
+	e.cols = slices.DeleteFunc(e.cols, func(c column) bool { return slices.Contains(buttons, c.key) })
+	for _, r := range e.rows {
+		for _, k := range buttons {
+			delete(r, k)
 		}
 	}
 	for i, c := range e.cols { // numbers are right-aligned, as ui.table does

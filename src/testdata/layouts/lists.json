@@ -2,141 +2,692 @@
   {
     "name": "a table of rows in the message",
     "layout": [
-      { "element": "table", "rows": "containers", "columns": [
-        { "key": "name", "label": "Name" },
-        { "key": "cpu", "label": "CPU", "unit": "%" },
-        { "key": "up", "label": "Up", "type": "check" },
-        { "key": "state", "label": "State", "map": { "running": "Running", "*": "Stopped" } },
-        { "key": "mem.used", "label": "Memory", "format": "bytes" },
-        { "key": "on", "label": "On" }
-      ] }
-    ],
-    "data": { "msgs": [{ "containers": [
-      { "name": "web", "cpu": 12.5, "up": true, "state": "running", "mem": { "used": 1048576 }, "on": true },
-      { "name": "db", "cpu": 3, "up": false, "state": "exited" }
-    ] }] },
-    "expect": [
-      { "element": "table",
+      {
+        "element": "table",
+        "rows": "containers",
         "columns": [
-          { "key": "name", "label": "Name", "unit": "", "type": "" },
-          { "key": "cpu", "label": "CPU", "unit": "%", "type": "" },
-          { "key": "up", "label": "Up", "type": "check" },
-          { "key": "state", "label": "State" },
-          { "key": "mem.used", "label": "Memory" },
-          { "key": "on", "label": "On" }
+          {
+            "key": "name",
+            "label": "Name"
+          },
+          {
+            "key": "cpu",
+            "label": "CPU",
+            "unit": "%"
+          },
+          {
+            "key": "up",
+            "label": "Up",
+            "type": "check"
+          },
+          {
+            "key": "state",
+            "label": "State",
+            "map": {
+              "running": "Running",
+              "*": "Stopped"
+            }
+          },
+          {
+            "key": "mem.used",
+            "label": "Memory",
+            "format": "bytes"
+          },
+          {
+            "key": "on",
+            "label": "On"
+          }
+        ]
+      }
+    ],
+    "data": {
+      "msgs": [
+        {
+          "containers": [
+            {
+              "name": "web",
+              "cpu": 12.5,
+              "up": true,
+              "state": "running",
+              "mem": {
+                "used": 1048576
+              },
+              "on": true
+            },
+            {
+              "name": "db",
+              "cpu": 3,
+              "up": false,
+              "state": "exited"
+            }
+          ]
+        }
+      ]
+    },
+    "expect": [
+      {
+        "element": "table",
+        "columns": [
+          {
+            "key": "name",
+            "label": "Name",
+            "unit": "",
+            "type": ""
+          },
+          {
+            "key": "cpu",
+            "label": "CPU",
+            "unit": "%",
+            "type": ""
+          },
+          {
+            "key": "up",
+            "label": "Up",
+            "type": "check"
+          },
+          {
+            "key": "state",
+            "label": "State"
+          },
+          {
+            "key": "mem.used",
+            "label": "Memory"
+          },
+          {
+            "key": "on",
+            "label": "On"
+          }
         ],
         "rows": [
-          { "name": "web", "cpu": 12.5, "up": true, "state": "Running", "mem.used": "1.0 MB", "on": "true" },
-          { "name": "db", "cpu": 3, "up": false, "state": "Stopped", "mem.used": null, "on": null }
-        ] }
+          {
+            "name": "web",
+            "cpu": 12.5,
+            "up": true,
+            "state": "Running",
+            "mem.used": "1.0 MB",
+            "on": "true"
+          },
+          {
+            "name": "db",
+            "cpu": 3,
+            "up": false,
+            "state": "Stopped",
+            "mem.used": null,
+            "on": null
+          }
+        ]
+      }
     ]
   },
   {
     "name": "a table of kept messages, the newest of each series",
     "layout": [
-      { "element": "table", "rows": "*", "unique": "labels", "columns": [
-        { "key": "labels", "label": "Series", "format": "series" },
-        { "key": "fields.value", "label": "Value" }
-      ] },
-      { "element": "table", "rows": "*", "columns": [{ "key": "fields.value", "label": "All" }] }
+      {
+        "element": "table",
+        "rows": "*",
+        "unique": "labels",
+        "columns": [
+          {
+            "key": "labels",
+            "label": "Series",
+            "format": "series"
+          },
+          {
+            "key": "fields.value",
+            "label": "Value"
+          }
+        ]
+      },
+      {
+        "element": "table",
+        "rows": "*",
+        "columns": [
+          {
+            "key": "fields.value",
+            "label": "All"
+          }
+        ]
+      }
     ],
-    "data": { "msgs": [
-      { "labels": { "name": "up", "job": "a" }, "fields": { "value": 1 } },
-      { "labels": { "name": "up", "job": "b" }, "fields": { "value": 0 } },
-      { "labels": { "job": "a", "name": "up" }, "fields": { "value": 2 } }
-    ] },
+    "data": {
+      "msgs": [
+        {
+          "labels": {
+            "name": "up",
+            "job": "a"
+          },
+          "fields": {
+            "value": 1
+          }
+        },
+        {
+          "labels": {
+            "name": "up",
+            "job": "b"
+          },
+          "fields": {
+            "value": 0
+          }
+        },
+        {
+          "labels": {
+            "job": "a",
+            "name": "up"
+          },
+          "fields": {
+            "value": 2
+          }
+        }
+      ]
+    },
     "expect": [
-      { "element": "table", "rows": [{ "labels": "up{job=\"a\"}", "fields.value": 2 }, { "labels": "up{job=\"b\"}", "fields.value": 0 }] },
-      { "element": "table", "rows": [{ "fields.value": 2 }, { "fields.value": 0 }, { "fields.value": 1 }] }
+      {
+        "element": "table",
+        "rows": [
+          {
+            "labels": "up{job=\"a\"}",
+            "fields.value": 2
+          },
+          {
+            "labels": "up{job=\"b\"}",
+            "fields.value": 0
+          }
+        ]
+      },
+      {
+        "element": "table",
+        "rows": [
+          {
+            "fields.value": 2
+          },
+          {
+            "fields.value": 0
+          },
+          {
+            "fields.value": 1
+          }
+        ]
+      }
     ]
   },
   {
     "name": "a table with an array per column",
     "layout": [
-      { "element": "table", "when": "daily", "columns": [
-        { "label": "Day", "value": "daily.time", "format": "day" },
-        { "label": "Sky", "value": "daily.code", "map": { "0": "Clear", "58-67": "Rain", "*": "Storm" } },
-        { "label": "High", "value": "daily.max", "format": "0", "unit": "°" }
-      ] }
+      {
+        "element": "table",
+        "when": "daily",
+        "columns": [
+          {
+            "label": "Day",
+            "value": "daily.time",
+            "format": "day"
+          },
+          {
+            "label": "Sky",
+            "value": "daily.code",
+            "map": {
+              "0": "Clear",
+              "58-67": "Rain",
+              "*": "Storm"
+            }
+          },
+          {
+            "label": "High",
+            "value": "daily.max",
+            "format": "0",
+            "unit": "°"
+          }
+        ]
+      }
     ],
-    "data": { "msgs": [{ "daily": { "time": ["2026-11-16", "2026-11-17", "2026-11-18"], "code": [0, 63, 95], "max": [12.4, 9.6] } }] },
+    "data": {
+      "msgs": [
+        {
+          "daily": {
+            "time": [
+              "2026-11-16",
+              "2026-11-17",
+              "2026-11-18"
+            ],
+            "code": [
+              0,
+              63,
+              95
+            ],
+            "max": [
+              12.4,
+              9.6
+            ]
+          }
+        }
+      ]
+    },
     "expect": [
-      { "element": "table",
-        "columns": [{ "key": "c0", "label": "Day" }, { "key": "c1", "label": "Sky" }, { "key": "c2", "label": "High", "unit": "°" }],
-        "rows": [{ "c0": "Mon", "c1": "Clear", "c2": "12" }, { "c0": "Tue", "c1": "Rain", "c2": "10" }, { "c0": "Wed", "c1": "Storm" }] }
+      {
+        "element": "table",
+        "columns": [
+          {
+            "key": "c0",
+            "label": "Day"
+          },
+          {
+            "key": "c1",
+            "label": "Sky"
+          },
+          {
+            "key": "c2",
+            "label": "High",
+            "unit": "°"
+          }
+        ],
+        "rows": [
+          {
+            "c0": "Mon",
+            "c1": "Clear",
+            "c2": "12"
+          },
+          {
+            "c0": "Tue",
+            "c1": "Rain",
+            "c2": "10"
+          },
+          {
+            "c0": "Wed",
+            "c1": "Storm"
+          }
+        ]
+      }
     ]
   },
   {
     "name": "a table without columns",
-    "layout": [{ "element": "table", "rows": "rows" }],
-    "data": { "msgs": [{ "rows": [{ "b": 1, "a": "x" }, { "a": "y", "c": true }] }] },
+    "layout": [
+      {
+        "element": "table",
+        "rows": "rows"
+      }
+    ],
+    "data": {
+      "msgs": [
+        {
+          "rows": [
+            {
+              "b": 1,
+              "a": "x"
+            },
+            {
+              "a": "y",
+              "c": true
+            }
+          ]
+        }
+      ]
+    },
     "expect": [
-      { "element": "table", "columns": [{ "key": "a", "label": "a" }, { "key": "b", "label": "b" }], "rows": [{ "a": "x", "b": 1 }, { "a": "y", "b": null }] }
+      {
+        "element": "table",
+        "columns": [
+          {
+            "key": "a",
+            "label": "a"
+          },
+          {
+            "key": "b",
+            "label": "b"
+          }
+        ],
+        "rows": [
+          {
+            "a": "x",
+            "b": 1
+          },
+          {
+            "a": "y",
+            "b": null
+          }
+        ]
+      }
     ]
   },
   {
     "name": "lists",
     "layout": [
-      { "element": "list", "rows": "disks", "item": { "label": "{name}", "sub": "{used}% used", "value": "{used|0}%", "tone": "{state}", "tones": { "ok": "good", "full": "bad" } } },
-      { "element": "list", "rows": "names" },
-      { "element": "alertList", "rows": "alerts" }
+      {
+        "element": "list",
+        "rows": "disks",
+        "item": {
+          "label": "{name}",
+          "sub": "{used}% used",
+          "value": "{used|0}%",
+          "tone": "{state}",
+          "tones": {
+            "ok": "good",
+            "full": "bad"
+          }
+        }
+      },
+      {
+        "element": "list",
+        "rows": "names"
+      },
+      {
+        "element": "alertList",
+        "rows": "alerts"
+      }
     ],
-    "data": { "msgs": [{
-      "disks": [{ "name": "/", "used": 71, "state": "ok" }, { "name": "/home", "used": 93.4, "state": "full" }],
-      "names": ["a", 2.5, true],
-      "alerts": [
-        { "name": "HighCPU", "state": "firing", "labels": { "sev": "page", "host": "desk" } },
-        { "name": "Disk", "state": "pending" },
-        { "name": "Old", "state": "resolved" }
+    "data": {
+      "msgs": [
+        {
+          "disks": [
+            {
+              "name": "/",
+              "used": 71,
+              "state": "ok"
+            },
+            {
+              "name": "/home",
+              "used": 93.4,
+              "state": "full"
+            }
+          ],
+          "names": [
+            "a",
+            2.5,
+            true
+          ],
+          "alerts": [
+            {
+              "name": "HighCPU",
+              "state": "firing",
+              "labels": {
+                "sev": "page",
+                "host": "desk"
+              }
+            },
+            {
+              "name": "Disk",
+              "state": "pending"
+            },
+            {
+              "name": "Old",
+              "state": "resolved"
+            }
+          ]
+        }
       ]
-    }] },
+    },
     "expect": [
-      { "element": "list", "rows": [
-        { "label": "/", "sub": "71% used", "value": "71%", "tone": "good" },
-        { "label": "/home", "sub": "93.4% used", "value": "93%", "tone": "bad" }
-      ] },
-      { "element": "list", "rows": [{ "label": "a" }, { "label": "2.5" }, { "label": "true" }] },
-      { "element": "alertList", "rows": [
-        { "label": "HighCPU", "tone": "bad", "value": "firing", "sub": "host=desk, sev=page" },
-        { "label": "Disk", "tone": "warn", "value": "pending" },
-        { "label": "Old", "tone": "good", "value": "resolved" }
-      ] }
+      {
+        "element": "list",
+        "rows": [
+          {
+            "label": "/",
+            "sub": "71% used",
+            "value": "71%",
+            "tone": "good"
+          },
+          {
+            "label": "/home",
+            "sub": "93.4% used",
+            "value": "93%",
+            "tone": "bad"
+          }
+        ]
+      },
+      {
+        "element": "list",
+        "rows": [
+          {
+            "label": "a"
+          },
+          {
+            "label": "2.5"
+          },
+          {
+            "label": "true"
+          }
+        ]
+      },
+      {
+        "element": "alertList",
+        "rows": [
+          {
+            "label": "HighCPU",
+            "tone": "bad",
+            "value": "firing",
+            "sub": "host=desk, sev=page"
+          },
+          {
+            "label": "Disk",
+            "tone": "warn",
+            "value": "pending"
+          },
+          {
+            "label": "Old",
+            "tone": "good",
+            "value": "resolved"
+          }
+        ]
+      }
     ]
   },
   {
     "name": "a stacked bar",
     "layout": [
-      { "element": "stackedBar", "unit": "GB", "parts": [
-        { "label": "Apps", "value": "mem.apps", "tone": "accent" },
-        { "label": "Cache {mem.cache}", "value": "mem.cache" },
-        { "label": "Free", "value": "mem.free" }
-      ] }
+      {
+        "element": "stackedBar",
+        "unit": "GB",
+        "parts": [
+          {
+            "label": "Apps",
+            "value": "mem.apps",
+            "tone": "accent"
+          },
+          {
+            "label": "Cache {mem.cache}",
+            "value": "mem.cache"
+          },
+          {
+            "label": "Free",
+            "value": "mem.free"
+          }
+        ]
+      }
     ],
-    "data": { "msgs": [{ "mem": { "apps": 2.5, "cache": 1 } }] },
+    "data": {
+      "msgs": [
+        {
+          "mem": {
+            "apps": 2.5,
+            "cache": 1
+          }
+        }
+      ]
+    },
     "expect": [
-      { "element": "stackedBar", "unit": "GB", "parts": [
-        { "label": "Apps", "value": 2.5, "tone": "accent" },
-        { "label": "Cache 1", "value": 1, "tone": "" },
-        { "label": "Free", "value": null, "tone": "" }
-      ] }
+      {
+        "element": "stackedBar",
+        "unit": "GB",
+        "parts": [
+          {
+            "label": "Apps",
+            "value": 2.5,
+            "tone": "accent"
+          },
+          {
+            "label": "Cache 1",
+            "value": 1,
+            "tone": ""
+          },
+          {
+            "label": "Free",
+            "value": null,
+            "tone": ""
+          }
+        ]
+      }
     ]
   },
   {
     "name": "time columns: the time format, from seconds, milliseconds or ISO text",
     "layout": [
-      { "element": "table", "rows": "events", "columns": [
-        { "key": "at", "label": "At", "type": "time" },
-        { "key": "ms", "type": "time" },
-        { "key": "iso", "type": "time" },
-        { "key": "day", "format": "day" },
-        { "key": "bad", "type": "time" }
-      ] }
+      {
+        "element": "table",
+        "rows": "events",
+        "columns": [
+          {
+            "key": "at",
+            "label": "At",
+            "type": "time"
+          },
+          {
+            "key": "ms",
+            "type": "time"
+          },
+          {
+            "key": "iso",
+            "type": "time"
+          },
+          {
+            "key": "day",
+            "format": "day"
+          },
+          {
+            "key": "bad",
+            "type": "time"
+          }
+        ]
+      }
     ],
-    "data": { "msgs": [{ "events": [{ "at": 1763283600, "ms": 1763283600000, "iso": "2026-11-16", "day": "2026-11-17T08:30", "bad": "soon" }] }] },
+    "data": {
+      "msgs": [
+        {
+          "events": [
+            {
+              "at": 1763283600,
+              "ms": 1763283600000,
+              "iso": "2026-11-16",
+              "day": "2026-11-17T08:30",
+              "bad": "soon"
+            }
+          ]
+        }
+      ]
+    },
     "expect": [
-      { "element": "table",
-        "columns": [{ "key": "at", "label": "At", "type": "time" }, { "key": "ms", "type": "time" }, { "key": "iso" }, { "key": "day" }, { "key": "bad" }],
-        "rows": [{ "at": "Nov 16 09:00", "ms": "Nov 16 09:00", "iso": "Nov 16 12:00", "day": "Tue", "bad": "soon" }] }
+      {
+        "element": "table",
+        "columns": [
+          {
+            "key": "at",
+            "label": "At",
+            "type": "time"
+          },
+          {
+            "key": "ms",
+            "type": "time"
+          },
+          {
+            "key": "iso"
+          },
+          {
+            "key": "day"
+          },
+          {
+            "key": "bad"
+          }
+        ],
+        "rows": [
+          {
+            "at": "Nov 16 09:00",
+            "ms": "Nov 16 09:00",
+            "iso": "Nov 16 12:00",
+            "day": "Tue",
+            "bad": "soon"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "a badge column toned by its values",
+    "layout": [
+      {
+        "element": "table",
+        "rows": "pcs",
+        "columns": [
+          {
+            "key": "name"
+          },
+          {
+            "key": "state",
+            "type": "badge",
+            "map": {
+              "on": "On",
+              "off": "Off",
+              "*": "Unknown"
+            },
+            "tones": {
+              "on": "good",
+              "off": "bad",
+              "*": "neutral"
+            }
+          }
+        ]
+      }
+    ],
+    "data": {
+      "msgs": [
+        {
+          "pcs": [
+            {
+              "name": "desk",
+              "state": "on"
+            },
+            {
+              "name": "nas",
+              "state": "off"
+            },
+            {
+              "name": "tv",
+              "state": "asleep"
+            }
+          ]
+        }
+      ]
+    },
+    "expect": [
+      {
+        "element": "table",
+        "columns": [
+          {
+            "key": "name"
+          },
+          {
+            "key": "state",
+            "type": "badge",
+            "tones": {
+              "On": "good",
+              "Off": "bad",
+              "Unknown": "neutral"
+            }
+          }
+        ],
+        "rows": [
+          {
+            "name": "desk",
+            "state": "On"
+          },
+          {
+            "name": "nas",
+            "state": "Off"
+          },
+          {
+            "name": "tv",
+            "state": "Unknown"
+          }
+        ]
+      }
     ]
   }
 ]

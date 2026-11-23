@@ -3,11 +3,12 @@ package unidash
 // The layout conformance suite: each case in testdata/layouts is a layout and a feed's data with the elements it
 // must make. Reports' reading of layouts (moduleElems) is checked here, the browser's (web/layout-data.js) by
 // layout_conformance_test.mjs, which TestLayoutConformanceNode runs, so the two can't drift apart. Buttons, selects
-// and inputs are left out of reports, so the expected elements here are without them.
+// and inputs (and tables' columns of buttons) are left out of reports, so the expected elements here are without them.
 
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -113,7 +114,7 @@ func TestLayoutConformanceNode(t *testing.T) {
 	}
 }
 
-// screenOnly leaves out the elements reports don't draw: buttons, selects and inputs.
+// screenOnly leaves out the elements reports don't draw: buttons, selects and inputs, and tables' columns of buttons.
 func screenOnly(list []any) []any {
 	out := []any{}
 	for _, x := range list {
@@ -122,11 +123,32 @@ func screenOnly(list []any) []any {
 			continue
 		}
 		if items, ok := m["items"].([]any); ok {
-			c := map[string]any{}
-			for k, v := range m {
-				c[k] = v
-			}
+			c := maps.Clone(m)
 			c["items"] = screenOnly(items)
+			x = c
+		}
+		if cols, ok := m["columns"].([]any); ok && optS(m, "element") == "table" {
+			c, keep, drop := maps.Clone(m), []any{}, []string{}
+			for _, col := range cols {
+				if cm, _ := col.(map[string]any); optS(cm, "type") == "buttons" {
+					drop = append(drop, optS(cm, "key"))
+				} else {
+					keep = append(keep, col)
+				}
+			}
+			c["columns"] = keep
+			if list, ok := m["rows"].([]any); ok {
+				rows := []any{}
+				for _, r := range list {
+					rm, _ := r.(map[string]any)
+					rm = maps.Clone(rm)
+					for _, k := range drop {
+						delete(rm, k)
+					}
+					rows = append(rows, rm)
+				}
+				c["rows"] = rows
+			}
 			x = c
 		}
 		out = append(out, x)
@@ -192,7 +214,11 @@ func elemTree(e *elem) map[string]any {
 	case "table":
 		cols := []any{}
 		for _, c := range e.cols {
-			cols = append(cols, map[string]any{"key": c.key, "label": c.label, "unit": c.unit, "type": c.typ})
+			col := map[string]any{"key": c.key, "label": c.label, "unit": c.unit, "type": c.typ}
+			if len(c.tones) > 0 {
+				col["tones"] = c.tones
+			}
+			cols = append(cols, col)
 		}
 		m["columns"], m["rows"] = cols, rows()
 	case "chart":

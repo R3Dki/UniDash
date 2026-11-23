@@ -585,6 +585,9 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 				}
 			}
 		})
+		if to := r.URL.Query().Get("feed"); to != "" { // a table row's button
+			feed = to
+		}
 		if s.cacheFor(feed, v("action")) > 0 {
 			return "", "" // a query (it declares cache: it only reads), run on every refresh of a panel
 		}

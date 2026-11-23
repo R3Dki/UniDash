@@ -102,8 +102,10 @@ func usage() {
   unidash api METHOD PATH [BODY] inside a module: one API request with $UNIDASH_URL and $UNIDASH_TOKEN
                  (never on a command line); BODY - is stdin. Prints the answer; exits 0 for 2xx,
                  3, 4 or 5 for 3xx, 4xx or 5xx, 1 without an answer
-  unidash watch FEED...          inside a module: prints the feeds' data as it arrives, one
-                 JSON line each ({"f":feed,"d":data}), like desk/system or */logs
+  unidash watch [-tick SECONDS] FEED...
+                 inside a module: prints the feeds' data as it arrives, one JSON line each
+                 ({"f":feed,"d":data}), like desk/system or */logs; -tick (1 to 3600) adds
+                 {"tick":<unix seconds>} that often, also while reconnecting
   unidash schedule               the scheduler module's engine: runs the rules in $SETTING_RULES
   unidash tail [-state DIR] [-multiline REGEX] [-from end|start] GLOB...
                  inside a log module: follows files, through rotation, as log entries

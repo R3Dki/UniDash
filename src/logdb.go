@@ -580,7 +580,9 @@ func (db *logDB) rows(module string, msg []byte) ([]record, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, record{td, args})
+		if slices.ContainsFunc(args[2:], func(v any) bool { return v != nil }) { // one with none of its columns keeps nothing
+			out = append(out, record{td, args})
+		}
 	} else if len(from) == 0 {
 		return nil, errors.New(`no table for this message: name one in its "table" key`)
 	}

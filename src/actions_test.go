@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -204,6 +205,30 @@ func TestActionArgsAndRole(t *testing.T) {
 	// A widget's action takes arguments too, and data comes back as JSON.
 	if code, body := g.call("POST", "/api/dashboards/d/widgets/a/actions/data", "sess", args); code != 200 || strings.TrimSpace(body) != `{"mac":"aa:bb:cc:dd:ee:ff","role":"agent"}` {
 		t.Errorf("widget action with data: %d %q", code, body)
+	}
+
+	// A table row's button presses on another feed of the widget's module (?feed=), audited there; never another
+	// module's.
+	if code, body := g.call("POST", "/api/dashboards/d/widgets/a/actions/show?feed=server/p", "sess", args); code != 200 || !strings.Contains(body, "show role=server") {
+		t.Errorf("widget action on another feed of its module: %d %q", code, body)
+	}
+	if code, _ := g.call("POST", "/api/dashboards/d/widgets/a/actions/show?feed=pc/agent", "sess", args); code != 404 {
+		t.Errorf("widget action on another module's feed: %d", code)
+	}
+	if e := g.s.auditEntries(10, "1"); !slices.ContainsFunc(e, func(e auditEntry) bool { return e.OK && strings.HasPrefix(e.What, "Pressed Show on server/p") }) {
+		t.Errorf("the press on the row's feed isn't in the audit log: %+v", e)
+	}
+
+	// A visitor of a public dashboard with its buttons open presses its widgets' own, never a row's other feed.
+	g.s.st.update(func(st *State) error {
+		st.Dashboards["d"].Public, st.Dashboards["d"].OpenControls = true, true
+		return nil
+	})
+	if code, _ := g.call("POST", "/api/dashboards/d/widgets/a/actions/show?feed=server/p", "", ""); code != 404 {
+		t.Errorf("a visitor pressed a row's button on another feed: %d", code)
+	}
+	if code, body := g.call("GET", "/api/dashboards/d", "", ""); code != 200 || !strings.Contains(body, `"guest":true`) {
+		t.Errorf("a visitor's dashboard doesn't say so: %d %.200s", code, body)
 	}
 
 	// The agent checks arguments again, whatever the server sends.

@@ -271,7 +271,7 @@ func init() {
 		unique columns item parts series type stacked min max zones warn bad curve legend labels labelFormat x xFormat
 		source n height size muted format digits decimals align color colors gradient log mono striped weight axis
 		rightUnit states marks annotations buckets pointColor start end from to schedule at lat lon key name icon trend
-		steps values gap style action args confirm options placeholder arg kind small where`) {
+		steps values gap style action args confirm options placeholder arg kind small where feed`) {
 		layoutOptions[k] = true
 	}
 }
@@ -396,6 +396,23 @@ func layoutRefs(el map[string]any, report func(path, rows string, hist bool)) {
 				fn(k, in, false)
 			}
 		})
+		rowButtons(el, func(_ string, b map[string]any) { // they read the row
+			for _, k := range []string{"label", "confirm", "feed"} {
+				tpl(optS(b, k), in)
+			}
+			args, _ := b["args"].(map[string]any)
+			for _, k := range slices.Sorted(maps.Keys(args)) {
+				s, _ := args[k].(string)
+				tpl(s, in)
+			}
+			w, _ := b["when"].(map[string]any)
+			for _, p := range slices.Sorted(maps.Keys(w)) {
+				fn(p, in, false)
+			}
+			if s := optS(b, "when"); s != "" {
+				fn(s, in, false)
+			}
+		})
 	case "list":
 		item, _ := el["item"].(map[string]any)
 		for _, v := range item {
@@ -476,11 +493,15 @@ func layoutIssues(list []map[string]any, key string, m *Manifest, decls []Widget
 		if !layoutElements[name] && !interactiveElements[name] {
 			return false // check says so
 		}
-		for _, opt := range slices.Sorted(maps.Keys(el)) {
-			if !layoutOptions[opt] {
-				add(true, "module.json", k+"."+opt, "isn't an option layout elements take: a typo?")
+		typos := func(at string, el map[string]any) {
+			for _, opt := range slices.Sorted(maps.Keys(el)) {
+				if !layoutOptions[opt] {
+					add(true, "module.json", at+"."+opt, "isn't an option layout elements take: a typo?")
+				}
 			}
 		}
+		typos(k, el)
+		rowButtons(el, func(bk string, b map[string]any) { typos(k+bk, b) })
 		optRefs(el, k, m, decls, add)
 		layoutRefs(el, func(path, rows string, hist bool) {
 			switch {

@@ -2,6 +2,7 @@ package unidash
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"image/png"
 	"net/http"
@@ -137,6 +138,36 @@ func TestModuleCheckBroken(t *testing.T) {
 		t.Error("a button for no action loaded")
 	}
 
+	// a table's buttons, each row's: the module's actions, on a feed of it or {path}s making one, their options and
+	// the row's paths checked
+	rows := writeModule(t, dir, "rows", `{"api": 1, "actions": [{"name": "on", "label": "On"}], "options": [{"key": "buttons", "options": ["on"], "multiple": true}],
+		"layout": [{"element": "table", "rows": "pcs", "columns": [{"key": "name"}, {"label": "", "buttons": [
+			{"label": "On {name}", "action": "on", "feed": "{feed}", "confirm": "On {name}?", "args": {"pc": "{name}"}, "when": {"opt.buttons": "on", "state": "off"}},
+			{"action": "on", "feed": "{agent}/power"}, {"action": "on", "feed": "desk/power"},
+			{"action": "off", "feed": "*/power", "lable": "x", "args": {"x": "{a..b}"}, "when": {"opt.gone": 1}}]},
+			{"label": "", "buttons": {"action": "on"}}]}]}`)
+	_, issues = checkModule(rows, true)
+	for _, want := range []struct {
+		key, what string
+		warn      bool
+	}{
+		{"layout[0].columns[1].buttons[3].action", `"off" isn't one of the module's actions`, false},
+		{"layout[0].columns[1].buttons[3].feed", "is a feed of the module", false},
+		{"layout[0].columns[2].buttons", "is a list of buttons", false},
+		{"layout[0].columns[1].buttons[3].lable", "isn't an option", true},
+		{"layout[0]", `"a..b" isn't a path`, true},
+		{"layout[0]", "reads opt.gone", true},
+	} {
+		if !has(issues, "module.json", want.key, want.what, want.warn) {
+			t.Errorf("rows: no %s %q (warn %v) in:\n%v", want.key, want.what, want.warn, issues)
+		}
+	}
+	for _, is := range issues {
+		if strings.Contains(is.Key, "buttons[0]") || strings.Contains(is.Key, "buttons[1]") || strings.Contains(is.Key, "buttons[2]") || strings.Contains(is.Msg, "opt.buttons") {
+			t.Errorf("rows: a good button: %v", is)
+		}
+	}
+
 	// module.sig: checked when it's there
 	signed := writeModule(t, dir, "signed", `{"api": 1, "name": "Signed", "version": "1", "capabilities": ["read"]}`)
 	_, priv := publisherKey(t)
@@ -249,14 +280,12 @@ func TestModuleTestShipped(t *testing.T) {
 		t.Errorf("no PDF: %v", err)
 	}
 
-	dir = shippedCopy(t, "power")
-	os.WriteFile(filepath.Join(dir, "test.json"), []byte(`{"cases": [
-		{"name": "on", "role": "agent", "expect": {"values": {"online": true}, "fields": ["ips"]}},
-		{"name": "asks the agent's feed", "settings": {"agent": "pc"}, "expect": {"values": {"online": false}}},
-		{"name": "can't wake itself", "role": "agent", "action": "wake", "expect": {"error": "can't wake itself"}},
-		{"name": "bad mac", "role": "agent", "action": "check", "args": {"mac": "nope"}, "expect": {"error": "bad MAC"}}
-	]}`), 0o644)
-	if ok, out := testIn(t, dir, testOpts{role: "agent", dur: 2 * time.Second}); !ok || strings.Count(out, "\nok    ") != 4 {
+	dir = shippedCopy(t, "power") // its own test.json: actions that fail before doing anything, and what it prints
+	var cases struct{ Cases []json.RawMessage }
+	if b, err := os.ReadFile(filepath.Join(dir, "test.json")); err != nil || json.Unmarshal(b, &cases) != nil || len(cases.Cases) == 0 {
+		t.Fatalf("power's test.json: %v", err)
+	}
+	if ok, out := testIn(t, dir, testOpts{role: "agent", dur: 2 * time.Second}); !ok || strings.Count(out, "\nok    ") != len(cases.Cases) {
 		t.Fatalf("power:\n%s", out)
 	}
 	os.WriteFile(filepath.Join(dir, "test.json"), []byte(`{"cases": [{"name": "wrong", "role": "agent", "for": "2s", "expect": {"values": {"online": false}}}]}`), 0o644)

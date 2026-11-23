@@ -477,8 +477,8 @@ func TestHistoryFromArrays(t *testing.T) {
 		t.Errorf("an element of the wrong type: %v", err)
 	}
 	many := `{"filesystems":[` + strings.Repeat(`{"mount":"x","used":1},`, maxRowsPerTable) + `{"mount":"y","used":1}]}`
-	if recs, _ := s.hub.db.Load().rows("system", []byte(many)); len(recs) != 1+maxRowsPerTable {
-		t.Errorf("%d rows of a message with %d elements, want the main one and %d", len(recs), maxRowsPerTable+1, maxRowsPerTable)
+	if recs, _ := s.hub.db.Load().rows("system", []byte(many)); len(recs) != maxRowsPerTable { // none of the main table's columns: no row there
+		t.Errorf("%d rows of a message with %d elements, want %d", len(recs), maxRowsPerTable+1, maxRowsPerTable)
 	}
 	if err := s.compactHistory(now - 5*day); err != nil { // the first two are compressed, the last stays raw
 		t.Fatal(err)

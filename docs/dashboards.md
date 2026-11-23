@@ -235,8 +235,9 @@ Who sees a dashboard depends on the user and the dashboard (the README's
   visitors, until someone saves it again. A dashboard from a provisioning file counts as a server admin's. Visitors
   press only the buttons a widget shows, as the module made them, never a hidden action and without choices of
   their own: a widget that passes something to its button (like the scheduler's rule) works only for people logged
-  in. An *agent* variable lets visitors pick any of the organization's agents. Visitors aren't told who owns or
-  saved it.
+  in. An *agent* variable lets visitors pick any of the organization's agents. A table's row buttons that press on
+  another feed than the widget's (like the power module's list of PCs) don't show for visitors, and the server
+  refuses them: open buttons are the widgets' own. Visitors aren't told who owns or saved it.
 - Within a dashboard, each user only sees the widgets of modules they're allowed, and only the buttons they may press.
   Nobody can add a widget of a feed they may not see, by editing, importing or a library widget.
 

@@ -6,6 +6,7 @@ package unidash
 import (
 	"bufio"
 	"context"
+	"flag"
 	"fmt"
 	"io"
 	"log"
@@ -15,6 +16,7 @@ import (
 	"os/signal"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -99,7 +101,10 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 // reconnects when the connection drops (starting again with each feed's current data). It's for
 // module scripts: it reads $UNIDASH_URL and $UNIDASH_TOKEN.
 func watchCmd(args []string) {
-	if len(args) == 0 {
+	flags := flag.NewFlagSet("watch", flag.ExitOnError)
+	tick := flags.Int("tick", 0, `also print {"tick":<unix seconds>} every so many seconds (1 to 3600), while reconnecting too`)
+	flags.Parse(args)
+	if flags.NArg() == 0 || *tick < 0 || *tick > 3600 {
 		usage()
 	}
 	base, token := os.Getenv("UNIDASH_URL"), os.Getenv("UNIDASH_TOKEN")
@@ -108,12 +113,43 @@ func watchCmd(args []string) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	u := base + "/api/stream?feeds=" + url.QueryEscape(strings.Join(args, ","))
-	out := bufio.NewWriter(os.Stdout)
+	watch(ctx, base+"/api/stream?feeds="+url.QueryEscape(strings.Join(flags.Args(), ",")), token, time.Duration(*tick)*time.Second, os.Stdout)
+}
+
+// watch follows the stream at u onto w until ctx ends, again after each drop, with a {"tick":<unix seconds>} line
+// every tick (none for 0), so a script reading it can time out without a second process.
+func watch(ctx context.Context, u, token string, tick time.Duration, w io.Writer) {
+	var mu sync.Mutex
+	out := bufio.NewWriter(w)
+	emit := func(line []byte) { // whole lines, the stream's and the ticks', never mixed
+		mu.Lock()
+		defer mu.Unlock()
+		out.Write(line)
+		out.WriteByte('\n')
+		if err := out.Flush(); err != nil {
+			os.Exit(0) // whoever read stdout is gone
+		}
+	}
+	if tick > 0 {
+		var wg sync.WaitGroup
+		defer wg.Wait()
+		t := time.NewTicker(tick)
+		defer t.Stop()
+		wg.Go(func() {
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case now := <-t.C:
+					emit(fmt.Appendf(nil, `{"tick":%d}`, now.Unix()))
+				}
+			}
+		})
+	}
 	delay := time.Second
 	for ctx.Err() == nil {
 		start := time.Now()
-		err := follow(ctx, u, token, out)
+		err := follow(ctx, u, token, emit)
 		if ctx.Err() != nil {
 			return
 		}
@@ -129,7 +165,7 @@ func watchCmd(args []string) {
 	}
 }
 
-func follow(ctx context.Context, u, token string, out *bufio.Writer) error {
+func follow(ctx context.Context, u, token string, emit func(line []byte)) error {
 	req, _ := http.NewRequestWithContext(ctx, "GET", u, nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := http.DefaultClient.Do(req)
@@ -151,11 +187,7 @@ func follow(ctx context.Context, u, token string, out *bufio.Writer) error {
 		if len(sc.Bytes()) == 0 {
 			continue // heartbeat
 		}
-		out.Write(sc.Bytes())
-		out.WriteByte('\n')
-		if err := out.Flush(); err != nil {
-			os.Exit(0) // whoever read stdout is gone
-		}
+		emit(sc.Bytes())
 	}
 	if err := sc.Err(); err != nil {
 		return err
