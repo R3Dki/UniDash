@@ -12,6 +12,7 @@
 import * as ui from './ui.js';
 import { modData, build, shows, msgTime, toNum, fmtVal, optList, historyKeys, recordTables, CONTAINERS, INTERACTIVE } from './layout-data.js';
 import { netElement } from './ui-netedit.js';
+import { openForm } from './ui-form.js';
 
 const HISTORY = new Set(['chart', 'sparkline', 'statusHistory', 'histogram']);
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -229,6 +230,7 @@ const may = (ctx, name) => !!ctx.canControl && ctx.manifest?.actions?.some(a => 
 // source's the server checks. Others are left out, said once on the console.
 const refused = new Set();
 function pressable(ctx, b) {
+  if (b.form != null || b.remove != null) return !!writes(ctx, b) && (b.feed == null || b.feed === ctx.feed); // a form's or a delete's: who may write its table
   const f = b.feed;
   if (!may(ctx, b.action)) return false;
   if (f == null || f === ctx.feed) return true;
@@ -239,6 +241,12 @@ function pressable(ctx, b) {
   refused.add(f);
   return false;
 }
+
+// writes is the records table a form's or a delete's button writes, when the viewer may write it.
+const writes = (ctx, b) => {
+  const t = b.remove != null ? String(b.remove) : ctx.manifest?.forms?.[b.form]?.table;
+  return t && ctx.records?.canWrite?.(t) ? t : '';
+};
 
 // slot is one element of a layout where it stands on the page: update(md) draws it again when its data changed, in
 // place when only its values did, and leaves a placeholder while its "when" is false. forms are the inputs of the
@@ -254,7 +262,9 @@ function slot(spec, env, forms) {
     const inner = [...forms, new Map()];
     const kids = (Array.isArray(spec.items) ? spec.items : []).filter(isObj).map(k => slot(k, env, inner));
     const els = kids.map(k => k.node);
-    const box = spec.element === 'grid' ? ui.grid(+spec.n || 2, ...els) : ui[spec.element](...spec.gap != null ? [{ gap: spec.gap }] : [], ...els);
+    const box = spec.element === 'grid' ? ui.grid(+spec.n || 2, ...els)
+      : spec.element === 'tabs' ? ui.tabs(kids.map((k, i) => ({ label: String(spec.items.filter(isObj)[i].label ?? `Tab ${i + 1}`), value: i, content: ui.col(k.node) }))) // a page holds its element, which swaps in place
+      : ui[spec.element](...spec.gap != null ? [{ gap: spec.gap }] : [], ...els);
     s.update = md => {
       const on = shows(spec, md);
       if (on) kids.forEach(k => k.update(md));
@@ -265,7 +275,7 @@ function slot(spec, env, forms) {
   let last = null, key;
   s.update = md => {
     let n = build(spec, md);
-    if (INTERACTIVE.has(n?.element) && !(ctx.canControl && (n.element !== 'button' || pressable(ctx, n)))) n = null; // only for viewers who may press
+    if (INTERACTIVE.has(n?.element) && !(n.element === 'button' ? pressable(ctx, n) : ctx.canControl)) n = null; // only for viewers who may press
     const k = JSON.stringify(n);
     if (k === key && n?.element !== 'network') return; // a network reads the data again with its records' rows: what it shows may change all the same
     key = k;
@@ -321,14 +331,14 @@ const columnsOf = n => n.columns.map(c => ({
 // rowButtons draws the buttons in a table's rows, those the viewer may press, keeping each row's while they'd show
 // the same, so one being pressed stays busy as messages come.
 function rowButtons(n, env, forms) {
-  const keys = n.columns.filter(c => c.type === 'buttons').map(c => c.key);
+  const keys = n.columns.filter(c => c.type === 'buttons').map(c => c.key), menus = new Set(n.columns.filter(c => c.menu).map(c => c.key));
   let kept = new Map(); // what a row's buttons show → their elements
   return rows => {
     const next = new Map(), out = rows.map(r => {
       const row = { ...r };
       for (const k of keys) {
         const list = (r[k] || []).filter(b => pressable(env.ctx, b)), key = JSON.stringify(list);
-        row[k] = kept.get(key)?.pop() || (list.length ? ui.row(...list.map(b => KINDS.button.make(b, null, env, forms))) : '');
+        row[k] = kept.get(key)?.pop() || (!list.length ? '' : menus.has(k) ? menuOf(list, env, forms) : ui.row(...list.map(b => KINDS.button.make(b, null, env, forms))));
         next.set(key, [...next.get(key) || [], row[k]]);
       }
       return row;
@@ -336,6 +346,12 @@ function rowButtons(n, env, forms) {
     kept = next;
     return out;
   };
+}
+
+// menuOf is a row's buttons in a ⋯ menu (a column with menu: true): each item presses its button.
+function menuOf(list, env, forms) {
+  const els = list.map(b => KINDS.button.make(b, null, env, forms));
+  return ui.menu('', list.map((b, i) => ({ label: els[i].lastChild.textContent, icon: b.icon, danger: b.tone === 'bad', onclick: () => els[i].click() })), { small: true });
 }
 
 // input is a select or an input: its value feeds the buttons of the rows, columns and grids it's in. It follows its
@@ -413,7 +429,32 @@ const KINDS = {
   empty: { make: n => ui.empty(n.text || 'Nothing to show') },
   // A button presses one of the module's actions with its args, and the values of the inputs beside it.
   button: {
-    make: (n, spec, { ctx }, forms) => {
+    make: (n, spec, env, forms) => n.form != null || n.remove != null ? KINDS.button.records(n, env) : KINDS.button.press(n, env, forms),
+    // A form's button opens it on a row (its key, a copy of another's, or a new one, with values); a delete's deletes one.
+    records: (n, { ctx }) => {
+      let cur = n;
+      const text = m => m.label || (m.remove != null ? 'Delete' : ctx.manifest.forms[m.form]?.title || 'Edit');
+      const b = ui.button(text(n), async () => {
+        const table = writes(ctx, cur), rt = ctx.manifest.records?.[table], keyCol = rt?.key || 'id';
+        if (!table) return;
+        try {
+          if (cur.remove != null) {
+            if (!confirm(typeof cur.confirm === 'string' ? cur.confirm : `${text(cur)}?`)) return;
+            await ctx.records.remove(table, String(cur.key ?? ''));
+            return;
+          }
+          await openForm(ctx.manifest.forms[cur.form], { key: cur.key, copy: cur.copy, values: cur.values, records: ctx.records, keyCol, title: cur.title, user: ctx.user, feed: ctx.feed });
+        } catch (err) {
+          ui.toast(err.message, { tone: 'bad' });
+        }
+      }, { kind: cur.kind || { bad: 'danger', accent: 'primary' }[cur.tone], icon: cur.icon, small: cur.small });
+      b.follow = m => {
+        cur = m;
+        b.lastChild.textContent = text(m);
+      };
+      return b;
+    },
+    press: (n, { ctx }, forms) => {
       const a = ctx.manifest.actions.find(x => x.name === n.action), form = forms.at(-1), text = m => m.label || a.label || m.action;
       let cur = n;
       const b = ui.button(text(n), () => {
@@ -427,7 +468,7 @@ const KINDS = {
       };
       return b;
     },
-    live: ['label', 'args'], set: (el, n) => void el.follow(n),
+    live: ['label', 'args', 'key', 'copy', 'values', 'confirm'], set: (el, n) => void el.follow(n),
   },
   select: {
     make: (n, spec, ctx, forms) => input(n, forms, touch => ui.select(n.options || [], n.value ?? '', touch, { label: n.label, placeholder: n.placeholder })),
@@ -438,4 +479,17 @@ const KINDS = {
     live: ['value'], set: (el, n) => void el.follow(n.value ?? ''),
   },
 };
-KINDS.alertList = KINDS.list;
+// An alert list draws each alert with its state, age, severity and labels, and the buttons the viewer may press.
+KINDS.alertList = {
+  make: (n, spec, env) => {
+    const el = ui.alertList(KINDS.alertList.alerts(n, env), { group: n.group || undefined, empty: n.empty, action: a => a.buttons });
+    el.update = m => el.set(KINDS.alertList.alerts(m, env));
+    return el;
+  },
+  alerts: (n, env) => n.rows.map(r => {
+    const list = (r.buttons || []).filter(b => pressable(env.ctx, b));
+    const labels = n.group === 'rule' ? { ...r.alert.labels, rule: r.alert.name } : r.alert.labels; // grouped by the alert's name
+    return { ...r.alert, labels, buttons: list.length ? ui.row({ gap: 2 }, ...list.map(b => KINDS.button.make(b, null, env, [new Map()]))) : null };
+  }),
+  live: ['rows'], set: (el, n) => void el.update(n),
+};

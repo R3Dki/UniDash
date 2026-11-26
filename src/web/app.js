@@ -789,7 +789,7 @@ function card(w) {
   const el = Object.assign(document.createElement(tag), {
     feed, module: w.module, kind: kind.name || '', manifest: { ...mod, actions: mod.actions?.filter(a => !a.hidden) }, canControl: cur.d.canControl, guest: !!cur.d.guest, dashboard: cur.d.slug, // hidden actions get no button
     act: (a, args, to) => runAction(w, a, args, to), refresh: () => refreshWidget(w), size: { w: w.w, h: w.h, width: 0, height: 0 }, cardId: w.id, // a viewer's choices are kept by it
-    records: feed && w.feed !== 'query' && !feed.startsWith('*/') ? recordsClient(feed, w.module) : undefined,
+    records: feed && w.feed !== 'query' && !feed.startsWith('*/') ? recordsClient(feed, w.module) : undefined, user: me.user || '', // forms fill {user} with it
     options: structuredClone(w.options || {}), range: { ...cur.range }, vars: { ...cur.vars },
   });
   const status = h('p', { class: 'status' }, tag === 'w-json' && w.feed === 'query' ? 'The query panel isn’t installed on this server.'
@@ -848,6 +848,7 @@ function recordsClient(feed, module) {
         after = page.next;
       }
     },
+    get: (table, key) => api(path(table, key)), // the row, or an error with status 404
     put: (table, key, cols) => api(path(table, key), { method: 'PUT', body: cols }),
     async remove(table, key) { await api(path(table, key), { method: 'DELETE' }); },
     batch: (table, { upsert = [], delete: keys = [] } = {}) => api(path(table), { method: 'POST', body: { upsert, delete: keys } }),

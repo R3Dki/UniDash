@@ -88,8 +88,8 @@ burn faster than a factor, so a spike that's over doesn't fire and a real one fi
 
 They're query rules of the [scheduler](../README.md#the-scheduler) source the SLO names (*Run by*), with ids
 `slo-<id>-fast`, `slo-<id>-medium` and `slo-<id>-slow`. UniDash adds them to the rules that source starts with: they
-aren't saved in its *Rules* setting, the scheduler's editor doesn't change them, and saving the SLO starts the
-scheduler again with them (it keeps its alerts' states). They show in the scheduler's widget and its *Alerts* widget
+aren't among its records, the scheduler's widget doesn't edit them, and saving the SLO starts the scheduler again with
+them (it keeps its alerts' states). They show in the scheduler's widget and its *Alerts* widget
 like any rule, and fire, resolve, repeat and stay silent the same way. Their series carry the label `slo=<id>`, and
 like every alert `rule` and `severity`, for routes and silences:
 

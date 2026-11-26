@@ -833,7 +833,7 @@ func (s *Server) putSLO(w http.ResponseWriter, r *http.Request) {
 			in.Prov = old.Prov
 		}
 		in.Org = orgTag(org)
-		if err := sloFits(st, id, &in, old); err != nil {
+		if err := sloFits(st, id, &in, old, s.schedRuleRows); err != nil {
 			return err
 		}
 		if st.SLOs == nil {
@@ -852,7 +852,7 @@ func (s *Server) putSLO(w http.ResponseWriter, r *http.Request) {
 
 // sloFits checks what an SLO names against the state: its recording rules and scheduler source, and the
 // organization's limit of alert rules. The caller holds the store's lock.
-func sloFits(st *State, id string, o, old *SLO) error {
+func sloFits(st *State, id string, o, old *SLO, rows func(string) int) error {
 	org := orgID(o.Org)
 	if o.GoodRule != "" {
 		for _, name := range []string{o.GoodRule, o.TotalRule} {
@@ -869,7 +869,7 @@ func sloFits(st *State, id string, o, old *SLO) error {
 		if _, err := withSLORules(src.Settings["rules"], o.alertRules(id)); err != nil {
 			return fmt.Errorf("alerts: source %s: %w", a.Source, err)
 		}
-		if lim := orgByID(st, org).Limits.AlertRules; lim > 0 && (old == nil || old.Alerts == nil) && alertRules(st, org)+len(burnAlerts) > lim {
+		if lim := orgByID(st, org).Limits.AlertRules; lim > 0 && (old == nil || old.Alerts == nil) && alertRules(st, org, rows)+len(burnAlerts) > lim {
 			return overLimit("the organization's", "alert rules", int64(lim))
 		}
 	}

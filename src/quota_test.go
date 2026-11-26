@@ -86,17 +86,17 @@ func TestQuotaCounts(t *testing.T) {
 		return nil
 	})
 	s.st.view(func(st *State) {
-		if n := alertRules(st, 2); n != 2 {
+		if n := alertRules(st, 2, nil); n != 2 {
 			t.Errorf("organization 2's alert rules: %d", n)
 		}
 		more := &Instance{Module: "scheduler", Settings: map[string]string{"rules": `[` + fmt.Sprintf(rule, "c") + `]`}}
-		if err := alertRulesQuota(st, 2, "sched2", more); err == nil || !strings.Contains(err.Error(), "limit of 2 alert rules") {
+		if err := alertRulesQuota(st, 2, "sched2", more, nil); err == nil || !strings.Contains(err.Error(), "limit of 2 alert rules") {
 			t.Errorf("a third alert rule: %v", err)
 		}
-		if err := alertRulesQuota(st, 2, "sched", &Instance{Module: "scheduler", Settings: map[string]string{"rules": two}}); err != nil {
+		if err := alertRulesQuota(st, 2, "sched", &Instance{Module: "scheduler", Settings: map[string]string{"rules": two}}, nil); err != nil {
 			t.Errorf("saving the same two again: %v", err)
 		}
-		if err := alertRulesQuota(st, 1, "sched2", more); err != nil {
+		if err := alertRulesQuota(st, 1, "sched2", more, nil); err != nil {
 			t.Errorf("organization 1 has no limit: %v", err)
 		}
 	})

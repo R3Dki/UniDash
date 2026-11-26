@@ -157,7 +157,7 @@ func TestSLOAPI(t *testing.T) {
 			t.Errorf("took %s: %d", bad, code)
 		}
 	}
-	before := alertRules(s.st.s, 1)
+	before := alertRules(s.st.s, 1, nil)
 	if code, body := do("PUT", "/api/slos/api", "sess", slo); code != 204 {
 		t.Fatalf("put: %d %s", code, body)
 	}
@@ -175,7 +175,7 @@ func TestSLOAPI(t *testing.T) {
 	if code, body := do("GET", "/api/slos/api", "ann", ""); code != 200 || !strings.Contains(body, `"target":99.9`) {
 		t.Errorf("get: %d %s", code, body)
 	}
-	if n := alertRules(s.st.s, 1); n != before+3 {
+	if n := alertRules(s.st.s, 1, nil); n != before+3 {
 		t.Errorf("alert rules counted: %d", n)
 	}
 	if code, _ := do("DELETE", "/api/slos/api", "sess", ""); code != 204 {

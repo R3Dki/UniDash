@@ -339,6 +339,18 @@ func timeText(ms int64, span, step float64, loc *time.Location) string {
 
 // ---- sizes and layout
 
+// tabPages are a tabs element on paper: each page under its tab's name, one after another.
+func tabPages(e *elem) []*elem {
+	var out []*elem
+	for _, k := range e.kids {
+		if l := optS(k.o, "label"); l != "" {
+			out = append(out, &elem{kind: "label", o: map[string]any{"text": l}})
+		}
+		out = append(out, k)
+	}
+	return out
+}
+
 // fills says whether an element takes a share of the free height, like ui.js's height: 'fill'.
 func fills(e *elem) bool {
 	if _, ok := optF(e.o, "height"); ok {
@@ -351,7 +363,7 @@ func fills(e *elem) bool {
 		return true
 	case "row", "grid":
 		return slices.ContainsFunc(e.kids, fills)
-	case "col":
+	case "col", "tabs":
 		return slices.ContainsFunc(e.kids, fills)
 	}
 	return false
@@ -412,6 +424,8 @@ func (d *dc) natural(e *elem, w float64) float64 {
 			h += d.natural(k, w) + float64(min(i, 1))*8
 		}
 		return h
+	case "tabs":
+		return d.natural(&elem{kind: "col", o: map[string]any{}, kids: tabPages(e)}, w)
 	case "grid":
 		n := int(max(1, optOr(e.o, "n", 2)))
 		h := 0.0
@@ -550,6 +564,8 @@ func (d *dc) draw(e *elem, b rect) {
 		}
 	case "col":
 		d.stack(b, e.kids, 8)
+	case "tabs":
+		d.stack(b, tabPages(e), 8)
 	case "panelGrid": // a query panel's stats or gauges: tiles sharing the box, as many across as its shape suits
 		n := len(e.kids)
 		if n == 0 {

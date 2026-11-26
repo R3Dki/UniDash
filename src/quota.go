@@ -480,12 +480,16 @@ func usersQuota(st *State, org int) error {
 	return nil
 }
 
-// alertRules counts the rules of an organization's scheduler sources.
-func alertRules(st *State, org int) (n int) {
-	for _, in := range st.Instances {
+// alertRules counts the rules of an organization's scheduler sources: those in a rules setting, and the rows of its
+// records' rules table, which rows counts for a source's feed (Server.schedRuleRows; nil counts none).
+func alertRules(st *State, org int, rows func(feed string) int) (n int) {
+	for name, in := range st.Instances {
 		if in.Module == "scheduler" && orgID(in.Org) == org {
 			if rules, err := parseRules(in.Settings["rules"], time.UTC); err == nil {
 				n += len(rules)
+			}
+			if rows != nil {
+				n += rows("server/" + name)
 			}
 		}
 	}
@@ -494,13 +498,13 @@ func alertRules(st *State, org int) (n int) {
 
 // alertRulesQuota says whether org may have its scheduler sources' rules with in as source name, in place of
 // what that source has now.
-func alertRulesQuota(st *State, org int, name string, in *Instance) error {
+func alertRulesQuota(st *State, org int, name string, in *Instance, rows func(string) int) error {
 	lim := orgByID(st, org).Limits.AlertRules
 	if lim <= 0 || in.Module != "scheduler" {
 		return nil
 	}
 	rules, _ := parseRules(in.Settings["rules"], time.UTC)
-	n := alertRules(st, org) + len(rules)
+	n := alertRules(st, org, rows) + len(rules)
 	if old := st.Instances[name]; old != nil && orgID(old.Org) == org && old.Module == "scheduler" {
 		was, _ := parseRules(old.Settings["rules"], time.UTC)
 		n -= len(was)
@@ -518,7 +522,7 @@ func (s *Server) orgUsage(org int) Usage {
 	s.st.view(func(st *State) {
 		u.Dashboards = countOrg(st.Dashboards, org, func(d *Dashboard) int { return d.Org })
 		u.Agents = countOrg(st.Agents, org, func(a *AgentInfo) int { return a.Org })
-		u.AlertRules = alertRules(st, org)
+		u.AlertRules = alertRules(st, org, s.schedRuleRows)
 		for _, x := range st.Users {
 			if membershipOf(x, org) != nil {
 				u.Users++

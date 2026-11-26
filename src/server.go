@@ -219,7 +219,20 @@ func (s *Server) startRunner(name string, inst *Instance) {
 		log.Printf("source %s: module %s can't run: %s", name, m.ID, why)
 		return
 	}
-	r := newRunner(m, m.env(s.sourceEnv(name), s.sourceSettings(name, inst)), func() int { return s.rule().MaxMessage },
+	if inst.Module == schedModule && inst.Settings["rules"] != "" { // its rules are records now (schedule_records.go)
+		c := *inst
+		c.Settings = s.schedMigrate(name, inst.Settings, m)
+		inst = &c
+	}
+	env := m.env(s.sourceEnv(name), s.sourceSettings(name, inst))
+	if inst.Module == schedModule && !slices.ContainsFunc(m.Settings, func(x Setting) bool { return x.Key == "rules" }) {
+		s.slo.mu.Lock()
+		if given := s.slo.given[name]; given != "" && given != "null" { // its SLOs' alert rules, with no rules setting to go in
+			env = append(env, "UNIDASH_SLO_RULES="+given)
+		}
+		s.slo.mu.Unlock()
+	}
+	r := newRunner(m, env, func() int { return s.rule().MaxMessage },
 		func(line []byte) { s.hub.publish(f, line) },
 		func(msg string) { s.hub.setStatus(f, false, msg) })
 	if m.Push == "stdin" {
@@ -1661,7 +1674,7 @@ func (s *Server) putInstance(w http.ResponseWriter, r *http.Request) {
 		}
 		// Only server admins allow internal addresses: an organization's admin saving it again takes that back.
 		inst = &Instance{Module: in.Module, Settings: set, RunAs: in.RunAs, Prov: prov, Org: orgTag(org), Internal: in.Internal && u.isServerAdmin(), PushKey: pushKey}
-		if err := alertRulesQuota(st, org, name, inst); err != nil { // quota.go
+		if err := alertRulesQuota(st, org, name, inst, s.schedRuleRows); err != nil { // quota.go
 			return err
 		}
 		if old == nil {

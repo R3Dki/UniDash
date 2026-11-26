@@ -796,6 +796,12 @@ func (s *Server) feedRecords(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "records: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if mod == schedModule && table == "rules" && write { // the organization's limit of alert rules (quota.go)
+		if err := s.schedRulesRoom(r, id, q); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+	}
 	what, changed := serveRecords(w, r, q, write)
 	if note != nil && what != "" {
 		*note = what

@@ -260,6 +260,7 @@ built-in `unidash probe` and `unidash load` do (see [docs/security.md](security.
 | `table`, `tables` | what its history saves; a table `from` an array saves a row per element (see [History tables](#history-tables)) |
 | `history` | `{"key": ["check"]}`: text columns whose values keep points of their own as history is averaged, `disks/name` for one table's (see [Keys](#history-tables)) |
 | `records` | tables of rows that are edited rather than appended, like a network map's devices, each feed with its own (see [Records](#records)) |
+| `forms` | dialogs that edit a row of one of its records tables, field by field, opened by its layouts' buttons (see [Forms](#forms)) |
 | `options`, `choices` | what a card's *Edit* dialog sets, and what each viewer picks, read by its layout as `opt.<key>` (see [Options and choices](#options-and-choices)); also on each of `widgets` |
 | `logs` | its messages are log lines, kept in the log store (see [Log modules](#log-modules)); not with `table` |
 | `traces`, `profiles` | it may print spans and profiles, kept in the log store too (see [Trace and profile modules](#trace-and-profile-modules)); not with `table` |
@@ -629,9 +630,17 @@ alphabetical order; or `value`: a path to an object in the message, its keys in 
 `where` and `each`, above, and `keys`, in [Options and choices](#options-and-choices)), `sparkline`,
 `columns` (`value` and `labels`: paths to arrays), `logs`, `markdown`, `stateTimeline` (`value` and `states`),
 `statusHistory`, `histogram`, `worldMap` (`value`: a path to `{ "IT": 12 }` or to points `[{ lat, lon, value }]`;
-drawn simplified), `flame` (`value`: a path to a flame graph's JSON), `alertList` (`rows`), `network` (below, in
+drawn simplified), `flame` (`value`: a path to a flame graph's JSON), `alertList` (`rows` of alerts, `{ name, state, since, value, severity, labels }`, `group` and `buttons`), `network` (below, in
 [Network maps](#network-maps)), `divider`, `empty`, and `row`, `col` and `grid` (`n` columns) holding more in
-`"items"`.
+`"items"`, and `tabs`, whose `items` are its pages, each one element (a `col` to hold several) named by its `label`,
+one at a time on a dashboard and one after another in a report, each under its name:
+
+```json
+{ "element": "tabs", "items": [
+  { "element": "table", "label": "Rules", "rows": "rules", "columns": [{ "key": "name", "label": "Rule" }] },
+  { "element": "col", "label": "History ({count})", "items": [{ "element": "table", "rows": "history" }] }
+] }
+```
 
 **Buttons and inputs** are drawn only on dashboards; reports leave them out, and tables their columns of buttons.
 
@@ -653,6 +662,8 @@ drawn simplified), `flame` (`value`: a path to a flame graph's JSON), `alertList
   they're at its top), under that name; a button's own `args` win. `"value"` is a path they start from and follow
   until the viewer changes them, like the current mode; `label` shows above them. They show only to viewers who may
   press buttons.
+- A `button` with `form` or `remove` edits the module's records instead: it opens one of its [forms](#forms) on a
+  row, or deletes a row, for viewers who may write that table.
 - A `table` of objects can have a column of buttons, `{ "label": "", "buttons": [...] }`: each row's, read from the
   row, so `{path}` in their `label`, `args` and `confirm` and the paths in their `when` are the row's (`opt.<key>`
   is still the widget's options and choices). A button's `"feed"` presses its action on that feed instead of the
@@ -661,7 +672,9 @@ drawn simplified), `flame` (`value`: a path to a flame graph's JSON), `alertList
   permissions and audit log of that feed. On a dashboard the rows follow the messages; a row's buttons are drawn
   again only when what they show changes, so one being pressed stays busy. `unidash module check` checks them as
   other buttons: their actions, their options, the row's paths, and that `feed` is a feed's id or `{path}`s making
-  one. A module with a server source per PC and one listing them all, with an option of which buttons to show:
+  one. With `"menu": true` the column is a ⋯ menu of the row's buttons. An `alertList` takes `"buttons"` too, each
+  alert's, and `"group"`: a label to put the alerts under a heading per value of (`rule` for their names). A module
+  with a server source per PC and one listing them all, with an option of which buttons to show:
 
 ```json
 { "element": "table", "rows": "pcs", "columns": [
@@ -1090,6 +1103,83 @@ in a cluster, they're in PostgreSQL instead, as `unidash_rec/<module>/<table>`, 
 a backup copies them into its `logdb.sqlite`, and restoring it copies them back. Every column but the key holds its
 value as JSON text, which is why a type can change without anything to migrate. `unidash module test` keeps a
 module's records in memory for the run.
+
+## Forms
+
+A **form** edits one row of a [records](#records) table in a dialog, field by field, from what `module.json` says:
+no JavaScript. A layout's button opens it; the table's `write` action says who may (the button shows only to them),
+and the change is in the audit log as any other write.
+
+```json
+"forms": {
+  "silence": { "table": "silences", "title": "Silence", "prefix": "s", "fields": [
+    { "key": "match", "type": "matchers", "label": "Keeps in the notices that match", "required": true },
+    { "key": "until", "type": "datetime", "label": "Until", "default": "now+1h", "presets": ["1h", "4h", "1d"] },
+    { "key": "comment", "type": "text", "label": "Why" },
+    { "key": "by", "type": "text", "label": "By", "default": "{user}" }
+  ] }
+}
+```
+
+```json
+{ "element": "button", "label": "New silence", "form": "silence" }
+{ "element": "button", "label": "Edit", "form": "silence", "key": "{id}" }
+{ "element": "button", "label": "Duplicate", "form": "rule", "copy": "{id}", "values": { "enabled": false, "name": "{name} (copy)" } }
+{ "element": "button", "label": "Silence", "form": "silence", "values": { "match": "{labels}" } }
+{ "element": "button", "label": "Delete", "remove": "silences", "key": "{id}", "confirm": "Delete it?" }
+```
+
+- A button with `form` opens it on the row `key` names (a new row without one, with a key of the form's `prefix`
+  and the time; `copy` starts from another row's values), with `values` over what the row has: a text that's one
+  `{path}` alone takes the value there as it is (an object, a number), like a table row's labels. `remove` deletes
+  the row `key` names from that table, after asking. In a table's rows, or an alert list's, the paths are the row's.
+- The top fields' keys are the table's columns (not its key column); saving writes each, with what's empty left
+  out, and `null` for a field left empty, so it's emptied. `new` gives a new row's values. *JSON* shows the row as
+  JSON, to edit as it is.
+- Each field has a `key` (in an object), a `type`, and `label`, `hint`, `placeholder`, `required` (the form says what
+  it needs before saving, with where it is: *When › Feed*), `default` (`"{user}"` the viewer's name, `"now+1h"` a time
+  an hour from now) and `show` (it shows only while a key of the object it's in is there, `"op"`, or isn't, `"!op"`,
+  or has a value or one of several, `{ "unit": ["day", "week"] }`).
+
+| `type` | edits | |
+|---|---|---|
+| `text` | a text | `lines` (a box of that many), `mono`, `typed` (`true`, `false` and numbers as what they say), `suggestions` |
+| `number` | a number | `min`, `max`, `step`, `unit` |
+| `bool` | `true` or `false` | a switch with its label |
+| `select` | one of `options` (`[value, label]` pairs, or values) | `multi` (a list of them); `from`: `feeds` (filtered by `module`, `server`: server sources only, `buttons`: those with buttons), `actions` (the buttons of the feed in the key `feed` names, beside it), `chains` (on-call's escalation chains), after its own `options` |
+| `time`, `date`, `datetime` | `07:30`, `2026-12-01`, `2026-12-01T07:30` | a datetime's `presets`: `["1h", "1d"]` from now |
+| `duration` | `30s`, `15m`, `2h`, `1d`, `1w` | checked before saving |
+| `days`, `monthDays` | `["mon", "fri"]`, `[1, 15, "last"]` | |
+| `value` | `"<feed> <path>"`: a feed and a path in its latest message | offers the paths it has, and shows the value now |
+| `map` | an object of texts | `keyLabel`, `valueLabel`, `typed` |
+| `matchers` | label matchers, `{"unit": "=~nginx.*"}` | how each matches: `=`, `!=`, `=~` or `!~` |
+| `group` | an object of `fields`; without a `key`, its fields are the object it's in | |
+| `list` | a list of `item` (a field) | `add` (its button's label), `length` (exactly that many), `max`; items move up and down |
+| `choice` | one of `variants`, told apart by the key each sets | below |
+| `ref` | the form's `defs[ref]`: a field that can hold itself, like a condition of conditions | |
+| `json` | any JSON | |
+
+A `choice`'s variants are `{ "key", "label", "field", "fields" }`: the variant whose `key` the object has, with a value
+its `field` takes (a text or an object under the same key make two variants), else the one without a `key` ("none
+of these"). Picking one takes away every variant's keys and gives the new one's its field's default (`value` instead
+makes it a constant, like `"changed": true`); `fields` are more fields beside it, in the same object. A choice with a
+`key` edits the object under it, one without the object it's in. A trigger that's a time, a repeat or a feed:
+
+```json
+{ "key": "when", "type": "choice", "label": "When", "variants": [
+  { "key": "once", "label": "Once", "field": { "type": "datetime", "required": true } },
+  { "key": "every", "label": "Repeat", "field": { "type": "group", "fields": [
+    { "key": "n", "type": "number", "min": 1, "default": 1 },
+    { "key": "unit", "type": "select", "options": ["minute", "hour", "day"], "default": "day" },
+    { "key": "at", "type": "list", "item": { "type": "time" }, "show": { "unit": "day" } }] } },
+  { "key": "data", "label": "When data changes", "field": { "type": "select", "from": "feeds", "required": true },
+    "fields": [{ "key": "again", "type": "duration", "label": "Again every" }] }
+] }
+```
+
+`unidash module check` checks a form: its table and its `write` action, each field's type and what that type needs,
+that its `ref`s are in `defs`, and that its top fields' keys are columns. The scheduler module's forms are a full
+example (rules with nested conditions and lists of actions).
 
 ## Log modules
 

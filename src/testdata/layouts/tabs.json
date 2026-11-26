@@ -1,0 +1,19 @@
+[
+  {
+    "name": "tabs: each tab is an element named by its label, filled from the message; a tab whose when fails is left out",
+    "layout": [
+      { "element": "tabs", "items": [
+        { "element": "col", "label": "Rules ({count})", "items": [{ "element": "text", "text": "{count} rules" }] },
+        { "element": "table", "label": "History", "rows": "history", "columns": [{ "key": "name", "label": "Rule" }] },
+        { "element": "col", "label": "Hidden", "when": "nothing", "items": [{ "element": "text", "text": "never" }] }
+      ] }
+    ],
+    "data": { "msgs": [{ "count": 2, "history": [{ "name": "Lights off" }] }] },
+    "expect": [
+      { "element": "tabs", "items": [
+        { "element": "col", "label": "Rules (2)", "items": [{ "element": "text", "text": "2 rules" }] },
+        { "element": "table", "label": "History", "columns": [{ "key": "name", "label": "Rule", "unit": "", "type": "" }], "rows": [{ "name": "Lights off" }] }
+      ] }
+    ]
+  }
+]

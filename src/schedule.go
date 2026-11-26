@@ -172,6 +172,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"text/template"
 	"time"
@@ -362,6 +363,7 @@ type rule struct {
 	feeds                             []string
 	sentence                          string
 	problem                           string // why it can't run at all
+	from                              string // records, setting or slo (schedule_records.go)
 
 	st        ruleState
 	next      time.Time // time rules: the next time it's due
@@ -475,8 +477,8 @@ func parseSetting(text string, loc *time.Location) ([]*rule, *alerting, error) {
 			defs, bad = append(defs, d), append(bad, err)
 		}
 	}
-	if len(defs) > 200 {
-		return nil, nil, errors.New("more than 200 rules")
+	if len(defs) > 5000 {
+		return nil, nil, errors.New("more than 5,000 rules")
 	}
 	rules, ids := []*rule{}, map[string]bool{}
 	for i, d := range defs {
@@ -1904,9 +1906,9 @@ type scheduler struct {
 	launch      func(run func()) // starts a run; tests run it at once
 	query       func(ctx context.Context, q string, from, to time.Time, step time.Duration) ([]seriesValue, error)
 	clock       func() time.Time // now, for notifications; tests set it
-	routes      []*route
-	silences    []*silence
-	quiet       []*quiet
+	setting     string           // $SETTING_RULES: its SLOs' rules, or rules not moved into the records (schedule_records.go)
+	set         atomic.Pointer[alertSet]
+	wg          sync.WaitGroup // what it follows live
 
 	mu         sync.Mutex // guards everything below
 	ctx        context.Context
@@ -1923,6 +1925,9 @@ type scheduler struct {
 	notices    []notice
 	box        outbox
 	printed    []byte
+	recErr     string             // why its records can't be read
+	watching   []string           // the feeds it follows
+	stopWatch  context.CancelFunc // stops following them
 }
 
 type runRecord struct {
@@ -1955,12 +1960,15 @@ func newScheduler(base, token, rulesText string, loc *time.Location, out io.Writ
 	s.query, s.clock = s.runQuery, time.Now
 	s.public = strings.TrimRight(os.Getenv("UNIDASH_PUBLIC_URL"), "/")
 	s.box.init()
+	s.setting = rulesText
 	rules, al, err := parseSetting(rulesText, loc)
 	if err != nil {
 		s.problem = err.Error()
 	} else {
-		s.routes, s.silences, s.quiet, s.problem = al.routes, al.silences, al.quiet, strings.Join(al.problems, "; ")
+		s.set.Store(&alertSet{al.routes, al.silences, al.quiet})
+		s.problem = strings.Join(al.problems, "; ")
 	}
+	markFrom(rules, "setting")
 	s.rules = rules
 	for _, r := range rules {
 		if s.byID[r.ID] == nil {
@@ -1980,6 +1988,9 @@ func scheduleCmd(args []string) {
 		if len(args) > 1 {
 			id = args[1]
 		}
+		if a := cmp.Or(os.Getenv("ARG_ALERT"), strings.Join(args[min(2, len(args)):], " ")); args[0] == "incident" && a != "" {
+			id += " " + a // which of its alerts
+		}
 		reply, err := tellEngine(controlDir(token), args[0], id)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err) // the widget shows it as it is
@@ -1990,7 +2001,14 @@ func scheduleCmd(args []string) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	s := newScheduler(base, token, os.Getenv("SETTING_RULES"), time.Local, os.Stdout)
+	text := os.Getenv("SETTING_RULES")
+	var slo []ruleDef // its SLOs' burn-rate alerts, when its module has no rules setting to bring them
+	if json.Unmarshal([]byte(os.Getenv("UNIDASH_SLO_RULES")), &slo) == nil && len(slo) > 0 {
+		if t, err := withSLORules(text, slo); err == nil {
+			text = t
+		}
+	}
+	s := newScheduler(base, token, text, time.Local, os.Stdout)
 	dir := controlDir(token)
 	if err := ownDir(dir); err != nil {
 		s.problem = strings.TrimSpace(s.problem + " Run now, pause and skip don't work, and nothing is kept when it restarts: " + err.Error())
@@ -2032,6 +2050,15 @@ func (s *scheduler) run(ctx context.Context) {
 	s.mu.Lock()
 	s.ctx = ctx
 	s.mu.Unlock()
+	rows, has, err := s.schedRecords(ctx) // its rules, as the widget's forms keep them; the setting's alone without
+	if err != nil {
+		s.recErr = clip("can't read its rules: "+err.Error(), 300)
+	} else if has {
+		s.applyRules(schedSetting(rows), true)
+	}
+	if has || err != nil {
+		s.wg.Go(func() { s.followRecords(ctx) })
+	}
 	s.load()
 	if s.dir != "" {
 		if err := s.listen(ctx); err != nil {
@@ -2041,26 +2068,15 @@ func (s *scheduler) run(ctx context.Context) {
 		}
 	}
 	now := time.Now()
-	var feeds []string
 	s.mu.Lock()
 	for _, r := range s.rules {
 		if r.sched != nil && r.problem == "" {
 			r.next = r.sched.next(now)
 		}
-		if r.problem == "" && r.enabled {
-			for _, f := range r.feeds {
-				if !slices.Contains(feeds, f) {
-					feeds = append(feeds, f)
-				}
-			}
-		}
 	}
+	feeds := s.feedsLocked()
 	s.mu.Unlock()
-	slices.Sort(feeds)
-	var wg sync.WaitGroup
-	if len(feeds) > 0 {
-		wg.Go(func() { s.watch(ctx, feeds) })
-	}
+	s.followFeeds(ctx, feeds)
 	s.report()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
@@ -2069,7 +2085,7 @@ func (s *scheduler) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			s.save()
-			wg.Wait()
+			s.wg.Wait()
 			return
 		case now := <-tick.C:
 			s.tick(now)
@@ -2383,7 +2399,7 @@ func (s *scheduler) notify(ctx context.Context, r *rule, st step, vars map[strin
 	}
 	var out []string
 	ok, matched := true, false
-	for _, rt := range s.routes {
+	for _, rt := range s.alerting().routes {
 		if !matchAll(rt.match, it.Labels) {
 			continue
 		}
@@ -2944,7 +2960,7 @@ func alertLabels(rule string, series map[string]string, severity string) map[str
 
 // silencedBy returns the silence that keeps a notification with these labels in, or "".
 func (s *scheduler) silencedBy(labels map[string]string, now time.Time) string {
-	for _, sl := range s.silences {
+	for _, sl := range s.alerting().silences {
 		if now.Before(sl.until) && matchAll(sl.match, labels) {
 			return sl.ID
 		}
@@ -2954,7 +2970,7 @@ func (s *scheduler) silencedBy(labels map[string]string, now time.Time) string {
 
 // quietFor says whether quiet hours hold a notification with these labels now.
 func (s *scheduler) quietFor(labels map[string]string, now time.Time) bool {
-	return slices.ContainsFunc(s.quiet, func(q *quiet) bool {
+	return slices.ContainsFunc(s.alerting().quiet, func(q *quiet) bool {
 		return q.active(now) && (len(q.except) == 0 || !matchAll(q.except, labels))
 	})
 }
@@ -3317,6 +3333,10 @@ type ruleView struct {
 	Problem  string      `json:"problem,omitempty"`
 	Def      *ruleDef    `json:"def,omitempty"`    // the rule as JSON, when it reads, for the editor
 	Alerts   []alertView `json:"alerts,omitempty"` // query rules: firing first, then pending, then resolved
+	From     string      `json:"from"`             // records (the widget edits it), slo (an SLO's) or setting
+	Severity string      `json:"severity"`         // what its first notice's tone makes it: critical, warning or info
+	Title    string      `json:"title"`            // its name, or the start of its sentence
+	Note     string      `json:"note,omitempty"`   // what's wrong with it, else how its last run went
 }
 
 type alertView struct {
@@ -3327,7 +3347,7 @@ type alertView struct {
 
 func (s *scheduler) view(r *rule) ruleView {
 	v := ruleView{ID: r.ID, Name: r.Name, Enabled: r.enabled, Paused: r.st.Paused, Kind: r.kind, Sentence: r.sentence,
-		Last: r.st.Last, Result: r.st.Result, OK: r.st.OK, Problem: r.problem}
+		Last: r.st.Last, Result: r.st.Result, OK: r.st.OK, Problem: r.problem, From: r.from, Title: r.title()}
 	if r.problem == "" {
 		v.Def = &r.ruleDef
 	}
@@ -3346,11 +3366,13 @@ func (s *scheduler) view(r *rule) ruleView {
 		}
 	}
 	v.Problem = cmp.Or(v.Problem, r.queryErr)
+	v.Note = cmp.Or(v.Problem, v.Result)
 	rank := map[string]int{"firing": 0, "pending": 1, "resolved": 2}
 	severity := "info" // what silences match: the tone of its first notice
 	if i := slices.IndexFunc(r.Do, func(st step) bool { return st.Notify != "" }); i >= 0 {
 		severity = severityOf(r.Do[i].Tone)
 	}
+	v.Severity = severity
 	for key, a := range r.st.Alerts {
 		if r.enabled && r.problem == "" {
 			v.Alerts = append(v.Alerts, alertView{alert: a, Silenced: s.silencedBy(alertLabels(r.ID, a.Labels, severity), s.clock()),
@@ -3400,12 +3422,35 @@ func (s *scheduler) report() {
 		Ends   time.Time `json:"ends"`
 		Active bool      `json:"active"`
 	}
-	silences := []silenceView{}
-	for _, sl := range s.silences {
+	silences, set := []silenceView{}, s.alerting()
+	for _, sl := range set.silences {
 		silences = append(silences, silenceView{sl, sl.until, s.clock().Before(sl.until)})
 	}
-	b, _ := json.Marshal(map[string]any{"rules": views, "history": s.history, "notices": s.notices, "problem": s.problem,
-		"routes": s.routes, "silences": silences, "quiet": s.quiet, "held": len(s.box.Held)})
+	alerts := flatAlerts(views)
+	firing := []map[string]any{}
+	for _, a := range alerts {
+		if a["state"] == "firing" {
+			firing = append(firing, a)
+		}
+	}
+	type historyView struct {
+		runRecord
+		Result string `json:"result,omitempty"` // how it went, in a few words
+	}
+	history := []historyView{}
+	for _, h := range s.history {
+		v := historyView{runRecord: h}
+		if len(h.Steps) > 0 {
+			v.Result = resultOf(h)
+		}
+		history = append(history, v)
+	}
+	out := map[string]any{"rules": views, "history": history, "notices": s.notices, "problem": strings.Trim(s.problem+"; "+s.recErr, "; "),
+		"routes": set.routes, "silences": silences, "quiet": set.quiet, "alerts": alerts, "firing": firing}
+	if n := len(s.box.Held); n > 0 { // only when quiet hours hold some
+		out["held"] = n
+	}
+	b, _ := json.Marshal(out)
 	if bytes.Equal(b, s.printed) {
 		return
 	}
@@ -3510,7 +3555,8 @@ func (s *scheduler) listen(ctx context.Context) error {
 
 // command does what an action asks: "run r1", "pause r1", "resume r1" or "skip r1".
 func (s *scheduler) command(line string) (string, error) {
-	cmd, id, _ := strings.Cut(line, " ")
+	cmd, rest, _ := strings.Cut(line, " ")
+	id, arg, _ := strings.Cut(rest, " ")
 	s.mu.Lock()
 	r := s.byID[id]
 	if r == nil {
@@ -3523,7 +3569,18 @@ func (s *scheduler) command(line string) (string, error) {
 	}
 	reply := ""
 	var err error
+	var ev *alertEvent // incident: the alert it's for
 	switch cmd {
+	case "incident":
+		for _, a := range r.st.Alerts {
+			if alertID(a) == arg {
+				e := s.alertEvent(r, a, a.State)
+				ev = &e
+			}
+		}
+		if ev == nil {
+			err = errors.New("that alert isn't there any more")
+		}
 	case "run":
 	case "pause":
 		r.st.Paused, reply = true, "Paused "+r.title()
@@ -3541,9 +3598,16 @@ func (s *scheduler) command(line string) (string, error) {
 			r.st.Skip, reply = r.next, "It will skip the run of "+s.when(r.next)
 		}
 	default:
-		err = fmt.Errorf("unknown command %q: use run, pause, resume or skip", cmd)
+		err = fmt.Errorf("unknown command %q: use run, pause, resume, skip or incident", cmd)
 	}
 	s.mu.Unlock()
+	if ev != nil {
+		res, ok := s.incident(s.ctx, r, step{Incident: &incidentStep{}}, ev.vars)
+		if !ok {
+			return "", errors.New(res)
+		}
+		return strings.ToUpper(res[:1]) + res[1:], nil
+	}
 	if cmd == "run" && err == nil {
 		if err = s.start(r, "run now, from the widget", true); err == nil {
 			reply = "Running " + r.title()

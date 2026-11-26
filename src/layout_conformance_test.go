@@ -111,7 +111,7 @@ func TestLayoutConformanceNode(t *testing.T) {
 	if err != nil {
 		t.Skip("node isn't installed")
 	}
-	cmd := exec.Command(node, "--test", "layout_conformance_test.mjs")
+	cmd := exec.Command(node, "--test", "layout_conformance_test.mjs", "form_data_test.mjs")
 	cmd.Env = append(os.Environ(), "TZ=UTC")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
@@ -205,7 +205,7 @@ func elemTree(e *elem) map[string]any {
 		return out
 	}
 	switch e.kind {
-	case "row", "col", "grid":
+	case "row", "col", "grid", "tabs":
 		items := []any{}
 		for _, k := range e.kids {
 			items = append(items, elemTree(k))

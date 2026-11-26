@@ -79,6 +79,8 @@ type Manifest struct {
 	// Records are tables of rows that are edited rather than appended, like a network map's devices: each feed of
 	// the module has its own rows in each (records.go).
 	Records map[string]RecordTable `json:"records,omitempty"`
+	// Forms edit rows of its records tables in a dialog, opened by its layouts' buttons (forms.go).
+	Forms map[string]Form `json:"forms,omitempty"`
 }
 
 // RecordTable is one of a module's "records": its columns' types (text, int, real, bool or json), the text column
@@ -444,7 +446,20 @@ func (m *Manifest) check(id string) error {
 			return
 		}
 		button := func(k string, el map[string]any) {
-			if !m.hasAction(optS(el, "action")) {
+			form, remove := optS(el, "form"), optS(el, "remove")
+			switch {
+			case form != "":
+				if _, ok := m.Forms[form]; !ok {
+					bad(k+".form", "%q isn't one of the module's forms", form)
+				}
+			case remove != "":
+				if rt, ok := m.Records[remove]; !ok || rt.Write == "" {
+					bad(k+".remove", "%q isn't one of the module's records tables with a write action", remove)
+				}
+				if optS(el, "key") == "" {
+					bad(k+".key", "a delete button needs the key of the row it deletes, like {id}")
+				}
+			case !m.hasAction(optS(el, "action")):
 				bad(k+".action", "%q isn't one of the module's actions", optS(el, "action"))
 			}
 			if f, ok := el["feed"]; ok && !buttonFeed(f) {
@@ -467,6 +482,8 @@ func (m *Manifest) check(id string) error {
 						}
 					}
 				}
+				rowButtons(el, func(bk string, b map[string]any) { button(k+bk, b) })
+			case name == "alertList":
 				rowButtons(el, func(bk string, b map[string]any) { button(k+bk, b) })
 			}
 			return true
@@ -616,6 +633,9 @@ func (m *Manifest) check(id string) error {
 		if rt.Write != "" && !m.hasAction(rt.Write) {
 			bad(k+".write", "%q isn't one of the module's actions", rt.Write)
 		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(m.Forms)) {
+		m.checkForm(name, m.Forms[name], bad)
 	}
 	seen := map[string]bool{}
 	for i := range m.Settings {
@@ -783,6 +803,14 @@ func (m *Manifest) missing() (out []string) {
 
 // rowButtons calls fn with each button in a table's columns of buttons, and its key in the table.
 func rowButtons(el map[string]any, fn func(k string, b map[string]any)) {
+	if optS(el, "element") == "alertList" { // a button for each alert
+		list, _ := el["buttons"].([]any)
+		for j, b := range list {
+			m, _ := b.(map[string]any)
+			fn(fmt.Sprintf(".buttons[%d]", j), m)
+		}
+		return
+	}
 	if optS(el, "element") != "table" {
 		return
 	}

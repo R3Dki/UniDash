@@ -279,7 +279,7 @@ export function shows(spec, md) {
 const there = (v, found) => !(!found || v == null || v === false || v === '' || isObj(v) && !Object.keys(v).length);
 
 const TEXT_KEYS = ['text', 'label', 'detail', 'sub', 'unit', 'empty', 'title'];
-export const CONTAINERS = new Set(['row', 'col', 'grid']);
+export const CONTAINERS = new Set(['row', 'col', 'grid', 'tabs']); // a tab of tabs is any element, named by its label
 export const INTERACTIVE = new Set(['button', 'select', 'input']);
 
 // resolve is a layout's elements with their data: each spec's options with its text filled in and its value, tone,
@@ -312,7 +312,7 @@ export function build(spec, md) {
   if (value != null) e.value = value;
   const rows = () => listRows(spec, md);
   switch (kind) {
-    case 'row': case 'col': case 'grid':
+    case 'row': case 'col': case 'grid': case 'tabs':
       e.items = (Array.isArray(spec.items) ? spec.items : []).filter(isObj).map(k => build(k, md)).filter(Boolean);
       break;
     case 'keyValue':
@@ -331,6 +331,8 @@ export function build(spec, md) {
           return {
             label: raw(m.name ?? ''), tone: { firing: 'bad', pending: 'warn' }[state] || 'good', value: state,
             ...isObj(m.labels) && { sub: Object.keys(m.labels).sort().map(k => k + '=' + raw(m.labels[k])).join(', ') },
+            alert: { name: raw(m.name ?? ''), state, since: m.since, labels: isObj(m.labels) ? m.labels : {}, value: m.value ?? undefined, severity: m.severity ?? undefined, silenced: !!m.silenced, held: !!m.held },
+            ...Array.isArray(spec.buttons) && { buttons: rowButtons(spec.buttons, m, md) }, // on screens only: what ui.alertList draws
           };
         }
         if (!isObj(spec.item)) return { label: formatAs(r) };
@@ -391,13 +393,25 @@ export function build(spec, md) {
       break;
     case 'button':
       e.args = Object.fromEntries(Object.entries(isObj(spec.args) ? spec.args : {}).map(([k, v]) => [k, typeof v === 'string' ? fillTpl(v, msg) : raw(v)]));
-      for (const k of ['confirm', 'feed']) if (typeof spec[k] === 'string') e[k] = fillTpl(spec[k], msg);
+      for (const k of ['confirm', 'feed', 'key', 'copy']) if (typeof spec[k] === 'string') e[k] = fillTpl(spec[k], msg);
+      if (isObj(spec.values)) e.values = fillValues(spec.values, msg);
       break;
   }
   return e;
 }
 
 const str = v => typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : '';
+
+// fillValues fills a form button's values from the message: a text that's one {path} alone takes the value there as it
+// is (an object, a number), other texts are filled as text options are.
+function fillValues(v, msg) {
+  if (Array.isArray(v)) return v.map(x => fillValues(x, msg));
+  if (isObj(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fillValues(x, msg)]));
+  if (typeof v !== 'string') return v;
+  const one = /^\{([\w.@-]+)\}$/.exec(v);
+  if (one) { const [x, ok] = lookup(msg, one[1]); return ok ? x : null; }
+  return fillTpl(v, msg);
+}
 const num = (v, def) => { const [n, ok] = toNum(v); return ok && !(typeof v === 'boolean') ? n : def; };
 
 // array is the array at a path in the latest message (or the options).
@@ -524,7 +538,7 @@ function table(e, spec, md) {
   e.columns = cols.map((c, i) => {
     const m = isObj(c) ? c : {};
     if (str(m.value)) parallel = Math.max(parallel, array(md, m.value).length);
-    return { key: str(m.key) || 'c' + i, label: str(m.label) || str(m.key), unit: str(m.unit), type: Array.isArray(m.buttons) ? 'buttons' : str(m.type), ...num(m.digits) != null && { digits: num(m.digits) } };
+    return { key: str(m.key) || 'c' + i, label: str(m.label) || str(m.key), unit: str(m.unit), type: Array.isArray(m.buttons) ? 'buttons' : str(m.type), ...num(m.digits) != null && { digits: num(m.digits) }, ...m.menu === true && { menu: true } };
   });
   if (!cols.length && isObj(rows[0])) e.columns = Object.keys(rows[0]).sort().map(k => ({ key: k, label: k, unit: '', type: '' }));
   const cell = (c, m, v) => {

@@ -1408,6 +1408,26 @@ dialog legend { padding: 0 6px; font-weight: 600; }
 dialog .cols { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
 .buttons { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 .buttons .danger { margin-right: auto; }
+
+/* A module's form (ui-form.js): fields, groups in a frame, lists of items with their tools, either-or choices. */
+dialog.modal.ui-form { width: min(46rem, calc(100% - 2rem)); }
+.ui-form .buttons .grow { flex: 1; }
+.ui-form-body { gap: 12px; }
+.ui-form-body .ui-row > .ui-field { flex: 1 1 9rem; min-width: 0; }
+.ui-form-body .ui-row:has(> .ui-field + .ui-field) { align-items: start; }
+.ui-form-group { display: grid; gap: 10px; margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm, 8px); min-width: 0; }
+.ui-form-group > legend { padding: 0 4px; font-size: 13px; color: var(--muted); }
+.ui-form-choice { display: grid; gap: 10px; min-width: 0; }
+.ui-form-item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: start; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius-sm, 8px); }
+.ui-form-item .ui-form-item { border-style: dashed; }
+.ui-form-list { display: grid; gap: 6px; }
+.ui-form-label { font-size: 13px; color: var(--muted); }
+.ui-form-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ui-form-chip { display: inline-flex; align-items: center; gap: 2px; }
+.ui-form-pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 6px; align-items: center; }
+.ui-form-pair.match { grid-template-columns: minmax(0, 1fr) minmax(0, 9rem) minmax(0, 1fr) auto; }
+.ui-form-pair > * { min-width: 0; width: 100%; }
+.ui-form-body textarea[aria-invalid="true"] { border-color: var(--bad); }
 .list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .list li { display: flex; align-items: center; gap: 8px; padding: 8px 10px; background: var(--control); border-radius: var(--radius-control); }
 .list li > span { flex: 1; overflow-wrap: anywhere; }

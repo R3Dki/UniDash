@@ -517,6 +517,13 @@ Modules' [records](modules.md#records), rows people edit like a network map's de
   refused; text is at most 1 KB, JSON 8 KB, a key 1 KB, a batch 1000 changes, a body 1 or 16 MB, a page 5000 rows,
   and each feed keeps at most *Records per feed and table* rows in each table (*Rules*). SQL names only tables and
   columns from `module.json`, checked to be lowercase letters, digits and `_`; every value is a parameter.
+- **Forms** ([Forms](modules.md#forms)) write through the same API in the viewer's browser, with the same checks:
+  they add no way in of their own. Their pickers read only what the viewer may already read (`/api/feeds`, a feed's
+  latest message, on-call's chains).
+- **The scheduler** keeps its rules in records: whoever may write its `rules` table makes it press whatever its *Runs
+  as* user may, so give *Edit rules* only to those who may press those buttons themselves. Silences have a button of
+  their own, so whoever is on call may silence without editing rules. New rules count against the organization's
+  *Alert rules* limit as they're written (a write past it answers *409*).
 
 ## What's next
 

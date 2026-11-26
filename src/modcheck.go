@@ -272,7 +272,7 @@ func init() {
 		source n height size muted format digits decimals align color colors gradient log mono striped weight axis
 		rightUnit states marks annotations buckets pointColor start end from to schedule at lat lon key name icon trend
 		steps values gap style action args confirm options placeholder arg kind small where feed nodes links positions view
-		node link nodeStats linkStats nodeFields linkFields flow edit layout group`) {
+		node link nodeStats linkStats nodeFields linkFields flow edit layout group form remove copy buttons`) {
 		layoutOptions[k] = true
 	}
 }
@@ -297,7 +297,7 @@ func walkLayout(list []map[string]any, key string, fn func(key string, el map[st
 				kids = append(kids, m)
 			}
 		}
-		if name := optS(el, "element"); name == "row" || name == "col" || name == "grid" {
+		if containerElements[optS(el, "element")] {
 			walkLayout(kids, k+".items", fn)
 		}
 	}
@@ -398,7 +398,7 @@ func layoutRefs(el map[string]any, report func(path, rows string, hist bool)) {
 			}
 		})
 		rowButtons(el, func(_ string, b map[string]any) { // they read the row
-			for _, k := range []string{"label", "confirm", "feed"} {
+			for _, k := range []string{"label", "confirm", "feed", "key", "copy"} {
 				tpl(optS(b, k), in)
 			}
 			args, _ := b["args"].(map[string]any)

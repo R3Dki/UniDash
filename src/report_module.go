@@ -24,7 +24,10 @@ import (
 var layoutElements = map[string]bool{"text": true, "label": true, "stat": true, "bar": true, "stackedBar": true, "gauge": true,
 	"indicator": true, "badge": true, "keyValue": true, "table": true, "list": true, "chart": true, "sparkline": true, "columns": true,
 	"logs": true, "markdown": true, "stateTimeline": true, "statusHistory": true, "histogram": true, "worldMap": true, "flame": true,
-	"alertList": true, "divider": true, "empty": true, "row": true, "col": true, "grid": true, "network": true}
+	"alertList": true, "divider": true, "empty": true, "row": true, "col": true, "grid": true, "tabs": true, "network": true}
+
+// containerElements hold more elements in "items"; a tab of tabs is one of them, named by its label.
+var containerElements = map[string]bool{"row": true, "col": true, "grid": true, "tabs": true}
 
 var interactiveElements = map[string]bool{"button": true, "select": true, "input": true}
 
@@ -41,10 +44,10 @@ func checkLayout(list []map[string]any, depth int) error {
 		if !layoutElements[name] && !interactiveElements[name] {
 			return fmt.Errorf("element %d: %q isn't one of the layout elements", i+1, name)
 		}
-		if name == "button" && optS(el, "action") == "" {
-			return fmt.Errorf("element %d: a button needs an action", i+1)
+		if name == "button" && optS(el, "action") == "" && optS(el, "form") == "" && optS(el, "remove") == "" {
+			return fmt.Errorf("element %d: a button needs an action, a form or a table to delete from (remove)", i+1)
 		}
-		if items, ok := el["items"].([]any); ok && (name == "row" || name == "col" || name == "grid") {
+		if items, ok := el["items"].([]any); ok && containerElements[name] {
 			kids := make([]map[string]any, 0, len(items))
 			for _, it := range items {
 				m, ok := it.(map[string]any)
@@ -691,7 +694,7 @@ func (md *modData) build(spec map[string]any) *elem {
 		e.o["text"] = fmtVal(e.value, -1, "")
 	}
 	switch kind {
-	case "row", "col", "grid":
+	case "row", "col", "grid", "tabs":
 		items, _ := spec["items"].([]any)
 		for _, it := range items {
 			if m, ok := it.(map[string]any); ok {

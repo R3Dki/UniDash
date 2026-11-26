@@ -464,8 +464,9 @@ function mdLink(url, kids, title, links) {
 //   ui.alertList([{ name: 'Disk almost full', state: 'firing', since: Date|ms, labels: { host: 'nas' }, value: '94 %',
 //     severity: 'critical' }], { group: 'host' })
 // Each has a state badge, how long it's been so ("for 12 min", or "3 min ago" once resolved, kept up to date), its value,
-// severity and labels as chips. group puts them under a heading per value of that label. empty is the text when there
-// are none. action(alert) may give a button for an alert: { label, onclick }, or nothing. set(alerts) replaces them.
+// severity and labels as chips, and silenced or held (true) when a silence or quiet hours keep its notifications in. group puts them under a heading per value of that label. empty is the text when there
+// are none. action(alert) may give a button for an alert: { label, onclick }, an element of its own, or nothing.
+// set(alerts) replaces them.
 const ALERT = { firing: ['Firing', 'bad', 0], pending: ['Pending', 'warn', 1], resolved: ['Resolved', 'good', 2] };
 const SEVERITY = { critical: 'bad', high: 'bad', error: 'bad', warning: 'warn', warn: 'warn', medium: 'warn', info: 'accent', low: 'neutral' };
 const ages = new Set(); // alert lists, whose times move on
@@ -494,8 +495,10 @@ export function alertList(alerts, { group, empty: text = 'No alerts', action } =
     return h('li', { 'data-state': a.state }, b, h('span', { class: 'name' }, String(a.name ?? ''), a.value != null && h('span', { class: 'v' }, typeof a.value === 'number' ? format(a.value) : String(a.value))),
       Number.isFinite(t) ? h('time', { dateTime: new Date(t).toISOString(), title: new Date(t).toLocaleString(), 'data-t': t, 'data-k': a.state }) : h('span'),
       h('span', { class: 'chips' }, a.severity && h('span', { class: 'ui-chip', 'data-tone': SEVERITY[sv] || 'neutral' }, String(a.severity)),
+        a.silenced && h('span', { class: 'ui-chip', 'data-tone': 'off', title: 'A silence keeps its notifications in' }, 'silenced'),
+        a.held && h('span', { class: 'ui-chip', 'data-tone': 'off', title: 'Quiet hours hold its notification' }, 'held'),
         Object.entries(a.labels || {}).filter(([k]) => k !== group).map(([k, v]) => h('span', { class: 'ui-chip' }, h('small', {}, k + '='), String(v))),
-        (act => act && button(act.label, act.onclick, { small: true, kind: 'ghost' }))(action?.(a))));
+        (act => act instanceof Node ? act : act && button(act.label, act.onclick, { small: true, kind: 'ghost' }))(action?.(a))));
   };
   el.set = list => {
     const all = [...(list || [])].sort(order), groups = new Map();
