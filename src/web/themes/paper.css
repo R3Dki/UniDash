@@ -1,0 +1,49 @@
+/* UniDash theme
+ * Name: Paper
+ *
+ * A printed page: warm paper, widgets standing on the page itself with no cards, a serif for text and a typewriter
+ * face for code, small-capital titles over a thin rule, and ink colors for series. Good for wall screens by day.
+ */
+:root {
+  color-scheme: light;
+  --base: #f6f1e7;
+  --text: #2b2118;
+  --accent: #b4532a;
+  --panel: #fffaf0;
+  --bg: #f6f1e7;
+
+  --card: transparent;
+  --blur: 0px;
+  --card-line: transparent;
+  --card-shadow: none;
+
+  --good: #2f7d32;
+  --warn: #a05a00;
+  --bad: #b3261e;
+  --weekend: #b3261e;
+
+  --radius: 4px;
+  --radius-control: 4px;
+  --radius-pill: 4px;
+  --radius-nav: 6px;
+
+  --font: Charter, "Iowan Old Style", "Palatino Linotype", Georgia, serif;
+  --mono: "Courier Prime", "Courier New", monospace;
+
+  --line: rgb(43 33 24 / 0.14);
+  --control: rgb(43 33 24 / 0.06);
+  --control-hover: rgb(43 33 24 / 0.12);
+  --field: #fffaf0;
+  --raised: #fffaf0;
+  --accent-soft: rgb(180 83 42 / 0.12);
+  --on-accent: #fffaf0;
+  --scrim: rgb(43 33 24 / 0.3);
+  --shadow: 0 8px 28px rgb(43 33 24 / 0.18);
+
+  --s1: #b4532a; --s2: #2c5f8a; --s3: #5a7d2a; --s4: #b98b00; --s5: #7a3b69; --s6: #2f7d7d; --s7: #8a5a2b; --s8: #555555;
+}
+
+.card > header h2 { font-variant: small-caps; text-transform: lowercase; font-size: 14px; letter-spacing: 0.08em;
+  color: var(--text); border-bottom: 1px solid var(--line); padding-bottom: 4px; }
+.ui-logs { --lv-error: #b3261e; --lv-warn: #a05a00; --lv-info: #2c5f8a; --lv-debug: rgb(43 33 24 / 0.55); }
+.ui-map { --land: rgb(43 33 24 / 0.1); --land-lit: rgb(180 83 42 / 0.35); --land-dim: rgb(43 33 24 / 0.04); }

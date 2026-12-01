@@ -128,12 +128,12 @@ func TestLogDBTables(t *testing.T) {
 		`{"status":null,"temps":{"cpu":62}}`,
 	}
 	for _, m := range ok {
-		if err := db.append(f, []byte(m)); err != nil {
+		if err := db.append(f, []byte(m), 0); err != nil {
 			t.Errorf("%s: %v", m, err)
 		}
 	}
 	for _, m := range []string{`{"uptime":"n/a"}`, `{"uptime":1.5}`, `{"temps":{"cpu":"hot"}}`, `{"ok":1}`, `"plain text"`, `[1]`} {
-		if err := db.append(f, []byte(m)); err == nil {
+		if err := db.append(f, []byte(m), 0); err == nil {
 			t.Errorf("%s should be refused", m)
 		}
 	}
@@ -194,7 +194,7 @@ func TestLogDBTables(t *testing.T) {
 	if n := count(t, s2, `SELECT count(*) FROM pc WHERE "temps.cpu" IS NOT NULL`); n != 2 {
 		t.Errorf("other columns keep theirs: %d", n)
 	}
-	if err := db.append(s2.hub.lookup("desk/pc"), []byte(`{"uptime":1.5,"fan":900}`)); err != nil {
+	if err := db.append(s2.hub.lookup("desk/pc"), []byte(`{"uptime":1.5,"fan":900}`), 0); err != nil {
 		t.Error(err)
 	}
 
@@ -219,9 +219,8 @@ func TestShippedTables(t *testing.T) {
 		"system": `{"host":"desk","cpu":4.9,"mem":16.9,"memUsed":10754684,"memTotal":63331916,"disk":30.1,"diskUsed":293796916,` +
 			`"diskTotal":974049280,"load":[1.48,1.48,1.23],"uptime":16016,"temps":{"gpu":48.0,"disk":73.8,"cpu":54.6},` +
 			`"procs":512,"threads":2400,"users":2,"memory":{"available":50248577024,"cached":50260590592},"swap":{"used":0,"use":0}}`,
-		"weather": `{"place":"Berlin","forecast":{"current_units":{"temperature_2m":"°C"},"current":{"time":"2026-11-09T12:00",` +
-			`"temperature_2m":8.4,"apparent_temperature":5.1,"relative_humidity_2m":81,"weather_code":3,"wind_speed_10m":12.2,"is_day":1},` +
-			`"daily":{"time":["2026-11-09"],"weather_code":[3],"temperature_2m_max":[9.1],"temperature_2m_min":[2.0]}}}`,
+		"weather": `{"now":[{"id":"p0","place":"Berlin","temp":8.4,"feels":5.1,"humidity":81,"dew":5.3,"wind":12.2,"gusts":20.5,"windDir":230,` +
+			`"pressure":1012.4,"precip":0,"clouds":90,"uv":1.2,"code":3,"isDay":true}],"at":{"p0":{"sky":"Overcast","hours":[],"days":[]}}}`,
 		"power": `{"online":true,"state":"on","since":1,"for":5,"ips":["192.168.1.5/24"]}`,
 	} {
 		if mods[mod] == nil {
@@ -282,7 +281,7 @@ func TestLogDBRetention(t *testing.T) {
 	const n = 30_000 // about 30 MB
 	db := s.hub.db.Load()
 	for i := range n {
-		db.append(f, fmt.Appendf(nil, `{"i":%d,"pad":"%s"}`, i, pad))
+		db.append(f, fmt.Appendf(nil, `{"i":%d,"pad":"%s"}`, i, pad), 0)
 	}
 	db.flush()
 	if db.used() < 3*limit {
@@ -336,7 +335,7 @@ func TestLogDBThroughput(t *testing.T) {
 		wg.Go(func() {
 			for time.Since(start) < 300*time.Millisecond {
 				for range 100 {
-					db.append(f, msg)
+					db.append(f, msg, 0)
 				}
 				sent.Add(100)
 			}

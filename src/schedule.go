@@ -2001,14 +2001,7 @@ func scheduleCmd(args []string) {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	text := os.Getenv("SETTING_RULES")
-	var slo []ruleDef // its SLOs' burn-rate alerts, when its module has no rules setting to bring them
-	if json.Unmarshal([]byte(os.Getenv("UNIDASH_SLO_RULES")), &slo) == nil && len(slo) > 0 {
-		if t, err := withSLORules(text, slo); err == nil {
-			text = t
-		}
-	}
-	s := newScheduler(base, token, text, time.Local, os.Stdout)
+	s := newScheduler(base, token, os.Getenv("SETTING_RULES"), time.Local, os.Stdout) // its SLOs' rules, or rules not moved yet
 	dir := controlDir(token)
 	if err := ownDir(dir); err != nil {
 		s.problem = strings.TrimSpace(s.problem + " Run now, pause and skip don't work, and nothing is kept when it restarts: " + err.Error())

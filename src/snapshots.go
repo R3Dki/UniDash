@@ -349,6 +349,32 @@ func (s *Server) takeSnapshot(r *http.Request, d *Dashboard, key string, from, t
 		}
 	}
 
+	// Log cards read the log store over the range, as on the dashboard (ui-layout.js loadLogs): their newest lines and
+	// counts by level, as its maker may read them, by the keys moduleCard and snapshot.js find them by.
+	var bv boardView
+	json.Unmarshal(sn.Dashboard, &bv)
+	cardVars := boardVars(&bv, sn)
+	lfrom, lto := strconv.FormatFloat(float64(from)/1000, 'f', 3, 64), strconv.FormatFloat(float64(to)/1000, 'f', 3, 64)
+	for _, w := range bv.Widgets {
+		if m := bv.Modules[w.Module]; m == nil || m.Logs == nil {
+			continue
+		}
+		_, _, asks := cardData(sn, &bv, w, cardVars, msgs)
+		for _, a := range asks {
+			lq := url.Values{"q": {a.query}, "from": {lfrom}, "to": {lto}, "limit": {strconv.FormatInt(a.limit, 10)}}
+			if err := c.record(sn, a.linesKey(), s.getQuery, "/api/query?"+lq.Encode()); err != nil {
+				return nil, nil, err
+			}
+			vq := url.Values{"q": {a.query}, "from": {lfrom}, "to": {lto}, "step": {strconv.FormatInt(a.step, 10)}}
+			if !a.counts {
+				continue
+			}
+			if err := c.record(sn, a.volumeKey(), s.getQueryVolume, "/api/query/volume?"+vq.Encode()); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+
 	// The annotations its charts may ask for (ui.annotations): this dashboard's and everyone's, as its maker may see
 	// them, leaving out those about feeds it doesn't show, since the link is public.
 	aq := url.Values{"from": {strconv.FormatInt(from, 10)}, "to": {strconv.FormatInt(to, 10)}, "dashboard": {d.Slug}}
@@ -435,6 +461,22 @@ func (s *Server) recordPanel(c *capture, sn *snapshot, options json.RawMessage) 
 		sn.Queries[key] = answer{Data: b}
 	} else {
 		sn.Queries[key] = answer{Error: clip(string(b), 300)}
+	}
+	return nil
+}
+
+// record keeps a GET's answer in sn's queries under key, unless one is there; without one (no log store, say) the
+// page reads what it has without it.
+func (c *capture) record(sn *snapshot, key string, h http.HandlerFunc, target string) error {
+	if _, done := sn.Queries[key]; done {
+		return nil
+	}
+	t, err := c.run(h, "GET", target, nil)
+	if err != nil {
+		return err
+	}
+	if b := bytes.TrimSpace(t.body.Bytes()); t.code == http.StatusOK && json.Valid(b) {
+		sn.Queries[key] = answer{Data: b}
 	}
 	return nil
 }

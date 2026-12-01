@@ -1,0 +1,73 @@
+[
+  {
+    "name": "a */ feed: every machine's messages, each with its machine as agent, so a row of each machine's newest, by name",
+    "layout": [
+      {
+        "element": "table",
+        "rows": "*",
+        "unique": "agent",
+        "columns": [{ "key": "agent", "label": "Machine" }, { "key": "passing", "label": "Up" }, { "key": "total", "label": "Checks" }]
+      },
+      { "element": "list", "rows": "*", "item": { "label": "{agent}", "value": "{passing}" } },
+      { "element": "text", "text": "{agent}", "when": "agent" }
+    ],
+    "data": {
+      "feed": "*/probe",
+      "feeds": {
+        "office/probe": [{ "passing": 1, "total": 2 }, { "passing": 2, "total": 2 }],
+        "home/probe": [{ "passing": 3, "total": 3 }],
+        "server/probe": [{ "passing": 0, "total": 1 }],
+        "home/system": [{ "cpu": 5 }]
+      }
+    },
+    "expect": [
+      {
+        "element": "table",
+        "columns": [
+          { "key": "agent", "label": "Machine", "unit": "", "type": "" },
+          { "key": "passing", "label": "Up", "unit": "", "type": "" },
+          { "key": "total", "label": "Checks", "unit": "", "type": "" }
+        ],
+        "rows": [
+          { "agent": "home", "passing": 3, "total": 3 },
+          { "agent": "office", "passing": 2, "total": 2 },
+          { "agent": "server", "passing": 0, "total": 1 }
+        ]
+      },
+      {
+        "element": "list",
+        "rows": [
+          { "label": "home", "value": "3" },
+          { "label": "office", "value": "2" },
+          { "label": "office", "value": "1" },
+          { "label": "server", "value": "0" }
+        ]
+      },
+      { "element": "text", "text": "home" }
+    ]
+  },
+  {
+    "name": "a */ log feed: each line with its machine as its agent label, but the server's, in time order",
+    "layout": [{ "element": "logs", "source": "agent" }],
+    "data": {
+      "feed": "*/logs",
+      "logs": true,
+      "feeds": {
+        "desk/logs": [{ "ts": "2026-11-30T10:00:02Z", "line": "b", "labels": { "unit": "x" } }],
+        "server/logs": [{ "ts": "2026-11-30T10:00:01Z", "line": "a" }],
+        "nas/logs": [{ "ts": "2026-11-30T10:00:03Z", "line": "c" }]
+      }
+    },
+    "expect": [
+      {
+        "element": "logs",
+        "query": "{module=\"logs\"}",
+        "lines": [
+          { "text": "a", "source": "" },
+          { "text": "b", "source": "desk" },
+          { "text": "c", "source": "nas" }
+        ]
+      }
+    ]
+  }
+]

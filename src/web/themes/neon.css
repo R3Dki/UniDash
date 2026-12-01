@@ -1,0 +1,50 @@
+/* UniDash theme
+ * Name: Neon
+ *
+ * A synthwave night: a glowing horizon and a grid drawn in CSS, cyan-edged cards with a soft glow, glowing titles,
+ * neon series and log colors, and network maps whose links glow, march and carry fast cyan dots.
+ */
+:root {
+  color-scheme: dark;
+  --base: #0b0618;
+  --text: #f4ecff;
+  --accent: #ff2bd6;
+  --panel: #160b2e;
+  --bg: radial-gradient(ellipse 80% 45% at 50% 110%, rgb(255 43 214 / 0.38), transparent 70%),
+    repeating-linear-gradient(90deg, rgb(0 240 255 / 0.06) 0 1px, transparent 1px 72px),
+    repeating-linear-gradient(0deg, rgb(0 240 255 / 0.05) 0 1px, transparent 1px 72px),
+    linear-gradient(180deg, #0b0618 0%, #1a0b3a 62%, #2b0c4b 100%);
+
+  --card: rgb(22 11 46 / 0.72);
+  --blur: 10px;
+  --card-line: rgb(0 240 255 / 0.38);
+
+  --good: #3dffb5;
+  --warn: #ffe14d;
+  --bad: #ff4d6d;
+  --weekend: #ff2bd6;
+
+  --radius: 6px;
+  --radius-control: 4px;
+  --radius-pill: 4px;
+  --radius-nav: 6px;
+
+  --font: "Space Grotesk", "Segoe UI", system-ui, sans-serif;
+  --mono: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+
+  --accent-soft: rgb(255 43 214 / 0.2);
+  --on-accent: #0b0618;
+  --shadow: 0 0 40px rgb(255 43 214 / 0.35);
+
+  --s1: #00f0ff; --s2: #ff2bd6; --s3: #3dffb5; --s4: #ffe14d; --s5: #a974ff; --s6: #ff8a3d; --s7: #4d7cff; --s8: #ff4d6d;
+}
+
+.card { box-shadow: 0 0 0 1px rgb(255 43 214 / 0.12), 0 0 26px rgb(0 240 255 / 0.12); }
+.card > header h2 { color: #00f0ff; text-shadow: 0 0 8px rgb(0 240 255 / 0.65); letter-spacing: 0.16em; }
+button.primary { box-shadow: 0 0 14px rgb(255 43 214 / 0.55); }
+.ui-logs { --lv-error: #ff4d6d; --lv-warn: #ffe14d; --lv-info: #00f0ff; --lv-debug: #a974ff; }
+.ui-map { --land: rgb(0 240 255 / 0.1); --land-lit: rgb(255 43 214 / 0.38); --land-dim: rgb(0 240 255 / 0.04); }
+.ui-network { --link-glow: 4px; --link-glow-color: #ff2bd6; --wifi-dash: 6 4; --wifi-march: 1.2; --vpn-march: 2;
+  --link-dots: 3; --link-dot-color: #00f0ff; --link-dot-speed: 90; --link-guess: 0.45; }
+.ui-network .edge { --ink: var(--c, rgb(255 43 214 / 0.75)); }
+.ui-network .k-wifi { --link-glow-color: #00f0ff; --ink: var(--c, rgb(0 240 255 / 0.7)); }

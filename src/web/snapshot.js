@@ -7,7 +7,7 @@ import { h } from './ui.js';
 import { api, attempt, toast, bytes } from '/static/app.js';
 
 // freeze makes every request the page makes to the API answered by snapshot snap, so nothing asks the server for
-// data: history, records, query panels' answers, annotations and feeds' latest messages come from it, and anything else isn't in
+// data: history, records, query panels' answers, log cards' lines and counts, annotations and feeds' latest messages come from it, and anything else isn't in
 // it. The event stream isn't a fetch: app.js plays the snapshot's frames to the widgets instead.
 export function freeze(snap) {
   const real = window.fetch.bind(window);
@@ -40,6 +40,7 @@ function answer(snap, u, init) {
   if (snap.apis?.[p + u.search]) return snap.apis[p + u.search]; // the SLO and Incidents widgets' answers
   if (p === '/api/history') return { data: !q.has('keys') && snap.history[q.get('feed')] || { fields: [], points: [] } }; // its range, whatever was asked; split by keys too, in that one
   if (p === '/api/query') return recorded(snap, 'q:' + q.get('q'), +q.get('step'), q.get('limit'));
+  if (p === '/api/query/volume') return recorded(snap, 'v:' + q.get('q'), +q.get('step')); // a log card's counts by level
   if (p === '/api/annotations') { // as the server picks them: in the range (ms, as ui.annotations asks), on the dashboard or everywhere, about the feed or none, with every tag
     const from = +q.get('from') || -Infinity, to = +q.get('to') || Infinity, board = q.get('dashboard'), feed = q.get('feed');
     const tags = (q.get('tags') || '').split(',').map(t => t.trim()).filter(Boolean);

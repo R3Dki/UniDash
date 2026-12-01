@@ -123,7 +123,7 @@ func startDev(dir string, port int, settings map[string]string, role string, out
 	if err := devRuns(m, role); err != nil {
 		return nil, err
 	}
-	if settings, err = checkSettings(&m.Manifest, settings, nil, role); err != nil {
+	if settings, err = checkSettings(&m.Manifest, settings, movedOf(&m.Manifest, settings), role); err != nil {
 		return nil, fmt.Errorf("-settings: %v", err)
 	}
 	d := &devInstance{dir: dir, id: m.ID, role: role, out: out, token: rand.Text(), agentKey: rand.Text(), told: map[*client]bool{},

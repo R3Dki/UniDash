@@ -20,21 +20,28 @@ no other programs, and both run on the server or on any agent.
 
 Install the `probe` module where the checks should run from (`sudo unidash module install modules/probe`), then on
 the server add it as a source (*Server settings → Server sources → Add*), or for an agent fill in its settings under
-*Server settings → Agents → Configure*. Put its widget on a dashboard: a row per check, with its status, its latest
-time, a sparkline of recent runs, the days its certificate has left and why it fails.
+*Server settings → Agents → Configure*. Put its widget on a dashboard: a row per check with its state, group, target,
+latency, certificate days left and last error, *Run now* and *New check*, filters by group or failing ones, and
+charts of latency, uptime over the range and HTTP's phases (its card options pick which).
 
 | Setting | |
 |---|---|
-| *Checks* | the checks, one per line or as a JSON list (below) |
+| Checks | not a setting any more: rows of the module's `checks` records, made and edited in its widget (*New check*); the module's *Edit checks* button (*Server settings → Users*) says who may. Changes apply live. A version-1 *Checks* setting moves into rows once by itself |
 | *Secrets* | `name=value` lines, used as `${name}` in the checks, for tokens and passwords; secret, so never shown again, and hidden as `***` in errors and notes (values of 4 characters or more) |
 | *Seconds between runs* | for checks that don't set their own `every`; default 60 |
 
 As a server source of an organization other than the main one, probes and load tests may not reach the server
 itself, loopback or link-local addresses (cloud metadata): such a check fails with "… is internal to the server",
 unless a server admin ticks *May reach internal addresses* for the source ([security](security.md#outbound-requests)).
-Changing a setting of the source (a URL, the checks) means giving its *Secrets* again.
+Whoever may edit checks can point one at an address of their own with a secret in it: give *Edit checks* only to
+those you'd trust with the secrets.
 
 ### Checks
+
+A check's row holds `name` (unique: rules read `checks.<name>`), `group`, `enabled`, `every`, `timeout`, and its
+kind's options as an object in that kind's column (`http`, `steps`, `tcp`, `ping`, `dns` or `cert`): the same options
+as below, which the form in the widget fills in. The lines and the JSON below are what `unidash probe -checks` takes
+when run by hand, and what a version-1 *Checks* setting held.
 
 The quick way is one check per line, `name: target`:
 
@@ -129,6 +136,8 @@ Each run of each check is one message, saved in the module's history:
 | `error` | why it failed, in words: `status 503, expected 200-399`, `timed out after 10s`, `the answer doesn't contain "ok"` |
 | `note` | what it did instead, like a TCP connection for a ping |
 | `down`, `checks` | how many of this machine's checks fail now, and each one's latest `up` |
+| `uptime` | 100 if it passed, 0 if not, so its average over a range is the uptime in % |
+| each check's state | for the widget: every check's latest state, group, latency and error, the failing ones and the groups |
 
 ### Charts, alerts and SLOs
 
@@ -160,9 +169,15 @@ or the aggregation around it (`sum by (check) (…)`): otherwise each run's own 
 ### From several places
 
 Install the probe on several agents with the same checks, and each one is a feed of its own: `home/probe`,
-`office/probe`, `vps/probe`. A card on `*/probe` shows them side by side, a column per place, so a site that's down
-from one place only stands out; queries tell them apart by `agent`. On the server, add the module several times to
+`office/probe`, `vps/probe`. Put a card per place on a dashboard to see them side by side; queries tell them apart by
+`agent`, as `min_over_time({module="probe"} | unwrap up [5m]) by (agent, check)` does. On the server, add the module several times to
 check different things under different names (`server/probe-public`, `server/probe-lan`).
+
+An agent keeps the checks it read last in its state folder and runs those when it starts while the server can't be
+reached; it takes the server's again once it's back. Results from while it was away are sent then (up to 4096
+messages or 16 MB; past that the checks wait) and saved at the time they ran, so charts and uptime show them then, not
+as a burst when it comes back, and SLOs fill in those 5 minutes again so the results count there. A result older than
+7 days is dropped.
 
 ## Load tests
 
@@ -174,8 +189,8 @@ Only test servers you run, or have permission to test: a load test is, to its ta
 
 | Setting | |
 |---|---|
-| *Scenario* | what *Start* runs, as JSON (below) |
-| *Secrets* | `name=value` lines, used as `${name}` in the scenario; hidden as `***` in `last_error`. Only the *Scenario* setting gets them: a scenario given with the press (below) runs without them |
+| Scenarios | not a setting any more: rows of the module's `scenarios` records (one per scenario: the JSON below, plus `note`), made and edited in its widget; the module's *Edit scenarios* button says who may. A version-1 *Scenario* setting moves into the row `s1` once by itself |
+| *Secrets* | `name=value` lines, used as `${name}` in the scenarios; hidden as `***` in `last_error`. Only scenarios in the records get them: a scenario given as JSON with the press (below) runs without them |
 | *Most users* | the most virtual users a run may have on this machine: 50 by default |
 | *Longest run* | seconds a run may last: 600 by default |
 
@@ -233,12 +248,13 @@ one of seconds.
 
 ### Starting and stopping
 
-- **The widget**: *Start* runs the *Scenario* setting (it asks first), *Stop* ends the run. Who may press them is set
+- **The widget**: each scenario's *Start* runs it (it asks first), *Stop* ends the run. Who may press them is set
   per user under *Server settings → Users*, like any button.
 - **A rule**: a scheduler step pressing a load source's button, `{"press": "server/load", "button": "start"}`, with
-  `"args": {"scenario": "…"}` to run another scenario than the setting's (up to 4 KB), like a nightly test before
-  the office opens. Anyone who may press *Start* can give one, so it runs without the *Secrets* setting's values
-  (its `${name}` stay as written); put a scenario that needs them in the setting.
+  `"args": {"scenario": "shop"}`: a scenario's name or key (none: the only one), like a nightly test before the
+  office opens. JSON there (up to 4 KB) runs a scenario of its own: anyone who may press *Start* can give one, so it
+  runs without the *Secrets* setting's values (its `${name}` stay as written); put a scenario that needs them in the
+  records.
 - **The API**:
 
 ```sh
@@ -248,7 +264,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/jso
 ```
 
 One run at a time per machine: *Start* while one runs says so. To load a service from several places at once, start
-the module on each agent, from a card each or through the API. Saving the module's settings restarts it, which ends a run.
+the module on each agent, from a card each or through the API. Saving the module's settings restarts it, which ends a
+run; editing scenarios doesn't.
 
 ### What a load test reports
 
@@ -260,7 +277,10 @@ Every second while it runs:
 ```
 
 `run` is when it started (Unix milliseconds), `elapsed` and `planned` its seconds so far and in all, `rps` the requests
-answered that second, `errors` how many of them failed, and `last_error` the last failure's reason. When it ends, a
+answered that second, `errors` how many of them failed, and `last_error` the last failure's reason. For the widget's
+live charts each second also carries `progress` (0 to 1), `thresholds` (how each stands so far), `must` (which ones
+fail the run) and `timeline` (the run so far, up to 120 points, merged as it grows); the last 50 runs' summaries are
+kept in the module's `results` records too, newest first. When it ends, a
 summary of the whole run:
 
 ```json

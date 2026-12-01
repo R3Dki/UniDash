@@ -498,7 +498,17 @@ func (d *dc) want(e *elem) float64 {
 		}
 		return max(h, 34)
 	case "logs":
-		return 15 * float64(max(2, len(e.lines)))
+		rows := 0
+		for _, l := range e.lines {
+			rows += 1 + strings.Count(strings.TrimRight(l.text, "\r\n"), "\n")
+		}
+		switch optS(e.o, "style") {
+		case "counts":
+			return math.Inf(1)
+		case "both":
+			return 15*float64(max(2, rows)) + logBars + 6
+		}
+		return 15 * float64(max(2, rows))
 	}
 	return math.Inf(1)
 }
@@ -1146,7 +1156,21 @@ func (d *dc) list(e *elem, b rect) {
 	}
 }
 
+const logBars = 72.0 // the height of a logs element's counts over its lines, as on a dashboard
+
+// logs draws a logs element: its counts by level as stacked bars (style counts or both) and its lines.
 func (d *dc) logs(e *elem, b rect) {
+	if style := optS(e.o, "style"); style == "counts" || style == "both" && len(e.series) > 0 {
+		h := b.h
+		if style == "both" {
+			h = min(logBars, b.h/2)
+		}
+		d.chart(&elem{kind: "chart", series: e.series, o: map[string]any{"type": "bar", "stacked": "true", "legend": false}}, rect{b.x, b.y, b.w, h}) // the lines' colors say which is which
+		if style == "counts" {
+			return
+		}
+		b.y, b.h = b.y+h+6, b.h-h-6
+	}
 	if len(e.lines) == 0 {
 		d.empty(b, "No log lines in this time range")
 		return
@@ -1154,7 +1178,16 @@ func (d *dc) logs(e *elem, b rect) {
 	f := d.mono(11)
 	lh := 15.0
 	n := max(0, int(b.h/lh))
-	lines := e.lines
+	var lines []repLine
+	for _, l := range e.lines { // an entry of several lines, like a stack trace, a row each, as on a dashboard
+		for i, text := range strings.Split(strings.TrimRight(l.text, "\r\n"), "\n") {
+			if i > 0 {
+				l = repLine{level: l.level}
+			}
+			l.text = strings.TrimSuffix(text, "\r")
+			lines = append(lines, l)
+		}
+	}
 	if len(lines) > n { // the latest that fit, oldest at the top
 		lines = lines[len(lines)-n:]
 	}
@@ -1354,7 +1387,7 @@ func (d *dc) chart(e *elem, b rect) {
 	if math.IsInf(lo, 1) {
 		lo, hi = 0, 1
 	}
-	if typ == "bar" || typ == "area" || stacked != "" {
+	if typ == "bar" || typ == "hbar" || typ == "area" || stacked != "" {
 		lo, hi = min(lo, 0), max(hi, 0)
 	}
 	if v, ok := optF(e.o, "min"); ok {
@@ -1365,6 +1398,10 @@ func (d *dc) chart(e *elem, b rect) {
 	}
 	if hi <= lo {
 		hi = lo + 1
+	}
+	if typ == "hbar" {
+		d.hbars(e, S, plot, xl, lo, hi, stacked, unit)
+		return
 	}
 	nt := max(2, int(plot.h/40))
 	_, hasMin := optF(e.o, "min")
@@ -1397,7 +1434,7 @@ func (d *dc) chart(e *elem, b rect) {
 		x0, x1 = xl[0], xl[len(xl)-1]
 	}
 	slots := 0.0
-	if typ == "bar" || cat {
+	if typ == "bar" { // bars need a slot each; lines run from edge to edge, categories too
 		slots = float64(len(xl))
 	}
 	xOf := func(x float64) float64 {
@@ -1812,6 +1849,90 @@ func (d *dc) pie(e *elem, S []series, b rect, donut bool) {
 		label := s.name + "  " + fmtNum(s.v/total*100, 1, "%")
 		d.say(rect{x + 14, y, lw - 22, 16}, label, d.f(11.5), d.th.muted, 0)
 		y += 18
+	}
+}
+
+// hbars draws bars sideways, as ui.chart's hbar does: a row for each x, labeled on the left, the values along the
+// bottom, the series side by side in a row or stacked (as shares of the row with stacked: percent).
+func (d *dc) hbars(e *elem, S []series, b rect, xl []float64, lo, hi float64, stacked, unit string) {
+	label := func(x float64) string {
+		if len(e.labels) == 0 {
+			return timeText(int64(x), xl[len(xl)-1]-xl[0], (xl[len(xl)-1]-xl[0])/float64(len(xl)), d.loc)
+		}
+		if i := int(x); i >= 0 && i < len(e.labels) {
+			return e.labels[i]
+		}
+		return ""
+	}
+	lw := 4.0
+	for _, x := range xl {
+		lw = max(lw, d.c.width(label(x), d.f(10.5))+8)
+	}
+	lw = min(lw, b.w*0.4)
+	p := rect{b.x + lw, b.y + 4, b.w - lw - 8, b.h - 4 - 20}
+	if p.w < 20 || p.h < 8 {
+		return
+	}
+	_, fixLo := optF(e.o, "min")
+	_, fixHi := optF(e.o, "max")
+	tk, step, lo, hi := ticks(lo, hi, max(1, int(p.w/64)), fixLo, fixHi)
+	xOf := func(v float64) float64 { return p.x + (v-lo)/(hi-lo)*p.w }
+	for i, t := range tk {
+		x, u := xOf(t), ""
+		if i == len(tk)-1 { // the unit once, on the last value
+			u = unit
+		}
+		s := tickText(t, step, u)
+		w := d.c.width(s, d.f(10.5))
+		d.c.fill(box(rect{x - 0.5, p.y, 1, p.h}, 0), d.th.line)
+		d.c.text(min(max(x-w/2, b.x), b.x+b.w-w), p.y+p.h+14, s, d.f(10.5), d.th.muted)
+	}
+	base := xOf(min(max(0, lo), hi))
+	d.c.fill(box(rect{base - 0.5, p.y, 1, p.h}, 0), mix(d.th.text, d.th.card, 0.22))
+	n, groups := len(S), len(S)
+	if stacked != "" {
+		groups = 1
+	}
+	band := p.h / float64(len(xl))
+	bh := max(1, min(24, (band*0.8-2*float64(groups-1))/float64(groups)))
+	for i, x := range xl {
+		d.say(rect{b.x, p.y + band*(float64(i)+0.5) - 7, lw - 6, 14}, label(x), d.f(10.5), d.th.muted, 2)
+	}
+	d.c.clip(rect{p.x - 2, p.y - 2, p.w + 4, p.h + 4}) // past a max, bars end at the edge
+	defer d.c.unclip()
+	for i, x := range xl {
+		cy := p.y + band*(float64(i)+0.5)
+		pos, neg, tot := 0.0, 0.0, 0.0
+		for _, s := range S {
+			if v := valAt(s, x); !math.IsNaN(v) {
+				tot += math.Abs(v)
+			}
+		}
+		for j, s := range S {
+			v := valAt(s, x)
+			if math.IsNaN(v) {
+				continue
+			}
+			col := d.th.paint(s.tone, j, n)
+			if l := level(v, e.o); l != "" && n == 1 {
+				col = d.th.tone(l)
+			}
+			x0, x1, y := base, xOf(v), cy-bh/2
+			if stacked != "" {
+				if stacked == "percent" {
+					v = 100 * v / max(tot, 1e-12)
+				}
+				at := &pos // positive values stack to the right, negative ones to the left
+				if v < 0 {
+					at = &neg
+				}
+				x0, x1 = xOf(*at), xOf(*at+v)
+				*at += v
+			} else {
+				y += (float64(j) - float64(groups-1)/2) * (bh + 2)
+			}
+			d.c.fill(box(rect{min(x0, x1), y, math.Abs(x1 - x0), bh}, min(3, bh/4)), col)
+		}
 	}
 }
 

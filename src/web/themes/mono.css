@@ -1,0 +1,52 @@
+/* UniDash theme
+ * Name: Mono
+ *
+ * Black and white, like print: a wallpaper of slowly shifting contour lines, black cards with white borders and hard
+ * offset shadows, square corners, a grotesque font with heavy underlined titles, and grays for everything except
+ * one signal red for what's critical.
+ */
+:root {
+  color-scheme: dark;
+  --base: #0a0a0a;
+  --text: #f2f2f2;
+  --accent: #f2f2f2;
+  --panel: #111111;
+  --bg: radial-gradient(circle, rgb(255 255 255 / 0.07) 0.8px, transparent 1.2px) 0 0 / 7px 7px, #0a0a0a;
+  --shader: topo;
+  --shader-a: #6b6b6b;
+  --shader-b: #0a0a0a;
+  --shader-accent: #d4d4d4;
+
+  --card: rgb(0 0 0 / 0.86);
+  --blur: 0px;
+  --card-line: rgb(242 242 242 / 0.85);
+  --card-shadow: 5px 5px 0 rgb(242 242 242 / 0.14);
+
+  --good: #f2f2f2;
+  --warn: #a3a3a3;
+  --bad: #ff3b30;
+  --weekend: #a3a3a3;
+
+  --radius: 0px;
+  --radius-control: 0px;
+  --radius-pill: 0px;
+  --radius-nav: 0px;
+
+  --font: "Helvetica Neue", Helvetica, Arial, "Nimbus Sans", sans-serif;
+  --mono: "IBM Plex Mono", "Roboto Mono", ui-monospace, monospace;
+
+  --line: rgb(242 242 242 / 0.18);
+  --control: rgb(242 242 242 / 0.06);
+  --control-hover: rgb(242 242 242 / 0.14);
+  --accent-soft: rgb(242 242 242 / 0.14);
+  --on-accent: #0a0a0a;
+  --shadow: 8px 8px 0 rgb(242 242 242 / 0.12);
+
+  --s1: #f2f2f2; --s2: #ff3b30; --s3: #8c8c8c; --s4: #cfcfcf; --s5: #5c5c5c; --s6: #ff8a80; --s7: #b0b0b0; --s8: #3d3d3d;
+}
+
+.card > header h2 { color: var(--text); font-weight: 800; letter-spacing: 0.18em; padding-bottom: 6px; border-bottom: 2px solid var(--text); }
+.ui-logs { --lv-error: #ff3b30; --lv-warn: #f2f2f2; --lv-info: #a3a3a3; --lv-debug: #5c5c5c; }
+.ui-map { --land: rgb(242 242 242 / 0.12); --land-lit: rgb(242 242 242 / 0.45); --land-dim: rgb(242 242 242 / 0.04); }
+.ui-network { --wifi-dash: 2 3; --vpn-dash: 8 3; --link-dots: 2; --link-dot-color: #f2f2f2; }
+.ui-network .edge { --ink: var(--c, rgb(242 242 242 / 0.55)); }

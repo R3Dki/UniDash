@@ -750,16 +750,16 @@ const (
 	maxPendingRows = 50_000
 )
 
-// append saves a message as rows of its module's tables, or says why it can't. It blocks while
-// too much is waiting to be written.
-func (db *logDB) append(f *feed, msg []byte) error {
+// append saves a message printed at when (Unix ns; 0: now) as rows of its module's tables, or says why it can't. It
+// blocks while too much is waiting to be written.
+func (db *logDB) append(f *feed, msg []byte, when int64) error {
 	recs, err := db.rows(f.module, msg)
 	if len(recs) == 0 {
 		return err
 	}
-	now := time.Now().UnixNano()
+	at := cmp.Or(when, time.Now().UnixNano())
 	for _, r := range recs {
-		r.args[0], r.args[1] = now, f.id
+		r.args[0], r.args[1] = at, f.id
 	}
 	db.mu.Lock()
 	for (db.size > maxPending || len(db.pending) >= maxPendingRows) && !db.closed {

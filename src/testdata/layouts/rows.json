@@ -1,0 +1,173 @@
+[
+  {
+    "name": "where keeps the rows whose paths have its values: one, one of a list (a list having one), none of them; an option without a value lets every row through",
+    "options": [{ "key": "group", "label": "Group", "from": "list", "value": "group", "options": [["", "All groups"]], "default": "" }],
+    "layout": [
+      { "element": "table", "rows": "list", "where": { "state": "down" }, "columns": [{ "key": "name", "label": "Check" }] },
+      { "element": "table", "rows": "list", "where": { "state": ["down", "broken"], "group": "{opt.group}" }, "columns": [{ "key": "name", "label": "Check" }] },
+      { "element": "list", "rows": "list", "where": { "state": { "not": ["up", "off"] } }, "item": { "label": "{name}" } },
+      { "element": "list", "rows": "list", "where": { "tags": "web" }, "item": { "label": "{name}" } }
+    ],
+    "data": {
+      "msgs": [
+        {
+          "list": [
+            { "name": "site", "state": "up", "group": "web", "tags": ["web", "prod"] },
+            { "name": "nas", "state": "down", "group": "lan" },
+            { "name": "api", "state": "broken", "group": "web", "tags": ["web"] },
+            { "name": "old", "state": "off" },
+            { "name": "new", "state": "waiting", "group": "lan" }
+          ]
+        }
+      ]
+    },
+    "expect": [
+      { "element": "table", "columns": [{ "key": "name", "label": "Check", "unit": "", "type": "" }], "rows": [{ "name": "nas" }] },
+      { "element": "table", "columns": [{ "key": "name", "label": "Check", "unit": "", "type": "" }], "rows": [{ "name": "nas" }, { "name": "api" }] },
+      { "element": "list", "rows": [{ "label": "nas" }, { "label": "api" }, { "label": "new" }] },
+      { "element": "list", "rows": [{ "label": "site" }, { "label": "api" }] }
+    ],
+    "opts": { "group": "" }
+  },
+  {
+    "name": "where with an option's value picks the rows",
+    "options": [{ "key": "group", "label": "Group", "from": "list", "value": "group", "options": [["", "All groups"]], "default": "" }],
+    "layout": [{ "element": "table", "rows": "list", "where": { "state": ["down", "broken"], "group": "{opt.group}" }, "columns": [{ "key": "name", "label": "Check" }] }],
+    "data": {
+      "msgs": [{ "list": [{ "name": "nas", "state": "down", "group": "lan" }, { "name": "api", "state": "broken", "group": "web" }, { "name": "pc", "state": "up", "group": "lan" }] }],
+      "values": { "group": "lan" }
+    },
+    "expect": [{ "element": "table", "columns": [{ "key": "name", "label": "Check", "unit": "", "type": "" }], "rows": [{ "name": "nas" }] }],
+    "opts": { "group": "lan" }
+  },
+  {
+    "name": "where after unique: the newest of each, then those it lets through",
+    "layout": [
+      { "element": "list", "rows": "*", "unique": "k", "where": { "state": "down" }, "empty": "none down", "item": { "label": "{k}" } },
+      { "element": "list", "rows": "*", "unique": "k", "where": { "state": "up" }, "item": { "label": "{k}" } }
+    ],
+    "data": { "msgs": [{ "k": "a", "state": "down" }, { "k": "b", "state": "up" }, { "k": "a", "state": "up" }] },
+    "expect": [
+      { "element": "list", "empty": "none down", "rows": [] },
+      { "element": "list", "rows": [{ "label": "a" }, { "label": "b" }] }
+    ]
+  },
+  {
+    "name": "when with not, and null for a value that isn't there",
+    "layout": [
+      { "element": "text", "text": "{down} failing", "when": { "down": { "not": 0 } } },
+      { "element": "text", "text": "all up", "when": { "down": { "not": [1, 2] } } },
+      { "element": "text", "text": "one machine", "when": { "agent": null } }
+    ],
+    "data": { "msgs": [{ "down": 2 }] },
+    "expect": [
+      { "element": "text", "text": "2 failing" },
+      { "element": "text", "text": "one machine" }
+    ]
+  },
+  {
+    "name": "a column's link: values URL-encoded into it (an option's too), one value alone as it is, only this site's paths and http(s) URLs",
+    "options": [{ "key": "env", "label": "Env", "default": "a b&c" }],
+    "layout": [
+      {
+        "element": "table",
+        "rows": "traces",
+        "columns": [
+          { "key": "id", "label": "Trace", "link": "/explore?kind=traces&trace={id}" },
+          { "key": "service", "link": "/explore?q={service}&n={n}&env={opt.env}" },
+          { "key": "url", "link": "{url}" },
+          { "key": "n", "label": "Spans" }
+        ]
+      }
+    ],
+    "data": {
+      "msgs": [
+        {
+          "traces": [
+            { "id": "a1 b/2&c", "service": "web", "url": "https://example.com/x?y=1", "n": 1234 },
+            { "id": "ff", "url": "javascript:alert(1)", "n": 2 },
+            { "id": "//evil", "service": "x", "url": "//evil.example", "n": 3 },
+            { "id": 7, "service": "y", "url": "/\\evil", "n": 4 },
+            { "id": "t", "url": "/ok\npath", "n": 5 }
+          ]
+        }
+      ]
+    },
+    "expect": [
+      {
+        "element": "table",
+        "columns": [
+          { "key": "id", "label": "Trace", "unit": "", "type": "" },
+          { "key": "service", "label": "service", "unit": "", "type": "" },
+          { "key": "url", "label": "url", "unit": "", "type": "" },
+          { "key": "n", "label": "Spans", "unit": "", "type": "" }
+        ],
+        "rows": [
+          { "id": "a1 b/2&c", "service": "web", "url": "https://example.com/x?y=1", "n": 1234 },
+          { "id": "ff", "service": null, "url": "javascript:alert(1)", "n": 2 },
+          { "id": "//evil", "service": "x", "url": "//evil.example", "n": 3 },
+          { "id": 7, "service": "y", "url": "/\\evil", "n": 4 },
+          { "id": "t", "service": null, "url": "/ok\npath", "n": 5 }
+        ],
+        "links": [
+          { "id": "/explore?kind=traces&trace=a1%20b%2F2%26c", "service": "/explore?q=web&n=1234&env=a%20b%26c", "url": "https://example.com/x?y=1" },
+          { "id": "/explore?kind=traces&trace=ff", "service": "", "url": "" },
+          { "id": "/explore?kind=traces&trace=%2F%2Fevil", "service": "/explore?q=x&n=3&env=a%20b%26c", "url": "" },
+          { "id": "/explore?kind=traces&trace=7", "service": "/explore?q=y&n=4&env=a%20b%26c", "url": "" },
+          { "id": "/explore?kind=traces&trace=t", "service": "", "url": "" }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "one value from a records row: records:<table>/<key>.<path>, by the table's key column, a key with dots too",
+    "tables": ["intake", "services"],
+    "layout": [
+      { "element": "stat", "label": "Spans", "value": "records:intake/1-spans.rate", "unit": "/s" },
+      { "element": "stat", "label": "Logs", "value": "records:intake/2-logs.rate" },
+      { "element": "text", "text": "frontend", "when": "records:services/frontend.v2.spans" },
+      { "element": "text", "text": "no such row", "when": "records:intake/9-none" },
+      { "element": "keyValue", "value": "records:services/db" },
+      { "element": "badge", "text": "dotted", "when": { "records:services/frontend.v2.spans": 12 } }
+    ],
+    "data": {
+      "records": {
+        "intake": [{ "id": "1-spans", "rate": 12.5 }, { "id": "2-logs", "rate": 3 }],
+        "services": [{ "service": "db", "spans": 4, "errors": 1 }, { "service": "frontend.v2", "spans": 12 }]
+      },
+      "recordKeys": { "services": "service" }
+    },
+    "expect": [
+      { "element": "stat", "label": "Spans", "value": 12.5, "unit": "/s" },
+      { "element": "stat", "label": "Logs", "value": 3 },
+      { "element": "text", "text": "frontend" },
+      { "element": "keyValue", "rows": [{ "label": "errors", "value": "1" }, { "label": "service", "value": "db" }, { "label": "spans", "value": "4" }] },
+      { "element": "badge", "text": "dotted" }
+    ]
+  },
+  {
+    "name": "a chart of rows: each series' axis, and its type and other drawing options",
+    "layout": [
+      {
+        "element": "chart",
+        "rows": "days",
+        "x": "day",
+        "series": [
+          { "key": "rain", "label": "Rain", "type": "bar", "axis": "right", "unit": "mm" },
+          { "key": "high", "label": "High", "tone": "bad" }
+        ]
+      }
+    ],
+    "data": { "msgs": [{ "days": [{ "day": "Mon", "rain": 2, "high": 20 }, { "day": "Tue", "rain": 0.5, "high": 18 }] }] },
+    "expect": [
+      {
+        "element": "chart",
+        "labels": ["Mon", "Tue"],
+        "series": [
+          { "label": "Rain", "unit": "mm", "axis": "right", "spec": { "type": "bar", "axis": "right" }, "points": [[0, 2], [1, 0.5]] },
+          { "label": "High", "tone": "bad", "spec": { "tone": "bad" }, "points": [[0, 20], [1, 18]] }
+        ]
+      }
+    ]
+  }
+]

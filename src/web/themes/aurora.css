@@ -1,0 +1,45 @@
+/* UniDash theme
+ * Name: Aurora
+ *
+ * Frosted glass under northern lights: three soft colored glows, nearly clear cards with a heavy blur and a light top
+ * edge, big round corners and pill-shaped controls, a rounded font, pastel series, and gently curved network links.
+ */
+:root {
+  color-scheme: dark;
+  --base: #070b16;
+  --text: #eef2ff;
+  --accent: #8be9fd;
+  --panel: #121a30;
+  --bg: radial-gradient(60% 50% at 10% 8%, rgb(52 211 153 / 0.34), transparent 70%),
+    radial-gradient(50% 60% at 92% 18%, rgb(139 92 246 / 0.38), transparent 70%),
+    radial-gradient(70% 55% at 50% 105%, rgb(14 165 233 / 0.3), transparent 70%),
+    #070b16;
+
+  --card: rgb(255 255 255 / 0.06);
+  --blur: 28px;
+  --card-line: rgb(255 255 255 / 0.14);
+
+  --good: #6ee7b7;
+  --warn: #fcd34d;
+  --bad: #fda4af;
+  --weekend: #f9a8d4;
+
+  --radius: 26px;
+  --radius-control: 14px;
+  --radius-pill: 999px;
+  --radius-nav: 18px;
+
+  --font: ui-rounded, "SF Pro Rounded", Nunito, system-ui, sans-serif;
+
+  --control: rgb(255 255 255 / 0.08);
+  --control-hover: rgb(255 255 255 / 0.15);
+  --field: rgb(0 0 0 / 0.25);
+  --accent-soft: rgb(139 233 253 / 0.16);
+  --shadow: 0 24px 64px rgb(0 0 0 / 0.45);
+
+  --s1: #8be9fd; --s2: #c4b5fd; --s3: #6ee7b7; --s4: #fcd34d; --s5: #f9a8d4; --s6: #93c5fd; --s7: #fdba74; --s8: #fda4af;
+}
+
+.card { box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.14), 0 14px 40px rgb(0 0 0 / 0.25); }
+.ui-logs { --lv-error: #fda4af; --lv-warn: #fcd34d; --lv-info: #8be9fd; --lv-debug: #c4b5fd; }
+.ui-network { --wifi-curve: 0.32; --link-curve: 0.06; --link-dots: 2; --link-dot-color: #c4b5fd; --link-glow: 2px; --link-glow-color: #8be9fd; }

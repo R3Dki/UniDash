@@ -61,6 +61,8 @@ func Main() {
 		pipeCmd(args)
 	case "probe":
 		probeCmd(args)
+	case "sql":
+		sqlCmd(args)
 	case "mqtt":
 		mqttCmd(args)
 	case "modbus":
@@ -127,6 +129,8 @@ func usage() {
                  inside a log module: parses, labels, drops, redacts and rate-limits log entries
   unidash probe [-checks JSON] [-once]
                  the probe module's engine: runs the checks in $SETTING_CHECKS (docs/checks.md)
+  unidash sql [query]            the sql module's engine: polls the queries in its records ($SETTING_DRIVER,
+                 $SETTING_DSN); "query" runs $ARG_Q for the query panel
   unidash load [start|stop] [-run FILE]
                  the load module's engine: runs load tests its start action asks for (docs/checks.md)
   unidash module install [-y] FOLDER...

@@ -272,7 +272,8 @@ func init() {
 		source n height size muted format digits decimals align color colors gradient log mono striped weight axis
 		rightUnit states marks annotations buckets pointColor start end from to schedule at lat lon key name icon trend
 		steps values gap style action args confirm options placeholder arg kind small where feed nodes links positions view
-		node link nodeStats linkStats nodeFields linkFields flow edit layout group form remove copy buttons`) {
+		node link nodeStats linkStats nodeFields linkFields flow edit layout group form remove copy buttons level search limit icicle
+		layer particles`) {
 		layoutOptions[k] = true
 	}
 }
@@ -315,7 +316,9 @@ func layoutRefs(el map[string]any, report func(path, rows string, hist bool)) {
 	name, rows := optS(el, "element"), optS(el, "rows")
 	if w, ok := el["when"].(map[string]any); ok {
 		for _, p := range slices.Sorted(maps.Keys(w)) {
-			fn(p, "", false)
+			if w[p] != nil { // {"agent": null} asks for a value that isn't there
+				fn(p, "", false)
+			}
 		}
 	}
 	tpl := func(s, rows string) {
@@ -338,13 +341,24 @@ func layoutRefs(el map[string]any, report func(path, rows string, hist bool)) {
 	if rows != "" && rows != "*" {
 		fn(rows, "", false)
 	}
+	if w, _ := el["where"].(map[string]any); rows != "" && (name == "table" || name == "list" || name == "alertList") { // paths in each row
+		for _, p := range slices.Sorted(maps.Keys(w)) {
+			fn(p, in, false)
+		}
+	}
 	for _, k := range []string{"when", "unique"} {
 		if s := optS(el, k); s != "" {
 			fn(s, "", false)
 		}
 	}
-	if v := optS(el, "value"); v != "" {
+	if v := optS(el, "value"); v != "" && (name != "flame" || rows == "") {
 		fn(v, "", historyElems[name])
+	} else if v != "" { // a flame graph of rows reads its tree, and what its where compares, in a row
+		fn(v, in, false)
+		w, _ := el["where"].(map[string]any)
+		for _, p := range slices.Sorted(maps.Keys(w)) {
+			fn(p, in, false)
+		}
 	}
 	if l := optS(el, "labels"); l != "" && name == "columns" {
 		fn(l, "", false)
@@ -395,6 +409,9 @@ func layoutRefs(el map[string]any, report func(path, rows string, hist bool)) {
 				fn(v, "", false)
 			} else if k := optS(m, "key"); k != "" && rows != "" {
 				fn(k, in, false)
+			}
+			if rows != "" {
+				tpl(optS(m, "link"), in)
 			}
 		})
 		rowButtons(el, func(_ string, b map[string]any) { // they read the row
@@ -526,7 +543,7 @@ func layoutIssues(list []map[string]any, key string, m *Manifest, decls []Widget
 		layoutRefs(el, func(path, rows string, hist bool) {
 			switch t, isRec := strings.CutPrefix(path, "records:"); {
 			case isRec && rows == "":
-				if _, ok := m.Records[t]; !ok {
+				if _, ok := m.Records[strings.SplitN(t, "/", 2)[0]]; !ok { // records:<table>, or records:<table>/<key>.<path>
 					add(true, "module.json", k, "reads %s, which isn't one of the module's records tables", path)
 				}
 			case !layoutPathRe.MatchString(path):

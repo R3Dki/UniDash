@@ -1,0 +1,48 @@
+/* UniDash theme
+ * Name: Deep Space
+ *
+ * Adrift past a nebula: a wallpaper of slowly turning violet and teal gas among twinkling stars, nearly clear cards
+ * with a heavy blur, wide-spaced titles, cosmic series colors, and faint links where small stars travel.
+ */
+:root {
+  color-scheme: dark;
+  --base: #05040d;
+  --text: #ece9ff;
+  --accent: #a78bfa;
+  --panel: #110e26;
+  --bg: radial-gradient(circle at 30% 40%, rgb(255 255 255 / 0.55) 0 0.6px, transparent 1.2px) 0 0 / 150px 140px,
+    radial-gradient(50% 45% at 70% 60%, rgb(91 42 134 / 0.5), transparent 70%),
+    radial-gradient(40% 35% at 25% 30%, rgb(45 212 191 / 0.14), transparent 70%), #05040d;
+  --shader: nebula;
+  --shader-a: #5b2a86;
+  --shader-b: #05040d;
+  --shader-accent: #2dd4bf;
+
+  --card: rgb(10 8 26 / 0.42);
+  --blur: 18px;
+  --card-line: rgb(167 139 250 / 0.2);
+  --card-shadow: inset 0 1px 0 rgb(255 255 255 / 0.06), 0 20px 50px rgb(0 0 0 / 0.4);
+
+  --good: #5eead4;
+  --warn: #fcd34d;
+  --bad: #fb7185;
+  --weekend: #c4b5fd;
+
+  --radius: 12px;
+  --radius-control: 8px;
+  --radius-pill: 999px;
+
+  --font: "Space Grotesk", "Exo 2", "Segoe UI", system-ui, sans-serif;
+
+  --control: rgb(236 233 255 / 0.07);
+  --field: rgb(0 0 0 / 0.3);
+  --accent-soft: rgb(167 139 250 / 0.18);
+
+  --s1: #a78bfa; --s2: #2dd4bf; --s3: #f472b6; --s4: #fcd34d; --s5: #60a5fa; --s6: #fb923c; --s7: #c4b5fd; --s8: #fb7185;
+}
+
+.card > header h2 { color: #c4b5fd; letter-spacing: 0.26em; font-weight: 500; }
+.ui-logs { --lv-error: #fb7185; --lv-warn: #fcd34d; --lv-info: #2dd4bf; --lv-debug: #a78bfa; }
+.ui-map { --land: rgb(167 139 250 / 0.1); --land-lit: rgb(45 212 191 / 0.4); --land-dim: rgb(167 139 250 / 0.04); }
+.ui-network { --wifi-curve: 0.3; --link-dots: 1.8; --link-dot-color: #ffffff; --link-dot-speed: 40; --link-glow: 2px; --link-glow-color: #a78bfa; }
+.ui-network .edge { --ink: var(--c, rgb(167 139 250 / 0.4)); }

@@ -6,6 +6,7 @@ package unidash
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -45,6 +46,8 @@ func dockerLogsCmd(args []string) {
 		if path, err = dockerSocket(); err != nil {
 			log.Fatalf("docker-logs: %v", err)
 		}
+	} else if _, err := os.Stat(path); err != nil { // said now, rather than retried in silence: it's started again later
+		log.Fatalf("docker-logs: no Docker or Podman socket at %s: %v", path, errors.Unwrap(err))
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -273,11 +276,13 @@ func (d *dockerTail) logs(ctx context.Context, id string) (bool, error) {
 		return c.State.Running, err
 	}
 	defer resp.Body.Close()
-	s := &dockerStream{d: d, id: id, after: since}
+	s := &dockerStream{d: d, id: id, after: since, again: since.Nanosecond() == 0}
 	for i, name := range []string{"stdin", "stdout", "stderr"} {
 		s.labels[i] = map[string]string{"stream": name}
+		l := c.Config.Labels // podman-compose has labels of its own too
 		for k, v := range map[string]string{"container": strings.TrimPrefix(c.Name, "/"), "image": c.Config.Image,
-			"compose_project": c.Config.Labels["com.docker.compose.project"], "compose_service": c.Config.Labels["com.docker.compose.service"]} {
+			"compose_project": cmp.Or(l["com.docker.compose.project"], l["io.podman.compose.project"]),
+			"compose_service": cmp.Or(l["com.docker.compose.service"], l["io.podman.compose.service"])} {
 			if v != "" {
 				s.labels[i][k] = v
 			}
@@ -307,6 +312,7 @@ type dockerStream struct {
 	d      *dockerTail
 	id     string
 	after  time.Time // lines up to this time were sent before (since includes it)
+	again  bool      // after is a whole second, as Podman writes times: that second's lines are sent again, as some may not have been
 	labels [3]map[string]string
 	at     [3]time.Time // per stream: the time of the line being joined
 	buf    [3][]byte
@@ -401,8 +407,8 @@ func (s *dockerStream) message(stream int, data []byte) {
 func (s *dockerStream) send(stream int) {
 	line, at := string(bytes.TrimSuffix(s.buf[stream], []byte{'\r'})), s.at[stream]
 	s.buf[stream], s.open[stream] = s.buf[stream][:0], false
-	if !at.After(s.after) {
-		return // sent before
+	if at.Before(s.after) || !s.again && at.Equal(s.after) {
+		return // sent before; the log store keeps a line sent again once
 	}
 	d := s.d
 	d.mu.Lock()

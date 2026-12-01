@@ -3,7 +3,7 @@
 // standard elements; h, addStyle and icon are still exported here for the widgets that import them from app.js.
 
 import * as ui from './ui.js';
-import { h, icon, field, PRESETS } from './ui.js';
+import { h, icon, field } from './ui.js';
 import { modData } from './layout-data.js';
 export { h, addStyle, icon, fill, field } from './ui.js';
 
@@ -395,11 +395,32 @@ function exportTheme(d) {
   ].filter(Boolean).join('\n\n') + '\n';
 }
 
+// THEMES come with UniDash (/static/themes): picking one is importing it, so Export, Remove and the style settings
+// work on it as on any imported theme. Midnight is theme.css itself, UniDash's own look: picking it clears the theme.
+// pv is the button's preview: the page's two colors, a card's and the accent; wallpaper themes move (--shader).
+const THEMES = [
+  { name: 'Midnight', file: '', pv: ['#22305a', '#0a0d14', '#121826', '#7c9cff'] },
+  { name: 'Daylight', file: 'daylight.css', pv: ['#cfe2fd', '#e9edf6', '#ffffff', '#3b6cf6'] },
+  { name: 'Ember', file: 'ember.css', pv: ['#7a3412', '#0d0806', '#1e1512', '#ff8a4c'] },
+  { name: 'Forest', file: 'forest.css', pv: ['#1d3a2c', '#050a07', '#121c17', '#e8ff8a'] },
+  { name: 'Mono', file: 'mono.css', pv: ['#3a3a3a', '#0a0a0a', '#000000', '#f2f2f2'] },
+  { name: 'Ops Dark', file: 'ops-dark.css', pv: ['#111217', '#111217', '#181b1f', '#3d71d9'] },
+  { name: 'Ops Light', file: 'ops-light.css', pv: ['#f4f5f5', '#f4f5f5', '#ffffff', '#3871dc'] },
+  { name: 'Neon', file: 'neon.css', pv: ['#2b0c4b', '#0b0618', 'rgb(0 240 255 / 0.35)', '#ff2bd6'] },
+  { name: 'Blueprint', file: 'blueprint.css', pv: ['#0f4a80', '#0d3b66', 'rgb(234 244 255 / 0.25)', '#ffd166'] },
+  { name: 'Aurora', file: 'aurora.css', pv: ['#3b2a6e', '#070b16', 'rgb(255 255 255 / 0.18)', '#8be9fd'] },
+  { name: 'Terminal', file: 'terminal.css', pv: ['#0d1d0d', '#050805', 'rgb(57 255 20 / 0.25)', '#39ff14'] },
+  { name: 'Paper', file: 'paper.css', pv: ['#fffaf0', '#f6f1e7', 'rgb(43 33 24 / 0.12)', '#b4532a'] },
+  { name: 'Outrun', file: 'outrun.css', pv: ['#ff2e97', '#12002b', 'rgb(24 3 50 / 0.8)', '#ffb000'] },
+  { name: 'Deep Space', file: 'deep-space.css', pv: ['#5b2a86', '#05040d', 'rgb(167 139 250 / 0.25)', '#2dd4bf'] },
+  { name: 'Lava Lamp', file: 'lava-lamp.css', pv: ['#ff5e3a', '#1a0626', 'rgb(38 10 52 / 0.8)', '#ffc23d'] },
+  { name: 'Abyss', file: 'abyss.css', pv: ['#0e6a8a', '#021019', 'rgb(127 247 255 / 0.2)', '#7ff7ff'] },
+];
 const ACCENTS = ['#7c9cff', '#5eead4', '#4ade80', '#fbbf24', '#ff8a4c', '#f472b6'];
 const FONTS = [['Inter', 'Inter, system-ui, sans-serif'], ['System', 'system-ui, -apple-system, "Segoe UI", sans-serif'],
   ['Rounded', 'ui-rounded, "SF Pro Rounded", Nunito, system-ui, sans-serif'], ['Serif', 'ui-serif, Georgia, serif'],
   ['Mono', '"Roboto Mono", ui-monospace, monospace']];
-const SHADERS = ['aurora', 'waves', 'grain']; // built into shaders.js
+const SHADERS = ['aurora', 'waves', 'grain', 'silk', 'nebula', 'embers', 'fireflies', 'lava', 'caustics', 'topo', 'rain', 'synthwave']; // built into shaders.js
 
 const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16));
 const light = hex => {
@@ -419,14 +440,14 @@ function bgFrom(t) {
 }
 
 // themeVars are the CSS variables a dashboard's style settings set, on top of its imported theme. Without cards,
-// widgets stand on the page's background: no card color, border or blur.
+// widgets stand on the page's background: no card color, border, shadow or blur.
 function themeVars(t) {
   const px = v => v && v + 'px', flat = t.cards === 'off';
   return {
     '--bg': t.bg, '--base': t.base, '--accent': t.accent, '--text': t.text, '--font': t.font,
     '--good': t.good, '--warn': t.warn, '--bad': t.bad, '--panel': t.cardColor,
     '--card': flat ? 'transparent' : (t.cardColor || t.cardOpacity) && `rgb(${rgb(t.cardColor || '#121826').join(' ')} / ${(t.cardOpacity || 72) / 100})`,
-    '--card-line': flat && 'transparent',
+    '--card-line': flat && 'transparent', '--card-shadow': flat && 'none',
     '--blur': flat ? '0px' : px(t.blur), '--radius': px(t.radius), '--gap': px(t.gap), '--row': px(t.row), '--cols': t.cols,
     'color-scheme': t.base && (light(t.base) ? 'light' : 'dark'),
   };
@@ -453,9 +474,13 @@ let fx = null; // the running shader or video: { key, colors, stop }
 const failToast = msg => toast('Background shader: ' + msg, true);
 let fxFail = failToast; // the settings panel shows shader errors itself while it's open
 
+// A theme's wallpaper (--shader, a built-in one) runs when the dashboard doesn't set a background of its own.
 async function backgroundEffect(t) {
-  const key = t.bgType === 'shader' ? 'shader:' + (t.shader || 'aurora') : t.bgType === 'video' && t.video ? 'video:' + t.video : '';
-  let colors = [t.bgA || '#1f2b47', t.bgB || t.base || '#0a0d14', t.accent || '#7c9cff'];
+  const cs = getComputedStyle(document.documentElement), css = k => cs.getPropertyValue(k).trim();
+  const wall = !t.bgType && !t.bg && SHADERS.includes(css('--shader')) && css('--shader');
+  const key = wall ? 'shader:' + wall : t.bgType === 'shader' ? 'shader:' + (t.shader || 'aurora') : t.bgType === 'video' && t.video ? 'video:' + t.video : '';
+  let colors = wall ? [css('--shader-a') || css('--panel'), css('--shader-b') || css('--base'), css('--shader-accent') || css('--accent')]
+    : [t.bgA || '#1f2b47', t.bgB || t.base || '#0a0d14', t.accent || '#7c9cff'];
   if (fx?.key === key) return fx.colors?.(colors);
   fx?.stop();
   fx = null;
@@ -476,7 +501,7 @@ async function backgroundEffect(t) {
     const mine = fx = { key, colors: c => (colors = c), stop() {} };
     const { shader } = await import('/static/shaders.js');
     if (fx !== mine) return;
-    fx = { key, ...shader(bgfx, t.shader || 'aurora', colors, msg => fxFail(msg)) };
+    fx = { key, ...shader(bgfx, wall || t.shader || 'aurora', colors, msg => wall ? console.warn(`Wallpaper ${wall}: ${msg}`) : fxFail(msg)) }; // a theme's falls back to its --bg quietly
   }
 }
 
@@ -1389,11 +1414,7 @@ function settingsPanel() {
   const sec = (title, ...kids) => h('section', { class: 'sec' }, h('h3', { class: 'label' }, title), ...kids);
   const themePx = v => parseFloat(getComputedStyle(document.documentElement).getPropertyValue(v)) || 16; // the theme's, when not set here
   const slider = (label, k, min, max, def, unit, step = 1) => row(label, ui.slider(+(t[k] || def), v => set(k, v), { min, max, step, unit, label }));
-  let presetButtons = [];
-  const custom = () => { // a hand-picked color: no preset any more
-    delete t.preset;
-    for (const b of presetButtons) b.setAttribute('aria-pressed', 'false');
-  };
+  const custom = () => delete t.preset; // a hand-picked color: no preset (as dashboards saved before themes had) any more
   const chip = (label, k, def) => {
     const hex = h('span', {}, (t[k] || def).toUpperCase());
     return h('label', { class: 'chip', title: label }, h('input', {
@@ -1405,15 +1426,12 @@ function settingsPanel() {
       },
     }), hex);
   };
-  const applyPreset = name => {
-    const p = PRESETS[name];
-    delete t.sheet;
-    delete t.sheetName;
-    Object.assign(t, { preset: name, base: p.base, cardColor: p.cardColor, text: p.text, accent: p.accent, good: p.good, warn: p.warn, bad: p.bad, bgA: p.glow, bgB: p.base });
-    if (type === 'solid' || type === 'gradient') {
-      t.bgType = type;
-      t.bg = bgFrom(t);
-    }
+  const useTheme = async th => {
+    const css = !th.file ? '' : await attempt(() => fetch('/static/themes/' + th.file).then(r => r.ok ? r.text() : Promise.reject(new Error(`${th.name}: ${r.statusText}`))));
+    if (css == null) return;
+    for (const k of Object.keys(t)) if (!GRID_KEYS.includes(k)) delete t[k];
+    if (css) Object.assign(t, { sheet: css, sheetName: themeName(css, th.file) });
+    type = bgKind();
     changed();
     render();
   };
@@ -1480,10 +1498,10 @@ function settingsPanel() {
   };
 
   const sections = () => {
-    const active = t.preset || (t.sheet || ['base', 'accent', 'text', 'cardColor'].some(k => t[k]) ? '' : 'Midnight'); // no colors set: the default look
-    presetButtons = Object.entries(PRESETS).map(([name, p]) => h('button', { type: 'button', class: 'preset', 'aria-pressed': String(active === name), onclick: () => applyPreset(name) },
-      h('span', { class: 'pv', style: `background: radial-gradient(circle at 20% 0%, ${p.glow}, ${p.base} 90%)` },
-        h('i', { style: 'background: ' + p.cardColor }), h('i', { style: 'background: ' + p.cardColor }), h('b', { style: 'background: ' + p.accent })), name));
+    const plain = !t.sheet && !t.preset && !['base', 'accent', 'text', 'cardColor'].some(k => t[k]); // UniDash's own look
+    const themeButtons = THEMES.map(th => h('button', { type: 'button', class: 'preset', 'aria-pressed': String(th.file ? t.sheetName === th.name : plain), onclick: () => useTheme(th) },
+      h('span', { class: 'pv', style: `background: radial-gradient(circle at 20% 0%, ${th.pv[0]}, ${th.pv[1]} 90%)` },
+        h('i', { style: 'background: ' + th.pv[2] }), h('i', { style: 'background: ' + th.pv[2] }), h('b', { style: 'background: ' + th.pv[3] })), th.name));
     const swatches = ACCENTS.map(c => h('button', {
       type: 'button', class: 'swatch', style: '--c: ' + c, title: c, 'aria-label': 'Accent ' + c, 'aria-pressed': String((t.accent || (t.sheet ? '' : ACCENTS[0])).toLowerCase() === c),
       onclick: () => {
@@ -1537,7 +1555,8 @@ function settingsPanel() {
         }, { label: 'Background' }),
         pv, background(), hints[type] && h('p', { class: 'hint' }, hints[type])),
       sec('Style',
-        h('div', { class: 'presets', role: 'group', 'aria-label': 'Presets' }, presetButtons),
+        h('div', { class: 'presets', role: 'group', 'aria-label': 'Themes' }, themeButtons),
+        h('p', { class: 'hint' }, 'Themes set fonts, corners, cards, backgrounds, charts and maps. Ember, Forest, Mono, Outrun, Deep Space, Lava Lamp and Abyss have moving wallpapers.'),
         t.sheet && h('div', { class: 'row' }, h('span', {}, 'Theme ', h('b', {}, t.sheetName || 'imported')),
           h('button', { type: 'button', class: 'ghost', onclick: () => { delete t.sheet; delete t.sheetName; changed(); render(); } }, 'Remove')),
         h('div', { class: 'row' }, h('span', {}, 'Theme file'), h('div', { class: 'ui-row' },
@@ -1762,7 +1781,7 @@ async function sourceDialog(inst, mods, fill) {
     if (auto) name.value = mod.value;
     box.replaceChildren(...[m.description && h('p', { class: 'hint' }, m.description), capLine(m),
       m.blocked && h('p', { class: 'warn' }, "Can't run on this server: " + m.blocked),
-      ...(m.settings || []).filter(s => s.role !== 'agent').map(s => settingField(s, inst?.settings?.[s.key], !!inst))].filter(Boolean));
+      ...(m.settings || []).filter(s => s.role !== 'agent' && !s.moved).map(s => settingField(s, inst?.settings?.[s.key], !!inst))].filter(Boolean));
   };
   showSettings();
   const d = modal(inst ? `Edit ${inst.name}` : 'Add a server source', h('form', {
@@ -1862,7 +1881,7 @@ async function agentConfigDialog(a, fill) {
       id !== 'agent' && m.manifest && capLine(m.manifest),
       (st.status === 'crashed' || st.status === 'blocked') && st.error && h('p', { class: 'warn' }, st.error),
       h('label', { class: 'check' }, on, 'On'),
-      m.manifest ? (m.manifest.settings || []).filter(s => s.role !== 'server').map(s => settingField(s, m.settings?.[s.key], true))
+      m.manifest ? (m.manifest.settings || []).filter(s => s.role !== 'server' && !s.moved).map(s => settingField(s, m.settings?.[s.key], true))
         : h('p', { class: 'hint' }, 'To show its settings, the agent must be online, or this module installed on the server.'),
       field('Only send these fields', only, 'Top-level keys of its messages, separated by commas. Empty sends everything.'));
     return { id, m, on, box, only };

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -254,7 +255,7 @@ func TestTailShippedModules(t *testing.T) {
 		"docker": {`{"ts":"` + ts + `","line":"ERROR boom","labels":{"container":"web","image":"nginx","stream":"stderr"}}`, "container", "web"},
 	} {
 		m := mods[id]
-		if m == nil || m.Logs == nil || !m.Widget {
+		if m == nil || m.Logs == nil || !m.Widget && len(m.Layout) == 0 && !slices.ContainsFunc(m.Widgets, func(k WidgetKind) bool { return len(k.Layout) > 0 }) {
 			t.Errorf("the %s module didn't load as a log module with a widget", id)
 			continue
 		}

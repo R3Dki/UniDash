@@ -1,0 +1,49 @@
+/* UniDash theme
+ * Name: Terminal
+ *
+ * A green phosphor screen: scanlines over a dim glow, monospace everywhere, square corners, green-edged cards with no
+ * blur, titles written as prompts, green and amber series, and a dotted Wi-Fi line on network maps.
+ */
+:root {
+  color-scheme: dark;
+  --base: #050805;
+  --text: #b6ffb0;
+  --accent: #39ff14;
+  --panel: #0a120a;
+  --bg: repeating-linear-gradient(0deg, rgb(57 255 20 / 0.035) 0 1px, transparent 1px 3px),
+    radial-gradient(ellipse at center, #0d1d0d, #050805 75%);
+
+  --card: rgb(5 12 5 / 0.88);
+  --blur: 0px;
+  --card-line: rgb(57 255 20 / 0.35);
+  --card-shadow: none;
+
+  --good: #39ff14;
+  --warn: #ffd000;
+  --bad: #ff3b3b;
+  --weekend: #ffd000;
+
+  --radius: 0px;
+  --radius-control: 0px;
+  --radius-pill: 0px;
+  --radius-nav: 0px;
+
+  --font: "IBM Plex Mono", "Fira Code", "DejaVu Sans Mono", ui-monospace, monospace;
+  --mono: "IBM Plex Mono", "Fira Code", "DejaVu Sans Mono", ui-monospace, monospace;
+
+  --muted: rgb(182 255 176 / 0.6);
+  --line: rgb(57 255 20 / 0.16);
+  --control: rgb(57 255 20 / 0.08);
+  --control-hover: rgb(57 255 20 / 0.16);
+  --accent-soft: rgb(57 255 20 / 0.14);
+  --on-accent: #050805;
+  --shadow: 0 0 24px rgb(57 255 20 / 0.15);
+
+  --s1: #39ff14; --s2: #ffd000; --s3: #00e5ff; --s4: #ff7b00; --s5: #b6ffb0; --s6: #ff3b3b; --s7: #7cfc00; --s8: #c0c0c0;
+}
+
+.card > header h2 { text-transform: lowercase; letter-spacing: 0.04em; color: var(--accent); }
+.card > header h2::before { content: "> "; }
+.ui-logs { --lv-error: #ff3b3b; --lv-warn: #ffd000; --lv-info: #39ff14; --lv-debug: rgb(182 255 176 / 0.5); }
+.ui-map { --land: rgb(57 255 20 / 0.1); --land-lit: rgb(57 255 20 / 0.3); --land-dim: rgb(57 255 20 / 0.04); }
+.ui-network { --wifi-dash: 1 5; --wifi-march: 0.8; --link-dot-color: #ffd000; }

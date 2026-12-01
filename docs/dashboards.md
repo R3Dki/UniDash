@@ -162,10 +162,12 @@ mode, **Done** saves at once; while editing, the settings are saved with the wid
   owner and admins, *Who can see it*; its **folder** (up to 100 characters; it offers the folders already used) and
   its **tags** (up to 10, separated by commas, each up to 40 characters), which group and find it on the list.
 - **Grid**: above.
-- **Background**: a solid color, a gradient, an animated shader (three built in, or your own GLSL), an image, or a
-  video. Uploaded images and videos can be up to 20 MB.
-- **Style**: a preset (Midnight, Daylight, Ember, Forest, Mono), a theme file (*Import…*, *Export*, *Template*: see
-  [Themes](themes.md)), the accent color, *Widgets on cards* (off: widgets stand on the page's background, with no card behind them;
+- **Background**: a solid color, a gradient, an animated shader (twelve built in: aurora, waves, grain, silk, nebula,
+  embers, fireflies, lava, caustics, topo, rain and synthwave, each from the two colors and the accent; or your own
+  GLSL, which gets `u_time`, `u_res`, `u_seed` and the colors), an image, or a video. Uploaded images and videos can be
+  up to 20 MB.
+- **Style**: a theme that comes with UniDash (Midnight, the default, Daylight, Ember, Forest, Mono and more, some with
+  moving wallpapers), a theme file (*Import…*, *Export*, *Template*: see [Themes](themes.md)), the accent color, *Widgets on cards* (off: widgets stand on the page's background, with no card behind them;
   while editing they still show a dashed outline to drag), card opacity, corner radius, card blur and font.
 - **Versions**: its earlier versions, to compare and restore (see [below](#versions)).
 - **Advanced**: the text and card colors, custom CSS for this dashboard, and *Delete dashboard*.
@@ -222,7 +224,7 @@ panel*) and write the query in its *Edit* dialog; **Run** (or Ctrl+Enter) shows 
   query, so the editor hides the source and query for it.
 - **Source**: *UniDash*, the server's own log store (LogQL or TraceQL), or a data-source module installed as a server source:
   [prometheus](../../UniDash-Modules/modules/prometheus) (PromQL), [sql](../../UniDash-Modules/modules/sql)
-  (PostgreSQL, MySQL, SQLite), [influxdb](../../UniDash-Modules/modules/influxdb) (InfluxQL, Flux, SQL) or
+  (PostgreSQL, MySQL, MariaDB, SQLite), [influxdb](../../UniDash-Modules/modules/influxdb) (InfluxQL, Flux, SQL) or
   [jsonapi](../../UniDash-Modules/modules/jsonapi). The query is then in that source's language, keeping its lines
   (at most 4096 bytes). Rows without a time column show as a table, whatever the visualization. Any module with a
   hidden `query` action that `returns: "json"` is listed (see [Making modules](modules.md#data-sources)).
@@ -350,7 +352,8 @@ the time range and variables shown, and lists the dashboard's snapshots, for who
 
 - **What it holds**: the dashboard as its maker sees it, with each widget's latest messages, each feed's history for
   the range, the [records](modules.md#records) its widgets' layouts read (the first 5000 rows of each table), each
-  query panel's answer for the range, the [SLO](slo.md) and [Incidents](incidents.md) widgets'
+  query panel's answer for the range, the lines and counts its log cards read from the log store for the range (as on
+  the dashboard, more than the feed keeps), the [SLO](slo.md) and [Incidents](incidents.md) widgets'
   answers as they were, and the [annotations](../README.md#searching-logs) in the range
   its charts may show: this dashboard's and those for every dashboard, about none of its feeds or one of them,
   without who added them. It's taken as its maker, so it never holds more than they may see: widgets of modules they

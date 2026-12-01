@@ -1,0 +1,50 @@
+/* UniDash theme
+ * Name: Ops Dark
+ *
+ * A flat, dense dark look in the style of Grafana's dark theme: solid panels on a flat page, thin borders, small
+ * corners, plain panel titles, its classic series colors, and logs colored by level as its log panel does.
+ */
+:root {
+  color-scheme: dark;
+  --base: #111217;
+  --text: #ccccdc;
+  --accent: #3d71d9;
+  --panel: #181b1f;
+  --bg: #111217;
+
+  --card: #181b1f;
+  --blur: 0px;
+  --card-line: #24272e;
+  --card-shadow: none;
+
+  --good: #73bf69;
+  --warn: #ff9830;
+  --bad: #f2495c;
+  --weekend: #f2495c;
+
+  --radius: 2px;
+  --radius-control: 2px;
+  --radius-pill: 2px;
+  --radius-nav: 2px;
+
+  --font: Inter, "Helvetica Neue", Arial, sans-serif;
+  --mono: "Roboto Mono", ui-monospace, monospace;
+
+  --muted: rgb(204 204 220 / 0.65);
+  --line: rgb(204 204 220 / 0.12);
+  --control: rgb(204 204 220 / 0.08);
+  --control-hover: rgb(204 204 220 / 0.14);
+  --field: #111217;
+  --raised: #22252b;
+  --accent-soft: rgb(61 113 217 / 0.18);
+  --on-accent: #ffffff;
+  --scrim: rgb(0 0 0 / 0.6);
+  --shadow: 0 4px 8px rgb(0 0 0 / 0.4);
+
+  --s1: #73bf69; --s2: #f2cc0c; --s3: #8ab8ff; --s4: #ff780a; --s5: #f2495c; --s6: #5794f2; --s7: #b877d9; --s8: #705da0;
+}
+
+/* Panel titles as Grafana writes them: plain, not small capitals */
+.card > header h2 { font-size: 13px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--text); }
+.ui-logs { --lv-error: #f2495c; --lv-warn: #fade2a; --lv-info: #73bf69; --lv-debug: #8ab8ff; }
+.ui-map { --land: rgb(204 204 220 / 0.08); --land-lit: rgb(204 204 220 / 0.2); --land-dim: rgb(204 204 220 / 0.03); }

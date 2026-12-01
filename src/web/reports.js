@@ -23,7 +23,8 @@ dialog.modal.rep-editor { width: min(44rem, calc(100% - 2rem)); }
 const EVERY = [['', 'Only by hand'], ['daily', 'Daily'], ['weekly', 'Weekly'], ['monthly', 'Monthly']];
 const DAYS = [['mon', 'Monday'], ['tue', 'Tuesday'], ['wed', 'Wednesday'], ['thu', 'Thursday'], ['fri', 'Friday'], ['sat', 'Saturday'], ['sun', 'Sunday']];
 const RANGES = [['', 'The dashboard’s'], ['now-1h', 'Last hour'], ['now-24h', 'Last 24 hours'], ['now-7d', 'Last 7 days'], ['now-30d', 'Last 30 days']];
-const THEMES = [['', 'The dashboard’s colors'], ['Daylight', 'Daylight (for paper)'], ['Midnight', 'Midnight'], ['Mono', 'Mono']];
+// THEMES are the dashboard's own colors or a theme that comes with UniDash (web/themes, app.js's THEMES).
+const THEMES = [['', 'The dashboard’s colors'], ['Daylight', 'Daylight (for paper)'], ['Midnight', 'Midnight'], ['Ember', 'Ember'], ['Forest', 'Forest'], ['Mono', 'Mono'], ['Ops Dark', 'Ops Dark'], ['Ops Light', 'Ops Light'], ['Neon', 'Neon'], ['Blueprint', 'Blueprint'], ['Aurora', 'Aurora'], ['Terminal', 'Terminal'], ['Paper', 'Paper'], ['Outrun', 'Outrun'], ['Deep Space', 'Deep Space'], ['Lava Lamp', 'Lava Lamp'], ['Abyss', 'Abyss']];
 const when = s => new Date(s * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 
 // schedule says when a report runs, in words.

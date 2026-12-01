@@ -20,7 +20,7 @@ import (
 )
 
 func testProber() *prober {
-	return &prober{vars: map[string]string{"token": "s3cret"}, state: map[string]int{}}
+	return newProber(context.Background(), io.Discard, map[string]string{"token": "s3cret"}, 0)
 }
 
 // probeOnce runs the single check in text once.
@@ -368,15 +368,23 @@ func TestProbeReport(t *testing.T) {
 	var out bytes.Buffer
 	p := testProber()
 	p.out = &out
-	p.report(probeResult{Check: "a", Type: "http", Up: 1})
-	p.report(probeResult{Check: "b", Type: "tcp", Up: 0, Error: "refused"})
+	p.report("c1", probeResult{Check: "a", Type: "http", Up: 1, Duration: 0.2314})
+	p.report("c2", probeResult{Check: "b", Type: "tcp", Up: 0, Error: "refused", Duration: 1.5})
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	var last map[string]any
+	var last struct {
+		probeResult
+		List []map[string]any `json:"list"`
+	}
 	if len(lines) != 2 || json.Unmarshal([]byte(lines[1]), &last) != nil {
 		t.Fatalf("got %q", out.String())
 	}
-	if last["down"] != 1.0 || fmt.Sprint(last["checks"]) != "map[a:1 b:0]" || last["error"] != "refused" || last["check"] != "b" {
-		t.Errorf("got %v", last)
+	if last.Down != 1 || fmt.Sprint(last.Checks) != "map[a:1 b:0]" || last.Error != "refused" || last.Check != "b" || last.Uptime != 0 ||
+		last.Total != 2 || last.Passing != 1 {
+		t.Errorf("got %+v", last)
+	}
+	if a, b := last.List[0], last.List[1]; a["state"] != "up" || a["took"] != "231 ms" || b["state"] != "down" || b["took"] != "1.50 s" ||
+		b["last_error"] != "refused" || b["failed_at"] == nil || b["since"] == nil {
+		t.Errorf("the list: %v", last.List)
 	}
 }
 
@@ -385,7 +393,7 @@ func TestProbeSecrets(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "hello") }))
 	defer srv.Close()
 	var out bytes.Buffer
-	p := &prober{out: &out, vars: map[string]string{"token": "s3cret+value", "pin": "42"}, state: map[string]int{}}
+	p := newProber(context.Background(), &out, map[string]string{"token": "s3cret+value", "pin": "42"}, 0)
 	checks, err := parseChecks(`[{"name": "host", "url": "http://${token}.invalid/"},
 		{"name": "match", "url": "`+srv.URL+`/?k=${token}", "headers": {"X-Key": "${token}"}, "match": "${token}"},
 		{"name": "flow", "steps": [{"url": "`+srv.URL+`/"}, {"url": "http://127.0.0.1:1/${token}", "match": "${pin}"}]}]`, 0)
@@ -393,7 +401,7 @@ func TestProbeSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, c := range checks {
-		p.report(p.run(context.Background(), c))
+		p.report(c.Name, p.run(context.Background(), c))
 	}
 	if got := out.String(); strings.Contains(got, "s3cret") || strings.Contains(got, "s3cret%2Bvalue") || strings.Count(got, "***") < 2 {
 		t.Errorf("a secret shows: %s", got)
@@ -404,8 +412,8 @@ func TestProbeSecrets(t *testing.T) {
 func TestShippedProbeAndLoad(t *testing.T) {
 	mods := loadModules(modulesRepo(t))
 	for _, id := range []string{"probe", "load"} {
-		if m := mods[id]; m == nil || !m.Widget || m.Blocked != "" || len(m.Table) == 0 {
-			t.Errorf("module %s didn't load with a widget and a table: %+v", id, m)
+		if m := mods[id]; m == nil || len(m.Layout) == 0 || m.Blocked != "" || len(m.Table) == 0 || len(m.Records) == 0 || len(m.Forms) == 0 {
+			t.Errorf("module %s didn't load with a layout, a table, records and forms: %+v", id, m)
 		}
 	}
 	if m := mods["load"]; m != nil && (!m.hasAction("start") || !m.hasAction("stop") || len(m.Tables["runs"].Columns) == 0) {

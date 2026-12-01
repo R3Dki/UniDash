@@ -842,6 +842,11 @@ func (q *runQuery) evalRange(ctx context.Context, x *lqRangeAgg, at []int64, kee
 	var more moreLines
 	if q.history != nil {
 		more = q.history(x.Log.Matchers)
+		if all := more; x.Unwrap == nil { // a log module's history rows are its figures, not lines: only unwrap reads them
+			more = func(from, to int64, emit func(c *lineCtx) bool) error {
+				return all(from, to, func(c *lineCtx) bool { return q.ls.spec(c.labels["module"]) != nil || emit(c) })
+			}
+		}
 	}
 	streams := q.streams(x.Log.Matchers)
 	var series []metricSeries

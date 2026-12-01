@@ -1,14 +1,19 @@
 package unidash
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -333,4 +338,31 @@ func rcvSnappyTo(buf, src []byte, max int) ([]byte, error) {
 		return nil, bad
 	}
 	return dst, nil
+}
+
+// rcvTestLoki pushes the test line to a Loki receiver at addr, with the push key, from the service unidash.
+func rcvTestLoki(addr, key string) error {
+	host, _ := os.Hostname()
+	body, _ := json.Marshal(map[string]any{"streams": []any{map[string]any{
+		"stream": map[string]string{"service_name": "unidash", "job": "unidash-test", "host": host},
+		"values": [][2]string{{strconv.FormatInt(time.Now().UnixNano(), 10), rcvTestLine}},
+	}}})
+	req, err := http.NewRequest("POST", "http://"+addr+"/loki/api/v1/push", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode/100 != 2 {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
+		return fmt.Errorf("%s: %s", resp.Status, bytes.TrimSpace(b))
+	}
+	return nil
 }

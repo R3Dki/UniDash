@@ -179,6 +179,7 @@ function drawField(raw, holder, slot, ctx) {
       return boxed(drawPairs(f, obj, ctx));
     }
     case 'value': return drawValue(f, v, set, ctx);
+    case 'place': return boxed(drawPlace(f, v, set, ctx));
     case 'json': {
       const box = ui.textarea(v === undefined ? '' : JSON.stringify(v, null, 2), x => {
         try { set(x.trim() === '' ? undefined : JSON.parse(x)); box.removeAttribute('aria-invalid'); } catch { box.setAttribute('aria-invalid', 'true'); }
@@ -272,6 +273,46 @@ function drawValue(f, v, set, ctx) {
     box(f.label || 'Feed', ui.select(opts, feed, x => { put(x, path); ctx.redraw(); }, { placeholder: all ? 'Pick a feed' : 'Loading…', label: f.label || 'Feed' })),
     ui.field(f.pathLabel || 'Field', ui.input(path, x => put(feed, x.trim()), { placeholder: 'like temps.cpu', suggestions: paths, live: true }),
       now !== undefined ? `Now: ${typeof now === 'object' ? JSON.stringify(now) : now}` : f.hint));
+}
+
+// drawPlace is a place, { name, lat, lon, tz }: one of those its module's search action finds by name (f.search,
+// pressed on the form's own feed, so it searches from the server, not the viewer's browser, with the module's network
+// and the viewer's permission to press it), a latitude and longitude typed in, or this browser's own position and
+// time zone.
+function drawPlace(f, v, set, ctx) {
+  let obj = v;
+  if (!isObj(obj)) set(obj = {});
+  const put = p => { for (const k of Object.keys(obj)) delete obj[k]; Object.assign(obj, p); ctx.redraw(); };
+  const found = ui.h('div', { class: 'ui-col', hidden: true }), q = ui.input('', null, { placeholder: f.placeholder || 'like Berlin, or 10115, DE', label: 'Search for a place' });
+  const search = async () => {
+    const text = q.value.trim();
+    if (!text) return;
+    found.hidden = false;
+    found.replaceChildren(ui.text('Looking…', { muted: true, size: 'sm' }));
+    try {
+      const r = await fetch(`/api/feeds/${ctx.self}/actions/${encodeURIComponent(f.search)}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ args: { q: text } }) });
+      if (!r.ok) throw new Error((await r.text()).trim() || r.statusText);
+      const got = await r.json(), list = (Array.isArray(got) ? got : []).filter(p => Number.isFinite(p?.lat) && Number.isFinite(p?.lon)).slice(0, 20);
+      found.replaceChildren(...list.length ? list.map(p => ui.button(`${p.name || ''} (${p.lat}, ${p.lon})`, () => put({ ...p.name && { name: String(p.name) }, lat: p.lat, lon: p.lon, ...p.tz && { tz: String(p.tz) } }), { small: true, kind: 'ghost' }))
+        : [ui.text('Nothing found', { muted: true, size: 'sm' })]);
+    } catch (e) {
+      found.replaceChildren(ui.text(e.message, { tone: 'bad', size: 'sm' }));
+    }
+  };
+  q.input.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); search(); } });
+  const named = ui.text(obj.name || '', { muted: true, size: 'sm' });
+  // a typed position is no longer the place found, nor in its time zone
+  const coord = (k, label, lim) => ui.input(obj[k] ?? '', x => { if (x == null || !Number.isFinite(x)) delete obj[k]; else obj[k] = x; delete obj.name; delete obj.tz; named.set(''); },
+    { type: 'number', min: -lim, max: lim, step: 'any', placeholder: label, label, unit: k, live: true });
+  const here = () => {
+    if (!window.isSecureContext || !navigator.geolocation) return void ui.toast('A browser gives its location only to pages on HTTPS', { tone: 'bad' });
+    navigator.geolocation.getCurrentPosition(
+      pos => put({ lat: +pos.coords.latitude.toFixed(4), lon: +pos.coords.longitude.toFixed(4), tz: Intl.DateTimeFormat().resolvedOptions().timeZone }), // about 10 m
+      e => ui.toast(`No location: ${e.message}`, { tone: 'bad' }), { timeout: 20000, maximumAge: 300000 });
+  };
+  return ui.col(
+    f.search && ctx.self && ui.row({ gap: 4 }, q, ui.button('Search', search, { small: true, icon: 'search' })), found,
+    ui.row({ gap: 4 }, coord('lat', 'Latitude', 90), coord('lon', 'Longitude', 180), ui.button('Use my location', here, { small: true })), named);
 }
 
 // box is a field of a control that holds several inputs: ui.field is a label, which would press the first of them.

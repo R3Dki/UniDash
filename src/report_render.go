@@ -17,6 +17,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,7 +31,7 @@ type renderOpts struct {
 	Paper     string // "a4" or "letter"
 	Landscape bool
 	Width     int    // a PNG's width in pixels
-	Theme     string // "" for the dashboard's, or a preset (Daylight for paper)
+	Theme     string // "" for the dashboard's, or a bundled theme's name (Daylight for paper)
 	Loc       *time.Location
 }
 
@@ -251,17 +252,7 @@ func (d *dc) card(cd *card, seeThrough bool) {
 // layoutCards makes a card for each widget, with its grid spot in its rect, and says how many grid rows there are.
 func layoutCards(rd *reportData, bv *boardView, th *theme, ro renderOpts) ([]*card, int) {
 	sn := rd.sn
-	vars := map[string]string{}
-	for _, v := range bv.Variables {
-		if v != nil {
-			vars[v.Name] = v.Default
-		}
-	}
-	for k, v := range sn.Vars {
-		if len(v) > 0 {
-			vars[k] = v[0]
-		}
-	}
+	vars := boardVars(bv, sn)
 	msgs := map[string][]any{}
 	for _, f := range sn.Frames {
 		var fr struct {
@@ -311,6 +302,22 @@ func layoutCards(rd *reportData, bv *boardView, th *theme, ro renderOpts) ([]*ca
 		cards = append(cards, cd)
 	}
 	return cards, rows
+}
+
+// boardVars are the variables' values a snapshot's cards read: each one's first, else its default.
+func boardVars(bv *boardView, sn *snapshot) map[string]string {
+	vars := map[string]string{}
+	for _, v := range bv.Variables {
+		if v != nil {
+			vars[v.Name] = v.Default
+		}
+	}
+	for k, v := range sn.Vars {
+		if len(v) > 0 {
+			vars[k] = v[0]
+		}
+	}
+	return vars
 }
 
 func wrapVars(v map[string]string) map[string][]string {
@@ -373,22 +380,32 @@ func (rd *reportData) answerFor(w Widget, o map[string]any, vars map[string]stri
 
 // moduleCard is a module widget's elements, from its report layout and its feed's data in the snapshot.
 func moduleCard(sn *snapshot, bv *boardView, w Widget, vars map[string]string, msgs map[string][]any) []*elem {
-	m := bv.Modules[w.Module]
-	if w.Module == "" || m == nil {
+	md, layout, _ := cardData(sn, bv, w, vars, msgs)
+	if md == nil {
 		return []*elem{{kind: "empty", o: map[string]any{"text": "Not available"}}}
 	}
-	feed := resolveFeed(w.Feed, func(n string) (string, bool) { v, ok := vars[n]; return v, ok })
-	var list []any
-	if strings.HasPrefix(feed, "*/") { // every machine's feed of the module
-		for f, l := range msgs {
-			if strings.HasSuffix(f, feed[1:]) {
-				list = append(list, l...)
-			}
-		}
-	} else {
-		list = msgs[feed]
+	if len(layout) == 0 {
+		return fallbackElems(md)
 	}
-	md := newModData(list, sn.History[feed], sn.From, sn.To, m.Logs != nil)
+	if len(md.msgs) == 0 && len(md.hist) == 0 && len(md.keyed) == 0 && len(md.records) == 0 {
+		return []*elem{{kind: "empty", o: map[string]any{"text": "No data in this time range"}}}
+	}
+	return moduleElems(layout, md)
+}
+
+// cardData is a module widget's data in the snapshot and its layout (no data when its module isn't there), and what
+// its logs elements ask the log store: their lines and counts the snapshot recorded are in its data, as on dashboards.
+func cardData(sn *snapshot, bv *boardView, w Widget, vars map[string]string, msgs map[string][]any) (*modData, []map[string]any, []logAsk) {
+	m := bv.Modules[w.Module]
+	if w.Module == "" || m == nil {
+		return nil, nil, nil
+	}
+	feed := resolveFeed(w.Feed, func(n string) (string, bool) { v, ok := vars[n]; return v, ok })
+	md := newModData(feedMsgs(msgs, feed, m.Logs != nil), sn.History[feed], sn.From, sn.To, m.Logs != nil) // a */ feed's every machine's, each with its machine
+	md.feed = feed
+	for t, rt := range m.Records { // records:<table>/<key> finds a row by its key column
+		md.recKeys[t] = rt.Key
+	}
 	for t, rows := range sn.Records[feed] { // records:<table> (records.go)
 		var list []any
 		if json.Unmarshal(rows, &list) == nil {
@@ -407,13 +424,94 @@ func moduleCard(sn *snapshot, bv *boardView, w Widget, vars map[string]string, m
 			break
 		}
 	}
-	if len(layout) == 0 {
-		return fallbackElems(md)
+	if m.Logs == nil {
+		return md, layout, nil
 	}
-	if len(md.msgs) == 0 && len(md.hist) == 0 && len(md.keyed) == 0 && len(md.records) == 0 {
-		return []*elem{{kind: "empty", o: map[string]any{"text": "No data in this time range"}}}
+	shown := layout
+	if len(shown) == 0 { // fallbackElems' lines, as app.js's layoutOf draws them
+		shown = []map[string]any{{"element": "logs"}}
 	}
-	return moduleElems(layout, md)
+	asks := logAsks(shown, md, m.Keep)
+	md.volume = map[string]any{}
+	seen := map[string]bool{}
+	for i, x := range md.msgs {
+		seen[lineKey(md.times[i], x)] = true
+	}
+	var more []any // the store's lines the feed doesn't keep, by time and text (ui-layout.js withStored)
+	for _, a := range asks {
+		var res struct{ Lines []foundLine }
+		if json.Unmarshal(sn.Queries[a.linesKey()].Data, &res) == nil {
+			for _, l := range res.Lines {
+				x := storedLine(l, strings.HasPrefix(feed, "*/"))
+				if k := lineKey(l.TS/1e6, x); !seen[k] {
+					seen[k], more = true, append(more, x)
+				}
+			}
+		}
+		var vol any
+		if json.Unmarshal(sn.Queries[a.volumeKey()].Data, &vol) == nil {
+			md.volume[a.query] = vol
+		}
+	}
+	if len(more) > 0 {
+		all := newModData(append(more, md.msgs...), nil, sn.From, sn.To, true)
+		md.msgs, md.times = all.msgs, all.times
+	}
+	return md, layout, asks
+}
+
+// logAsk is what a logs element asks the log store, as ui-layout.js's loadLogs does: the newest limit lines of its
+// query over the range, and its counts by level in steps of step seconds when it shows them.
+type logAsk struct {
+	query       string
+	limit, step int64
+	counts      bool
+}
+
+// linesKey and volumeKey are its answers' keys in a snapshot's queries: the lines' as recordPanel's, so snapshot.js
+// finds them as a query panel's.
+func (a logAsk) linesKey() string  { return fmt.Sprintf("q:%s\n%d\n%d", a.query, a.step, a.limit) }
+func (a logAsk) volumeKey() string { return fmt.Sprintf("v:%s\n%d", a.query, a.step) }
+
+// logAsks are a log card's asks, one per query (layout-data.js's logQueries); keep is its module's.
+func logAsks(layout []map[string]any, md *modData, keep int) []logAsk {
+	var out []logAsk
+	step, _ := md.countSteps()
+	walkLayout(layout, "", func(_ string, el map[string]any) bool {
+		el, _ = md.withOpts(el).(map[string]any)
+		if !md.shows(el["when"]) {
+			return false
+		}
+		if optS(el, "element") != "logs" {
+			return true
+		}
+		f := newLogFilter(el)
+		q := logQuery(md.feed, f)
+		if q != "" && !slices.ContainsFunc(out, func(a logAsk) bool { return a.query == q }) {
+			style := optS(el, "style")
+			out = append(out, logAsk{q, int64(min(5000, cmp.Or(f.limit, keep, 500))), step / 1000, style == "counts" || style == "both"})
+		}
+		return true
+	})
+	return out
+}
+
+// storedLine is a line from the log store as its feed sends them (ui-layout.js storedLine): a */ feed's keep the
+// machine they're from.
+func storedLine(l foundLine, everyMachine bool) map[string]any {
+	labels := map[string]any{}
+	for k, v := range l.Labels {
+		if k != "feed" && k != "module" && k != "level" && !strings.HasPrefix(k, "__") && (k != "agent" || everyMachine) {
+			labels[k] = v
+		}
+	}
+	return map[string]any{"ts": time.UnixMilli(l.TS / 1e6).UTC().Format("2006-01-02T15:04:05.000Z"), "line": l.Line, "level": l.Labels["level"], "labels": labels}
+}
+
+// lineKey tells log lines apart by their time (ms) and text.
+func lineKey(t int64, msg any) string {
+	obj, _ := msg.(map[string]any)
+	return strconv.FormatInt(t, 10) + "\n" + fmtRaw(obj["line"])
 }
 
 // shrink scales an image down to at most w pixels wide.

@@ -265,9 +265,10 @@ func (r *opsRig) startA1() {
 		return nil
 	})
 	r.do("PUT", "/api/agents/a1/config", map[string]any{"modules": map[string]any{
-		"probe":  map[string]any{"settings": map[string]string{"checks": r.opsChecks(), "secrets": "gfpass=" + r.gfPass}},
+		"probe":  map[string]any{"settings": map[string]string{"secrets": "gfpass=" + r.gfPass}},
 		"system": map[string]any{"settings": map[string]string{"every": "5"}},
 	}}, nil)
+	r.do("POST", "/api/feeds/a1/probe/records/checks", map[string]any{"upsert": opsCheckRows(r.opsChecks())}, nil)
 }
 
 // build builds UniDash as version ver into out.
@@ -396,6 +397,33 @@ type opsProbeRun struct {
 	Checks map[string]int
 }
 
+// opsCheckRows are checks written as the probe's old setting was, as rows of its checks table: name, every and
+// timeout in their columns, the rest in its kind's, keyed by name.
+func opsCheckRows(text string) []map[string]any {
+	var list []map[string]any
+	json.Unmarshal([]byte(text), &list)
+	var rows []map[string]any
+	for _, c := range list {
+		kind, _ := c["type"].(string)
+		if kind == "" {
+			kind = map[bool]string{true: "steps", false: "http"}[c["steps"] != nil]
+		}
+		row, opts := map[string]any{"id": c["name"], "enabled": true}, map[string]any{}
+		for k, v := range c {
+			switch k {
+			case "name", "every", "timeout":
+				row[k] = v
+			case "type":
+			default:
+				opts[k] = v
+			}
+		}
+		row[kind] = opts
+		rows = append(rows, row)
+	}
+	return rows
+}
+
 // opsChecks are a1's checks: well-known sites, DNS through 1.1.1.1 and the machine's resolver, a TCP port, ping
 // (ICMP where this user may, else TCP), a certificate, and three steps against Grafana's API carrying its user's id.
 func (r *opsRig) opsChecks() string {
@@ -479,10 +507,7 @@ func testOpsProbes(t *testing.T, r *opsRig) {
 
 	// a failing check says why, and down counts it; the secret stays hidden in the error
 	bad := strings.Replace(r.opsChecks(), `"Logged in"`, `"Logged out"`, 1)
-	r.do("PUT", "/api/agents/a1/config", map[string]any{"modules": map[string]any{
-		"probe":  map[string]any{"settings": map[string]string{"checks": bad, "secrets": "gfpass=" + r.gfPass}},
-		"system": map[string]any{"settings": map[string]string{"every": "5"}},
-	}}, nil)
+	r.do("POST", "/api/feeds/a1/probe/records/checks", map[string]any{"upsert": opsCheckRows(bad)}, nil) // read live, without a restart
 	waitFor(t, 30*time.Second, "the failing step", func() error {
 		data, _ := r.feed("a1/probe")
 		for _, m := range slices.Backward(data) {
@@ -499,10 +524,7 @@ func testOpsProbes(t *testing.T, r *opsRig) {
 		}
 		return fmt.Errorf("no run of grafana")
 	})
-	r.do("PUT", "/api/agents/a1/config", map[string]any{"modules": map[string]any{
-		"probe":  map[string]any{"settings": map[string]string{"checks": r.opsChecks(), "secrets": "gfpass=" + r.gfPass}},
-		"system": map[string]any{"settings": map[string]string{"every": "5"}},
-	}}, nil)
+	r.do("POST", "/api/feeds/a1/probe/records/checks", map[string]any{"upsert": opsCheckRows(r.opsChecks())}, nil)
 
 	// history: each run is a row with its check as a label, and the history key keeps checks apart
 	waitFor(t, 20*time.Second, "the history by check", func() error {
@@ -720,7 +742,7 @@ func (r *opsRig) signedCatalog(dir, publisher string) string {
 	lines := strings.Fields(strings.TrimSpace(string(out)))
 	pub := lines[len(lines)-1]
 	os.WriteFile(filepath.Join(dir, "catalog.json"), fmt.Appendf(nil, `{"publisher": %q, "key": %q, "modules": "modules"}`+"\n", publisher, pub), 0o644)
-	if out, err := exec.Command(r.bin, "catalog", "sign", "-key", keyFile, dir).CombinedOutput(); err != nil || !strings.Contains(string(out), "Signed probe 1.0.0.") {
+	if out, err := exec.Command(r.bin, "catalog", "sign", "-key", keyFile, dir).CombinedOutput(); err != nil || !strings.Contains(string(out), "Signed probe 2.0.0.") {
 		r.t.Fatalf("sign: %v %s", err, out)
 	}
 	r.git(dir, "add", "-A")
@@ -857,7 +879,7 @@ func testOpsCatalog(t *testing.T, r *opsRig) {
 	r.waitRollout(ro.ID, "a2", "installed", 60*time.Second)
 	waitFor(t, 20*time.Second, "a2 running the probe", func() error {
 		data, _ := r.feed("a2/probe")
-		if len(data) == 0 || !strings.Contains(string(data[len(data)-1]), "No checks yet") {
+		if len(data) == 0 || !strings.Contains(string(data[len(data)-1]), `"total":0`) { // no checks yet
 			return fmt.Errorf("a2/probe: %s", data)
 		}
 		return nil

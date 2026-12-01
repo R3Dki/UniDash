@@ -252,14 +252,14 @@ func (m *Manifest) checkOptions(list []WidgetOption, key string, bad func(key, f
 			o.Label = o.Key
 		}
 		kinds := 0
-		for _, has := range []bool{len(o.Options) > 0, o.From != "", o.Type != ""} {
+		for _, has := range []bool{len(o.Options) > 0 || o.From != "", o.Type != ""} { // a list from the data may start with fixed items, like All
 			if has {
 				kinds++
 			}
 		}
 		switch {
 		case kinds != 1:
-			bad(k, "give it one of options (a list), from (a list from the data) or type (number, text or bool)")
+			bad(k, "give it one of options (a list), from (a list from the data, after any options) or type (number, text or bool)")
 		case o.Type != "" && o.Type != "number" && o.Type != "text" && o.Type != "bool":
 			bad(k+".type", "must be number, text or bool, not %q", o.Type)
 		case o.Multiple && o.Type != "":
@@ -286,14 +286,17 @@ func (m *Manifest) checkOptions(list []WidgetOption, key string, bad func(key, f
 			if _, has := m.Records[rec]; !has {
 				bad(k+".from", "%s isn't one of its records tables", rec)
 			}
-		} else if o.From != "" && (len(o.From) > 200 || !columnRe.MatchString(o.From)) {
-			bad(k+".from", "a path to an array in the messages, like filesystems, records:<table>, or history:<table>/<key>")
+		} else if o.From != "" && o.From != "*" && (len(o.From) > 200 || !columnRe.MatchString(o.From)) {
+			bad(k+".from", "a path to an array in the messages, like filesystems, * (the kept messages), records:<table>, or history:<table>/<key>")
 		}
 		if o.Value != "" && !columnRe.MatchString(o.Value) {
 			bad(k+".value", "a path into each element, like mount")
 		}
 		if o.Show != "" && (!strings.HasSuffix(key, "choices") || o.Show != "bar" && o.Show != "menu") {
 			bad(k+".show", "is bar or menu, for choices")
+		}
+		if o.From != "" {
+			values = nil // its default may be one of the data's
 		}
 		if o.Default != nil && !optionFits(o, o.Default, values) {
 			bad(k+".default", "isn't a value it can have")
@@ -351,6 +354,10 @@ type Setting struct {
 	Options  []string `json:"options,omitempty"` // the value must be "" (the module's default) or one of these
 	Role     string   `json:"role,omitempty"`    // "server" or "agent" when the setting only applies there
 	Lines    bool     `json:"lines,omitempty"`   // several lines of text, like a list of rules
+	// Moved names the records table this setting's list moved into: settings dialogs leave it out and nobody sets it
+	// any more; a source that still has it keeps it, and the module gets it as before, until the module has copied
+	// it into the table and deletes it (DELETE /api/feeds/self/<module>/settings/<key>, settings.go).
+	Moved string `json:"moved,omitempty"`
 	// Independent: a secret that stays when other settings change, as it isn't sent where they say. Other secrets
 	// must be given again then, or whoever may edit the source could send a saved token to their own address.
 	Independent bool `json:"independent,omitempty"`
@@ -502,9 +509,6 @@ func (m *Manifest) check(id string) error {
 		}
 	}
 	if m.Logs != nil {
-		if len(m.Table) > 0 || len(m.Tables) > 0 {
-			bad("logs", "a module with logs can't have a table too")
-		}
 		if err := m.Logs.check(); err != nil {
 			bad("logs", "%s", strings.TrimPrefix(err.Error(), "logs: "))
 		}
@@ -513,14 +517,22 @@ func (m *Manifest) check(id string) error {
 		what string
 		sp   *SignalSpec
 	}{{"traces", m.Traces}, {"profiles", m.Profiles}} {
-		if sig.sp == nil {
-			continue
+		if sig.sp != nil {
+			if err := sig.sp.check(sig.what); err != nil {
+				bad(sig.what, "%s", strings.TrimPrefix(err.Error(), sig.what+": "))
+			}
 		}
-		if len(m.Table) > 0 || len(m.Tables) > 0 {
-			bad(sig.what, "a module with %s can't have a table too", sig.what)
+	}
+	// Its other messages are lines, spans and profiles, so its figures go only in tables from arrays, from messages
+	// naming one (hub.figures): rows of other tables would come back among its kept lines after a restart.
+	if m.Logs != nil || m.Traces != nil || m.Profiles != nil {
+		if len(m.Table) > 0 {
+			bad("table", "a module with logs, traces or profiles can't have a table: it keeps figures in tables from arrays")
 		}
-		if err := sig.sp.check(sig.what); err != nil {
-			bad(sig.what, "%s", strings.TrimPrefix(err.Error(), sig.what+": "))
+		for _, name := range slices.Sorted(maps.Keys(m.Tables)) {
+			if m.Tables[name].From == "" {
+				bad("tables."+name+".from", "a module with logs, traces or profiles takes tables from arrays only")
+			}
 		}
 	}
 	for _, l := range []struct {
@@ -649,6 +661,9 @@ func (m *Manifest) check(id string) error {
 		}
 		if s.Role != "" && s.Role != "server" && s.Role != "agent" {
 			bad(fmt.Sprintf("settings[%d].role", i), "must be server or agent, not %q", s.Role)
+		}
+		if _, ok := m.Records[s.Moved]; s.Moved != "" && (!ok || s.Required) {
+			bad(fmt.Sprintf("settings[%d].moved", i), "one of the module's records tables, for a setting that isn't required")
 		}
 		s.Label, s.Hint = clip(s.Label, 100), clip(s.Hint, 500)
 		if s.Label == "" {
@@ -843,6 +858,20 @@ func (m *Manifest) secret(key string) bool {
 // checkSettings returns the settings to save: known keys only, values trimmed, blanks left out,
 // and a blank secret replaced by its old value, unless another setting changed (see Setting.Independent).
 // Without a manifest (a module not known here) any valid keys go.
+// movedOf is what settings give for a manifest's moved settings, as the old values checkSettings keeps them by: for
+// settings that arrive whole rather than as a save (from the server on an agent, a provisioning file, module dev).
+func movedOf(m *Manifest, in map[string]string) map[string]string {
+	out := map[string]string{}
+	if m != nil {
+		for _, d := range m.Settings {
+			if d.Moved != "" && in[d.Key] != "" {
+				out[d.Key] = in[d.Key]
+			}
+		}
+	}
+	return out
+}
+
 func checkSettings(m *Manifest, in, old map[string]string, role string) (map[string]string, error) {
 	if m == nil {
 		m = &Manifest{}
@@ -857,7 +886,7 @@ func checkSettings(m *Manifest, in, old map[string]string, role string) (map[str
 	clean := func(v string) string { return strings.TrimSpace(strings.ReplaceAll(v, "\r\n", "\n")) }
 	changed := ""
 	for _, def := range m.Settings {
-		if !def.Secret && (def.Role == "" || def.Role == role) && clean(in[def.Key]) != old[def.Key] {
+		if !def.Secret && def.Moved == "" && (def.Role == "" || def.Role == role) && clean(in[def.Key]) != old[def.Key] {
 			changed = def.Label
 			break
 		}
@@ -865,6 +894,12 @@ func checkSettings(m *Manifest, in, old map[string]string, role string) (map[str
 	for _, def := range m.Settings {
 		if def.Role != "" && def.Role != role {
 			continue // the setting is for the module running elsewhere
+		}
+		if def.Moved != "" { // only the module takes it away, once it's in its records
+			if v := old[def.Key]; v != "" {
+				set[def.Key] = v
+			}
+			continue
 		}
 		v := clean(in[def.Key])
 		if v == "" && def.Secret && old[def.Key] != "" { // left blank: keep the saved secret

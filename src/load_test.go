@@ -28,6 +28,12 @@ func (l *lockedBuffer) Write(p []byte) (int, error) {
 	return l.b.Write(p)
 }
 
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
+}
+
 func (l *lockedBuffer) messages(t *testing.T) []map[string]any {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -118,14 +124,14 @@ func TestLoadControl(t *testing.T) {
 	if _, err := tellLoad(dir, "stop", ""); err == nil || err.Error() != "no test is running" {
 		t.Errorf("stop with nothing running: %v", err)
 	}
-	if _, err := tellLoad(dir, "start", `{"vus": 11, "duration": 5, "requests": [{"url": "http://x"}]}`); err == nil || !strings.Contains(err.Error(), "this machine allows 10") {
+	if _, err := tellLoad(dir, "start-plain", `{"vus": 11, "duration": 5, "requests": [{"url": "http://x"}]}`); err == nil || !strings.Contains(err.Error(), "this machine allows 10") {
 		t.Errorf("too many users: %v", err)
 	}
-	reply, err := tellLoad(dir, "start", `{"name": "long", "vus": 2, "duration": 30, "think": 0.05, "requests": [{"url": "`+srv.URL+`/"}]}`)
+	reply, err := tellLoad(dir, "start-plain", `{"name": "long", "vus": 2, "duration": 30, "think": 0.05, "requests": [{"url": "`+srv.URL+`/"}]}`)
 	if err != nil || reply != "Started long: up to 2 users for 30s" {
 		t.Fatalf("start: %q %v", reply, err)
 	}
-	if _, err := tellLoad(dir, "start", `{"vus": 1, "duration": 1, "requests": [{"url": "http://x"}]}`); err == nil || !strings.Contains(err.Error(), "stop it first") {
+	if _, err := tellLoad(dir, "start-plain", `{"vus": 1, "duration": 1, "requests": [{"url": "http://x"}]}`); err == nil || !strings.Contains(err.Error(), "stop it first") {
 		t.Errorf("a second start: %v", err)
 	}
 	time.Sleep(1200 * time.Millisecond)
@@ -224,7 +230,8 @@ func TestLoadSecrets(t *testing.T) {
 }
 
 // TestLoadArgScenarioPlain: a scenario given with the press (start-plain) runs without the Secrets setting's values,
-// as anyone who may press Start can write one; the setting's own (start) gets them.
+// as anyone who may press Start can write one; one of its own (start-row: here the old setting, without records) gets
+// them.
 func TestLoadArgScenarioPlain(t *testing.T) {
 	var mu sync.Mutex
 	var got []string
@@ -238,7 +245,8 @@ func TestLoadArgScenarioPlain(t *testing.T) {
 	os.Chmod(dir, 0o700) // tellLoad wants the engine's folder private
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	e := &loadEngine{out: &lockedBuffer{}, maxUsers: 10, maxDur: 60, vars: map[string]string{"token": "s3cretvalue"}}
+	sc := `{"vus": 1, "duration": 0.3, "think": 1, "requests": [{"url": "` + srv.URL + `/?k=${token}"}]}`
+	e := &loadEngine{out: &lockedBuffer{}, maxUsers: 10, maxDur: 60, vars: map[string]string{"token": "s3cretvalue"}, setting: sc}
 	if err := e.listen(ctx, dir); err != nil {
 		t.Fatal(err)
 	}
@@ -247,7 +255,7 @@ func TestLoadArgScenarioPlain(t *testing.T) {
 		mu.Lock()
 		got = nil
 		mu.Unlock()
-		if _, err := tellLoad(dir, cmd, `{"vus": 1, "duration": 0.3, "think": 1, "requests": [{"url": "`+srv.URL+`/?k=${token}"}]}`); err != nil {
+		if _, err := tellLoad(dir, cmd, map[string]string{"start-plain": sc}[cmd]); err != nil {
 			t.Fatal(err)
 		}
 		e.mu.Lock()
@@ -261,7 +269,90 @@ func TestLoadArgScenarioPlain(t *testing.T) {
 	if g := run("start-plain"); len(g) == 0 || g[0] != "${token}" {
 		t.Errorf("an argument's scenario got the secret: %q", g)
 	}
-	if g := run("start"); len(g) == 0 || g[0] != "s3cretvalue" {
+	if g := run("start-row"); len(g) == 0 || g[0] != "s3cretvalue" {
 		t.Errorf("the setting's scenario didn't get it: %q", g)
+	}
+}
+
+var loadTables = map[string]RecordTable{
+	"scenarios": {Key: "id", Write: "edit-scenarios", Columns: map[string]string{"id": "text", "name": "text", "note": "text", "vus": "int", "duration": "real",
+		"stages": "json", "requests": "json", "think": "real", "timeout": "real", "insecure": "bool", "thresholds": "json"}},
+	"results": {Key: "id", Columns: map[string]string{"id": "text", "run": "int", "scenario": "text", "scenario_id": "text", "state": "text", "passed": "bool",
+		"duration": "real", "users": "int", "requests": "int", "errors": "int", "errors_pct": "real", "rps": "real", "p50": "real", "p95": "real", "p99": "real",
+		"max": "real", "checks_pct": "real", "thresholds": "json", "last_error": "text"}},
+}
+
+// TestLoadScenarios: the old Scenario setting moves into the records once; Start finds a scenario by its key or name,
+// or the only one, and asks which when there are several; one the setting can't be is kept, saying why.
+func TestLoadScenarios(t *testing.T) {
+	a, own := testOwnAPI(t, "load", map[string]string{"scenario": "scenarios"}, loadTables)
+	ctx := context.Background()
+	e := &loadEngine{out: &lockedBuffer{}, maxUsers: 10, maxDur: 60, own: &own,
+		setting: `{"vus": 2, "duration": 5, "requests": [{"url": "http://x/"}], "thresholds": {"p95": 0.5}}`}
+	e.moveScenario(ctx, nil)
+	if n, _ := a.rows("scenarios"); n != 1 || !a.wasDeleted("scenario") || e.setting != "" || e.problem != "" {
+		t.Fatalf("moved: %d rows, deleted %v, %q", n, a.wasDeleted("scenario"), e.problem)
+	}
+	text, id, err := e.scenario(ctx, "")
+	if err != nil || id != "s1" || !strings.Contains(text, `"name":"Scenario"`) || strings.Contains(text, `"id"`) {
+		t.Fatalf("the only one: %s %s %v", text, id, err)
+	}
+	if _, err := parseScenario(text, 10, 60); err != nil {
+		t.Errorf("a row isn't a scenario: %v", err)
+	}
+	own.batch(ctx, "scenarios", []map[string]any{{"id": "s2", "name": "shop", "note": "the basket", "vus": 1, "duration": 1, "requests": []any{map[string]any{"url": "http://x/"}}}}, nil)
+	if _, id, err := e.scenario(ctx, "shop"); err != nil || id != "s2" {
+		t.Errorf("by name: %s %v", id, err)
+	}
+	if _, _, err := e.scenario(ctx, ""); err == nil || err.Error() != "which scenario? Say its name: Scenario, shop" {
+		t.Errorf("several: %v", err)
+	}
+	if _, _, err := e.scenario(ctx, "nope"); err == nil || !strings.Contains(err.Error(), `no scenario called "nope"`) {
+		t.Errorf("unknown: %v", err)
+	}
+	e.setting = "ten users for a minute"
+	e.moveScenario(ctx, nil)
+	if n, _ := a.rows("scenarios"); n != 2 || !strings.Contains(e.problem, "stays as it was") || e.setting == "" {
+		t.Errorf("a setting it can't read: %d rows, %q", n, e.problem)
+	}
+}
+
+// TestLoadResults: each run's summary is kept in the results records, the newest first, the last loadKeepRuns of them.
+func TestLoadResults(t *testing.T) {
+	a, own := testOwnAPI(t, "load", nil, loadTables)
+	e := &loadEngine{own: &own}
+	share := 0.5
+	for i := range loadKeepRuns + 2 {
+		e.keepResult(loadSummary{Run: 1763200000000 + int64(i)*1000, Scenario: "shop", State: "passed", Passed: true, ErrorShare: 0.0123, Checks: &share,
+			Thresholds: []loadThreshold{{Name: "p95", Must: "at most", Limit: 0.5, Value: 0.1, OK: true}}})
+	}
+	rows, _, err := own.records(context.Background(), "results")
+	if n, _ := a.rows("results"); err != nil || n != loadKeepRuns || len(rows) != loadKeepRuns {
+		t.Fatalf("%d rows kept: %v", n, err)
+	}
+	if r := rows[0]; r["run"] != 1763200051000.0 || r["errors_pct"] != 1.23 || r["checks_pct"] != 50.0 || fmt.Sprint(r["thresholds"]) != "[map[limit:0.5 must:at most name:p95 ok:true value:0.1]]" {
+		t.Errorf("the newest first: %v", r)
+	}
+}
+
+// TestLoadTimeline: a run's seconds fit in 120 points however long it lasts, each two merged into one as it fills.
+func TestLoadTimeline(t *testing.T) {
+	var tl loadTimeline
+	for i := 1; i <= 1000; i++ {
+		tl.add(loadPoint{T: float64(i), Users: i % 7, RPS: 10, P50: 0.1, P95: float64(i % 5), Errors: 1})
+	}
+	ps := tl.points()
+	errs := 0
+	for _, p := range ps {
+		errs += p.Errors
+	}
+	if len(ps) > 121 || len(ps) < 61 || ps[len(ps)-1].T != 1000 || errs != 1000 || ps[1].RPS != 10 || ps[1].P95 != 4 || ps[1].Users != 6 {
+		t.Errorf("%d points, last at %g, %d errors, first after the start %+v", len(ps), ps[len(ps)-1].T, errs, ps[1])
+	}
+	if s := ps[0]; s.T != 0 || s.Users != ps[1].Users || s.RPS != 0 || s.P95 != 0 || s.Errors != 0 {
+		t.Errorf("the run starts at 0 with its users and nothing answered: %+v", s)
+	}
+	if (&loadTimeline{}).points() == nil {
+		t.Error("an empty run's timeline should be a list")
 	}
 }

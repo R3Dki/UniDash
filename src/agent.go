@@ -9,6 +9,8 @@ package unidash
 //   POST /api/agent/upload   The request body stays open and carries everything the modules
 //                            print, one line per message: "<module>\t<json>", "!<module>\t<error
 //                            as JSON string>" or "#<action id>\t<result>". Empty lines are heartbeats.
+//                            A message printed while the server couldn't be reached comes as
+//                            "<module>@<ms ago>\t<json>", to a server whose setup says {"stamps": true}.
 //
 // Log modules' messages are kept on the agent's disk until the server confirms it saved them:
 // {"ack": n} says the first n log messages of this session are safe (see spool.go).
@@ -33,6 +35,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,6 +55,7 @@ type agentCommand struct {
 	Fields  []string                `json:"fields,omitempty"` // for Info; nil = the standing selection
 	Pin     string                  `json:"pin,omitempty"`    // the server's HTTPS key, sent to agents on plain HTTP
 	Ack     int64                   `json:"ack,omitempty"`    // this many of the session's log messages are saved
+	Stamps  bool                    `json:"stamps,omitempty"` // with Agent: the server takes "<module>@<ms ago>" (agent.put)
 
 	// The fleet (fleet.go, selfupdate.go): install a module at a version, roll a module back, update the agent itself.
 	Install  string `json:"install,omitempty"`
@@ -143,7 +147,7 @@ func (c *agentConn) sendSetup(a *AgentInfo) {
 	if c.rules != nil {
 		set.Spool = c.rules.Load().AgentSpool
 	}
-	if err := c.send(agentCommand{Agent: set}); err != nil {
+	if err := c.send(agentCommand{Agent: set, Stamps: true}); err != nil {
 		log.Printf("agent %s: setup not sent: %v", c.name, err)
 	}
 }
@@ -337,6 +341,7 @@ func (s *Server) agentUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		if tooLong {
 			mod, _, _ := bytes.Cut(line, []byte{'\t'})
+			mod, _, _ = bytes.Cut(mod, []byte{'@'}) // a late one's tag says when
 			if f := c.feeds[string(mod)]; f != nil {
 				s.hub.setStatus(f, false, fmt.Sprintf("dropped a message over the %d byte limit", limit-128))
 			}
@@ -367,15 +372,35 @@ func (s *Server) ingest(c *agentConn, line []byte) {
 			s.hub.setStatus(f, false, clip(msg, 2000))
 		}
 	default:
-		f := c.feeds[string(tag)]
-		if f == nil {
+		id, ago, late := bytes.Cut(tag, []byte{'@'})
+		f := c.feeds[string(id)]
+		when, ok := lateTime(ago, late)
+		if f == nil || !ok {
 			return
 		}
-		seq := s.hub.publish(f, toJSON(payload))
-		if m := c.mods[string(tag)]; c.acked(m) { // the agent keeps it until told it's saved
+		seq := s.hub.publishAt(f, toJSON(payload), when)
+		if m := c.mods[string(id)]; c.acked(m) { // the agent keeps it until told it's saved
 			c.acks.add(seq)
 		}
 	}
+}
+
+// lateMax is how long ago an agent may say a message was printed; one older is dropped. The history and the log store
+// take any past time (retention deletes what's past it later), but an agent's queue holds days at most: an older one
+// comes from a broken or hostile agent, rewriting history that's settled.
+const lateMax = 7 * 24 * time.Hour
+
+// lateTime is when, in Unix ns, a message an agent sent "<ms> ago" was printed (0: now, also for one that says it's
+// later than now), and false for one older than lateMax.
+func lateTime(ago []byte, late bool) (int64, bool) {
+	ms, err := strconv.ParseInt(string(ago), 10, 64)
+	switch {
+	case !late || err != nil || ms <= 0:
+		return 0, true
+	case ms > lateMax.Milliseconds():
+		return 0, false
+	}
+	return time.Now().UnixNano() - ms*int64(time.Millisecond), true
 }
 
 // agentAction asks the agent to run an action and waits for its result.
@@ -464,6 +489,8 @@ type agent struct {
 	runsMu  sync.Mutex
 	wg      sync.WaitGroup
 
+	configured bool // the modules went by a config, the server's or the saved one; only the goroutine in run touches it
+
 	started  time.Time
 	setup    atomic.Pointer[AgentSetup] // what the built-in agent module sends, and how often
 	wake     chan struct{}              // makes the built-in module send now
@@ -479,9 +506,11 @@ type agent struct {
 	mu   sync.Mutex
 	errs map[string]string // modules failing right now, re-sent on every new session
 
-	spool     *spool      // log modules' lines until the server has them; nil without a state folder
-	acked     chan int64  // the server's latest {"ack": n}, for write
-	setupSeen atomic.Bool // this session's setup has come: whether the server confirms lines is known
+	spool     *spool       // log modules' lines until the server has them; nil without a state folder
+	acked     chan int64   // the server's latest {"ack": n}, for write
+	setupSeen atomic.Bool  // this session's setup has come: whether the server confirms lines is known
+	stamps    atomic.Bool  // this session's server saves a message at the time it says it was printed (put)
+	queued    atomic.Int64 // bytes of frames in out, up to agentQueueBytes
 
 	seen     map[string]bool // the last commands' ids, so a repeated one is ignored; only handle uses them
 	seenList []string
@@ -640,10 +669,11 @@ func newAgent(ctx context.Context, server, token string, mods map[string]*Module
 	return a
 }
 
-// run starts the modules as the last saved config says, keeps a session with the server going,
-// and waits for the modules to stop once the agent's context ends.
+// run keeps a session with the server going, starting the modules as its config says, or as the last saved one says
+// when the first try to reach it fails (loop), and waits for the modules to stop once the agent's context ends. Not
+// before that first try: a module that reads its records at start would find none on a server it hasn't told yet.
 func (a *agent) run() {
-	a.configure(a.loadConfig())
+	a.loadConfig() // the built-in module's setup, for its first report
 	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
@@ -656,7 +686,7 @@ func (a *agent) run() {
 // configure applies the server's config to the local modules (other ids are ignored): a turned-off
 // module stops, the others start, or restart when their settings changed.
 func (a *agent) configure(cfg map[string]*AgentModule) {
-	a.cfg = cfg
+	a.cfg, a.configured = cfg, true
 	for id, m := range a.mods {
 		mc, run := cfg[id], a.runs[id]
 		if mc == nil {
@@ -672,7 +702,7 @@ func (a *agent) configure(cfg map[string]*AgentModule) {
 			}
 			continue
 		}
-		set, err := checkSettings(&m.Manifest, mc.Settings, nil, "agent")
+		set, err := checkSettings(&m.Manifest, mc.Settings, movedOf(&m.Manifest, mc.Settings), "agent")
 		if err != nil {
 			log.Printf("module %s: ignoring its settings from the server: %v", id, err)
 		}
@@ -704,7 +734,7 @@ func (a *agent) start(id string, m *Module, settings map[string]string, keep []s
 				line = keepFields(line, *k)
 			}
 			if !m.spools() {
-				a.send(ctx, frame(id, line))
+				a.send(ctx, frame(a.tag(id), line))
 				return
 			}
 			b := frame(id, line)
@@ -793,13 +823,53 @@ func frame(tag string, payload []byte) []byte {
 	return append(b, '\n')
 }
 
-// send queues a frame. While the server is unreachable the queue fills up and modules wait,
-// until ctx ends.
+// agentQueueBytes is the most the frames waiting for the upload may take, besides being at most 4096 (out): enough for
+// a long outage, and still little for a Pi.
+const agentQueueBytes = 16 << 20
+
+// send queues a frame. While the server is unreachable the queue fills up, to 4096 frames or agentQueueBytes, and
+// then modules wait, until ctx ends.
 func (a *agent) send(ctx context.Context, b []byte) {
+	for q := a.queued.Load(); q > 0 && q+int64(len(b)) > agentQueueBytes; q = a.queued.Load() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(50 * time.Millisecond): // a full queue is rare, so it looks again rather than being woken
+		}
+	}
+	a.queued.Add(int64(len(b)))
 	select {
 	case a.out <- b:
 	case <-ctx.Done():
+		a.queued.Add(-int64(len(b)))
 	}
+}
+
+// tag is the tag of a frame of module id's message, printed now: while the server can't be reached, with when, as
+// the agent's monotonic milliseconds, for put to say how long ago.
+func (a *agent) tag(id string) string {
+	if a.online.Load() {
+		return id
+	}
+	return id + "@" + strconv.FormatInt(time.Since(a.started).Milliseconds(), 10)
+}
+
+// put writes a frame from out to the upload. One a module printed while the server couldn't be reached says how many
+// milliseconds ago ("<module>@<ms>"), to a server that saves it at that time; another server gets it without.
+func (a *agent) put(w *bufio.Writer, f []byte) {
+	a.queued.Add(-int64(len(f)))
+	tag, rest, _ := bytes.Cut(f, []byte{'\t'})
+	id, at, late := bytes.Cut(tag, []byte{'@'}) // module ids and action ids have no @
+	if !late {
+		w.Write(f)
+		return
+	}
+	w.Write(id)
+	if ms, err := strconv.ParseInt(string(at), 10, 64); err == nil && a.stamps.Load() {
+		fmt.Fprintf(w, "@%d", max(time.Since(a.started).Milliseconds()-ms, 0)) // the monotonic clock: a wrong wall clock doesn't matter
+	}
+	w.WriteByte('\t')
+	w.Write(rest)
 }
 
 // loop keeps a session with the server going. When one ends, it moves on to the next address
@@ -813,6 +883,9 @@ func (a *agent) loop() {
 		err := a.session()
 		if a.ctx.Err() != nil {
 			return
+		}
+		if !a.configured { // it can't reach the server: so a turned-off module stays off meanwhile
+			a.configure(a.loadConfig())
 		}
 		if time.Since(start) > time.Minute {
 			delay = time.Second
@@ -950,9 +1023,9 @@ func (a *agent) session() error {
 	}
 }
 
-// write sends queued frames, batching whatever is waiting into one flush, and log modules'
-// lines from the spool, starting again from the last confirmed one each session. Without
-// confirmations from the server (an older one), lines count as safe once sent.
+// write sends queued frames, batching whatever is waiting into one flush, once the session's setup came, and log
+// modules' lines from the spool, starting again from the last confirmed one each session. Without confirmations from
+// the server (an older one), lines count as safe once sent.
 func (a *agent) write(ctx context.Context, pw *io.PipeWriter) error {
 	defer pw.Close()
 	bw := bufio.NewWriterSize(counter{pw, &a.sent}, 256<<10)
@@ -967,16 +1040,17 @@ func (a *agent) write(ctx context.Context, pw *io.PipeWriter) error {
 	}
 	waitSetup := time.NewTimer(50 * time.Millisecond)
 	defer waitSetup.Stop()
+	var out chan []byte // a.out once the setup came, which says whether the server takes late messages' times
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-heartbeat.C:
 			bw.WriteByte('\n')
-		case f := <-a.out:
-			bw.Write(f)
-			for n := len(a.out); n > 0; n-- {
-				bw.Write(<-a.out)
+		case f := <-out:
+			a.put(bw, f)
+			for n := len(out); n > 0; n-- {
+				a.put(bw, <-out)
 			}
 		case <-spooled:
 		case <-waitSetup.C:
@@ -985,6 +1059,11 @@ func (a *agent) write(ctx context.Context, pw *io.PipeWriter) error {
 				a.spool.confirm(inflight[k-1])
 				inflight, confirmed = inflight[k:], n
 			}
+		}
+		if !a.setupSeen.Load() {
+			waitSetup.Reset(50 * time.Millisecond)
+		} else {
+			out = a.out
 		}
 		if a.spool != nil && a.setupSeen.Load() && len(inflight) < 200_000 {
 			frames, ends, err := a.spool.take(1 << 20)
@@ -1005,8 +1084,6 @@ func (a *agent) write(ctx context.Context, pw *io.PipeWriter) error {
 				default:
 				}
 			}
-		} else if a.spool != nil && !a.setupSeen.Load() {
-			waitSetup.Reset(50 * time.Millisecond)
 		}
 		if err := bw.Flush(); err != nil {
 			return err
@@ -1056,6 +1133,7 @@ func (a *agent) handle(c agentCommand) {
 			a.spool.setMax(c.Agent.Spool)
 		}
 		a.setup.Store(c.Agent)
+		a.stamps.Store(c.Stamps) // before setupSeen, which lets write go on
 		a.setupSeen.Store(true)
 		a.saveConfig()
 		a.wakeReport() // the server sends this right after connecting, which is when the first report goes

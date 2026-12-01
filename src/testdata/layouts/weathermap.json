@@ -1,0 +1,169 @@
+[
+  {
+    "name": "a weather grid on a world map, its layer picked by a choice",
+    "options": [
+      {
+        "key": "layer",
+        "label": "Layer",
+        "options": [["temp", "Temperature"], ["wind", "Wind"]],
+        "default": "temp",
+        "show": "bar"
+      }
+    ],
+    "layout": [{"element": "worldMap", "value": "map", "layer": "{opt.layer}", "label": "{opt.layer} in {map.place.name}"}],
+    "data": {
+      "msgs": [
+        {
+          "map": {
+            "lat": [60, 50],
+            "lon": [0, 10],
+            "times": [1764500400, 1764504000],
+            "units": {"temp": "°C", "wind": "km/h"},
+            "place": {"name": "Sea", "lat": 55, "lon": 5},
+            "temp": [[1, 2, 3, null], [2, 3, 4, 5]],
+            "wind": [[10, 20, 30, 40], [10, 20, 30, 40]],
+            "windDir": [[270, 270, 0, 90], [270, 270, 0, 90]]
+          }
+        }
+      ],
+      "values": {"layer": "wind"}
+    },
+    "opts": {"layer": "wind"},
+    "expect": [
+      {
+        "element": "worldMap",
+        "label": "wind in Sea",
+        "regions": {},
+        "value": {
+          "lat": [60, 50],
+          "lon": [0, 10],
+          "times": [1764500400, 1764504000],
+          "units": {"temp": "°C", "wind": "km/h"},
+          "place": {"name": "Sea", "lat": 55, "lon": 5},
+          "temp": [[1, 2, 3, null], [2, 3, 4, 5]],
+          "wind": [[10, 20, 30, 40], [10, 20, 30, 40]],
+          "windDir": [[270, 270, 0, 90], [270, 270, 0, 90]]
+        }
+      }
+    ]
+  },
+  {
+    "name": "the weather module's map: the last grid of the world, and why it's old",
+    "layout": [
+      {
+        "element": "text",
+        "text": "Turn on Weather map in this source's settings to see the map.",
+        "muted": true,
+        "size": "sm",
+        "when": {"map": null}
+      },
+      {
+        "element": "text",
+        "text": "Showing the map from {map.stale.age|duration} ago: {map.stale.error}",
+        "tone": "warn",
+        "size": "sm",
+        "when": "map.stale"
+      },
+      {
+        "element": "text",
+        "text": "Can't get the weather map: {map.failed.error}",
+        "tone": "bad",
+        "size": "sm",
+        "when": "map.failed"
+      },
+      {"element": "worldMap", "value": "map", "layer": "wave", "label": "Weather map", "when": "map.lat"}
+    ],
+    "data": {
+      "msgs": [
+        {
+          "map": {
+            "lat": [84, -60],
+            "lon": [-180, 0],
+            "times": [1764500400],
+            "units": {"wave": "m"},
+            "wave": [[null, 2.5, 1, null]],
+            "stale": {"error": "can't reach Open-Meteo: no such host", "age": 7300}
+          }
+        }
+      ]
+    },
+    "expect": [
+      {
+        "element": "text",
+        "text": "Showing the map from 2h 1m ago: can't reach Open-Meteo: no such host",
+        "tone": "warn"
+      },
+      {
+        "element": "worldMap",
+        "label": "Weather map",
+        "regions": {},
+        "value": {
+          "lat": [84, -60],
+          "lon": [-180, 0],
+          "times": [1764500400],
+          "units": {"wave": "m"},
+          "wave": [[null, 2.5, 1, null]],
+          "stale": {"error": "can't reach Open-Meteo: no such host", "age": 7300}
+        }
+      }
+    ]
+  },
+  {
+    "name": "the weather module's map: no grid, only why",
+    "layout": [
+      {
+        "element": "text",
+        "text": "Turn on Weather map in this source's settings to see the map.",
+        "muted": true,
+        "size": "sm",
+        "when": {"map": null}
+      },
+      {
+        "element": "text",
+        "text": "Showing the map from {map.stale.age|duration} ago: {map.stale.error}",
+        "tone": "warn",
+        "size": "sm",
+        "when": "map.stale"
+      },
+      {
+        "element": "text",
+        "text": "Can't get the weather map: {map.failed.error}",
+        "tone": "bad",
+        "size": "sm",
+        "when": "map.failed"
+      },
+      {"element": "worldMap", "value": "map", "layer": "wave", "label": "Weather map", "when": "map.lat"}
+    ],
+    "data": {"msgs": [{"map": {"failed": {"error": "Open-Meteo says: Too many requests"}}}]},
+    "expect": [{"element": "text", "text": "Can't get the weather map: Open-Meteo says: Too many requests", "tone": "bad"}]
+  },
+  {
+    "name": "the weather module's map: off",
+    "layout": [
+      {
+        "element": "text",
+        "text": "Turn on Weather map in this source's settings to see the map.",
+        "muted": true,
+        "size": "sm",
+        "when": {"map": null}
+      },
+      {
+        "element": "text",
+        "text": "Showing the map from {map.stale.age|duration} ago: {map.stale.error}",
+        "tone": "warn",
+        "size": "sm",
+        "when": "map.stale"
+      },
+      {
+        "element": "text",
+        "text": "Can't get the weather map: {map.failed.error}",
+        "tone": "bad",
+        "size": "sm",
+        "when": "map.failed"
+      },
+      {"element": "worldMap", "value": "map", "layer": "wave", "label": "Weather map", "when": "map.lat"}
+    ],
+    "data": {"msgs": [{"temp": 3}]},
+    "expect": [{"element": "text", "text": "Turn on Weather map in this source's settings to see the map."}]
+  }
+]

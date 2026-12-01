@@ -1912,7 +1912,7 @@ func migrateLogTables(db *logDB, ls *logStore, module string) error {
 		return nil
 	}
 	sp := ls.spec(module)
-	tabs := db.tablesOf(module)
+	tabs := slices.DeleteFunc(db.tablesOf(module), func(td *tableDef) bool { return db.fromOf(module, td.extra) != "" }) // its figures (hub.figures)
 	if sp == nil || len(tabs) == 0 {
 		return nil
 	}

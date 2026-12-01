@@ -20,9 +20,35 @@ In **Dashboard settings → Style**:
   its custom CSS, all in one file you can import into any dashboard, on this server or another.
 - **Template** saves UniDash's own look, with every variable explained: the starting point for a new theme.
 
+**Themes that come with UniDash** are the row of buttons at the top. Picking one is the same as importing its file,
+so **Export**, **Remove** and the style settings work on it as on any imported theme. **Midnight** is UniDash's own
+look (the template): picking it clears the dashboard's theme and style settings. Seven have a moving **wallpaper**,
+a shader drawn behind the page that starts somewhere new every time:
+
+| Theme | |
+|---|---|
+| **Midnight** | UniDash's own look: a deep blue night with scattered stars and soft indigo, violet and teal glows, glass cards with a light top edge and a soft shadow |
+| **Daylight** | a bright morning: a sky-colored page with peach and blue light in the corners, white cards floating on soft shadows instead of borders, dark titles. It prints well |
+| **Ember** | wallpaper: sparks rising from a warm glow at the bottom. Smoky glass cards with a glowing lower edge, amber titles, warm series, links that carry sparks |
+| **Forest** | wallpaper: fireflies drifting through low mist. Mossy glass cards, big round corners, pill controls, a humanist font, earthy series, winding links with fireflies on them |
+| **Mono** | wallpaper: slowly shifting contour lines. Black and white like print: white-bordered cards with hard offset shadows, square corners, heavy underlined titles, grays everywhere but one signal red for what's critical |
+| **Ops Dark**, **Ops Light** | flat and dense, in the style of Grafana's dark and light themes: solid panels, thin borders, small corners, plain panel titles, its series colors, logs colored as its log panel does |
+| **Neon** | a synthwave night: a glowing horizon and grid drawn in CSS, cyan-edged glowing cards and titles, neon series and log levels, network links that glow, march and carry fast dots |
+| **Blueprint** | blue drawing paper with a fine and a coarse grid, widgets as dashed boxes with no card, square corners, condensed text, dashed network links |
+| **Aurora** | frosted glass under three soft glows: nearly clear cards with a heavy blur, big round corners, pill-shaped controls, a rounded font, pastel series, curved links |
+| **Terminal** | a green phosphor screen: scanlines, monospace everywhere, square corners, titles written as prompts, green and amber series |
+| **Paper** | a printed page: warm paper, widgets on the page itself with no cards, serif text, small-capital titles over a thin rule, ink-colored series |
+| **Outrun** | wallpaper: a striped sun setting over an endless scrolling grid, under stars. Violet glass cards with hot pink edges, chrome sunset titles in heavy italics, synthwave series, glowing pink links with cyan dots |
+| **Deep Space** | wallpaper: violet and teal nebula gas among twinkling stars, the whole sky slowly turning round a pole. Nearly clear cards with a heavy blur, wide-spaced titles, cosmic series |
+| **Lava Lamp** | wallpaper: warm wax blobs rising and merging in a plum lamp. Round plum glass cards, pill-shaped everything, a rounded font with golden titles, groovy series, thick round links |
+| **Abyss** | wallpaper: rippling caustic light and slanting rays fading into the deep. Glassy blue-green cards, aqua titles, ocean series, links that sway like currents |
+
+Their files are in `src/web/themes/` in the source, and on your server at `/static/themes/<name>.css`: a good
+starting point for a theme of your own.
+
 Changes preview at once and are saved with **Done**, like the other settings. After importing, the style settings
-still work on top of the theme: picking an accent color or a corner radius changes just that. Picking one of the
-presets (Midnight, Daylight…) replaces the theme.
+still work on top of the theme: picking an accent color or a corner radius changes just that. Picking another of
+the themes replaces it. Choosing a background of the dashboard's own (*Background*) turns a theme's wallpaper off.
 
 A theme belongs to the dashboard it was imported into. To use one theme on several dashboards, import it into each.
 A dashboard's export (*Menu → Export this dashboard*) carries its theme along.
@@ -82,6 +108,9 @@ from them.
 | `--card` | cards. Keep some transparency so the blur shows what's behind |
 | `--blur` | how much cards blur what's behind them, like `16px` (`0` for none) |
 | `--card-line` | cards' border (default `--line`). With `--card` and `--card-line` `transparent` and `--blur: 0px`, widgets have no cards and stand on the page's background, as *Widgets on cards* turned off does |
+| `--card-shadow` | cards' shadow: any CSS `box-shadow`, or `none` |
+| `--shader` | a wallpaper: one of the shaders that come with UniDash (`aurora`, `waves`, `grain`, `silk`, `nebula`, `embers`, `fireflies`, `lava`, `caustics`, `topo`, `rain`, `synthwave`) drawn behind the page, moving. None by default. `--bg` shows until it starts, and where the browser can't draw it (no WebGL) |
+| `--shader-a`, `--shader-b`, `--shader-accent` | the wallpaper's colors: its two (default `--panel` and `--base`) and its accent (default `--accent`). Any CSS colors |
 | `--good`, `--warn`, `--bad` | values that are fine, high and critical: bars, gauges, badges, indicators, errors |
 | `--weekend` | Saturdays and Sundays in calendars |
 | `--radius` | cards and dialogs |
@@ -151,7 +180,7 @@ From the bottom up, each layer winning over the ones below it:
 
 1. **UniDash's own look**, `src/web/theme.css` (the template) for the variables and `src/web/style.css` for everything else.
 2. **The imported theme**, if the dashboard has one.
-3. **The style settings** in *Dashboard settings*: the preset, accent, *Widgets on cards*, card opacity, corners,
+3. **The style settings** in *Dashboard settings*: the accent, *Widgets on cards*, card opacity, corners,
    blur, font, background, and the text and card colors. Each only applies once you set it, and is set on the page itself, so it wins over a
    theme's `:root` variables.
 4. **Custom CSS**, in *Dashboard settings → Advanced*, for one dashboard's tweaks. Its rules win over the theme's.
@@ -178,9 +207,12 @@ there. The style settings stay, so those keep the dashboard's colors.
   `@import` must come before everything else in the file but comments. The browser fetches the font, so it needs
   internet access.
 - **Backgrounds**: `--bg` takes anything CSS's `background` does, including several gradients on top of each other
-  and images by address. The animated backgrounds (shaders and videos) and uploaded images belong to the dashboard,
-  not to themes: export leaves them out and uses the plain background color instead. A dashboard's own export keeps
-  them.
+  and images by address. A theme's wallpaper is a built-in shader by name (`--shader`); a shader of your own GLSL,
+  videos and uploaded images belong to the dashboard, not to themes: export leaves them out and uses the plain
+  background color instead. A dashboard's own export keeps them.
+- **Wallpapers** run on the graphics card at half resolution and 30 frames a second, draw one still frame for
+  *reduced motion*, and pause in a hidden tab. On a small computer driving a big screen, a theme without one is
+  lighter.
 - **Styling more**: after the variables, a theme can style anything, like `.card` (widgets' cards), `.card > header
   h2` (their titles), `button.primary`, or a module's widget by its tag (`w-system`). The class names aren't
   promised to stay the same between versions, while the variables are; prefer variables where they do the job.

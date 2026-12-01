@@ -208,6 +208,12 @@ A **flame graph** draws each function as a bar as wide as the time (or bytes…)
 over the functions that called it: the widest bars at the top of a stack are where the time goes. *Self* is what the
 function spent itself, *total* that plus what it called.
 
+**On dashboards**, the `pyroscope` and `otlp` modules' cards show what comes in, by service, and the hottest
+functions lately. Their *Flame graph* card draws a service's profiles of one kind lately (picked in its *Edit*
+dialog): the receiver keeps a merged tree of each service's and kind's profiles, faded by half every 5 minutes, and
+writes it once a minute into its records, cut to its biggest functions to fit 8 KB (names to 120 bytes). Their *Over
+time* card charts profiles a minute by service over the dashboard's time range, from the receiver's history.
+
 ## The API
 
 With a session or an API token, as `/api/query`, and organizations as for logs; merges, series and diffs count as

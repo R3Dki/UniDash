@@ -104,6 +104,7 @@ func newServer(ctx context.Context, st *store, mods map[string]*Module, url stri
 	s.bases.use(filepath.Join(st.dir, "profile-bases"))
 	s.hub.orgOf, s.hub.intake = s.feedOrg, s.intake // orgs.go, quota.go
 	s.hub.signals = s.publishSignals                // spanstore.go
+	s.hub.late = s.lateArrived                      // slo.go
 	if st.pg != nil {                               // follow other instances' changes (pgstate.go)
 		s.pg = st.pg.db
 		s.wg.Add(1)
@@ -224,15 +225,7 @@ func (s *Server) startRunner(name string, inst *Instance) {
 		c.Settings = s.schedMigrate(name, inst.Settings, m)
 		inst = &c
 	}
-	env := m.env(s.sourceEnv(name), s.sourceSettings(name, inst))
-	if inst.Module == schedModule && !slices.ContainsFunc(m.Settings, func(x Setting) bool { return x.Key == "rules" }) {
-		s.slo.mu.Lock()
-		if given := s.slo.given[name]; given != "" && given != "null" { // its SLOs' alert rules, with no rules setting to go in
-			env = append(env, "UNIDASH_SLO_RULES="+given)
-		}
-		s.slo.mu.Unlock()
-	}
-	r := newRunner(m, env, func() int { return s.rule().MaxMessage },
+	r := newRunner(m, m.env(s.sourceEnv(name), s.sourceSettings(name, inst)), func() int { return s.rule().MaxMessage },
 		func(line []byte) { s.hub.publish(f, line) },
 		func(msg string) { s.hub.setStatus(f, false, msg) })
 	if m.Push == "stdin" {
@@ -330,6 +323,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/feeds/{src}/{name}/records/{table}/{key}", s.feedRecords)
 	mux.HandleFunc("PUT /api/feeds/{src}/{name}/records/{table}/{key}", s.feedRecords)
 	mux.HandleFunc("DELETE /api/feeds/{src}/{name}/records/{table}/{key}", s.feedRecords)
+	mux.HandleFunc("DELETE /api/feeds/{src}/{name}/settings/{key}", s.deleteMovedSetting) // settings.go
 
 	mux.HandleFunc("GET /api/modules", s.admin(s.listModules))
 	mux.HandleFunc("GET /api/instances", s.admin(s.listInstances))

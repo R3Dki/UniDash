@@ -32,8 +32,9 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 	org := s.orgOf(r) // its organization's feeds (orgs.go); 0, the server itself: every one's
 	for _, id := range strings.Split(r.URL.Query().Get("feeds"), ",") {
 		id = strings.TrimSpace(id)
+		own := false                                                                     // a module following its own feed, as an agent's may even where agents can't read feeds
 		if rest, ok := strings.CutPrefix(id, "self/"); ok && s.selfFeed(r, rest) != "" { // a module's own feed (records.go)
-			id = s.selfFeed(r, rest)
+			id, own = s.selfFeed(r, rest), true
 		}
 		src, name, _ := strings.Cut(id, "/")
 		mod := s.moduleOf(id)
@@ -43,7 +44,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		case !validFeed(id) || mod == "":
 			http.Error(w, fmt.Sprintf("unknown feed %q", id), http.StatusBadRequest)
 			return
-		case !s.allowed(r, id, ""):
+		case !own && !s.allowed(r, id, ""):
 			http.Error(w, "not allowed to read "+id, http.StatusForbidden)
 			return
 		case src == "*":

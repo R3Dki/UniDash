@@ -21,13 +21,17 @@ type layoutCase struct {
 	Layout  []map[string]any `json:"layout"`
 	Options []WidgetOption   `json:"options"` // the widget's options and choices, as module.json declares them
 	Data    struct {
-		Msgs    []any            `json:"msgs"`
-		History json.RawMessage  `json:"history"`
-		From    int64            `json:"from"`
-		To      int64            `json:"to"`
-		Logs    bool             `json:"logs"`
-		Records map[string][]any `json:"records"` // the feed's records, rows by table
-		Values  map[string]any   `json:"values"`  // the card's options and a viewer's choices
+		Msgs    []any             `json:"msgs"`
+		Feeds   map[string][]any  `json:"feeds"` // kept messages by feed, for msgs: a */ feed's every machine's (feedMsgs)
+		History json.RawMessage   `json:"history"`
+		From    int64             `json:"from"`
+		To      int64             `json:"to"`
+		Logs    bool              `json:"logs"`
+		Records map[string][]any  `json:"records"`    // the feed's records, rows by table
+		RecKeys map[string]string `json:"recordKeys"` // each records table's key column, by table
+		Values  map[string]any    `json:"values"`     // the card's options and a viewer's choices
+		Feed    string            `json:"feed"`       // the widget's feed, for logs elements' queries
+		Volume  map[string]any    `json:"volume"`     // the log store's counts by level, by query
 	} `json:"data"`
 	Expect []any          `json:"expect"`
 	Opts   map[string]any `json:"opts"`   // the options and choices they make, when given
@@ -59,8 +63,14 @@ func TestLayoutConformance(t *testing.T) {
 				if len(c.Data.History) > 0 {
 					hist = c.Data.History
 				}
-				md := newModData(c.Data.Msgs, hist, c.Data.From, c.Data.To, c.Data.Logs)
+				msgs := c.Data.Msgs
+				if c.Data.Feeds != nil {
+					msgs = feedMsgs(c.Data.Feeds, c.Data.Feed, c.Data.Logs)
+				}
+				md := newModData(msgs, hist, c.Data.From, c.Data.To, c.Data.Logs)
 				maps.Copy(md.records, c.Data.Records)
+				maps.Copy(md.recKeys, c.Data.RecKeys)
+				md.feed, md.volume = c.Data.Feed, c.Data.Volume
 				md.setOpts(c.Options, c.Data.Values)
 				var got []any
 				for _, e := range moduleElems(c.Layout, md) {
@@ -118,7 +128,8 @@ func TestLayoutConformanceNode(t *testing.T) {
 	}
 }
 
-// screenOnly leaves out the elements reports don't draw: buttons, selects and inputs, and tables' columns of buttons.
+// screenOnly leaves out what reports don't draw: buttons, selects and inputs, tables' columns of buttons and their
+// links, and the drawing options a chart's series take on screens (spec).
 func screenOnly(list []any) []any {
 	out := []any{}
 	for _, x := range list {
@@ -141,6 +152,7 @@ func screenOnly(list []any) []any {
 				}
 			}
 			c["columns"] = keep
+			delete(c, "links")
 			if list, ok := m["rows"].([]any); ok {
 				rows := []any{}
 				for _, r := range list {
@@ -153,6 +165,17 @@ func screenOnly(list []any) []any {
 				}
 				c["rows"] = rows
 			}
+			x = c
+		}
+		if list, ok := m["series"].([]any); ok && optS(m, "element") == "chart" {
+			c, plain := maps.Clone(m), []any{}
+			for _, s := range list {
+				sm, _ := s.(map[string]any)
+				sm = maps.Clone(sm)
+				delete(sm, "spec")
+				plain = append(plain, sm)
+			}
+			c["series"] = plain
 			x = c
 		}
 		out = append(out, x)
@@ -288,6 +311,18 @@ func elemTree(e *elem) map[string]any {
 			list = append(list, map[string]any{"t": l.t, "text": l.text, "level": l.level, "source": l.src})
 		}
 		m["lines"] = list
+		for _, k := range []string{"style", "query", "search"} {
+			if v, ok := e.o[k]; ok {
+				m[k] = v
+			}
+		}
+		if len(e.series) > 0 || optS(e.o, "style") != "lines" {
+			counts := []any{}
+			for _, s := range e.series {
+				counts = append(counts, map[string]any{"level": s.labels["level"], "label": s.name, "tone": s.tone, "points": pts(s.pts)})
+			}
+			m["counts"] = counts
+		}
 	}
 	return m
 }

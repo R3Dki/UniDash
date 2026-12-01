@@ -96,10 +96,11 @@ function store(o) {
 // page, so thousands stay smooth: rows are one line tall, or wrapped at a whole character (they're monospace), which
 // gives each row's height without measuring it.
 function view(S, o, height, more) {
-  const hidden = new Set(), numbers = !!o.numbers, OVER = 12;
+  const hidden = new Set(), numbers = !!o.numbers, OVER = 12, filters = o.filters !== false;
   let wrap = !!o.wrap, held = false, follow = true, fresh = 0, query = '', re = null, only = false, curE = null;
+  if (o.mark) re = new RegExp(String(o.mark).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi'); // what its lines were searched for
   let list = [], hits = [], tops = [0], dirty = true, shift = 0, anchor = null;
-  let lh = 18, cw = 7.2, cols = 80, width = 0, drawn = '', version = 0, queued = 0;
+  let lh = 18, cw = 7.2, cols = 80, width = 0, drawn = '', version = 0, queued = 0, pinned = 0; // pinned: where following put it
 
   const win = h('div', { class: 'win' }), sizer = h('div', { class: numbers ? 'sizer numbered' : 'sizer' }, win);
   // not announced as lines arrive: scrolling rewrites the rows in sight, and that would be read out too
@@ -208,11 +209,14 @@ function view(S, o, height, more) {
       win.innerHTML = list.length ? list.slice(a, b).map(line).join('')
         : `<div class="none">${S.lines.length ? 'No lines match' : 'No lines yet'}</div>`;
     }
-    if (follow) scroll.scrollTop = scroll.scrollHeight; // again, in case the rows came out taller than counted
+    if (follow) { // again, in case the rows came out taller than counted
+      scroll.scrollTop = scroll.scrollHeight;
+      pinned = scroll.scrollHeight - scroll.clientHeight;
+    }
     pill.hidden = follow || !list.length;
     news.textContent = fresh ? fresh.toLocaleString() + ' new' : '';
     if (!tools) return;
-    for (const lv of LEVELS) chips[lv].lastChild.textContent = (S.counts[lv] || 0).toLocaleString();
+    if (filters) for (const lv of LEVELS) chips[lv].lastChild.textContent = (S.counts[lv] || 0).toLocaleString();
     const k = curE ? hits.indexOf(index(curE.n)) : -1;
     count.textContent = query ? (k >= 0 ? `${k + 1}/${hits.length}` : String(hits.length)) : '';
     if (pause.held === held) return;
@@ -245,6 +249,7 @@ function view(S, o, height, more) {
 
   scroll.addEventListener('scroll', () => {
     const end = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight <= 8;
+    if (follow && !end && scroll.scrollTop >= pinned - 1) return request(); // not scrolled up: the box grew shorter under it (fill) as it followed
     if (end && !held) fresh = 0;
     follow = end && !held;
     request();
@@ -287,11 +292,11 @@ function view(S, o, height, more) {
     { filename: (o.label || 'log').toLowerCase().replace(/[^\w.-]+/g, '-') + '.log', small: true });
   save.title = save.ariaLabel = 'Download';
   const tools = o.toolbar !== false && h('div', { class: 'bar' },
-    h('div', { class: 'lvls', role: 'group', 'aria-label': 'Levels' }, LEVELS.map(lv => (chips[lv] = press(
+    filters && h('div', { class: 'lvls', role: 'group', 'aria-label': 'Levels' }, LEVELS.map(lv => (chips[lv] = press(
       h('button', { type: 'button', class: 'lvl small', style: `--c: var(--lv-${lv})`, title: `Show ${NAMES[lv].toLowerCase()} lines` },
         h('i'), NAMES[lv], h('b')),
       true, () => (hidden.has(lv) ? hidden.delete(lv) : hidden.add(lv), change(), !hidden.has(lv)))))),
-    h('div', { class: 'find' }, find, count,
+    filters && h('div', { class: 'find' }, find, count,
       button('', () => go(-1), { icon: 'chevron-up', title: 'Previous match', small: true }),
       button('', () => go(1), { icon: 'chevron-down', title: 'Next match', small: true }),
       press(button('Only', null, { small: true, title: 'Show only the lines that match' }), false, () => (only = !only, change(), only))),
@@ -330,6 +335,8 @@ function view(S, o, height, more) {
 //            the one before, Only for matching lines alone), wraps, stops following, copies, downloads a .log file and
 //            opens a larger live view
 //   label    what it shows, for screen readers, the larger view and the file name
+//   filters  false leaves the level buttons and the search out of the toolbar, for lines filtered already
+//   mark     text to mark in the lines, in any case, like what they were searched for
 // push(line or lines) adds lines, set(lines) replaces them, clear() empties it.
 export function logs(lines, o = {}) {
   const S = store(o), big = () => _.clamp(Math.round(innerHeight * 0.68), 240, 900);

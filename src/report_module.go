@@ -74,10 +74,13 @@ type modData struct {
 	keyVals map[string][]string      // every value each history key had (/api/history with keys)
 	from    int64
 	to      int64
-	logs    bool             // a log module: messages are lines
-	opts    map[string]any   // its options and choices, by key (setOpts): opt.<key> in its layout
-	decls   []WidgetOption   // the options and choices they are
-	records map[string][]any // its feed's rows of its module's records tables, by table: records:<table> in its layout
+	logs    bool              // a log module: messages are lines
+	opts    map[string]any    // its options and choices, by key (setOpts): opt.<key> in its layout
+	decls   []WidgetOption    // the options and choices they are
+	records map[string][]any  // its feed's rows of its module's records tables, by table: records:<table> in its layout
+	recKeys map[string]string // each records table's key column, by table, for records:<table>/<key>: id when it doesn't say
+	feed    string            // the widget's feed, for its logs elements' LogQL
+	volume  map[string]any    // the log store's counts by level for its logs elements' queries, as /api/query/volume answers, by query
 }
 
 // keyedPoints are a field's points for one value of its history keys: key holds them by their fields
@@ -93,7 +96,7 @@ type keyedPoints struct {
 // it (nil for none), with keys or without: the messages' times from their ts, time or t, a log module's lines in time
 // order.
 func newModData(msgs []any, history []byte, from, to int64, logs bool) *modData {
-	md := &modData{from: from, to: to, logs: logs, hist: map[string][][2]float64{}, keyed: map[string][]keyedPoints{}, opts: map[string]any{}, records: map[string][]any{}}
+	md := &modData{from: from, to: to, logs: logs, hist: map[string][][2]float64{}, keyed: map[string][]keyedPoints{}, opts: map[string]any{}, records: map[string][]any{}, recKeys: map[string]string{}}
 	for _, msg := range msgs {
 		t := int64(0)
 		if obj, ok := msg.(map[string]any); ok {
@@ -154,19 +157,77 @@ func newModData(msgs []any, history []byte, from, to int64, logs bool) *modData 
 	return md
 }
 
-// get reads a path: opt.<key> from the options and choices, records:<table> the feed's rows of that table, anything
+// get reads a path: opt.<key> from the options and choices, records:<table> the feed's rows of that table
+// (records:<table>/<key>.<path> into the row of that key: the shortest key before a dot that names one), anything
 // else from the latest message.
 func (md *modData) get(path string) (any, bool) {
 	if rest, ok := strings.CutPrefix(path, "opt."); ok {
 		return lookup(md.opts, strings.Split(rest, "."))
 	}
-	if t, ok := strings.CutPrefix(path, "records:"); ok {
-		if rows, ok := md.records[t]; ok {
+	if s, ok := strings.CutPrefix(path, "records:"); ok {
+		t, rest, one := strings.Cut(s, "/")
+		rows, ok := md.records[t]
+		switch {
+		case !one && !ok:
+			return nil, false
+		case !one:
 			return rows, true
 		}
-		return nil, false
+		col := cmp.Or(md.recKeys[t], "id")
+		for end := 0; ; end++ { // the key ends at each dot in turn, then at the end
+			if k := strings.IndexByte(rest[end:], '.'); k >= 0 {
+				end += k
+			} else {
+				end = len(rest)
+			}
+			for _, r := range rows {
+				if m, _ := r.(map[string]any); m[col] != nil && fmtRaw(m[col]) == rest[:end] {
+					if end == len(rest) {
+						return m, true
+					}
+					return lookup(m, strings.Split(rest[end+1:], "."))
+				}
+			}
+			if end == len(rest) {
+				return nil, false
+			}
+		}
 	}
 	return lookup(md.latest(), strings.Split(path, "."))
+}
+
+// feedMsgs are the kept messages a widget's feed shows, from every feed's (msgs): its own, or on a */ feed every
+// machine's of the module, each with its machine as agent (a log line's agent label, but not the server's, as the log
+// store labels them), by machine name backwards, so "rows": "*" lists them in name order (layout-data.js's feedMsgs).
+func feedMsgs(msgs map[string][]any, feed string, logs bool) []any {
+	if !strings.HasPrefix(feed, "*/") {
+		return msgs[feed]
+	}
+	var out []any
+	for _, f := range slices.Backward(slices.Sorted(maps.Keys(msgs))) {
+		if !strings.HasSuffix(f, feed[1:]) {
+			continue
+		}
+		src, _, _ := strings.Cut(f, "/")
+		for _, x := range msgs[f] {
+			if m, ok := x.(map[string]any); ok && !(logs && src == "server") {
+				m = maps.Clone(m)
+				if logs {
+					labels, _ := m["labels"].(map[string]any)
+					labels = maps.Clone(labels)
+					if labels == nil {
+						labels = map[string]any{}
+					}
+					labels["agent"], m["labels"] = src, labels
+				} else {
+					m["agent"] = src
+				}
+				x = m
+			}
+			out = append(out, x)
+		}
+	}
+	return out
 }
 
 // widgetKind is the module's widget a card shows: the one it names, else the first.
@@ -187,15 +248,15 @@ type optItem struct {
 	text  string
 }
 
-// optList is what an option or choice offers: its fixed list, or the values in the latest message's array (each
-// element's value path, shown by its text template), or those a history key has had, up to maxRowsPerTable.
+// optList is what an option or choice offers: its fixed list, then the values from the data: in the latest message's
+// array (each element's value path, shown by its text template), in the kept messages (from "*", sorted, so a list
+// being picked from stays as it is), or those a history key has had, up to maxRowsPerTable.
 func (md *modData) optList(d *WidgetOption) (out []optItem) {
-	if len(d.Options) > 0 {
-		for _, it := range d.Options {
-			v, l, _ := optionItem(it)
-			out = append(out, optItem{v, l})
-		}
-		return out
+	seen := map[string]bool{}
+	for _, it := range d.Options {
+		v, l, _ := optionItem(it)
+		out = append(out, optItem{v, l})
+		seen[fmtRaw(v)] = true
 	}
 	var list []any
 	if key, ok := strings.CutPrefix(d.From, "history:"); ok {
@@ -204,11 +265,13 @@ func (md *modData) optList(d *WidgetOption) (out []optItem) {
 			list = append(list, map[string]any{col: v})
 		}
 		d = &WidgetOption{Value: col, Text: d.Text}
+	} else if d.From == "*" { // the kept messages: the newest, past maxRowsPerTable of them
+		list = slices.Clone(md.msgs)
+		slices.Reverse(list)
 	} else if d.From != "" {
 		v, _ := md.get(d.From)
 		list, _ = v.([]any)
 	}
-	seen := map[string]bool{}
 	for _, el := range list {
 		v := el
 		if d.Value != "" {
@@ -223,6 +286,10 @@ func (md *modData) optList(d *WidgetOption) (out []optItem) {
 		if d.Text != "" {
 			out[len(out)-1].text = fillTpl(d.Text, el)
 		}
+	}
+	if d.From == "*" {
+		data := out[len(d.Options):]
+		sort.SliceStable(data, func(i, j int) bool { return fmtRaw(data[i].value) < fmtRaw(data[j].value) })
 	}
 	return out
 }
@@ -331,23 +398,33 @@ func (md *modData) shows(when any) bool {
 		return found && v != nil && v != false && !(isS && s == "") && !(isM && len(m) == 0)
 	case map[string]any:
 		for path, want := range w {
-			v, _ := md.get(path)
-			wants, ok := want.([]any)
-			if !ok {
-				wants = []any{want}
-			}
-			vals, ok := v.([]any)
-			if !ok {
-				vals = []any{v}
-			}
-			if !slices.ContainsFunc(vals, func(x any) bool {
-				return slices.ContainsFunc(wants, func(y any) bool { return fmtRaw(x) == fmtRaw(y) })
-			}) {
+			if v, _ := md.get(path); !wanted(v, want) {
 				return false
 			}
 		}
 	}
 	return true
+}
+
+// wanted says whether v is what a when or a where asks of it: a value, or one of a list of them (a list v having
+// one), or with {"not": …} none of those.
+func wanted(v, want any) bool {
+	if m, ok := want.(map[string]any); ok {
+		if not, ok := m["not"]; ok {
+			return !wanted(v, not)
+		}
+	}
+	wants, ok := want.([]any)
+	if !ok {
+		wants = []any{want}
+	}
+	vals, ok := v.([]any)
+	if !ok {
+		vals = []any{v}
+	}
+	return slices.ContainsFunc(vals, func(x any) bool {
+		return slices.ContainsFunc(wants, func(y any) bool { return fmtRaw(x) == fmtRaw(y) })
+	})
 }
 
 // keyOf is the field of a history key named by its column in a where or each, for the field it splits: mount of
@@ -838,11 +915,17 @@ func (md *modData) build(spec map[string]any) *elem {
 			}
 		}
 	case "flame":
+		if optS(spec, "rows") != "" { // a tree in a row, like a records table's: the first row where lets through, its value path
+			e.value = nil
+			if rows := md.rows(spec); len(rows) > 0 && path != "" {
+				e.value, _ = lookup(rows[0], strings.Split(path, "."))
+			}
+		}
 		if b, err := json.Marshal(e.value); err == nil {
 			json.Unmarshal(b, &e.flame)
 		}
 	case "logs":
-		md.logLines(e, spec)
+		md.logsElem(e, spec)
 	case "network":
 		e.net = md.graph(spec)
 	}
@@ -852,23 +935,35 @@ func (md *modData) build(spec map[string]any) *elem {
 // rows are a table's or list's rows: the array at its "rows" path, or with "*" the kept messages, newest first,
 // only the newest of each value of its "unique" path when it has one (like each query's latest value).
 func (md *modData) rows(spec map[string]any) []any {
-	if optS(spec, "rows") != "*" {
-		return md.array(spec["rows"])
-	}
 	var out []any
-	seen, u := map[string]bool{}, optS(spec, "unique")
-	for i := len(md.msgs) - 1; i >= 0; i-- {
-		if u != "" {
-			v, _ := lookup(md.msgs[i], strings.Split(u, "."))
-			if k := fmtRaw(v); seen[k] {
-				continue
-			} else {
-				seen[k] = true
+	if optS(spec, "rows") != "*" {
+		out = md.array(spec["rows"])
+	} else {
+		seen, u := map[string]bool{}, optS(spec, "unique")
+		for i := len(md.msgs) - 1; i >= 0; i-- {
+			if u != "" {
+				v, _ := lookup(md.msgs[i], strings.Split(u, "."))
+				if k := fmtRaw(v); seen[k] {
+					continue
+				} else {
+					seen[k] = true
+				}
+			}
+			out = append(out, md.msgs[i])
+		}
+	}
+	w, _ := spec["where"].(map[string]any) // then the rows it lets through: each path's value what it asks, but for an empty one (an option without a value)
+	if len(w) == 0 {
+		return out
+	}
+	return slices.DeleteFunc(slices.Clone(out), func(r any) bool {
+		for p, want := range w {
+			if v, _ := lookup(r, strings.Split(p, ".")); isSet(want) && !wanted(v, want) {
+				return true
 			}
 		}
-		out = append(out, md.msgs[i])
-	}
-	return out
+		return false
+	})
 }
 
 // mapped is a value's text by a layout's map (or tone by its tones): the value's own key, else a range of numbers it's
@@ -946,7 +1041,7 @@ func (md *modData) chart(e *elem, spec map[string]any) {
 			e.labels = append(e.labels, formatAs(xv, optS(spec, "xFormat")))
 			for j, sp := range specs {
 				if len(e.series) <= j {
-					e.series = append(e.series, series{name: cmp.Or(optS(sp, "label"), optS(sp, "key")), tone: optS(sp, "tone"), unit: optS(sp, "unit")})
+					e.series = append(e.series, series{name: cmp.Or(optS(sp, "label"), optS(sp, "key")), tone: optS(sp, "tone"), unit: optS(sp, "unit"), axis: optS(sp, "axis")})
 				}
 				v, _ := lookup(r, strings.Split(optS(sp, "key"), "."))
 				n, ok := toNum(v)
@@ -993,7 +1088,10 @@ func (md *modData) table(e *elem, spec map[string]any) {
 	var buttons []string // the keys of columns of buttons, which are for screens
 	for i, c := range cols {
 		m, _ := c.(map[string]any)
-		col := column{key: cmp.Or(optS(m, "key"), "c"+strconv.Itoa(i)), label: cmp.Or(optS(m, "label"), optS(m, "key")), unit: optS(m, "unit"), typ: optS(m, "type"), digits: -1}
+		col := column{key: cmp.Or(optS(m, "key"), "c"+strconv.Itoa(i)), label: optS(m, "key"), unit: optS(m, "unit"), typ: optS(m, "type"), digits: -1}
+		if l, ok := m["label"].(string); ok { // "": no header
+			col.label = l
+		}
 		if d, ok := optF(m, "digits"); ok {
 			col.digits = int(d)
 		}
@@ -1005,11 +1103,16 @@ func (md *modData) table(e *elem, spec map[string]any) {
 			parallel = max(parallel, len(md.array(p)))
 		}
 	}
-	if len(cols) == 0 && len(rows) > 0 { // every key of the first row
-		if m, ok := rows[0].(map[string]any); ok {
-			for _, k := range slices.Sorted(maps.Keys(m)) {
-				e.cols = append(e.cols, column{key: k, label: k, digits: -1})
+	if len(cols) == 0 { // every row's keys, sorted: a records row leaves out its empty columns
+		keys := map[string]bool{}
+		for _, r := range rows {
+			m, _ := r.(map[string]any)
+			for k := range m {
+				keys[k] = true
 			}
+		}
+		for _, k := range slices.Sorted(maps.Keys(keys)) {
+			e.cols = append(e.cols, column{key: k, label: k, digits: -1})
 		}
 	}
 	cell := func(c column, m map[string]any, v any) any {
@@ -1085,25 +1188,229 @@ func (md *modData) table(e *elem, spec map[string]any) {
 	}
 }
 
-// logLines are a log module's kept lines ({ ts, line, level, labels }), oldest first.
-func (md *modData) logLines(e *elem, spec map[string]any) {
-	src := optS(spec, "source")
+// logLevels are what a log line's level counts as in a logs element, and logRanks those it filters and counts by,
+// lowest first: a line of any other level (notice, unknown, none) counts as info.
+var (
+	logLevels  = map[string]string{"critical": "error", "error": "error", "warn": "warn", "warning": "warn", "info": "info", "debug": "debug", "trace": "debug"}
+	logRanks   = []string{"debug", "info", "warn", "error"}
+	logCounts  = [][3]string{{"error", "Errors", "bad"}, {"warn", "Warnings", "warn"}, {"info", "Info", "accent"}, {"debug", "Debug", "neutral"}}
+	logLabelRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+)
+
+const countBars = 60 // a logs element's counts: this many bars over the range at most
+
+func logRank(lv any) int {
+	s, _ := lv.(string)
+	if i := slices.Index(logRanks, logLevels[strings.ToLower(s)]); i >= 0 {
+		return i
+	}
+	return 1
+}
+
+// logFilter is what a logs element lets through (layout-data.js's logFilter): where (label → the value it must
+// have, sorted), level (the lowest shown), search (text the line holds, in any case), the newest limit of them.
+type logFilter struct {
+	where         [][2]string
+	level, search string
+	limit         int
+}
+
+// isSet says whether an option's value is there: an option with no value yet writes —.
+func isSet(v any) bool {
+	if s, ok := v.(string); ok {
+		return s != "" && s != "—"
+	}
+	return v != nil
+}
+
+func newLogFilter(spec map[string]any) logFilter {
+	var f logFilter
+	w, _ := spec["where"].(map[string]any)
+	for _, k := range slices.Sorted(maps.Keys(w)) {
+		if isSet(w[k]) {
+			f.where = append(f.where, [2]string{k, fmtRaw(w[k])})
+		}
+	}
+	if lv := optS(spec, "level"); slices.Contains(logRanks, lv) {
+		f.level = lv
+	}
+	if isSet(spec["search"]) {
+		f.search = fmtRaw(spec["search"])
+	}
+	if n, ok := toNum(spec["limit"]); ok && n >= 1 {
+		f.limit = int(n)
+	}
+	return f
+}
+
+// logQuery is the LogQL of a logs element's lines in the log store: the feed's (a */ feed's: its module's), with its
+// filter's labels, levels and search, as layout-data.js's logQuery writes it.
+func logQuery(feed string, f logFilter) string {
+	src, name, ok := strings.Cut(feed, "/")
+	if feed == "" || !ok {
+		return ""
+	}
+	q := func(s string) string { return jsonText(s) }
+	m := []string{"feed=" + q(feed)}
+	if src == "*" {
+		m[0] = "module=" + q(name)
+	}
+	for _, kv := range f.where {
+		if logLabelRe.MatchString(kv[0]) {
+			m = append(m, kv[0]+"="+q(kv[1]))
+		}
+	}
+	switch f.level {
+	case "error":
+		m = append(m, `level=~"critical|error"`)
+	case "warn":
+		m = append(m, `level=~"critical|error|warn"`)
+	case "info":
+		m = append(m, `level!~"debug|trace"`)
+	}
+	out := "{" + strings.Join(m, ", ") + "}"
+	if f.search != "" {
+		out += " |~ " + q("(?i)"+regexp.QuoteMeta(f.search))
+	}
+	return out
+}
+
+// countSteps are a logs element's bars over the range: their length in ms (whole seconds, as the log store counts)
+// and how many.
+func (md *modData) countSteps() (step int64, n int) {
+	step = max(1000, int64(math.Ceil(float64(md.to-md.from)/countBars/1000))*1000)
+	if md.to > md.from {
+		n = int((md.to - md.from + step - 1) / step)
+	}
+	return step, n
+}
+
+// logsElem fills a logs element (layout-data.js's logsElem): its lines, a log module's kept lines ({ ts, line, level,
+// labels }) oldest first as its filter lets them through, each with its source (the labels named that it has, "a|b"
+// the first of those), and its counts by level over the range in e.series, from the log store's (md.volume) or its
+// lines'. Its style is lines, counts or both.
+func (md *modData) logsElem(e *elem, spec map[string]any) {
+	f := newLogFilter(spec)
+	style := optS(spec, "style")
+	if style != "counts" && style != "both" {
+		style = "lines"
+	}
+	var srcs [][]string
+	list, isList := spec["source"].([]any)
+	if !isList {
+		list = []any{spec["source"]}
+	}
+	for _, x := range list {
+		if s := optS(map[string]any{"s": x}, "s"); s != "" {
+			srcs = append(srcs, strings.Split(s, "|"))
+		}
+	}
+	type line struct {
+		repLine
+		rank   int
+		labels map[string]any
+	}
+	var all []line
 	for i, m := range md.msgs {
 		obj, _ := m.(map[string]any)
-		line := fmtRaw(cmp.Or(obj["line"], any("")))
+		if obj != nil && obj["line"] == nil { // not a line: a receiver's counts, kept beside its lines
+			continue
+		}
+		text := fmtRaw(cmp.Or(obj["line"], any("")))
 		if obj == nil {
-			line = jsonText(m)
+			text = jsonText(m)
 		}
-		l := repLine{t: md.times[i], hasT: md.times[i] > 0, text: line}
+		labels, _ := obj["labels"].(map[string]any)
+		l := line{repLine{t: md.times[i], hasT: md.times[i] > 0, text: text}, logRank(obj["level"]), labels}
 		if lv, ok := obj["level"].(string); ok {
-			l.level, l.hasLvl = map[string]string{"critical": "error", "error": "error", "warn": "warn", "warning": "warn", "info": "info", "debug": "debug", "trace": "debug"}[strings.ToLower(lv)], true
+			l.level, l.hasLvl = logLevels[strings.ToLower(lv)], true
 		}
-		if labels, ok := obj["labels"].(map[string]any); ok && src != "" {
-			l.src = fmtRaw(cmp.Or(labels[src], any("")))
+		var parts []string
+		for _, alt := range srcs {
+			for _, k := range alt {
+				if v := labels[k]; v != nil && fmtRaw(v) != "" {
+					parts = append(parts, fmtRaw(v))
+					break
+				}
+			}
 		}
-		e.lines = append(e.lines, l)
+		l.src = strings.Join(parts, " ")
+		all = append(all, l)
 	}
-	sort.SliceStable(e.lines, func(i, j int) bool { return e.lines[i].t < e.lines[j].t })
+	sort.SliceStable(all, func(i, j int) bool { return all[i].t < all[j].t })
+	want, minRank := strings.ToLower(f.search), slices.Index(logRanks, f.level)
+	var lines []line
+	for _, l := range all {
+		ok := l.rank >= minRank && (want == "" || strings.Contains(strings.ToLower(l.text), want))
+		for _, kv := range f.where {
+			ok = ok && fmtRaw(cmp.Or(l.labels[kv[0]], any(""))) == kv[1]
+		}
+		if ok {
+			lines = append(lines, l)
+		}
+	}
+	e.o["style"] = style
+	e.o["query"] = ""
+	if md.feed != "" {
+		e.o["query"] = logQuery(md.feed, f)
+	}
+	delete(e.o, "search")
+	if f.search != "" {
+		e.o["search"] = f.search
+	}
+	if style != "counts" {
+		first := 0
+		if f.limit > 0 {
+			first = max(0, len(lines)-f.limit)
+		}
+		for _, l := range lines[first:] {
+			e.lines = append(e.lines, l.repLine)
+		}
+	}
+	if style == "lines" {
+		return
+	}
+	step, n := md.countSteps()
+	by := make([][]float64, len(logCounts))
+	for i := range by {
+		by[i] = make([]float64, n)
+	}
+	add := func(rank int, k int, v float64) {
+		if k >= 1 && k <= n {
+			by[3-rank][k-1] += v
+		}
+	}
+	if vol, ok := md.volume[optS(e.o, "query")].(map[string]any); ok && vol["kind"] == "series" { // the store's, with no series when it counted none
+		list, _ := vol["series"].([]any)
+		for _, s := range list {
+			sm, _ := s.(map[string]any)
+			labels, _ := sm["labels"].(map[string]any)
+			pts, _ := sm["points"].([]any)
+			for _, p := range pts {
+				pm, _ := p.(map[string]any)
+				t, v := optOr(pm, "t", math.NaN()), optOr(pm, "v", 0)
+				if !math.IsNaN(t) {
+					add(logRank(labels["level"]), int(math.Round((t/1e6-float64(md.from))/float64(step))), v)
+				}
+			}
+		}
+	} else {
+		for _, l := range lines {
+			if l.t != 0 {
+				add(l.rank, int(math.Ceil(float64(l.t-md.from)/float64(step))), 1)
+			}
+		}
+	}
+	for i, c := range logCounts {
+		if !slices.ContainsFunc(by[i], func(v float64) bool { return v > 0 }) {
+			continue
+		}
+		s := series{name: c[1], tone: c[2], labels: map[string]string{"level": c[0]}}
+		for k, v := range by[i] {
+			s.pts = append(s.pts, [2]float64{float64(md.from + int64(k+1)*step), v})
+		}
+		e.series = append(e.series, s)
+	}
 }
 
 // fallbackElems is what a module without a layout shows: its kept lines for a log module, else its latest message
@@ -1111,7 +1418,7 @@ func (md *modData) logLines(e *elem, spec map[string]any) {
 func fallbackElems(md *modData) []*elem {
 	if md.logs {
 		e := &elem{kind: "logs", o: map[string]any{}}
-		md.logLines(e, map[string]any{})
+		md.logsElem(e, map[string]any{})
 		return []*elem{e}
 	}
 	msg := md.latest()

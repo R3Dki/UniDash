@@ -94,3 +94,14 @@ test('prune takes out what hidden fields hold, unless a field that shows has the
   assert.deepEqual(prune(f, { when: { every: { unit: 'minute', at: ['08:00'], days: ['mon'] } } }), { when: { every: { unit: 'minute' } } });
   assert.deepEqual(prune(f, { when: { every: { unit: 'hour', at: [':15'], days: ['mon'] } } }), { when: { every: { unit: 'hour', at: [':15'] } } });
 });
+
+test('a place is an object, empty when new, and needs a latitude and longitude on the earth', () => {
+  const f = { fields: [{ key: 'place', type: 'place', label: 'Where', required: true, search: 'geocode' }] };
+  assert.deepEqual(blank(f.fields[0]), {});
+  assert.deepEqual(missing(f, { place: {} }), ['Where']);
+  assert.deepEqual(problems(f, { place: { name: 'Berlin, Germany', lat: 52.52, lon: 13.41, tz: 'Europe/Berlin' } }), []);
+  assert.deepEqual(problems(f, { place: { lat: -90, lon: 180 } }), []);
+  for (const bad of [{ name: 'Berlin' }, { lat: 91, lon: 0 }, { lat: 0, lon: '13' }, { lat: NaN, lon: 0 }])
+    assert.deepEqual(problems(f, { place: bad }), ['Where: search for it, or give a latitude from -90 to 90 and a longitude from -180 to 180'], JSON.stringify(bad));
+  assert.deepEqual(columns(f, { place: { name: '', lat: 0, lon: 0 } }, 'id'), { place: { lat: 0, lon: 0 } });
+});

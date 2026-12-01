@@ -555,3 +555,39 @@ func TestReceiveEndToEnd(t *testing.T) {
 		}
 	})
 }
+
+// The syslog and loki modules' Send a test line reaches a receiver, with the push key.
+func TestReceiveTestLine(t *testing.T) {
+	for kind, send := range map[string]func(addr, key string) error{"syslog": rcvTestSyslog, "loki": rcvTestLoki} {
+		t.Run(kind, func(t *testing.T) {
+			c := map[string]rcvConfig{"syslog": syslogCfgT, "loki": lokiCfgT}[kind]
+			c.key = map[string]string{"loki": "k"}[kind]
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := &rcvSyncBufT{}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- receiveServe(ctx, c, ln, nil, out) }()
+			defer func() { cancel(); <-done }()
+			if kind == "loki" {
+				if err := send(ln.Addr().String(), "wrong"); err == nil || !strings.Contains(err.Error(), "401") {
+					t.Errorf("a wrong key: %v", err)
+				}
+			}
+			if err := send(ln.Addr().String(), c.key); err != nil {
+				t.Fatal(err)
+			}
+			waitForT(t, "the test line", func() bool { return strings.Contains(out.String(), rcvTestLine) })
+			if !strings.Contains(out.String(), `"unidash"`) {
+				t.Errorf("printed %s", out.String())
+			}
+		})
+	}
+	for in, want := range map[string]string{":5514": "127.0.0.1:5514", "0.0.0.0:1": "127.0.0.1:1", "[::]:2": "[::1]:2", "10.0.0.5:3": "10.0.0.5:3"} {
+		if got, err := rcvLocal(in); got != want || err != nil {
+			t.Errorf("rcvLocal(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+}

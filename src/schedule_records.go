@@ -9,7 +9,6 @@ package unidash
 // into the records (schedMigrate, as the source starts). A module.json without the tables leaves the setting alone.
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -23,7 +22,6 @@ import (
 	"maps"
 	"math"
 	"net/http"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -119,30 +117,15 @@ func digits(s string) int {
 func (s *scheduler) schedRecords(ctx context.Context) (rows map[string][]map[string]any, has bool, err error) {
 	rows = map[string][]map[string]any{}
 	for _, t := range schedTables {
-		for after := ""; ; {
-			var page struct {
-				Rows []map[string]any `json:"rows"`
-				Next *string          `json:"next"`
-			}
-			q := "/api/feeds/self/" + schedModule + "/records/" + t + "?limit=5000"
-			if after != "" {
-				q += "&after=" + url.QueryEscape(after)
-			}
-			code, err := s.get(ctx, q, &page)
-			if code == http.StatusNotFound {
-				return nil, false, nil
-			}
-			if err != nil {
-				return nil, true, fmt.Errorf("reading its %s: %v", t, err)
-			}
-			rows[t] = append(rows[t], page.Rows...)
-			if page.Next == nil || *page.Next == after {
-				break
-			}
-			after = *page.Next
+		if rows[t], has, err = s.own().records(ctx, t); !has || err != nil {
+			return nil, has, err
 		}
 	}
 	return rows, true, nil
+}
+
+func (s *scheduler) own() ownAPI {
+	return ownAPI{base: s.base, token: s.token, module: schedModule, client: s.client}
 }
 
 // alertSet is how notifications go out: swapped whole when the records change, so a notification on its way reads one.
@@ -319,55 +302,7 @@ func staleSilences(rows []map[string]any, now time.Time, loc *time.Location) (ou
 // followRecords reads the records again whenever one of its tables changes, and each time it connects (a change
 // may have come while it wasn't).
 func (s *scheduler) followRecords(ctx context.Context) {
-	delay := time.Second
-	for ctx.Err() == nil {
-		start := time.Now()
-		err := s.recordsStream(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		if time.Since(start) > time.Minute {
-			delay = time.Second
-		}
-		log.Printf("scheduler: following its rules: %v (again in %s)", err, delay)
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(delay):
-		}
-		delay = min(2*delay, 30*time.Second)
-	}
-}
-
-func (s *scheduler) recordsStream(ctx context.Context) error {
-	req, _ := http.NewRequestWithContext(ctx, "GET", s.base+"/api/stream?feeds=self/"+schedModule, nil)
-	req.Header.Set("Authorization", "Bearer "+s.token)
-	resp, err := (&http.Client{}).Do(req) // no timeout: the stream stays open
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(b)))
-	}
-	if s.reloadRecords(ctx) != nil && ctx.Err() == nil {
-		return errors.New("its rules couldn't be read") // tried again when it reconnects
-	}
-	sc := bufio.NewScanner(resp.Body)
-	sc.Buffer(make([]byte, 64<<10), 80<<20)
-	for sc.Scan() {
-		var ev struct {
-			Records string `json:"records"`
-		}
-		if json.Unmarshal(sc.Bytes(), &ev) == nil && slices.Contains(schedTables, ev.Records) {
-			s.reloadRecords(ctx)
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return err
-	}
-	return io.ErrUnexpectedEOF
+	s.own().follow(ctx, schedTables, func(string) { s.reloadRecords(ctx) })
 }
 
 // alertID names one of a query rule's alerts in the widget's buttons: its labels, as a short hash.

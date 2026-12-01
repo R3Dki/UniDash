@@ -801,7 +801,9 @@ export function chart(data, o = {}) {
     const yB = B && (v => bottom - (v - B.lo) / (B.hi - B.lo) * (bottom - top));
     const Y = s => onRight(s) ? yB : y; // the scale a series is drawn on
     const xn = xs.map(Number), x0 = Math.min(...xn), x1 = Math.max(...xn), band = (right - left) / n;
-    const P = xn.map((v, i) => cat ? left + band * (i + 0.5) : x1 === x0 ? (left + right) / 2 : left + (v - x0) / (x1 - x0) * (right - left));
+    const slots = vis.some(s => kind(s) === 'bar'); // bars need a slot each; lines run from edge to edge
+    const P = xn.map((v, i) => slots ? left + band * (i + 0.5) : cat ? (n > 1 ? left + i / (n - 1) * (right - left) : (left + right) / 2)
+      : x1 === x0 ? (left + right) / 2 : left + (v - x0) / (x1 - x0) * (right - left));
     const base = y(clamp(0, lo, hi));
     for (const z of zoneList()) { // bands behind everything
       const a = y(clamp(Math.min(z.to, hi), lo, hi)), b = y(clamp(Math.max(z.from, lo), lo, hi));
@@ -987,7 +989,7 @@ export function chart(data, o = {}) {
       if (!Number.isFinite(v)) return;
       const cy = top + band * (i + 0.5) + (o.stacked ? 0 : (j - (groups - 1) / 2) * (bh + 2));
       const x0 = o.stacked ? x(b) + (b > 0 ? 2 : 0) : base, x1 = x(o.stacked ? t : v);
-      if (o.stacked && x1 - x0 < 0.5) return;
+      if (o.stacked && Math.abs(x1 - x0) < 0.5) return; // negative ones go left
       const tone = vis.length === 1 && level(v, o), [fill, ink] = tone ? paint(tone) : s.paint;
       add('path', { class: 'bar', style: `--c: ${fill}`, d: hbarPath(x0, x1, cy - bh / 2, bh, !o.stacked || topBar[i] === s ? 4 : 0) });
       if (!V) return;

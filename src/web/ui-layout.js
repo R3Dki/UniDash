@@ -10,7 +10,7 @@
 // A layout that reads records:<table> loads those rows with ctx.records (app.js gives widgets one: list, put, remove,
 // batch, canWrite, onChange) and loads a table again when the event stream says it changed.
 import * as ui from './ui.js';
-import { modData, build, shows, msgTime, toNum, fmtVal, optList, historyKeys, recordTables, CONTAINERS, INTERACTIVE } from './layout-data.js';
+import { modData, feedMsgs, build, shows, msgTime, toNum, fmtVal, optList, historyKeys, recordTables, logQueries, countSteps, CONTAINERS, INTERACTIVE } from './layout-data.js';
 import { netElement } from './ui-netedit.js';
 import { openForm } from './ui-form.js';
 
@@ -63,7 +63,7 @@ export function layout(spec, ctx = {}) {
   // Choices: what this viewer picked, kept per card in this browser only, over the card's options.
   const kind = kindOf(ctx), choices = kind.choices || [], decls = [...kind.options || [], ...choices];
   const store = `unidash.choices.${ctx.dashboard || ''}.${ctx.cardId || ctx.feed + '.' + (ctx.kind || '')}`;
-  let picks = {}, drawn = '', cardOpts = ctx.options;
+  let picks = {}, cardOpts = ctx.options;
   try { const p = JSON.parse(localStorage.getItem(store)); if (isObj(p)) picks = p; } catch { /* none kept, or no storage */ }
   const values = () => ({ ...isObj(cardOpts) ? cardOpts : {}, ...Object.fromEntries(choices.filter(d => Object.hasOwn(picks, d.key)).map(d => [d.key, picks[d.key]])) });
   const pick = (key, v) => {
@@ -81,9 +81,9 @@ export function layout(spec, ctx = {}) {
   if (choices.some(d => d.show === 'menu')) el.prepend(corner);
   // In the bar a choice of several is a button saying what's picked, opening its buttons, so a long list doesn't push
   // the widget's content out of its card; kept across redraws, so its panel stays open while the viewer picks.
-  const several = new Map(), inBar = choices.filter(d => d.show !== 'menu');
-  const barFields = md => optionFields(inBar, md, md.opts, pick).map((f, i) => {
-    const d = inBar[i];
+  // A choice from the data shows once the data has values of its own, not only its fixed items (like All units).
+  const several = new Map(), offers = (d, md) => !d.from || optList(d, md).length > (d.options || []).length;
+  const barField = (f, d, md) => {
     if (!d.multiple || d.type) return f;
     let s = several.get(d.key);
     if (!s) {
@@ -98,24 +98,39 @@ export function layout(spec, ctx = {}) {
     s.btn.title = s.btn.textContent;
     s.panel.replaceChildren(f);
     return s.btn;
-  });
-  const drawChoices = md => { // again only when what they offer or show changed, so a box being typed in stays
-    const k = JSON.stringify(choices.map(d => [optList(d, md), md.opts[d.key]]));
-    if (k === drawn) return;
-    drawn = k;
-    bar.replaceChildren(...barFields(md));
-    menu.replaceChildren(...optionFields(choices.filter(d => d.show === 'menu'), md, md.opts, pick));
+  };
+  // Each choice is drawn again only when what it offers or shows changed, so a box being typed in stays while the
+  // list beside it grows.
+  const shownChoices = new Map(); // key → [what it showed, its element]
+  const field = (d, md) => {
+    const k = JSON.stringify([optList(d, md), md.opts[d.key]]), had = shownChoices.get(d.key);
+    if (had?.[0] === k) return had[1];
+    const f = optionFields([d], md, md.opts, pick)[0], e = d.show === 'menu' ? f : barField(f, d, md);
+    shownChoices.set(d.key, [k, e]);
+    return e;
+  };
+  const sync = (box, els) => {
+    const cur = [...box.children];
+    if (cur.length === els.length) els.forEach((e, i) => cur[i] !== e && cur[i].replaceWith(e));
+    else box.replaceChildren(...els);
+  };
+  const drawChoices = md => {
+    sync(bar, choices.filter(d => d.show !== 'menu' && offers(d, md)).map(d => field(d, md)));
+    const inMenu = choices.filter(d => d.show === 'menu' && offers(d, md));
+    sync(menu, inMenu.map(d => field(d, md)));
+    corner.hidden = !inMenu.length;
   };
   const refresh = () => {
     queued = 0;
     const r = span(), md = modData({
-      options: decls, values: values(), ...given || {
-        msgs: [...feeds.values()].flat(), from: r.from, to: r.to, logs: !!ctx.manifest?.logs,
+      options: decls, values: values(), feed: ctx.feed, ...given || {
+        msgs: withStored(feedMsgs(feeds, ctx.feed, !!ctx.manifest?.logs)), from: r.from, to: r.to, logs: !!ctx.manifest?.logs,
         history: (history || keyed) && { points: [...history ? [...history.points || [], ...live] : [], ...keyed?.points || []], keys: { ...history?.keys, ...keyed?.keys } },
-        records: recs,
+        records: recs, recordKeys: Object.fromEntries(Object.entries(ctx.manifest?.records || {}).map(([t, x]) => [t, x?.key])), volume: Object.fromEntries([...stored].filter(([, x]) => x.volume).map(([q, x]) => [q, x.volume])),
       },
     });
     drawChoices(md);
+    if (!given && ctx.manifest?.logs) for (const q of logQueries(spec, md)) loadLogs(q, md);
     env.md = md; // a network element reads it again with its own records' rows
     const n = JSON.stringify(historyKeys(spec, md));
     if (n !== need) {
@@ -170,6 +185,41 @@ export function layout(spec, ctx = {}) {
     } catch {
       // no history: those series stay empty
     }
+  };
+  // A log module's logs elements read the log store over the range, as their filters pick the lines: the newest it
+  // has (more than the feed keeps, and older ones that match) and its counts by level, again when the range or the
+  // filters change. Without it (a public dashboard's visitor) they read the kept lines alone; a snapshot answers from what it recorded (snapshot.js).
+  const stored = new Map(); // query → { at, lines, volume }
+  const loadLogs = async (q, md) => {
+    const r = range || ctx.range;
+    if (!r || !ctx.feed) return;
+    const [step] = countSteps(md), at = `${r.from} ${r.to} ${q.limit} ${q.counts}`;
+    if (stored.get(q.query)?.at === at) return;
+    const mine = { at, lines: stored.get(q.query)?.lines || [] };
+    stored.set(q.query, mine);
+    const p = { q: q.query, from: (r.from / 1000).toFixed(3), to: (r.to / 1000).toFixed(3) };
+    const ask = async (path, more) => {
+      const res = await fetch(`/api/query${path}?` + new URLSearchParams({ ...p, ...more }));
+      if (!res.ok) throw new Error(res.statusText);
+      return res.json();
+    };
+    const [lines, volume] = await Promise.allSettled([ask('', { limit: Math.min(5000, q.limit || ctx.manifest.keep || 500) }), q.counts ? ask('/volume', { step: step / 1000 }) : null]);
+    if (stored.get(q.query) !== mine) return;
+    if (lines.status === 'fulfilled') mine.lines = (lines.value.lines || []).map(storedLine);
+    if (volume.status === 'fulfilled' && volume.value) mine.volume = volume.value;
+    later();
+  };
+  // storedLine is a line from the log store as the feed sends them; a */ feed's keep the machine they're from.
+  const storedLine = l => {
+    const labels = Object.fromEntries(Object.entries(l.labels || {}).filter(([k]) => !['feed', 'module', 'level'].includes(k) && !k.startsWith('__') && (k !== 'agent' || String(ctx.feed).startsWith('*/'))));
+    return { ts: new Date(Math.floor(l.ts / 1e6)).toISOString(), line: l.line, level: l.labels?.level || '', labels };
+  };
+  const lineKey = m => msgTime(m) + '\n' + m?.line;
+  const withStored = msgs => {
+    if (!stored.size) return msgs;
+    const seen = new Set(msgs.map(lineKey)), more = [];
+    for (const x of stored.values()) for (const m of x.lines) if (!seen.has(lineKey(m))) seen.add(lineKey(m)), more.push(m);
+    return [...more, ...msgs];
   };
   // Records, for records:<table>: all of the feed's rows of a table, again whenever it changes.
   const loadRecords = async t => {
@@ -323,19 +373,22 @@ const listItem = r => ({
   ...'tone' in r && { tone: r.tone === true ? 'good' : r.tone === false ? 'off' : r.tone || 'off' },
 });
 
-// A table's columns: plain ones (and time ones, written already) write their cells as reports do, with their unit.
+// A table's columns: plain ones (and time ones, written already) write their cells as reports do, with their unit; a
+// cell with a link (layout-data.js checked it) is one.
+const LINKS = Symbol('links');
 const columnsOf = n => n.columns.map(c => ({
-  ...c, label: c.type === 'buttons' ? c.label : c.label || c.key, ...!c.type || c.type === 'time' ? { format: v => fmtVal(v, c.digits ?? -1, c.unit) } : {},
+  ...c, label: c.label ?? c.key, ...!c.type || c.type === 'time' ? { format: v => fmtVal(v, c.digits ?? -1, c.unit) } : {},
+  ...n.links && { href: r => r[LINKS]?.[c.key] || undefined },
 }));
 
 // rowButtons draws the buttons in a table's rows, those the viewer may press, keeping each row's while they'd show
-// the same, so one being pressed stays busy as messages come.
+// the same, so one being pressed stays busy as messages come. Each row takes its links along, past sorting.
 function rowButtons(n, env, forms) {
   const keys = n.columns.filter(c => c.type === 'buttons').map(c => c.key), menus = new Set(n.columns.filter(c => c.menu).map(c => c.key));
   let kept = new Map(); // what a row's buttons show → their elements
-  return rows => {
-    const next = new Map(), out = rows.map(r => {
-      const row = { ...r };
+  return (rows, links) => {
+    const next = new Map(), out = rows.map((r, i) => {
+      const row = { ...r, [LINKS]: links?.[i] };
       for (const k of keys) {
         const list = (r[k] || []).filter(b => pressable(env.ctx, b)), key = JSON.stringify(list);
         row[k] = kept.get(key)?.pop() || (!list.length ? '' : menus.has(k) ? menuOf(list, env, forms) : ui.row(...list.map(b => KINDS.button.make(b, null, env, forms))));
@@ -391,9 +444,9 @@ const KINDS = {
   table: {
     make: (n, spec, env, forms) => {
       const buttons = rowButtons(n, env, forms);
-      return Object.assign(ui.table(columnsOf(n).filter(c => c.type !== 'buttons' || env.ctx.canControl), buttons(n.rows), n), { buttons });
+      return Object.assign(ui.table(columnsOf(n).filter(c => c.type !== 'buttons' || env.ctx.canControl), buttons(n.rows, n.links), n), { buttons });
     },
-    live: ['rows'], set: (el, n) => el.set(el.buttons(n.rows)),
+    live: ['rows', 'links'], set: (el, n) => el.set(el.buttons(n.rows, n.links)),
   },
   list: { make: n => ui.list(n.rows.map(listItem), n), live: ['rows'], set: (el, n) => el.set(n.rows.map(listItem)) },
   chart: {
@@ -417,13 +470,37 @@ const KINDS = {
   histogram: { make: n => ui.histogram(n.values, fill(n)), live: ['values'], set: (el, n) => el.set(n.values) },
   stateTimeline: { make: n => ui.stateTimeline(n.rows, fill(n)), live: ['rows'], set: (el, n) => el.set(n.rows) },
   statusHistory: { make: n => ui.statusHistory(n.rows, fill(n)) },
-  worldMap: { make: n => ui.worldMap(n.regions ?? n.points ?? {}, fill(n)), live: ['regions', 'points'], set: (el, n) => el.set(n.regions ?? n.points ?? {}) },
+  worldMap: { // a value that's a grid of the weather ({ lat, lon, times, … }) is drawn as fields, with layer the one in colors
+    make: n => ui.worldMap(n.regions ?? n.points ?? {}, { ...fill(n), field: n.value }), live: ['regions', 'points', 'value', 'layer'],
+    set: (el, n) => el.set(n.regions ?? n.points ?? {}, { field: n.value ?? null, layer: n.layer }),
+  },
   flame: { make: n => n.value ? ui.flame(n.value, fill(n)) : ui.empty('No profile'), live: ['value'], set: (el, n) => n.value && el.set ? void el.set(n.value) : false },
   // a network keeps its zoom, its groups opened and an edit going as its data changes (ui-netedit.js)
   network: { make: (n, spec, env) => netElement(n, spec, env), live: ['nodes', 'links', 'hidden', 'views', 'view'], set: (el, n) => void el.update(n) },
+  // A logs element shows its lines, its counts by level as bars over the range, or both (style); the level and the
+  // search its layout filters by aren't the viewer's buttons too.
   logs: {
-    make: n => ui.logs(KINDS.logs.lines(n), { ...fill(n), source: undefined }), live: ['lines'], set: (el, n) => el.set(KINDS.logs.lines(n)),
+    make: (n, spec) => {
+      const own = isObj(spec) && ('level' in spec || 'search' in spec);
+      const log = n.style !== 'counts' && ui.logs(KINDS.logs.lines(n), { ...fill(n), source: undefined, filters: !own, mark: n.search, label: n.label || 'Log' });
+      const bars = (n.style === 'counts' || n.style === 'both' && n.counts.length) && KINDS.logs.bars(n); // as in reports, both without counts is the lines alone
+      const el = log && bars ? ui.col({ gap: 6 }, bars, log) : log || bars;
+      return Object.assign(el, { log, bars, names: KINDS.logs.names(n) });
+    },
+    live: ['lines', 'counts'],
+    set: (el, n) => {
+      if (el.names !== KINDS.logs.names(n)) return false; // other levels counted: drawn again
+      el.log?.set(KINDS.logs.lines(n));
+      el.bars?.set?.(KINDS.logs.rows(n));
+    },
     lines: n => n.lines.map(l => ({ time: l.t || undefined, level: l.level || undefined, source: l.source || undefined, text: l.text })),
+    names: n => JSON.stringify((n.counts || []).map(c => c.level)),
+    rows: n => (n.counts[0]?.points || []).map(([t], k) => Object.fromEntries([['x', new Date(t)], ...n.counts.map((c, i) => [`s${i}`, c.points[k][1]])])),
+    bars: n => !n.counts?.length ? ui.empty('No lines in this time range')
+      : ui.chart(KINDS.logs.rows(n), {
+        type: 'bar', stacked: true, x: 'x', height: n.style === 'counts' ? fill(n).height : 72, label: 'Lines by level', legend: false, // the lines' colors say which is which
+        series: n.counts.map((c, i) => ({ key: `s${i}`, label: c.label, tone: c.tone })),
+      }),
   },
   divider: { make: () => ui.divider() },
   empty: { make: n => ui.empty(n.text || 'Nothing to show') },

@@ -64,7 +64,10 @@ OpenTelemetry's answer, and a profile over *Longest profile* gets 400 saying so.
 Three modules from UniDash-Modules take traces on ports of their own, as a collector would, so programs and
 collectors already set up for OpenTelemetry, Zipkin or Jaeger only need a new address. Add one under *Server
 settings → Server sources*; its README shows how to point an OpenTelemetry Collector, Grafana Alloy, an SDK or a
-client at it. Each runs `unidash receive` (see [Receivers](modules.md#log-modules)).
+client at it. Each runs `unidash receive` (see [Receivers](modules.md#log-modules)). Their cards show what comes
+in, by service, the slowest and failing operations, the latest traces and what they refused; their *Over time* card
+charts spans a second, the error rate and p95 by service over the dashboard's time range, from the receiver's
+history.
 
 | Module | Takes | Ports |
 |---|---|---|
@@ -206,7 +209,7 @@ The API (sessions or API tokens, as `/api/query`):
 - `GET /api/spans/servicegraph?from=…&to=…`: the [service graph](#service-graph).
 
 Each of them but the trace lookup takes `feed=<source>/<name>` (like `feed=server/otel`) to look only at that feed's
-spans, as a module's widget shows its own source's traces; a feed the caller may not read gives nothing.
+spans; a feed the caller may not read gives nothing.
 
 ## TraceQL
 

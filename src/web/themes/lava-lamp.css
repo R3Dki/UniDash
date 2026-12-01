@@ -1,0 +1,48 @@
+/* UniDash theme
+ * Name: Lava Lamp
+ *
+ * A 1970s living room: a wallpaper of warm wax blobs rising and merging in a plum lamp, round plum glass cards, pill
+ * shaped everything, a rounded font with golden titles, groovy series colors, and soft round-ended links.
+ */
+:root {
+  color-scheme: dark;
+  --base: #1a0626;
+  --text: #fff1e6;
+  --accent: #ff7a3d;
+  --panel: #2a0c3a;
+  --bg: radial-gradient(30% 25% at 30% 70%, rgb(255 94 58 / 0.55), transparent 70%),
+    radial-gradient(25% 22% at 70% 30%, rgb(255 194 61 / 0.45), transparent 70%), #1a0626;
+  --shader: lava;
+  --shader-a: #ff5e3a;
+  --shader-b: #1a0626;
+  --shader-accent: #ffc23d;
+
+  --card: rgb(38 10 52 / 0.62);
+  --blur: 22px;
+  --card-line: rgb(255 194 61 / 0.18);
+  --card-shadow: inset 0 1px 0 rgb(255 241 230 / 0.08), 0 18px 44px rgb(10 0 20 / 0.45);
+
+  --good: #4dd4ac;
+  --warn: #ffc23d;
+  --bad: #ff4f81;
+  --weekend: #ff9671;
+
+  --radius: 30px;
+  --radius-control: 999px;
+  --radius-pill: 999px;
+  --radius-nav: 24px;
+
+  --font: ui-rounded, "SF Pro Rounded", Nunito, "Varela Round", "Comfortaa", system-ui, sans-serif;
+
+  --accent-soft: rgb(255 122 61 / 0.18);
+  --on-accent: #1a0626;
+
+  --s1: #ff7a3d; --s2: #ffc23d; --s3: #ff4f81; --s4: #4dd4ac; --s5: #c56cf0; --s6: #6ec1ff; --s7: #ffd6a5; --s8: #ff9671;
+}
+
+.card > header h2 { color: #ffc23d; text-transform: none; font-size: 13px; font-weight: 800; letter-spacing: 0.02em; }
+.ui-logs { --lv-error: #ff4f81; --lv-warn: #ffc23d; --lv-info: #ff9671; --lv-debug: #c56cf0; }
+.ui-map { --land: rgb(255 194 61 / 0.12); --land-lit: rgb(255 122 61 / 0.45); --land-dim: rgb(255 194 61 / 0.05); }
+.ui-network { --link-curve: 0.18; --wifi-curve: 0.4; --link-dots: 3.5; --link-dot-color: #ffc23d; --link-dot-speed: 25; }
+.ui-network .ln { stroke-linecap: round; stroke-width: 2.5; }
+.ui-network .edge { --ink: var(--c, rgb(255 122 61 / 0.5)); }

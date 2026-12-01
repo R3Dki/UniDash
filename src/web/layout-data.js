@@ -8,9 +8,13 @@ const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 // modData is a widget's data, as Go's newModData makes it: its kept messages, oldest first, with their times from
 // ts, time or t (0 when they don't say), a log module's in time order, its history as /api/history answers it (with
 // keys or without: a field's points split by its history keys' values are keyed, by field), its feed's records (rows
-// by table, read as records:<table>), and its options and choices (options, as module.json declares them) from
-// values: the card's options with a viewer's choices over them.
-export function modData({ msgs = [], history, from = 0, to = 0, logs = false, records = {}, options = [], values = {} } = {}) {
+// by table, read as records:<table>, and each table's key column by table in recordKeys, id when it doesn't say), and
+// its options and choices (options, as module.json declares them) from values: the card's options with a viewer's
+// choices over them. A log module's logs elements read feed (the widget's, for their LogQL) and volume: the log
+// store's counts by level for each of their queries, as /api/query/volume answers. feeds, kept messages by feed, can
+// stand for msgs (feedMsgs).
+export function modData({ msgs = [], feeds, history, from = 0, to = 0, logs = false, records = {}, recordKeys = {}, options = [], values = {}, feed = '', volume = {} } = {}) {
+  if (feeds) msgs = feedMsgs(feeds, feed, logs);
   let list = msgs.map(m => [m, msgTime(m)]);
   if (logs) list = list.map((x, i) => [...x, i]).sort((a, b) => a[1] - b[1] || a[2] - b[2]);
   const hist = {}, split = {}, keyed = {};
@@ -22,49 +26,79 @@ export function modData({ msgs = [], history, from = 0, to = 0, logs = false, re
     const short = Object.fromEntries(Object.entries(key).map(([k, v]) => [k.includes('/') ? k.slice(k.indexOf('/') + 1) : k, v]));
     (keyed[f.slice(0, i)] ||= []).push({ field: f, key, short, pts: split[f] });
   }
-  const md = { msgs: list.map(x => x[0]), times: list.map(x => x[1]), hist, keyed, keyVals: history?.keys || {}, from, to, logs, records: isObj(records) ? records : {}, opts: {}, decls: options };
+  const md = { msgs: list.map(x => x[0]), times: list.map(x => x[1]), hist, keyed, keyVals: history?.keys || {}, from, to, logs, records: isObj(records) ? records : {}, recordKeys: isObj(recordKeys) ? recordKeys : {}, opts: {}, decls: options, feed: str(feed), volume: isObj(volume) ? volume : {} };
   setOpts(md, options, values);
   return md;
 }
 
+// feedMsgs are the messages a widget's feed shows, from kept messages by feed (an object or a Map, each oldest
+// first): all of them, or on a */ feed every machine's of the module, each with its machine as agent (a log line's
+// agent label, but not the server's, as the log store labels them), by machine name backwards, so "rows": "*" lists
+// them in name order. Go's feedMsgs makes the same.
+export function feedMsgs(feeds, feed = '', logs = false) {
+  const all = feeds instanceof Map ? [...feeds] : Object.entries(isObj(feeds) ? feeds : {});
+  if (!String(feed).startsWith('*/')) return all.flatMap(([, l]) => l);
+  return all.filter(([f]) => f.endsWith(feed.slice(1))).sort(([a], [b]) => a < b ? 1 : a > b ? -1 : 0).flatMap(([f, l]) => l.map(m => {
+    const src = f.split('/')[0];
+    if (!isObj(m) || logs && src === 'server') return m;
+    return logs ? { ...m, labels: { ...isObj(m.labels) ? m.labels : {}, agent: src } } : { ...m, agent: src };
+  }));
+}
+
 // read reads a path, [value, found]: opt.<key> from the options and choices, records:<table> the feed's rows of that
-// table, anything else from the latest message.
+// table (records:<table>/<key>.<path> into the row of that key: the shortest key before a dot that names one),
+// anything else from the latest message.
 const read = (md, path) => {
   const p = String(path);
-  if (p.startsWith('records:')) return Object.hasOwn(md.records, p.slice(8)) ? [md.records[p.slice(8)], true] : [undefined, false];
-  return p.startsWith('opt.') ? lookup(md.opts, p.slice(4)) : lookup(latest(md), path);
+  if (!p.startsWith('records:')) return p.startsWith('opt.') ? lookup(md.opts, p.slice(4)) : lookup(latest(md), path);
+  const s = p.slice(8), cut = s.indexOf('/'), t = cut < 0 ? s : s.slice(0, cut), rows = Object.hasOwn(md.records, t) ? md.records[t] : undefined;
+  if (cut < 0) return rows !== undefined ? [rows, true] : [undefined, false];
+  const rest = s.slice(cut + 1), col = str(md.recordKeys[t]) || 'id';
+  for (let i = rest.indexOf('.'); ; i = rest.indexOf('.', i + 1)) {
+    const key = i < 0 ? rest : rest.slice(0, i), row = (Array.isArray(rows) ? rows : []).find(r => isObj(r) && r[col] != null && raw(r[col]) === key);
+    if (row) return i < 0 ? [row, true] : lookup(row, rest.slice(i + 1));
+    if (i < 0) return [undefined, false];
+  }
 };
 
-// recordTables are the records tables a layout reads (records:<table>, also as an option picks it), sorted: what a
-// widget loads, as Go's recordTables records for snapshots and reports.
+// recordTables are the records tables a layout reads (records:<table>, records:<table>/…, also as an option picks
+// it), sorted: what a widget loads, as Go's recordTables records for snapshots and reports.
 export function recordTables(layout, md) {
   const out = new Set();
-  for (const el of (layout || []).filter(isObj)) for (const m of JSON.stringify(withOpts(el, md.opts)).matchAll(/"records:([a-z0-9_]{1,64})"/g)) out.add(m[1]);
+  for (const el of (layout || []).filter(isObj)) for (const m of JSON.stringify(withOpts(el, md.opts)).matchAll(/"records:([a-z0-9_]{1,64})["/]/g)) out.add(m[1]);
   return [...out].sort();
 }
 
 const scalar = v => typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean';
 const item = it => Array.isArray(it) && it.length === 2 ? [it[0], String(it[1])] : [it, raw(it)];
 
-// optList is what an option or choice offers, [value, text] pairs: its fixed list, or the values in the latest
-// message's array (each element's value path, shown by its text template), or those a history key has had.
+// optList is what an option or choice offers, [value, text] pairs: its fixed list, then the values from the data:
+// in the latest message's array (each element's value path, shown by its text template), in the kept messages
+// (from "*", sorted), or those a history key has had.
 export function optList(d, md) {
-  if (d.options?.length) return d.options.map(item);
+  const fixed = (d.options || []).map(item);
+  if (!d.from) return fixed;
   let list = [], value = d.value, text = d.text;
   if (String(d.from).startsWith('history:')) {
     const key = d.from.slice(8), col = key.slice(key.indexOf('/') + 1);
     list = (md.keyVals[key] || []).map(v => ({ [col]: v }));
     value = col;
-  } else if (d.from) {
+  } else if (d.from === '*') {
+    list = [...md.msgs].reverse(); // the newest, past 256 of them
+  } else {
     const v = read(md, d.from)[0];
     list = Array.isArray(v) ? v : [];
   }
-  const out = [], seen = new Set();
+  const out = [...fixed], seen = new Set(fixed.map(it => raw(it[0])));
   for (const el of list) {
     const v = value ? lookup(el, value)[0] : el;
     if (!scalar(v) || seen.has(raw(v)) || out.length === 256) continue;
     seen.add(raw(v));
     out.push([raw(v), text ? fillTpl(text, el) : raw(v)]);
+  }
+  if (d.from === '*') { // in their order, not as they last came: a list being picked from stays as it is
+    const data = out.splice(fixed.length).sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+    out.push(...data);
   }
   return out;
 }
@@ -101,16 +135,19 @@ const optLabel = (md, path, value) => {
 const OPT = /\{opt\.([\w.@-]+)(?:\|(\w+))?\}/g;
 
 // withOpts is v with each {opt.key} (or {opt.key|format}) in its texts replaced by that option's value, as it is (a
-// list's joined by ", ") or in that format, so an option can pick what a path reads as well as what a text says.
-export function withOpts(v, opts) {
+// list's joined by ", ") or in that format, so an option can pick what a path reads as well as what a text says. In a
+// column's link template the value is URL-encoded, as the row's values are (linkOf), unless it's the whole template.
+export function withOpts(v, opts, url = false) {
   if (typeof v === 'string') {
+    const whole = url && /^\{opt\.[\w.@-]+(?:\|\w+)?\}$/.test(v);
     return !v.includes('{opt.') ? v : v.replace(OPT, (_, p, how) => {
       const [o, ok] = lookup(opts, p);
-      return !ok || o == null ? '—' : how ? formatAs(o, how) : Array.isArray(o) ? o.map(raw).join(', ') : raw(o);
+      const s = !ok || o == null ? '—' : how ? formatAs(o, how) : Array.isArray(o) ? o.map(raw).join(', ') : raw(o);
+      return url && !whole ? encodeURIComponent(s) : s;
     });
   }
   if (Array.isArray(v)) return v.map(x => withOpts(x, opts));
-  if (isObj(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, withOpts(x, opts)]));
+  if (isObj(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, withOpts(x, opts, k === 'link' && typeof x === 'string')]));
   return v;
 }
 
@@ -267,16 +304,19 @@ export function mapped(m, v) {
 // {path: value} or {path: [values]}, each path's value being one of those (a list's having one).
 export function shows(spec, md) {
   const when = withOpts(spec.when, md.opts);
-  if (isObj(when)) {
-    return Object.entries(when).every(([p, want]) => {
-      const v = read(md, p)[0], wants = [].concat(want).map(raw);
-      return (Array.isArray(v) ? v : [v]).some(x => wants.includes(raw(x)));
-    });
-  }
+  if (isObj(when)) return Object.entries(when).every(([p, want]) => wanted(read(md, p)[0], want));
   if (typeof when !== 'string') return true;
   return there(...read(md, when));
 }
 const there = (v, found) => !(!found || v == null || v === false || v === '' || isObj(v) && !Object.keys(v).length);
+
+// wanted says whether v is what a when or a where asks of it: a value, or one of a list of them (a list v having
+// one), or with { "not": … } none of those.
+function wanted(v, want) {
+  if (isObj(want) && Object.hasOwn(want, 'not')) return !wanted(v, want.not);
+  const wants = [].concat(want).map(raw);
+  return (Array.isArray(v) ? v : [v]).some(x => wants.includes(raw(x)));
+}
 
 const TEXT_KEYS = ['text', 'label', 'detail', 'sub', 'unit', 'empty', 'title'];
 export const CONTAINERS = new Set(['row', 'col', 'grid', 'tabs']); // a tab of tabs is any element, named by its label
@@ -293,6 +333,9 @@ export function build(spec, md) {
   const msg = latest(md), kind = spec.element, path = typeof spec.value === 'string' ? spec.value : '';
   const e = { ...spec };
   delete e.value;
+  for (const k of ['warn', 'bad', 'min', 'max']) { // "{opt.warn}" fills in text: compare it as the number it says, as reports do
+    if (typeof e[k] === 'string' && e[k].trim() !== '' && Number.isFinite(+e[k])) e[k] = +e[k];
+  }
   for (const k of TEXT_KEYS) if (typeof spec[k] === 'string') e[k] = fillTpl(spec[k], msg);
   let value = path ? read(md, path)[0] : undefined;
   const given = value; // the text is the value's (an indicator's becomes its tone below), else its tone's
@@ -385,8 +428,15 @@ export function build(spec, md) {
           .filter(p => !Number.isNaN(p.lat) && !Number.isNaN(p.lon) || p.at); // shortcut: points "at" a country are placed by the drawing (ui.worldMap's at), not here
       }
       break;
+    case 'flame':
+      if (spec.rows) { // a tree in a row, like a records table's: the first row where lets through, its value path
+        const row = listRows(spec, md)[0];
+        delete e.value;
+        if (row && path && lookup(row, path)[1]) e.value = get(row, path);
+      }
+      break;
     case 'logs':
-      e.lines = logLines(spec, md);
+      logsElem(e, spec, md);
       break;
     case 'network':
       Object.assign(e, graph(spec, md));
@@ -422,9 +472,12 @@ function array(md, p) {
 }
 
 // listRows are a table's or list's rows: the array at its "rows" path, or with "*" the kept messages, newest first,
-// only the newest of each value of its "unique" path when it has one.
+// only the newest of each value of its "unique" path when it has one; then those its "where" lets through, each of
+// its paths' values being what it asks (wanted), but for an empty one (an option without a value).
 function listRows(spec, md) {
-  if (spec.rows !== '*') return array(md, spec.rows);
+  const w = Object.entries(isObj(spec.where) ? spec.where : {}).filter(([, v]) => isSet(v));
+  const keep = list => w.length ? list.filter(r => w.every(([p, want]) => wanted(get(r, p), want))) : list;
+  if (spec.rows !== '*') return keep(array(md, spec.rows));
   const out = [], seen = new Set(), u = str(spec.unique);
   for (let i = md.msgs.length - 1; i >= 0; i--) {
     if (u) {
@@ -434,7 +487,7 @@ function listRows(spec, md) {
     }
     out.push(md.msgs[i]);
   }
-  return out;
+  return keep(out);
 }
 // stable is a value as text with its keys in order, so equal objects are equal text.
 const stable = v => JSON.stringify(v, (k, x) => isObj(x) ? Object.fromEntries(Object.keys(x).sort().map(k => [k, x[k]])) : x) ?? '';
@@ -510,7 +563,8 @@ export function historyKeys(layout, md) {
 function chart(e, spec, md) {
   const specs = seriesSpecs(spec, md);
   const rows = array(md, spec.rows);
-  const series = (sp, extra) => ({ label: str(sp.label) || str(sp.key), ...sp.tone && { tone: str(sp.tone) }, ...sp.unit && { unit: str(sp.unit) }, ...extra });
+  const draw = sp => ({ ...sp, key: undefined, where: undefined, each: undefined }); // its other options (type, band, color…) for the drawing
+  const series = (sp, extra) => ({ label: str(sp.label) || str(sp.key), ...sp.tone && { tone: str(sp.tone) }, ...sp.unit && { unit: str(sp.unit) }, ...sp.axis && { axis: str(sp.axis) }, spec: draw(sp), ...extra });
   if (rows.length) { // rows in the message, like a forecast: x and a value per key
     const xk = str(spec.x) || 'x';
     e.labels = rows.map(r => formatAs(get(r, xk), str(spec.xFormat)));
@@ -518,9 +572,8 @@ function chart(e, spec, md) {
     return;
   }
   if (!(Array.isArray(spec.series) && spec.series.length) && !isObj(spec.series)) for (const k of Object.keys(md.hist).sort()) specs.push({ key: k }); // every field of the history (not when keys picked none)
-  const draw = sp => ({ ...sp, key: undefined, where: undefined, each: undefined }); // its other options (type, band, color…) for the drawing
   e.series = specs.flatMap(sp => {
-    const base = series(sp, { ...sp.axis && { axis: str(sp.axis) }, spec: draw(sp) });
+    const base = series(sp);
     if (!str(sp.each)) return [{ ...base, points: pointsOf(md, str(sp.key), sp.where) }];
     return eachOf(md, str(sp.key), str(sp.each), sp.where).map(kp => ({ ...base, label: fillTpl(str(sp.label) || `{${str(sp.each)}}`, kp.short), points: kp.pts }));
   });
@@ -538,9 +591,9 @@ function table(e, spec, md) {
   e.columns = cols.map((c, i) => {
     const m = isObj(c) ? c : {};
     if (str(m.value)) parallel = Math.max(parallel, array(md, m.value).length);
-    return { key: str(m.key) || 'c' + i, label: str(m.label) || str(m.key), unit: str(m.unit), type: Array.isArray(m.buttons) ? 'buttons' : str(m.type), ...num(m.digits) != null && { digits: num(m.digits) }, ...m.menu === true && { menu: true } };
+    return { key: str(m.key) || 'c' + i, label: typeof m.label === 'string' ? m.label : str(m.key), unit: str(m.unit), type: Array.isArray(m.buttons) ? 'buttons' : str(m.type), ...num(m.digits) != null && { digits: num(m.digits) }, ...m.menu === true && { menu: true } };
   });
-  if (!cols.length && isObj(rows[0])) e.columns = Object.keys(rows[0]).sort().map(k => ({ key: k, label: k, unit: '', type: '' }));
+  if (!cols.length) e.columns = [...new Set(rows.filter(isObj).flatMap(r => Object.keys(r)))].sort().map(k => ({ key: k, label: k, unit: '', type: '' })); // every row's keys: a records row leaves out its empty columns
   const cell = (c, m, v) => {
     if (v == null) return null;
     const t = mapped(m?.map, v);
@@ -569,7 +622,25 @@ function table(e, spec, md) {
         if (t !== undefined && s != null) (c.tones ||= {})[String(s)] = t; // as ui.table looks it up
       });
     });
+    const linked = e.columns.filter((c, i) => typeof cols[i]?.link === 'string');
+    if (linked.length) e.links = rows.map(r => Object.fromEntries(linked.map(c => [c.key, linkOf(cols[e.columns.indexOf(c)].link, r)]))); // each row's, by column ('' for none): on screens only
   }
+}
+
+// linkOf is a table cell's link, from its column's link template and its row: each {path}'s value URL-encoded into
+// it (one {path} alone is the value as it is), and only a path on this site or an http(s) URL; '' for none, also when
+// a value is missing.
+function linkOf(tpl, row) {
+  let ok = true;
+  const one = /^\{[\w.@-]+\}$/.test(tpl);
+  const url = tpl.replace(/\{([\w.@-]+)(?:\|(\w+))?\}/g, (_, p, how) => {
+    const [v, found] = lookup(row, p);
+    if (!found || v == null) ok = false;
+    const s = !ok ? '' : how ? formatAs(v, how) : raw(v);
+    return one ? s : encodeURIComponent(s);
+  });
+  // no other scheme (javascript:), nor //host or /\host, nor tabs and line breaks a browser would drop to make one
+  return ok && /^(https?:\/\/|\/(?![\/\\]))/i.test(url) && !/[\\\x00-\x1f\x7f]/.test(url) ? url : '';
 }
 
 // rowButtons are a row's buttons, in a table's column of them: their texts, args and "when" read the row (opt.<key>
@@ -577,18 +648,91 @@ function table(e, spec, md) {
 const rowButtons = (list, r, md) => list.filter(isObj).map(b => build({ ...b, element: 'button' }, { ...md, msgs: [r], times: [0] })).filter(Boolean);
 
 const LEVELS = { critical: 'error', error: 'error', warn: 'warn', warning: 'warn', info: 'info', debug: 'debug', trace: 'debug' };
+// A logs element's levels, for its level filter and counts, lowest first: a line of any other level (notice,
+// unknown, none) counts as info.
+const RANKS = ['debug', 'info', 'warn', 'error'];
+const rankOf = lv => { const i = RANKS.indexOf(LEVELS[String(lv ?? '').toLowerCase()]); return i < 0 ? 1 : i; };
+const COUNTS = [['error', 'Errors', 'bad'], ['warn', 'Warnings', 'warn'], ['info', 'Info', 'accent'], ['debug', 'Debug', 'neutral']];
+const COUNT_BARS = 60; // a logs element's counts: this many bars over the range at most
+const LABEL_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const isSet = v => typeof v === 'string' ? v !== '' && v !== '—' : v != null; // an option with no value yet writes —
 
-// logLines are a log module's kept lines ({ ts, line, level, labels }), oldest first.
-function logLines(spec, md) {
-  const src = str(spec.source);
-  return md.msgs.map((m, i) => {
-    const obj = isObj(m) ? m : null;
+// logFilter is what a logs element lets through, from its options (their {opt.…} in already): where (label → the
+// value it must have), level (the lowest shown: error, warn, info or debug; anything else, every level) and search
+// (text the line holds, in any case), and the newest limit of them (none: all).
+function logFilter(spec) {
+  const where = Object.entries(isObj(spec.where) ? spec.where : {}).filter(([, v]) => isSet(v)).map(([k, v]) => [k, raw(v)]).sort((a, b) => a[0] < b[0] ? -1 : 1);
+  const level = RANKS.includes(str(spec.level)) ? str(spec.level) : '', search = isSet(spec.search) ? raw(spec.search) : '';
+  const [n, ok] = toNum(spec.limit);
+  return { where, level, search, limit: ok && n >= 1 ? Math.floor(n) : 0 };
+}
+
+// logQuery is the LogQL of a logs element's lines in the log store: the feed's (a */ feed's: its module's, every
+// machine's), with its filter's labels, levels and search. Go's logQuery makes the same text.
+export function logQuery(feed, f) {
+  const [src, name] = String(feed).split('/');
+  if (!feed || name == null) return '';
+  const q = JSON.stringify, m = [src === '*' ? `module=${q(name)}` : `feed=${q(feed)}`];
+  for (const [k, v] of f.where) if (LABEL_NAME.test(k)) m.push(`${k}=${q(v)}`);
+  if (f.level === 'error') m.push('level=~"critical|error"');
+  if (f.level === 'warn') m.push('level=~"critical|error|warn"');
+  if (f.level === 'info') m.push('level!~"debug|trace"');
+  return `{${m.join(', ')}}` + (f.search ? ` |~ ${q('(?i)' + f.search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))}` : '');
+}
+
+// countSteps are a logs element's bars over md's range: their length in ms (whole seconds, as the log store counts)
+// and how many.
+export const countSteps = md => {
+  const step = Math.max(1000, Math.ceil((md.to - md.from) / COUNT_BARS / 1000) * 1000);
+  return [step, md.to > md.from ? Math.ceil((md.to - md.from) / step) : 0];
+};
+
+// logsElem fills a logs element: its lines (a log module's kept lines, { ts, line, level, labels }, oldest first, as
+// its filter lets them through), each with its source (the labels named, those it has: "a|b" the first of those),
+// and its counts by level over the range, from the log store's (md.volume, by its query) or else its lines'. style
+// says which it shows: lines (the default), counts, or both.
+function logsElem(e, spec, md) {
+  const f = logFilter(spec), style = ['counts', 'both'].includes(str(spec.style)) ? str(spec.style) : 'lines';
+  const srcs = (Array.isArray(spec.source) ? spec.source : [spec.source]).map(str).filter(Boolean).map(s => s.split('|'));
+  const all = md.msgs.map((m, i) => {
+    const obj = isObj(m) ? m : null, labels = isObj(obj?.labels) ? obj.labels : {};
+    const has = k => labels[k] != null && raw(labels[k]) !== '';
+    if (obj && obj.line == null) return null; // not a line: a receiver's counts, kept beside its lines
     return {
-      t: md.times[i], text: obj ? raw(obj.line ?? '') : stable(m) || 'null',
+      t: md.times[i], text: obj ? raw(obj.line ?? '') : stable(m) || 'null', rank: rankOf(obj?.level), labels,
       level: typeof obj?.level === 'string' ? LEVELS[obj.level.toLowerCase()] || '' : '',
-      source: src && isObj(obj?.labels) ? raw(obj.labels[src] ?? '') : '',
+      source: srcs.map(alt => alt.find(has)).filter(Boolean).map(k => raw(labels[k])).join(' '),
     };
-  }).map((l, i) => [l, i]).sort((a, b) => a[0].t - b[0].t || a[1] - b[1]).map(x => x[0]);
+  }).filter(Boolean).map((l, i) => [l, i]).sort((a, b) => a[0].t - b[0].t || a[1] - b[1]).map(x => x[0]);
+  const want = f.search.toLowerCase(), minRank = RANKS.indexOf(f.level);
+  const lines = all.filter(l => l.rank >= minRank && f.where.every(([k, v]) => raw(l.labels[k] ?? '') === v) && (!want || l.text.toLowerCase().includes(want)));
+  e.style = style;
+  e.query = md.feed ? logQuery(md.feed, f) : '';
+  delete e.search;
+  if (f.search) e.search = f.search;
+  e.lines = style === 'counts' ? [] : lines.slice(f.limit ? -f.limit : 0).map(({ t, text, level, source }) => ({ t, text, level, source }));
+  if (style === 'lines') return;
+  const [step, n] = countSteps(md), by = COUNTS.map(() => new Array(n).fill(0)), vol = md.volume[e.query];
+  const add = (rank, k, v) => k >= 1 && k <= n && (by[3 - rank][k - 1] += v);
+  if (isObj(vol) && vol.kind === 'series') { // the store's, with no series when it counted none
+    for (const s of Array.isArray(vol.series) ? vol.series : []) for (const p of Array.isArray(s?.points) ? s.points : []) add(rankOf(s.labels?.level), Math.round((num(p?.t, NaN) / 1e6 - md.from) / step), num(p?.v, 0));
+  } else for (const l of lines) if (l.t) add(l.rank, Math.ceil((l.t - md.from) / step), 1);
+  e.counts = COUNTS.map(([level, label, tone], i) => ({ level, label, tone, points: by[i].map((v, k) => [md.from + (k + 1) * step, v]) })).filter((s, i) => by[i].some(v => v > 0));
+}
+
+// logQueries are the queries of a layout's logs elements drawn now, with how many lines each wants (0: all) and
+// whether it shows counts: what a dashboard asks the log store for.
+export function logQueries(layout, md) {
+  const out = [];
+  const walk = list => (list || []).filter(isObj).forEach(el => {
+    if (!shows(el, md)) return;
+    if (CONTAINERS.has(el.element)) return walk(el.items);
+    if (el.element !== 'logs' || !md.feed) return;
+    const s = withOpts(el, md.opts), f = logFilter(s), query = logQuery(md.feed, f);
+    if (query && !out.some(x => x.query === query)) out.push({ query, limit: f.limit, counts: ['counts', 'both'].includes(str(s.style)) });
+  });
+  walk(layout);
+  return out;
 }
 
 // KIND_ICONS are the icons of a network's nodes by their kind, when they name none.

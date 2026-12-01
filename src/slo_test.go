@@ -325,6 +325,64 @@ func TestSLOBackfill(t *testing.T) {
 	}
 }
 
+// TestSLOLateRefill: a result an agent sends late lands in a 5 minutes already recorded; the SLO fills its marks in
+// again from there, so the result counts once, in its own 5 minutes.
+func TestSLOLateRefill(t *testing.T) {
+	s, _ := queryRig(t)
+	now := time.Now()
+	latest := now.Truncate(sloEvery)
+	f := s.hub.ensure("desk/logs", "logs", false)
+	for i := 10; i <= 60; i += 10 { // six good lines in the last hour, before the mark
+		s.hub.publish(f, journal(latest.Add(-time.Duration(i)*time.Minute).Unix(), "6", "web.service", fmt.Sprint("ok ", i)))
+	}
+	s.hub.logs.Load().sync()
+	o := &SLO{Name: "Web", Target: 99, Window: "7d", Good: `sum(count_over_time({module="logs"} | level != "error" [5m]))`, Total: `sum(count_over_time({module="logs"}[5m]))`}
+	s.st.update(func(st *State) error {
+		st.SLOs = map[string]*SLO{"web": o}
+		return nil
+	})
+	fill := func() {
+		t.Helper()
+		var fl *SLOFill
+		for range 20 {
+			s.fillSLOs(now)
+			if s.st.view(func(st *State) { fl = st.SLOFills["web"] }); fl != nil && fl.Until != 0 {
+				break
+			}
+		}
+		if fl == nil || fl.Until != latest.UnixMilli() {
+			t.Fatalf("fill: %+v", fl)
+		}
+		s.hub.logs.Load().sync()
+	}
+	fill()
+	if st := s.sloStatus(t.Context(), "web", o, now, false); st.Good != 6 || st.Total != 6 {
+		t.Fatalf("before: good %v total %v", st.Good, st.Total)
+	}
+	at := latest.Add(-23 * time.Minute) // a bad one from while the agent was away
+	s.hub.publishAt(f, journal(at.Unix(), "3", "web.service", "late"), at.UnixNano())
+	s.hub.logs.Load().sync()
+	s.rewindFills(latest)
+	var fl *SLOFill
+	if s.st.view(func(st *State) { fl = st.SLOFills["web"] }); fl == nil || fl.Until != 0 || fl.Next > at.Truncate(sloEvery).UnixMilli() {
+		t.Fatalf("not rewound: %+v", fl)
+	}
+	s.slo.mu.Lock()
+	late := s.slo.late
+	s.slo.mu.Unlock()
+	if late != 0 {
+		t.Error("the late time is still noted after the rewind")
+	}
+	fill()
+	if st := s.sloStatus(t.Context(), "web", o, now, false); st.Good != 6 || st.Total != 7 {
+		t.Errorf("after: good %v total %v, want 6 and 7", st.Good, st.Total)
+	}
+	s.rewindFills(latest) // nothing late any more: nothing to do
+	if s.st.view(func(st *State) { fl = st.SLOFills["web"] }); fl.Until == 0 {
+		t.Error("rewound with nothing late")
+	}
+}
+
 // TestSLOFillFast: days of the past with little in them are filled in one after another in one tick of the loop;
 // slow ones go one a tick.
 func TestSLOFillFast(t *testing.T) {

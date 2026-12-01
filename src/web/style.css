@@ -344,6 +344,11 @@ dialog.modal.ui-expand { width: min(80rem, calc(100% - 2rem)); }
 .ui-layout { position: relative; }
 .ui-layout > .ui-choices { align-items: end; }
 .ui-choice-several { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@container widget (max-width: 480px) { /* a phone or a narrow card: the choices share rows, long values cut short, rather than a row each */
+  .ui-layout > .ui-choices > * { flex: 1 1 7rem; min-width: 0; }
+  .ui-layout > .ui-choices > .ui-field { grid-template-columns: minmax(0, 1fr); }
+  .ui-layout > .ui-choices select { min-width: 0; text-overflow: ellipsis; }
+}
 .ui-layout > .ui-choice-menu { position: absolute; top: 0; right: 0; z-index: 1; }
 .ui-popcard:has(> .ui-col > .ui-field) { min-width: 14rem; }
 .ui-detail h2 { margin: 0; }
@@ -740,6 +745,7 @@ button.ui-chip[aria-pressed=true] { background: var(--accent-soft); border-color
 .ui-map .tools { position: absolute; top: 4px; left: 4px; z-index: 1; display: grid; gap: 4px; }
 .ui-map .tools button { background: color-mix(in srgb, var(--raised) 80%, transparent); border-color: var(--line); color: var(--text); }
 .ui-map .tools button:hover { background: var(--raised); }
+.ui-map .box > .ui-more { top: 4px; right: 4px; background: color-mix(in srgb, var(--raised) 80%, transparent); } /* inside, as the map fills its card: past its edge it scrolls the card sideways */
 .ui-map .note {
   position: absolute; left: 6px; bottom: 2px; max-width: calc(100% - 12px); overflow: hidden;
   font-size: 10.5px; color: var(--muted); opacity: 0.8; white-space: nowrap; text-overflow: ellipsis; pointer-events: none;
@@ -1233,7 +1239,7 @@ dialog.drawer > div { display: flex; flex-direction: column; gap: 4px; height: 1
   padding: 14px 16px;
   background: var(--card);
   backdrop-filter: blur(var(--blur)); -webkit-backdrop-filter: blur(var(--blur));
-  border: 1px solid var(--card-line, var(--line)); border-radius: var(--radius);
+  border: 1px solid var(--card-line, var(--line)); border-radius: var(--radius); box-shadow: var(--card-shadow, none);
 }
 .card > header { display: flex; align-items: center; gap: 6px; min-height: 18px; }
 .card > header h2 {

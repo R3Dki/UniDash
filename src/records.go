@@ -909,7 +909,7 @@ func copyRecords(src, dst *sqlDB) error {
 	return nil
 }
 
-var recordsUse = regexp.MustCompile(`"records:([a-z0-9_]{1,64})"`)
+var recordsUse = regexp.MustCompile(`"records:([a-z0-9_]{1,64})["/]`) // records:<table>, or records:<table>/<key>.<path>
 
 // recordTables are the records tables a widget's layout reads (records:<table>, also as an option picks it), sorted:
 // what snapshots and reports record for it.

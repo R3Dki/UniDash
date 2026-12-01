@@ -1,0 +1,45 @@
+/* UniDash theme
+ * Name: Abyss
+ *
+ * Under the sea: a wallpaper of rippling caustic light and slanting sun rays fading into the deep, glassy blue-green
+ * cards, aqua titles, ocean series colors, and network links that sway like currents with bubbles running along them.
+ */
+:root {
+  color-scheme: dark;
+  --base: #031522;
+  --text: #e0fbff;
+  --accent: #3ee6ff;
+  --panel: #06243a;
+  --bg: radial-gradient(80% 50% at 50% 0%, rgb(14 106 138 / 0.8), transparent 75%),
+    linear-gradient(180deg, #0a4a66 0%, #031522 70%);
+  --shader: caustics;
+  --shader-a: #0e6a8a;
+  --shader-b: #021019;
+  --shader-accent: #7ff7ff;
+
+  --card: rgb(3 30 46 / 0.55);
+  --blur: 16px;
+  --card-line: rgb(127 247 255 / 0.18);
+  --card-shadow: inset 0 1px 0 rgb(127 247 255 / 0.1), 0 18px 44px rgb(0 8 14 / 0.45);
+
+  --good: #7cffc4;
+  --warn: #ffd166;
+  --bad: #ff6b6b;
+  --weekend: #9bf6ff;
+
+  --radius: 18px;
+  --radius-control: 10px;
+  --radius-pill: 999px;
+
+  --accent-soft: rgb(62 230 255 / 0.15);
+  --on-accent: #031522;
+
+  --s1: #3ee6ff; --s2: #7cffc4; --s3: #ffd166; --s4: #ff8fab; --s5: #9b8cff; --s6: #4ea8ff; --s7: #b8f2e6; --s8: #ff6b6b;
+}
+
+.card > header h2 { color: #9bf6ff; letter-spacing: 0.14em; }
+.ui-logs { --lv-error: #ff6b6b; --lv-warn: #ffd166; --lv-info: #3ee6ff; --lv-debug: #7f9cf5; }
+.ui-map { --land: rgb(127 247 255 / 0.1); --land-lit: rgb(62 230 255 / 0.4); --land-dim: rgb(127 247 255 / 0.04); }
+.ui-network { --link-curve: 0.1; --wifi-curve: 0.32; --link-dots: 2.2; --link-dot-color: #b8f2e6; --link-dot-speed: 35;
+  --link-glow: 2px; --link-glow-color: #3ee6ff; }
+.ui-network .edge { --ink: var(--c, rgb(62 230 255 / 0.4)); }

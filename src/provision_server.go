@@ -411,7 +411,7 @@ func (s *Server) agentFromFile(p *provisioner, x *provAgent, rel string) (*Agent
 		if !nameRe.MatchString(id) || m == nil {
 			return nil, fmt.Errorf("bad module %q", id)
 		}
-		set, err := checkSettings(s.agentManifest(c, id), m.Settings, nil, "agent")
+		set, err := checkSettings(s.agentManifest(c, id), m.Settings, movedOf(s.agentManifest(c, id), m.Settings), "agent")
 		if err == nil {
 			err = checkKeys(m.Fields)
 		}

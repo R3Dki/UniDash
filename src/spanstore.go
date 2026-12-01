@@ -297,6 +297,13 @@ func (ls *logStore) signalSpecs(module string) (traces, profiles *SignalSpec) {
 // publishSignals saves a module's {"spans": [...]} or {"profiles": [...]} message, if it's one and the module
 // declares it (hub.publish asks first), held to its organization's spans and profile bytes a second. Like log lines,
 // they return the seq agents wait for, and the feed shows why some weren't saved. Viewers of the feed don't get them.
+// countsKept says whether a feed keeps how many spans or profiles came as messages: not a log module's (otlp's),
+// whose kept messages are its lines, and whose widgets read their counts from records (receive_stats.go).
+func (s *Server) countsKept(f *feed) bool {
+	m := s.manifest(f.module)
+	return m == nil || m.Logs == nil
+}
+
 func (s *Server) publishSignals(f *feed, msg []byte) (seq int64, ok bool) {
 	ls := s.hub.logs.Load()
 	if ls == nil || !bytes.Contains(msg, []byte(`"spans"`)) && !bytes.Contains(msg, []byte(`"profiles"`)) {
@@ -320,7 +327,9 @@ func (s *Server) publishSignals(f *feed, msg []byte) (seq int64, ok bool) {
 		s.intakeAll(f, org, []rateCount{{"spans", len(spans)}}) // quota.go
 		n, err := ls.appendSpans(org, f.id, f.module, spans, tr)
 		seq = max(seq, n)
-		s.hub.add(f, fmt.Appendf(nil, `{"spans":%d,"t":%d}`, len(spans), time.Now().UnixMilli())) // viewers get how many came, not the spans: widgets count them
+		if s.countsKept(f) {
+			s.hub.add(f, fmt.Appendf(nil, `{"spans":%d,"t":%d}`, len(spans), time.Now().UnixMilli())) // viewers get how many came, not the spans: widgets count them
+		}
 		if bad > 0 && err == nil {
 			err = partlySaved(fmt.Sprintf("%d spans weren't spans", bad))
 		}
@@ -332,7 +341,9 @@ func (s *Server) publishSignals(f *feed, msg []byte) (seq int64, ok bool) {
 		s.intakeAll(f, org, []rateCount{{"profilebytes", size}})
 		n, err := ls.appendProfiles(org, f.id, f.module, profs, pr)
 		seq = max(seq, n)
-		s.hub.add(f, fmt.Appendf(nil, `{"profiles":%d,"t":%d}`, len(profs), time.Now().UnixMilli()))
+		if s.countsKept(f) {
+			s.hub.add(f, fmt.Appendf(nil, `{"profiles":%d,"t":%d}`, len(profs), time.Now().UnixMilli()))
+		}
 		errs = append(errs, err)
 	}
 	s.hub.saved(f, errors.Join(errs...))

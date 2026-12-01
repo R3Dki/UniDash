@@ -1,0 +1,51 @@
+/* UniDash theme
+ * Name: Outrun
+ *
+ * Driving into a 1984 sunset: a wallpaper of a striped sun over an endless scrolling grid, dark violet glass cards
+ * with hot pink edges, chrome sunset titles in heavy italics, synthwave series, and pink links carrying cyan dots.
+ */
+:root {
+  color-scheme: dark;
+  --base: #12002b;
+  --text: #ffe9f6;
+  --accent: #ff2e97;
+  --panel: #1d0640;
+  --bg: radial-gradient(40% 30% at 50% 45%, rgb(255 176 0 / 0.35), transparent 70%),
+    linear-gradient(180deg, #12002b 0%, #3d0a4f 60%, #12002b 62%, #1a0233 100%);
+  --shader: synthwave;
+  --shader-a: #ff2e97;
+  --shader-b: #12002b;
+  --shader-accent: #ffb000;
+
+  --card: rgb(24 3 50 / 0.66);
+  --blur: 6px;
+  --card-line: rgb(255 46 151 / 0.45);
+  --card-shadow: 0 0 0 1px rgb(255 176 0 / 0.08), 0 0 24px rgb(255 46 151 / 0.18);
+
+  --good: #05ffa1;
+  --warn: #fffb96;
+  --bad: #ff3864;
+  --weekend: #ff2e97;
+
+  --radius: 4px;
+  --radius-control: 3px;
+  --radius-pill: 3px;
+  --radius-nav: 4px;
+
+  --font: "Exo 2", "Russo One", "Trebuchet MS", system-ui, sans-serif;
+  --mono: "VT323", "Share Tech Mono", ui-monospace, monospace;
+
+  --accent-soft: rgb(255 46 151 / 0.2);
+  --on-accent: #12002b;
+  --shadow: 0 0 44px rgb(255 46 151 / 0.35);
+
+  --s1: #ff2e97; --s2: #ffb000; --s3: #01cdfe; --s4: #b967ff; --s5: #05ffa1; --s6: #fffb96; --s7: #ff6b6b; --s8: #7a5cff;
+}
+
+.card > header h2 { font-style: italic; font-weight: 900; letter-spacing: 0.12em;
+  background: linear-gradient(180deg, #fff3b0 0%, #ffb000 45%, #ff2e97 100%); -webkit-background-clip: text; background-clip: text; color: transparent; }
+button.primary { box-shadow: 0 0 16px rgb(255 46 151 / 0.55); }
+.ui-logs { --lv-error: #ff3864; --lv-warn: #fffb96; --lv-info: #01cdfe; --lv-debug: #b967ff; }
+.ui-map { --land: rgb(255 46 151 / 0.12); --land-lit: rgb(255 176 0 / 0.45); --land-dim: rgb(255 46 151 / 0.05); }
+.ui-network { --link-glow: 3px; --link-glow-color: #ff2e97; --wifi-dash: 6 4; --wifi-march: 1; --link-dots: 2.5; --link-dot-color: #01cdfe; --link-dot-speed: 80; }
+.ui-network .edge { --ink: var(--c, rgb(255 46 151 / 0.8)); }

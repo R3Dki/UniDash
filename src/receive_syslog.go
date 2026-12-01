@@ -3,10 +3,13 @@ package unidash
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -316,4 +319,18 @@ func rcv3164Time(s string, now time.Time) (time.Time, string, bool) {
 		t = at(now.Year() - 1)
 	}
 	return t, s, true
+}
+
+// rcvTestSyslog sends the test line to a syslog receiver at addr, over TCP (UDP wouldn't say if nothing listens), in
+// RFC 5424 from the app unidash.
+func rcvTestSyslog(addr, _ string) error {
+	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	host, _ := os.Hostname()
+	_, err = fmt.Fprintf(conn, "<14>1 %s %s unidash %d - - %s\n", time.Now().UTC().Format(time.RFC3339Nano), cmp.Or(host, "-"), os.Getpid(), rcvTestLine)
+	return err
 }

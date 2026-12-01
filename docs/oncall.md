@@ -31,7 +31,7 @@ set anyone's. A route is a notify source (a server source of the `notify` module
 
 | Channel type | The address |
 |---|---|
-| email (`smtp`, `smtps`) | an email address, instead of the channel's `?to=` |
+| Email | an email address, instead of the channel's *To* |
 | Telegram | a chat id (`987654321`) or `@channelname`; the bot is the channel's |
 | ntfy | a topic, on the channel's server |
 | Pushover | the person's user key; the app token is the channel's |
@@ -41,7 +41,7 @@ So an admin sets up one email server and one Telegram bot as channels, and each 
 Empty, the route uses the channel as it is.
 
 A route can also give a whole **channel URL of the person's own**, like `ntfy://ntfy.example/my-topic` or
-`discord://<id>/<token>`, written as in the notify module's *Channels*. Since UniDash then sends from the server to
+`discord://<id>/<token>`, written as the notify module's README shows under *On-call* (the URLs its version 1 used). Since UniDash then sends from the server to
 an address someone typed, the notify source only takes them when its *Own channels* setting is `yes`. Such a URL is a
 secret: it's never shown again (the page shows `ntfy://…`), and saving the routes keeps it.
 

@@ -307,10 +307,164 @@ const placeName = ref => Array.isArray(ref) ? `${(+ref[0]).toFixed(2)}°, ${(+re
 // project is the Equal Earth projection (Šavrič, Patterson and Jenny, 2018): [lon, lat] in degrees to x right, y down,
 // in units of a hundredth of the earth's radius.
 const A1 = 1.340264, A2 = -0.081106, A3 = 0.000893, A4 = 0.003796, M = Math.sqrt(3) / 2, D = Math.PI / 180;
-function project(lon, lat) {
+const PXY = new Float64Array(2); // projXY's answer: project without making an array, for the moving particles
+function projXY(lon, lat) {
   const t = Math.asin(M * Math.sin(lat * D)), t2 = t * t, t6 = t2 * t2 * t2;
-  return [100 * lon * D * Math.cos(t) / (M * (A1 + 3 * A2 * t2 + t6 * (7 * A3 + 9 * A4 * t2))), -100 * t * (A1 + A2 * t2 + t6 * (A3 + A4 * t2))];
+  PXY[0] = 100 * lon * D * Math.cos(t) / (M * (A1 + 3 * A2 * t2 + t6 * (7 * A3 + 9 * A4 * t2)));
+  PXY[1] = -100 * t * (A1 + A2 * t2 + t6 * (A3 + A4 * t2));
 }
+function project(lon, lat) {
+  projXY(lon, lat);
+  return [PXY[0], PXY[1]];
+}
+// theta is project's auxiliary angle for a projected y, by Newton's method (y only depends on it), and lonPer the
+// degrees of longitude per projected x on that line; unproject is project backwards, null off the map.
+function theta(y) {
+  let t = Math.max(-1.0471, Math.min(1.0471, -y / 100 / A1));
+  for (let i = 0; i < 12; i++) {
+    const t2 = t * t, t6 = t2 * t2 * t2, d = (-100 * t * (A1 + A2 * t2 + t6 * (A3 + A4 * t2)) - y) / (-100 * (A1 + 3 * A2 * t2 + t6 * (7 * A3 + 9 * A4 * t2)));
+    t = Math.max(-1.0472, Math.min(1.0472, t - d));
+    if (Math.abs(d) < 1e-9) break;
+  }
+  return t;
+}
+const lonPer = t => { const t2 = t * t, t6 = t2 * t2 * t2; return M * (A1 + 3 * A2 * t2 + t6 * (7 * A3 + 9 * A4 * t2)) / (100 * D * Math.cos(t)); };
+const latOf = t => Math.asin(Math.max(-1, Math.min(1, Math.sin(t) / M))) / D;
+const LL = new Float64Array(2), YMAX = project(0, -90)[1]; // unprojLL's answer, so the particles allocate nothing
+const CALM = matchMedia('(prefers-reduced-motion: reduce)'); // still(), read each frame without making a query each time
+function unprojLL(x, y) {
+  const t = theta(y);
+  LL[0] = x * lonPer(t);
+  LL[1] = latOf(t);
+  return Math.abs(LL[0]) <= 180 && Math.abs(y) <= YMAX;
+}
+const unproject = (x, y) => unprojLL(x, y) ? [LL[0], LL[1]] : null;
+
+// ---- weather fields: a grid of values, { lat: [rows], lon: [columns], times: [Unix seconds], units: { key: unit },
+// place: { name, lat, lon }, <key>: [[a value for each point, row by row] for each hour] }, the weather module's map.
+
+// FIELDS are the layers ui.worldMap knows, by the grid's keys: their name, digits, and colors at values in their
+// unit (values in others are converted), as meteorologists draw them. Any other key gets the accent, low to high. A
+// color is #rrggbb, #rrggbbaa, or "text" (the theme's text color) with an alpha; alpha says the colors are
+// see-through where they should be, else the layer is a little see-through all over; lines draws a line every so
+// much (isobars). It's JSON, so reports read the same table (report_map.go).
+const FIELDS = JSON.parse(`{
+  "temp": { "name": "Temperature", "unit": "°C", "digits": 0, "stops": [[-40, "#3b2a7a"], [-28, "#4a3fae"], [-18, "#3a63c9"], [-8, "#3f8fd8"],
+    [0, "#6fc3e0"], [6, "#8fd3b0"], [12, "#c6e07a"], [18, "#f2d85a"], [24, "#f5a443"], [30, "#e8603a"], [38, "#c22f45"], [46, "#7e1640"]] },
+  "precip": { "name": "Rain and snow", "unit": "mm", "digits": 1, "alpha": true, "stops": [[0, "#4aa3e000"], [0.1, "#4aa3e050"], [0.5, "#3d8fe0a8"],
+    [1.5, "#2f6fd6e0"], [4, "#5b45c9"], [8, "#a13fb5"], [16, "#e0479a"], [30, "#ff7a7a"]] },
+  "clouds": { "name": "Cloud cover", "unit": "%", "digits": 0, "alpha": true, "stops": [[0, "text", 0], [20, "text", 0.05], [50, "text", 0.2],
+    [80, "text", 0.4], [100, "text", 0.55]] },
+  "pressure": { "name": "Pressure", "unit": "hPa", "digits": 0, "lines": 4, "stops": [[960, "#4b2c8f"], [980, "#3c63c4"], [995, "#4aa0d8"],
+    [1005, "#8fd0d8"], [1013, "#e6e2c6"], [1020, "#f2c36b"], [1030, "#e8803e"], [1045, "#c33b3b"]] },
+  "wind": { "name": "Wind", "unit": "m/s", "digits": 0, "stops": [[0, "#3f4a9a"], [2, "#3d78c8"], [4, "#3aa6c9"], [7, "#41bf8f"], [10, "#97cf4f"],
+    [13, "#e7d442"], [17, "#f29c38"], [21, "#e45a3a"], [26, "#c4305e"], [33, "#8e2a8e"], [45, "#5e1f6b"]] },
+  "wave": { "name": "Waves", "unit": "m", "digits": 1, "stops": [[0, "#2b4c8c"], [0.5, "#2f6fb5"], [1, "#3a96cc"], [1.5, "#45b8c8"], [2.5, "#6fd0a8"],
+    [3.5, "#d8d860"], [5, "#f0a040"], [7, "#e05a46"], [10, "#b8306a"], [14, "#7a2380"]] }
+}`);
+// TO converts a value in a unit to the one FIELDS' colors are given in.
+const TO = { '°F': v => (v - 32) / 1.8, in: v => v * 25.4, ft: v => v * 0.3048, 'km/h': v => v / 3.6, mph: v => v * 0.44704, kn: v => v * 0.514444 };
+
+// readGrid checks a grid and adds what sampling it needs: its steps, and whether its columns go all the way round.
+// Its values at an hour are read once, as numbers (NaN where there's none).
+function readGrid(g) {
+  if (!g || typeof g !== 'object' || !Array.isArray(g.lat) || !Array.isArray(g.lon) || g.lat.length < 2 || g.lon.length < 2) return null;
+  const ny = g.lat.length, nx = g.lon.length, lat0 = +g.lat[0], dlat = (g.lat[ny - 1] - lat0) / (ny - 1);
+  const lon0 = +g.lon[0], dlon = ((g.lon[nx - 1] - lon0) % 360 + 360) % 360 / (nx - 1);
+  if (!(Math.abs(dlat) > 0 && dlon > 0)) return null;
+  const G = { g, ny, nx, lat0, dlat, lon0, dlon, round: dlon * nx > 359.9, times: Array.isArray(g.times) ? g.times : [], cache: new Map() };
+  G.vals = (key, hour) => {
+    const id = key + ':' + hour;
+    if (!G.cache.has(id)) {
+      const list = Array.isArray(g[key]) ? g[key][hour] : null;
+      G.cache.set(id, Array.isArray(list) ? Float32Array.from({ length: ny * nx }, (_, i) => list[i] == null || list[i] === '' ? NaN : +list[i]) : null);
+    }
+    return G.cache.get(id);
+  };
+  return G;
+}
+
+// cell is where lon, lat falls in grid G, as fractional row and column (into CELL); false outside it. Up to a
+// cell beyond its edge counts as the edge, since the projection bends the grid's sides and its box has corners.
+const CELL = new Float64Array(2), W4 = new Float64Array(8); // scratch, so sampling allocates nothing
+function cell(G, lon, lat) {
+  const fy = (lat - G.lat0) / G.dlat, span = G.dlon * (G.nx - 1);
+  let dx = ((lon - G.lon0) % 360 + 360) % 360;
+  if (!G.round && dx > span + (360 - span) / 2) dx -= 360; // west of the grid rather than far east
+  const fx = dx / G.dlon;
+  if (!(fy >= -1 && fy <= G.ny) || !(G.round || fx >= -1 && fx <= G.nx)) return false;
+  CELL[0] = Math.max(0, Math.min(G.ny - 1, fy));
+  CELL[1] = G.round ? fx : Math.max(0, Math.min(G.nx - 1, fx));
+  return true;
+}
+const colAt = (G, j) => G.round ? (j % G.nx + G.nx) % G.nx : Math.max(0, Math.min(G.nx - 1, j));
+const rowAt = (G, i) => Math.max(0, Math.min(G.ny - 1, i));
+
+// bilinear is the value at lon, lat between the four points around it, those with a value weighed alone, so a coast
+// keeps the sea's waves; NaN outside the grid or with none.
+function bilinear(G, a, lon, lat) {
+  if (!a || !cell(G, lon, lat)) return NaN;
+  const i = Math.min(Math.floor(CELL[0]), G.ny - 2), j = Math.floor(CELL[1]), ty = CELL[0] - i, tx = CELL[1] - j;
+  const r0 = i * G.nx, r1 = r0 + G.nx, j0 = colAt(G, j), j1 = colAt(G, j + 1);
+  const v0 = a[r0 + j0], v1 = a[r0 + j1], v2 = a[r1 + j0], v3 = a[r1 + j1];
+  if (v0 === v0 && v1 === v1 && v2 === v2 && v3 === v3) return (v0 * (1 - tx) + v1 * tx) * (1 - ty) + (v2 * (1 - tx) + v3 * tx) * ty;
+  let s = 0, w = 0, k; // v === v: not NaN
+  if (v0 === v0) s += v0 * (k = (1 - ty) * (1 - tx)), w += k;
+  if (v1 === v1) s += v1 * (k = (1 - ty) * tx), w += k;
+  if (v2 === v2) s += v2 * (k = ty * (1 - tx)), w += k;
+  if (v3 === v3) s += v3 * (k = ty * tx), w += k;
+  return w > 1e-6 ? s / w : NaN;
+}
+
+const weights = (o, t) => { // Catmull-Rom's, for the four points around t
+  W4[o] = ((-t + 2) * t - 1) * t / 2;
+  W4[o + 1] = ((3 * t - 5) * t * t + 2) / 2;
+  W4[o + 2] = ((-3 * t + 4) * t + 1) * t / 2;
+  W4[o + 3] = (t - 1) * t * t / 2;
+};
+
+// cubic is the value at lon, lat by Catmull-Rom between the 16 points around it, which hides the grid's lines;
+// bilinear next to points without a value.
+function cubic(G, a, lon, lat) {
+  if (!a || !cell(G, lon, lat)) return NaN;
+  const i = Math.floor(CELL[0]), j = Math.floor(CELL[1]);
+  weights(0, CELL[0] - i);
+  weights(4, CELL[1] - j);
+  let s = 0;
+  for (let k = 0; k < 4; k++) {
+    const r = rowAt(G, i + k - 1) * G.nx;
+    for (let m = 0; m < 4; m++) {
+      const v = a[r + colAt(G, j + m - 1)];
+      if (v !== v) return bilinear(G, a, lon, lat);
+      s += W4[k] * W4[4 + m] * v;
+    }
+  }
+  return s;
+}
+
+// palette is a layer's colors as a table of 256 RGBA entries from its lowest stop to its highest, and pos the entry
+// for a value (in the layer's own unit, converted). ink holds the theme's text and accent colors as [r, g, b]; a
+// layer FIELDS doesn't know goes from faint to full accent over lo to hi.
+function palette(key, ink, lo, hi) {
+  const stops = FIELDS[key]?.stops ?? [[lo, 'accent', 0.12], [hi, 'accent', 0.9]];
+  const rgba = s => ink[s[1]] ? [...ink[s[1]], s[2] * 255] : [1, 3, 5, 7].map(k => k < s[1].length ? parseInt(s[1].slice(k, k + 2), 16) : 255);
+  const cols = stops.map(rgba), lut = new Uint8ClampedArray(1024), n = stops.length - 1;
+  for (let e = 0; e < 256; e++) {
+    const t = e / 255 * n, k = Math.min(Math.floor(t), n - 1), p = t - k;
+    for (let c = 0; c < 4; c++) lut[e * 4 + c] = cols[k][c] + (cols[k + 1][c] - cols[k][c]) * p;
+  }
+  const vs = stops.map(s => s[0]);
+  const pos = v => {
+    if (!(v === v)) return -1;
+    if (v <= vs[0]) return 0;
+    if (v >= vs[n]) return 255;
+    let k = 0;
+    while (v > vs[k + 1]) k++;
+    return Math.round((k + (v - vs[k]) / (vs[k + 1] - vs[k] || 1)) / n * 255);
+  };
+  return { lut, pos };
+}
+
 const bounds = pts => pts.reduce((b, p) => [Math.min(b[0], p[0]), Math.min(b[1], p[1]), Math.max(b[2], p[0]), Math.max(b[3], p[1])],
   [Infinity, Infinity, -Infinity, -Infinity]);
 const union = list => list.reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]);
@@ -466,28 +620,32 @@ export function worldMap(data, o = {}) {
   const glows = svg('g', { class: 'glows', filter: `url(#${id}-blur)` }), arcs = svg('g'), dots = svg('g', { class: 'dots' });
   const hovS = svg('g', { class: 'hov' });
   const plot = svg('svg', { class: 'plot', role: 'img' });
-  world.append(land, hovW);
-  plot.append(defs, world, glows, arcs, dots, hovS);
+  const fimg = svg('image', { preserveAspectRatio: 'none', style: 'display: none' }), mark = svg('g', { style: 'pointer-events: none' }); // a field's colors; its place
+  world.append(fimg, land, hovW);
+  plot.append(defs, world, glows, arcs, dots, mark, hovS);
+  const flow2 = h('canvas', { style: 'position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none' }); // a field's particles
   const tip = h('div', { class: 'ui-tip', hidden: true, 'aria-live': 'polite' });
   const note = h('div', { class: 'note', hidden: true }, 'Simplified map: add world.json for country borders');
   const tools = !fixed && h('div', { class: 'tools' },
     button('', () => zoomAt(1.6, W / 2, H / 2, true), { icon: 'plus', title: 'Zoom in', small: true }),
     button('', () => zoomAt(1 / 1.6, W / 2, H / 2, true), { icon: 'minus', title: 'Zoom out', small: true }),
-    button('', () => go(start()), { icon: 'home', title: o.view ?? one ? 'Back to the start' : 'Whole world', small: true }));
+    button('', () => (moved = false, go(start())), { icon: 'home', title: o.view ?? one ? 'Back to the start' : 'Whole world', small: true }));
   const box = h('div', { class: 'box' + (fixed ? ' static' : ''), tabIndex: 0, style: o.height ? null : `aspect-ratio: ${((X1 - X0) / (Y1 - Y0)).toFixed(3)}` },
-    plot, tip, tools || '', note);
+    plot, flow2, tip, tools || '', note);
   if (o.height) _.tall(box, o.height, 300);
   const keys = h('div', { class: 'ui-legend', hidden: true });
-  const el = h('div', { class: 'ui-map' }, box, keys);
+  const probe = h('i', { hidden: true }); // reads the theme's colors for the canvases
+  const el = h('div', { class: 'ui-map' }, box, keys, probe);
 
   let S = null, mode = 'regions', R = [], P = [], L = [], vals = new Map(), labels = new Map(), parts = new Map(), links = o.links || [];
-  let lo = 0, hi = 1, total = 0, order = [], cur = null, shownAt = [], first = o.view ?? one, mouse = null;
-  let W = 0, H = 0, f = 1, view = null, goal = null, anim = 0;
+  let lo = 0, hi = 1, over = false, total = 0, order = [], cur = null, shownAt = [], first = o.view ?? one, mouse = null;
+  let W = 0, H = 0, f = 1, view = null, goal = null, anim = 0, moved = false; // moved: the viewer zoomed or dragged it
   const hits = new WeakMap(); // region and link elements → their item
 
   // ---- view: the projected point at the middle and the zoom (1 shows the whole world)
   const home = () => ({ x: 0, y: (Y0 + Y1) / 2, k: 1 });
-  const start = () => target(o.view ?? one) || home();
+  const start = () => target(o.view ?? one ?? (G && !G.round ? 'field' : null)) || home();
+  const opening = () => target(first ?? (G && !G.round ? 'field' : null)) || home();
   const fix = v => {
     const k = clamp(v.k, 1, MAXK), hw = W / 2 / (f * k), hh = H / 2 / (f * k);
     return { k, x: 2 * hw >= X1 - X0 ? 0 : clamp(v.x, X0 + hw, X1 - hw), y: 2 * hh >= Y1 - Y0 ? (Y0 + Y1) / 2 : clamp(v.y, Y0 + hh, Y1 - hh) };
@@ -505,7 +663,11 @@ export function worldMap(data, o = {}) {
   };
   // target is the view showing a continent, a country (its land near the center, so not French Guiana for France) or a box.
   const target = t => {
-    if (t == null || t === 'world') return home();
+    if (t === 'field' && G?.box) { // a field's region, filling the box
+      const [x0, y0, x1, y1] = G.box;
+      return fix({ x: (x0 + x1) / 2, y: (y0 + y1) / 2, k: Math.max(W / ((x1 - x0) * f), H / ((y1 - y0) * f)) });
+    }
+    if (t == null || t === 'world' || t === 'field') return home();
     if (Array.isArray(t)) return fitXY(boxXY(t.map(Number)));
     if (typeof t === 'object') {
       const [x, y] = project(+t.lon || 0, +t.lat || 0);
@@ -543,12 +705,14 @@ export function worldMap(data, o = {}) {
     if (!b) return;
     const k = clamp(b.k * fac, 1, MAXK), d = 1 / (f * b.k) - 1 / (f * k);
     const v = fix({ k, x: b.x + (x - W / 2) * d, y: b.y + (y - H / 2) * d });
+    moved = true;
     if (smooth) return go(v, 260);
     cancelAnimationFrame(anim);
     view = goal = v;
     place();
   };
   el.zoomTo = t => {
+    moved = !!view;
     if (!view) first = t;
     else (t = target(t)) && go(t);
     return el;
@@ -580,6 +744,11 @@ export function worldMap(data, o = {}) {
       set(l.ends[0], { cx: a[0], cy: a[1] });
       set(l.ends[1], { cx: b[0], cy: b[1] });
     }
+    if (G?.g.place && Number.isFinite(+G.g.place.lat) && Number.isFinite(+G.g.place.lon)) {
+      const [x, y] = screen(project(+G.g.place.lon, +G.g.place.lat));
+      mark.setAttribute('transform', `translate(${x.toFixed(1)} ${y.toFixed(1)})`);
+    }
+    if (still()) drawLater();
     if (cur) box.matches(':focus-visible') ? show(cur) : show(null);
   };
 
@@ -599,7 +768,7 @@ export function worldMap(data, o = {}) {
 
   // ---- data
   const isPt = x => x && typeof x === 'object' && (x.lat != null && x.lon != null || x.at != null);
-  const ident = n => n.kind === 'region' ? n.r.key : n.kind + JSON.stringify(['label', 'lat', 'lon', 'at', 'from', 'to'].map(k => n.src[k]));
+  const ident = n => n.kind === 'region' ? n.r.key : n.kind === 'field' ? 'field' : n.kind + JSON.stringify(['label', 'lat', 'lon', 'at', 'from', 'to'].map(k => n.src[k]));
   const build = () => {
     if (!S) return;
     const was = cur && ident(cur);
@@ -663,7 +832,7 @@ export function worldMap(data, o = {}) {
       hits.set(hit, l);
     }
     order = (mode === 'points' ? [...P] : R.filter(it => it.value != null)).sort((a, b) => (b.value || 0) - (a.value || 0));
-    legend(fin.some(v => v > hi));
+    legend(over = fin.some(v => v > hi));
     const name = it => it.kind === 'region' ? labels.get(it.r.key) ?? it.r.name : it.label ?? '';
     const top = order.slice(0, 5).map(it => `${name(it)} ${fv(it.value)}`).join(', ') || 'no data yet';
     plot.setAttribute('aria-label', `${o.label ?? 'World map'}: ${top}` + (L.length ? `; ${L.length} links` : ''));
@@ -685,9 +854,271 @@ export function worldMap(data, o = {}) {
       for (const [c, t] of tones) {
         items.push(h('span', { class: 'lns' }, h('i', { style: `--c: ${c}` }), (tones.size > 1 && t) || names.links || 'Links'));
       }
+      if (G && flo === flo) { // the field's colors over the values it has now
+        const stops = Array.from({ length: 7 }, (_, k) => rgba(flo + (fhi - flo) * k / 6)).join(', ');
+        items.push(h('span', { class: 'scale' }, h('b', {}, FIELDS[layer]?.name ?? layer), ff(flo, false),
+          h('i', { style: `background: linear-gradient(90deg, ${stops})` }), ff(fhi)));
+      } else if (G && view) items.push(h('span', {}, `No ${(FIELDS[layer]?.name ?? layer ?? 'values').toLowerCase()} in this area`)); // waves inland
     }
+    if (G?.times.length > 1) items.push(when);
     keys.replaceChildren(...items);
     keys.hidden = !items.length;
+  };
+
+  // ---- weather fields (o.field, a grid as readGrid reads it): one of its values (o.layer) as smooth colors under the
+  // borders, the wind moving over it as particles (on the waves layer, the waves), and a slider through its hours.
+  let G = null, layer = o.layer, hour = 0, ink = null, pal = null, conv = v => v, flo = NaN, fhi = NaN;
+  const FW = 720; // the colors' width in pixels, whatever the map's size: the grid is far coarser
+  const fcan = document.createElement('canvas'), dot = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+  const slide = h('input', { type: 'range', min: 0, step: 1, value: 0, 'aria-label': 'Hour shown' }), at0 = h('output');
+  const when = h('span', { class: 'ui-slider', style: 'flex: 1 1 180px' }, slide, at0);
+  const unitOf = k => String(G?.g.units?.[k] ?? (k === layer ? o.unit ?? '' : ''));
+  const ff = (v, unit = true) => format(v, { unit: unit ? unitOf(layer) : '', digits: FIELDS[layer]?.digits ?? o.digits });
+  const inkOf = v => { // a CSS color as [r, g, b], resolved where the map is
+    probe.style.color = v;
+    dot.clearRect(0, 0, 1, 1);
+    dot.fillStyle = '#000';
+    dot.fillStyle = getComputedStyle(probe).color;
+    dot.fillRect(0, 0, 1, 1);
+    return [...dot.getImageData(0, 0, 1, 1).data.slice(0, 3)];
+  };
+  const rgba = v => {
+    const e = pal.pos(conv(v)) * 4, c = pal.lut;
+    return `rgb(${c[e]} ${c[e + 1]} ${c[e + 2]} / ${(c[e + 3] / 255).toFixed(2)})`;
+  };
+  const stamp = i => {
+    const t = +G.times[i] * 1000;
+    return i === 0 && t <= Date.now() ? 'Now' : new Date(t).toLocaleString(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+  };
+  slide.addEventListener('input', () => {
+    hour = +slide.value;
+    refresh();
+  });
+
+  // setField reads a new grid, keeping the hour picked if it has it.
+  const setField = g => {
+    const t = hour > 0 ? G?.times[hour] : null;
+    G = readGrid(g);
+    if (!G) return;
+    hour = Math.max(0, G.times.indexOf(t));
+    const lats = [G.lat0, G.lat0 + G.dlat * (G.ny - 1)], n = Math.max(...lats), s = Math.min(...lats);
+    G.box = G.round ? [X0, project(0, n)[1], X1, project(0, s)[1]] : boxXY([G.lon0, s, G.lon0 + G.dlon * (G.nx - 1), n]);
+    G.box[0] = Math.max(G.box[0], X0); // shortcut: a region across the date line shows its side of it; draw the rest at the other edge if one's needed
+    G.box[2] = Math.min(G.box[2], X1);
+    slide.max = G.times.length - 1;
+    slide.value = hour;
+    if (tools) tools.lastChild.title = tools.lastChild.ariaLabel = o.view ?? one ?? !G.round ? 'Back to the start' : 'Whole world'; // ⌂ goes back to a region's grid
+  };
+
+  // paintField draws the layer's colors into an image the land's transform carries, so zooming and dragging cost
+  // nothing; pressure gets its isobars, every 4 hPa.
+  const paintField = () => {
+    const a = G && G.vals(layer, hour);
+    fimg.style.display = a ? '' : 'none';
+    flo = fhi = NaN;
+    if (!a) return;
+    let lo = Infinity, hi = -Infinity;
+    for (const v of a) if (v === v) [lo, hi] = [Math.min(lo, v), Math.max(hi, v)];
+    if (lo > hi) return;
+    [flo, fhi] = [lo, hi];
+    conv = FIELDS[layer] && TO[unitOf(layer)] || (v => v);
+    pal = palette(layer, ink, lo, hi);
+    const [x0, y0, x1, y1] = G.box, cw = FW, ch = clamp(Math.round(FW * (y1 - y0) / (x1 - x0)), 2, FW), step = FIELDS[layer]?.lines;
+    [fcan.width, fcan.height] = [cw, ch];
+    const ctx = fcan.getContext('2d'), img = ctx.createImageData(cw, ch), px = img.data, lut = pal.lut, above = new Float32Array(cw).fill(NaN);
+    for (let r = 0; r < ch; r++) {
+      const t = theta(y0 + (r + 0.5) / ch * (y1 - y0)), lat = latOf(t), k = lonPer(t);
+      let left = NaN;
+      for (let c = 0; c < cw; c++) {
+        const lon = (x0 + (c + 0.5) / cw * (x1 - x0)) * k, v = Math.abs(lon) <= 180 ? cubic(G, a, lon, lat) : NaN, e = pal.pos(conv(v)) * 4, q = (r * cw + c) * 4;
+        if (e < 0) {
+          left = above[c] = NaN;
+          continue;
+        }
+        px[q] = lut[e];
+        px[q + 1] = lut[e + 1];
+        px[q + 2] = lut[e + 2];
+        px[q + 3] = lut[e + 3];
+        if (!step) continue;
+        const b = Math.floor(v / step);
+        if (b !== left && left === left || b !== above[c] && above[c] === above[c]) { // a line between bands
+          for (let j = 0; j < 3; j++) px[q + j] += (ink.text[j] - px[q + j]) * 0.7; // stronger than the borders, to tell them apart
+          px[q + 3] = 255;
+        }
+        left = above[c] = b;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    fimg.setAttribute('href', fcan.toDataURL());
+    for (const [k, v] of [['x', x0], ['y', y0], ['width', x1 - x0], ['height', y1 - y0]]) fimg.setAttribute(k, v.toFixed(4));
+    fimg.style.opacity = FIELDS[layer]?.alpha ? 1 : 0.86;
+  };
+
+  // The particles: where each is (lon, lat), how long it has left, and its trail, the last TRAIL places it was in
+  // projected units (so moving the view leaves it where it was on the map). Typed arrays, so a frame allocates
+  // nothing.
+  const MAXP = 1600, TRAIL = 16;
+  const pLon = new Float32Array(MAXP), pLat = new Float32Array(MAXP), pAge = new Float32Array(MAXP);
+  const TX = new Float32Array(MAXP * TRAIL), TY = new Float32Array(MAXP * TRAIL);
+  let nP = 0, U = null, V = null, head = 0, raf = 0, lastT = 0, onScreen = false, stillQ = 0, wctx = null;
+
+  // vectors are the wind's (or the waves') parts east and north, in m/s, at each point for the hour shown. Waves
+  // move by their period: longer swells run faster.
+  const vectors = () => {
+    U = V = null;
+    const waves = layer === 'wave', sp = G && o.particles !== false && G.vals(waves ? 'wavePeriod' : 'wind', hour), dir = sp && G.vals(waves ? 'waveDir' : 'windDir', hour);
+    if (!dir) return;
+    const k = waves ? v => v * 0.8 : TO[unitOf('wind')] || (v => v);
+    U = new Float32Array(sp.length);
+    V = new Float32Array(sp.length);
+    for (let i = 0; i < sp.length; i++) { // the direction is where it comes from
+      U[i] = -k(sp[i]) * Math.sin(dir[i] * D);
+      V[i] = -k(sp[i]) * Math.cos(dir[i] * D);
+    }
+  };
+  // inField says whether a projected point is where the colors are, so particles and the readout stay there too.
+  const inField = (x, y) => x >= G.box[0] && x <= G.box[2] && y >= G.box[1] && y <= G.box[3];
+  // onLand says whether a projected point is on land, from the borders drawn once into a mask, so the waves'
+  // particles stay at sea though the grid is coarser than the coasts.
+  let landA = null, landK = 0, landY = 0, landW = 1024, landH = 0;
+  const onLand = (x, y) => {
+    if (!landA && S) {
+      const yA = project(0, 90)[1], c = document.createElement('canvas'), ctx = c.getContext('2d', { willReadFrequently: true });
+      [landK, landY] = [landW / (X1 - X0), yA];
+      [c.width, c.height] = [landW, landH = Math.ceil((project(0, -90)[1] - yA) * landK)];
+      ctx.setTransform(landK, 0, 0, landK, -X0 * landK, -yA * landK);
+      ctx.fill(new Path2D(S.regions.map(r => r.d).join('')), 'evenodd');
+      landA = ctx.getImageData(0, 0, landW, landH).data.filter((_, k) => k % 4 === 3);
+    }
+    const i = Math.floor((x - X0) * landK), j = Math.floor((y - landY) * landK);
+    return !!landA && i >= 0 && j >= 0 && i < landW && j < landH && landA[j * landW + i] > 127;
+  };
+  // spawn puts particle i somewhere in view with a wind (or at sea with waves), false when a few tries find none.
+  const spawn = i => {
+    const s = f * view.k;
+    for (let n = 0; n < 6; n++) {
+      const x = view.x + (Math.random() - 0.5) * W / s, y = view.y + (Math.random() - 0.5) * H / s;
+      if (!inField(x, y) || !unprojLL(x, y) || layer === 'wave' && onLand(x, y)) continue;
+      const u = bilinear(G, U, LL[0], LL[1]);
+      if (u !== u) continue;
+      pLon[i] = LL[0];
+      pLat[i] = LL[1];
+      pAge[i] = 30 + Math.random() * 70;
+      for (let k = 0; k < TRAIL; k++) TX[i * TRAIL + k] = TY[i * TRAIL + k] = NaN;
+      TX[i * TRAIL + head] = x;
+      TY[i * TRAIL + head] = y;
+      return true;
+    }
+    pAge[i] = 0;
+    return false;
+  };
+  // advance moves every particle one step of px pixels per m/s, as the view is now.
+  const advance = px => {
+    const s = f * view.k, deg = px / (s * 115 * D), next = (head + 1) % TRAIL, sea = layer === 'wave'; // 115: projected units per radian, about
+    for (let i = 0; i < nP; i++) {
+      const at = i * TRAIL;
+      if (pAge[i]-- <= 0 && !spawn(i)) {
+        TX[at + next] = NaN;
+        continue;
+      }
+      const lon = pLon[i], lat = pLat[i], u = bilinear(G, U, lon, lat), v = bilinear(G, V, lon, lat);
+      let nlon = lon + u * deg / Math.max(0.15, Math.cos(lat * D)), nlat = Math.max(-89, Math.min(89, lat + v * deg));
+      if (nlon > 180 || nlon < -180) nlon -= Math.sign(nlon) * 360;
+      projXY(nlon, nlat);
+      const x = W / 2 + (PXY[0] - view.x) * s, y = H / 2 + (PXY[1] - view.y) * s;
+      if (!(u === u && v === v) || x < -10 || y < -10 || x > W + 10 || y > H + 10 || !inField(PXY[0], PXY[1]) || sea && onLand(PXY[0], PXY[1])) pAge[i] = 0; // gone: a new one next step
+      if (Math.abs(nlon - lon) > 180) TX[at + head] = NaN; // round the back of the world: no line across it
+      pLon[i] = nlon;
+      pLat[i] = nlat;
+      TX[at + next] = PXY[0];
+      TY[at + next] = PXY[1];
+    }
+    head = next;
+  };
+  // drawTrails draws every trail, older parts fainter, in the theme's text color.
+  const ALPHAS = [0.18, 0.4, 0.7, 0.95];
+  const drawTrails = () => {
+    if (!wctx) return;
+    wctx.clearRect(0, 0, W, H);
+    if (!U) return;
+    wctx.strokeStyle = ink.css; // set each time: resizing the canvas forgets it
+    wctx.lineWidth = 1;
+    const s = f * view.k, ox = W / 2 - view.x * s, oy = H / 2 - view.y * s, per = (TRAIL - 1) / ALPHAS.length;
+    for (let g = 0; g < ALPHAS.length; g++) {
+      wctx.beginPath();
+      for (let i = 0; i < nP; i++) {
+        const at = i * TRAIL;
+        for (let k = Math.ceil(g * per); k < (g + 1) * per; k++) { // k steps from the oldest
+          const a = at + (head + 1 + k) % TRAIL, b = at + (head + 2 + k) % TRAIL;
+          if (TX[a] === TX[a] && TX[b] === TX[b]) {
+            wctx.moveTo(ox + TX[a] * s, oy + TY[a] * s);
+            wctx.lineTo(ox + TX[b] * s, oy + TY[b] * s);
+          }
+        }
+      }
+      wctx.globalAlpha = ALPHAS[g];
+      wctx.stroke();
+    }
+  };
+  // seed scatters the particles over the view, as many as its size calls for.
+  const seed = () => {
+    nP = U && W ? Math.min(MAXP, Math.round(W * H / 420)) : 0;
+    for (let i = 0; i < nP; i++) spawn(i);
+  };
+  // stillPicture is the particles' trails at one moment, for those who asked for less motion: drawn again as the
+  // view or the data changes.
+  const stillPicture = () => {
+    seed();
+    for (let i = 0; i < TRAIL; i++) advance(0.3);
+    drawTrails();
+  };
+  const drawLater = () => stillQ ||= requestAnimationFrame(() => (stillQ = 0, view && stillPicture()));
+  const frame = now => {
+    raf = 0;
+    if (!el.isConnected || !onScreen || !U || CALM.matches) return;
+    raf = requestAnimationFrame(frame);
+    if (now - lastT < 33) return; // about 30 a second is smooth enough, at half the work
+    lastT = now;
+    advance(0.2);
+    drawTrails();
+  };
+  const animate = () => {
+    if (!view || !U) return void drawTrails();
+    if (still()) return drawLater();
+    if (!raf && onScreen) raf = requestAnimationFrame(frame);
+  };
+  new IntersectionObserver(([e]) => (onScreen = e.isIntersecting) && animate()).observe(box); // stops off screen; a hidden tab gets no frames
+
+  // refresh draws the field again: its colors, the land over them, its particles, its legend and readout.
+  const refresh = () => {
+    if (!view) return;
+    ink = { text: inkOf('var(--text)'), accent: inkOf('var(--accent)') };
+    ink.css = `rgb(${ink.text.join(' ')})`;
+    wctx ||= flow2.getContext('2d');
+    paintField();
+    // Borders over the colors; on the waves layer the land hides them, as the sea has the waves. See-through colors
+    // (rain, clouds) go over the land instead, so where there's none the map still shows land and sea.
+    const thin = FIELDS[layer]?.alpha;
+    world.insertBefore(fimg, thin ? hovW : land);
+    for (const it of R) {
+      it.path.style.fill = !G || thin ? '' : layer === 'wave' ? 'color-mix(in srgb, var(--text) 10%, var(--panel))' : 'transparent';
+      it.path.style.stroke = G ? 'color-mix(in srgb, var(--text) 42%, transparent)' : '';
+    }
+    mark.replaceChildren();
+    const p = G?.g.place;
+    if (p && Number.isFinite(+p.lat) && Number.isFinite(+p.lon)) {
+      mark.append(svg('circle', { r: 3.5, style: 'fill: var(--text); stroke: var(--panel); stroke-width: 1.5' }),
+        svg('text', { x: 7, y: 4, style: 'font-size: 11px; font-weight: 600; fill: var(--text); stroke: var(--panel); stroke-width: 3px; paint-order: stroke' }));
+      mark.lastChild.textContent = p.name ?? '';
+    }
+    at0.textContent = G?.times.length ? stamp(hour) : '';
+    vectors();
+    seed();
+    legend(over);
+    plot.setAttribute('aria-label', `${o.label ?? 'Weather map'}` + (flo === flo ? `: ${FIELDS[layer]?.name ?? layer} ${ff(flo, false)} to ${ff(fhi)}` : '')
+      + (G?.times.length ? `, ${stamp(hour)}` : ''));
+    place();
+    animate();
   };
 
   // ---- hover, keyboard and clicks
@@ -708,6 +1139,17 @@ export function worldMap(data, o = {}) {
       lines = v == null ? [[null, null, 'No data']] : [[it.path.style.getPropertyValue('--c'), fv(v), total > 0 && pct(v)],
         ...(parts.get(it.r.key) || []).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([n, pv]) => [null, fv(pv), n])];
       if (x == null) [x, y] = screen(it.r.mid);
+    } else if (it.kind === 'field') {
+      const { lon, lat } = it, v = cubic(G, G.vals(layer, hour), lon, lat), name = FIELDS[layer]?.name ?? layer;
+      cell(G, lon, lat);
+      const near = k => G.vals(k, hour)?.[Math.round(CELL[0]) * G.nx + colAt(G, Math.round(CELL[1]))] ?? NaN; // directions aren't averaged
+      const from = k => { const d = near(k); return d === d ? ' from ' + ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][Math.round(d / 45) & 7] : ''; };
+      const ws = bilinear(G, G.vals('wind', hour), lon, lat), wp = near('wavePeriod');
+      title = `${Math.abs(lat).toFixed(1)}°${lat < 0 ? 'S' : 'N'}, ${Math.abs(lon).toFixed(1)}°${lon < 0 ? 'W' : 'E'} · ${stamp(hour)}`;
+      lines = [v === v ? [rgba(v), ff(v), name + (layer === 'wind' ? from('windDir') : layer === 'wave' ? from('waveDir') : '')] : [null, null, 'No ' + name.toLowerCase()]];
+      if (ws === ws && layer !== 'wind') lines.push([null, format(ws, { unit: unitOf('wind'), digits: 0 }), 'wind' + from('windDir')]);
+      if (layer === 'wave' && wp === wp) lines.push([null, format(wp, { unit: unitOf('wavePeriod'), digits: 0 }), 'between waves']);
+      [x, y] = shownAt.length && x == null ? shownAt : [x, y];
     } else if (it.kind === 'point') {
       hovS.append(svg('circle', { class: 'ring', cx: it.sx, cy: it.sy, r: 6 }));
       title = it.label;
@@ -740,9 +1182,14 @@ export function worldMap(data, o = {}) {
       if (d < Math.max(10, p.r * 0.7) && d < bd) [best, bd] = [p, d];
     }
     const it = best || hits.get(document.elementFromPoint(e.clientX, e.clientY));
+    if (G && (!it || it.kind === 'region')) { // over a field, the weather there
+      const s = f * view.k, px = view.x + (x - W / 2) / s, py = view.y + (y - H / 2) / s, ll = inField(px, py) && unproject(px, py);
+      return ll && cell(G, ll[0], ll[1]) ? { kind: 'field', lon: ll[0], lat: ll[1] } : null;
+    }
     return it && !(it.kind === 'region' && mode === 'points') ? it : null; // in points mode the land is only a backdrop
   };
   const out = it => it.kind === 'region' ? { kind: 'region', id: it.r.key, name: labels.get(it.r.key) ?? it.r.name, value: it.value }
+    : it.kind === 'field' ? { kind: 'field', lat: it.lat, lon: it.lon, value: cubic(G, G.vals(layer, hour), it.lon, it.lat) }
     : { ...it.src, kind: it.kind };
 
   // One pointer drags the map; two pinch it. Either way the map point under the pointers' middle stays under it.
@@ -768,6 +1215,7 @@ export function worldMap(data, o = {}) {
     const wx = view.x + (m0[0] - W / 2) / (f * view.k), wy = view.y + (m0[1] - H / 2) / (f * view.k);
     cancelAnimationFrame(anim);
     view = goal = fix({ k, x: wx - (m1[0] - W / 2) / (f * k), y: wy - (m1[1] - H / 2) / (f * k) });
+    moved = true;
     place();
   });
   const up = e => {
@@ -797,7 +1245,7 @@ export function worldMap(data, o = {}) {
     else if ((e.key === 'Home' || e.key === 'End') && n) show(order[e.key === 'Home' ? 0 : n - 1]);
     else if ((e.key === '+' || e.key === '=') && !fixed) zoomAt(1.6, W / 2, H / 2, true);
     else if (e.key === '-' && !fixed) zoomAt(1 / 1.6, W / 2, H / 2, true);
-    else if (e.key === '0' && !fixed) go(start());
+    else if (e.key === '0' && !fixed) moved = false, go(start());
     else if ((e.key === 'Enter' || e.key === ' ') && cur) o.onclick?.(out(cur));
     else if (e.key === 'Escape' && cur) show(null);
     else return;
@@ -815,14 +1263,17 @@ export function worldMap(data, o = {}) {
     [W, H] = [w, hh];
     f = Math.min(W / (X1 - X0), H / (Y1 - Y0));
     set(blur, { x: -40, y: -40, width: W + 80, height: H + 80 });
-    if (view) view = goal = fix(view);
+    if (view) view = goal = moved ? fix(view) : opening(); // until the viewer moves it, it keeps showing what it opened on
+    [flow2.width, flow2.height] = [W, H];
     ready();
+    if (G && view) seed(), animate();
   }).observe(box);
   // ready shows the first view once both the size and the shapes are known.
   const ready = () => {
     if (!S || !W) return;
-    if (!view) view = goal = target(first) || home();
-    place();
+    if (view) return place();
+    view = goal = opening();
+    G ? refresh() : place();
   };
   loadShapes(o.shapes === undefined ? '/static/world.json' : o.shapes).then(s => {
     S = s;
@@ -841,14 +1292,19 @@ export function worldMap(data, o = {}) {
     ready();
   });
 
-  el.set = (d, { links: l } = {}) => {
+  el.set = (d, { links: l, field, layer: k } = {}) => {
     data = d;
     if (l !== undefined) links = l || [];
+    if (k !== undefined) layer = o.layer = k;
+    const had = !!G;
+    if (field !== undefined) setField(o.field = field);
     const list = Array.isArray(d) ? d : [];
     mode = list.some(isPt) ? 'points' : 'regions';
     build();
+    if (G && !had && view && !moved) go(opening()); // a region's field arrived after the map opened
+    if (G || had) refresh();
     return el;
   };
   Object.defineProperty(el, 'mode', { get: () => mode });
-  return el.set(data);
+  return el.set(data, { field: o.field });
 }

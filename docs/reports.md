@@ -19,7 +19,8 @@ others. UniDash draws them itself, without a browser, so a Raspberry Pi can send
 - **Dashboard**, its **time range** (the dashboard's own, or the last hour, day, 7 or 30 days, up to the moment it
   runs) and its **variables** (`host=desk`, `|` between several values; left out, their defaults).
 - **Files**: a **PDF** (A4 or Letter, upright or landscape) and/or a **PNG** (1200 pixels wide unless you say).
-  **Colors**: the dashboard's own, or a preset; *Daylight* prints well.
+  **Colors**: the dashboard's own, or one of the [themes that come with UniDash](themes.md#using-themes) by name;
+  *Daylight* prints well. Reports draw a theme's colors, cards and corners, not its fonts or wallpaper.
 - **When**: only by hand, or daily, weekly (a day) or monthly (a day from 1 to 28, or the last), at a time of day in
   a time zone. A report can be paused.
 - **Send**: through a notify source, to its default channels or the ones you name, with a message. Without one, the
@@ -46,11 +47,12 @@ widget never splits between two pages (one taller than a page is cut at its bott
   isn't in reports.
 - **Module widgets** are drawn from their module's layout (see [Making modules](modules.md#layouts)), as on
   dashboards but without its buttons and inputs: the same elements as the widgets use (bars, gauges, stats, charts,
-  tables, lists, logs, maps…), filled with the feed's latest message, kept messages and history for the range. A module without one shows its latest message as a
-  table, a log module its lines.
+  tables, lists, logs, maps…), filled with the feed's latest message, kept messages and history for the range. A
+  logs element shows the log store's lines and counts for the range, as on the dashboard. A module without one shows
+  its latest message as a table, a log module its lines.
 
 The data is the same a snapshot takes: each feed's kept messages, its history for the range, each query panel's
-answer and the annotations, as the report's owner gets them.
+answer, its log cards' lines and counts from the log store, and the annotations, as the report's owner gets them.
 
 ### Fonts and scripts
 

@@ -333,7 +333,7 @@ func (s *Server) provItem(p *provisioner, kind, rel string, raw []byte, f *provF
 				return fmt.Errorf("source %s, setting %s: %w", x.Name, k, err)
 			}
 		}
-		set, err := checkSettings(&m.Manifest, x.Settings, nil, "server")
+		set, err := checkSettings(&m.Manifest, x.Settings, movedOf(&m.Manifest, x.Settings), "server") // the module moves a list given the old way
 		if err != nil {
 			return fmt.Errorf("source %s: %w", x.Name, err)
 		}

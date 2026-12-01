@@ -28,6 +28,8 @@ func dockerTS(sec int) string {
 	return time.Unix(1_800_000_000+int64(sec), 1).UTC().Format(time.RFC3339Nano)
 }
 
+func podTS(sec int) string { return time.Unix(1_800_000_000+int64(sec), 0).UTC().Format(time.RFC3339) }
+
 func dockerFrame(stream byte, s string) []byte {
 	b := make([]byte, 8, 8+len(s))
 	b[0] = stream
@@ -55,6 +57,9 @@ func (f *fakeDocker) handler() http.Handler {
 				dockerFrame(1, dockerTS(5)+" a\n"+dockerTS(6)+" b\n")...)},
 		"bbb": {"/tty", config{"alpine", true, nil}, []byte(dockerTS(1) + " hello tty\r\n" + dockerTS(2) + " world\r\n")},
 		"ccc": {"/later", config{"busybox", false, nil}, dockerFrame(1, dockerTS(7)+" started\n")},
+		// Podman writes its times in whole seconds, and podman-compose labels of its own
+		"ppp": {"/pod", config{"redis", false, map[string]string{"io.podman.compose.project": "cache", "io.podman.compose.service": "redis"}},
+			dockerFrame(1, podTS(1)+" before\n"+podTS(2)+" same second, sent\n"+podTS(2)+" same second, new\n"+podTS(3)+" after\n")},
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /containers/json", func(w http.ResponseWriter, r *http.Request) {
@@ -123,14 +128,14 @@ func TestDockerLogs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fake := &fakeDocker{running: map[string]bool{"aaa": true, "bbb": true}, since: map[string]string{}, events: make(chan string)}
+	fake := &fakeDocker{running: map[string]bool{"aaa": true, "bbb": true, "ppp": true}, since: map[string]string{}, events: make(chan string)}
 	srv := httptest.NewUnstartedServer(fake.handler())
 	srv.Listener = l
 	srv.Start()
 	defer srv.Close()
 
 	// aaa's first line was sent before a restart; ddd is gone and forgotten.
-	os.WriteFile(filepath.Join(dir, "containers.json"), []byte(`{"aaa":"`+dockerTS(1)+`","ddd":"`+dockerTS(1)+`"}`), 0o600)
+	os.WriteFile(filepath.Join(dir, "containers.json"), []byte(`{"aaa":"`+dockerTS(1)+`","ddd":"`+dockerTS(1)+`","ppp":"`+podTS(2)+`"}`), 0o600)
 	d := newDockerTail(sock, dir, time.Unix(1_700_000_000, 5))
 	d.retry = 50 * time.Millisecond
 	out := &syncBuf{}
@@ -139,9 +144,9 @@ func TestDockerLogs(t *testing.T) {
 	go func() { d.run(ctx, out); close(done) }()
 	defer func() { cancel(); <-done }()
 
-	waitEntries(t, out, 6)
+	waitEntries(t, out, 9)
 	fake.events <- "ccc"
-	waitEntries(t, out, 7)
+	waitEntries(t, out, 10)
 	got := map[string]sourceEntry{}
 	for _, e := range tailEntries(t, out) {
 		got[e.Line] = e
@@ -157,6 +162,13 @@ func TestDockerLogs(t *testing.T) {
 		"hello tty": {dockerTS(1), `{"container":"tty","image":"alpine","stream":"stdout"}`},
 		"world":     {dockerTS(2), ""},
 		"started":   {dockerTS(7), `{"container":"later","image":"busybox","stream":"stdout"}`},
+		// the second it stopped in is sent again, for the log store to keep once: a line of it may not have been sent
+		"same second, sent": {podTS(2), `{"compose_project":"cache","compose_service":"redis","container":"pod","image":"redis","stream":"stdout"}`},
+		"same second, new":  {podTS(2), ""},
+		"after":             {podTS(3), ""},
+	}
+	if _, ok := got["before"]; ok {
+		t.Error("a line from before the second it stopped in was sent again")
 	}
 	for line, w := range want {
 		e, ok := got[line]
@@ -176,7 +188,7 @@ func TestDockerLogs(t *testing.T) {
 	b, _ := os.ReadFile(filepath.Join(dir, "containers.json"))
 	var last map[string]string
 	json.Unmarshal(b, &last)
-	if len(last) != 3 || last["aaa"] != dockerTS(6) || last["bbb"] != dockerTS(2) || last["ccc"] != dockerTS(7) {
+	if len(last) != 4 || last["aaa"] != dockerTS(6) || last["bbb"] != dockerTS(2) || last["ccc"] != dockerTS(7) || last["ppp"] != podTS(3) {
 		t.Errorf("containers.json is %s", b)
 	}
 }

@@ -154,7 +154,8 @@ The same module can run in two places:
   under a name you choose (`server/weather`). One module can be added several times, like two weather sources for two
   cities.
 - **On an agent**: every agent with the module installed runs it once (`desk/system`). Its settings are under
-  *Server settings → Agents → Configure*.
+  *Server settings → Agents → Configure*. The agent starts its modules once it has reached the server, so their
+  feeds and records are there when they start, or, when it can't reach it, with the settings it saved last.
 
 Each running copy is a **feed**: `server/<source>` or `<agent>/<module>`. `*/<module>` is every machine's copy
 merged, for widgets like the logs that show all machines together.
@@ -162,7 +163,13 @@ merged, for widgets like the logs that show all machines together.
 What happens to a message:
 
 1. `run` prints a line of JSON.
-2. The agent (or the server, for a server source) sends it to the server at once.
+2. The agent (or the server, for a server source) sends it to the server at once. While the server can't be
+   reached, an agent keeps up to 4096 messages or 16 MB in memory and sends them once it's back (past that the module
+   waits: nothing is dropped, but it can't print more until there's room). Each says how long ago it was printed, so
+   the server saves it at that time, and open widgets get it with that time as its `ts` (unless it has a `ts`, `time`
+   or `t` of its own), so charts draw it where it belongs; one older than 7 days is dropped. A server from before
+   this saves them at the time they arrive. Log, trace and profile modules' wait on disk and keep their own time (see
+   [Log modules](#log-modules)).
 3. The server keeps the last few (`keep`) for widgets that open later, saves it to the module's history table if it
    declares one, and sends it to every open dashboard with a widget for that feed.
 4. In the browser, the widget's `push(data, feed)` draws it.
@@ -213,7 +220,7 @@ ticked *May reach internal addresses* for it: the organization's admin chose whe
 the server itself (its own addresses, loopback) or link-local addresses, where clouds answer with their metadata
 and credentials (`169.254.169.254`, `fd00:ec2::254`). A module that connects to addresses from its settings must
 honour it: check every address it connects to after resolving the name (and after redirects), not the name. The
-built-in `unidash probe` and `unidash load` do (see [docs/security.md](security.md#outbound-requests)).
+built-in `unidash probe`, `unidash load` and `unidash sql` do (see [docs/security.md](security.md#outbound-requests)).
 
 ## module.json
 
@@ -274,8 +281,8 @@ are missing until the next message.
 
 **Settings**: `key` (lowercase letters, digits and `_`), `label`, `hint`, `required`, and `secret` (never sent back
 to the browser), `options` (a list to choose from; empty means the first), `role` (`server` or `agent`: only shown,
-and only passed to the script, in that place), `lines` (a box for several lines) and `independent` (for a secret:
-see below).
+and only passed to the script, in that place), `lines` (a box for several lines), `independent` (for a secret:
+see below) and `moved` (a list that moved into a [records](#records) table: see *Moving a setting into records*).
 
 A secret left blank when the source is saved keeps its saved value, but only while the other settings stay as they
 were: one may be where the secret goes (a URL next to a token), and whoever may edit the source could otherwise send
@@ -398,7 +405,10 @@ It prints what UniDash's own `/api/query` gives, times in nanoseconds: `{"kind":
 "points": [{"t": …, "v": …}]}]}`, `{"kind": "lines", "lines": [{"ts", "line", "labels"}]}`, or
 `{"kind": "table", "columns": ["name", …], "rows": [["x", …]]}` for rows with no time; or `{"error": "…"}` and a
 non-zero exit. Who may press `query` (*Server settings → Users*) is who may query that source. The prometheus, sql,
-influxdb and jsonapi modules in UniDash-Modules are examples.
+influxdb and jsonapi modules in UniDash-Modules are examples. `unidash sql` is the sql module's engine built into
+UniDash: PostgreSQL through pgx, SQLite read-only, and MySQL/MariaDB through their protocol (`src/mysqlproto.go`). The
+prometheus, influxdb, jsonapi and sql modules keep their queries as records edited with forms, and their polled values
+in a history table keyed by query name (and series), so each query charts on its own.
 
 ### Several widgets
 
@@ -489,7 +499,7 @@ Every function in `/static/ui.js` returns a plain element that follows the dashb
 | Menus and help | `menu(text, items)` (items `{ label, icon, onclick, checked, danger, disabled, items }`, `items` being a submenu, or `'-'`; no text makes a ⋯ button) · `splitButton(text, onclick, items)` · `tip(text)` (a ? button with an explanation, to put by a label: `field(['Every', tip('…')], control)`) · `tooltip(element, text)` (shown on hover and keyboard focus) |
 | Outputs | `bar(value, { label, max, unit, detail, warn, bad })` (`null` shows it busy) · `stackedBar(parts, { size, vertical, share })` (thick with `size`, standing up with `vertical`, shares in the legend) · `gauge(value, { label, max, unit, warn, bad, zones })` (a thin ring shows the levels: fine, high, critical) · `indicator(state, { shape, icon, label, pulse })` (shape `dot`, `square`, `ring`, `led`, `bar` or `icon`; state a tone, or `true`/`false`) · `badge(text, tone, { icon })` · `stat(value, { label, unit, sub, trend })` · `sparkline(values)` (and `.push(v)`) · `columns(values, { labels })` · `chart(rows, options)` (below; `annotations` marks events on time charts, `ui.annotations(from, to)` loads them) · `keyValue(object)` · `table(columns, rows, { sort, striped })` (column `type: 'check'` shows ✓ Yes and ✕ No badges, only ✓ and ✕ when the table is narrow; `type: 'badge'` a badge, `href(row)` a link; a table that still doesn't fit scrolls sideways) · `list(items)` (rows of `{ label, sub, icon, tone, value, onclick }`) · `output(text)` (read-only text with copy and open-larger buttons; `.push(line)` adds a line) · `steps(names, current, { failed, running })` (how far a process has got; `set(i)` moves it on one step after another, and `running` turns a ring around the current step) · `image(url, { caption, ratio, refresh })` (a click opens it over the page, to zoom and move around) · `carousel(elements, { auto })` (goes round, after the last comes the first) · `browser(url)` (a web page inside the widget; many public sites refuse it, devices on your network usually don't) · `spinner(label, { kind, size })` (kind `ring`, `dots`, `scan` (a dot going back and forth along a row), `spokes`) · `empty(text)` |
 | Panels | `stateTimeline(rows, { states, start, end, detail })` (states over time as colored bands, a row each: rows `{ label, points: [{ t, state }], end }`, each state lasting until the next point; `states: { online: 'good' }` gives tones or CSS colors, others take chart colors; hover shows the state, start, end and how long, and a legend lists them, or `legend: [[tone, text], …]` instead) · `statusHistory(rows, { buckets, warn, bad, colors, states })` (a grid of cells, rows by time, like uptime by day: rows `{ label, values }`, `buckets` the columns' times; numbers colored by `warn` and `bad` or a `colors` ramp, other values as states, `null` no data; `legend` as in `stateTimeline`) · `histogram(values, { buckets, min, max, marks, unit })` (values, or `{ value, weight }`, in bars of round widths, or `buckets` of them; `marks: [50, 95, 99]` draws those percentiles; bars past `warn` and `bad` take those tones) · `markdown(text, { links })` (headings, lists, code, tables, quotes and links; HTML stays text, only http, https and relative links work, `links: false` shows them as text) · `alertList(alerts, { group, empty })` (alerts `{ name, state, since, labels, value, severity }`, firing first, with how long and labels as chips; `group: 'host'` puts them under a heading per host) · `dashboardList(list, { search, starred })` (dashboards `{ slug, name, tags, starred }` linked to `/d/<slug>`, with search and tag chips, starred first; `onstar(d)` adds a star button to each, for you to save and `set()` again) |
-| Maps and graphs | `worldMap(data, { links, flow, view, zoom, highlight, detail })` (countries lit up by value, or points at `{ lat, lon }`, with animated links between countries or points; zoom with the wheel, pinch or `zoomTo('europe' \| 'IT' \| [lon0, lat0, lon1, lat1])`, or keep it static; hover shows the value and its share of the total; [options below](#world-maps)) · `sankey(links, { nodes, columns })` (flows from sources to targets) · `treemap(items, { color, other })` (parts of a whole, nested in groups, or colored by value; click a group to open it) · `network({ nodes, links }, { layout, group, onclick, onmove })` (machines or services and the links between them, with stats and flowing dots; `layout: 'tree'` hangs a network top down from its ISP, router or busiest node; a node with many leaves shows them as one, "24 hosts", opened with a click; names and stats show as there's room, zoom in for more; search by name or IP, ⌂ fits it back; links of `kind` `cable` straight, `wifi` curved, `vpn` dashed, `virtual` dotted, fainter with `guess: true`, each kind's curve, dashes and dots set by the theme; quick with thousands of nodes; [as a layout element](#network-maps)) · `chart3d(data, { type })` (3D `bars`, `surface` or `scatter`; drag to turn) · `logs(lines, { numbers, wrap })` (a log viewer: colors by level, filters, search, follow, download, and a larger live view) |
+| Maps and graphs | `worldMap(data, { links, flow, view, zoom, highlight, detail })` (countries lit up by value, or points at `{ lat, lon }`, with animated links between countries or points; zoom with the wheel, pinch or `zoomTo('europe' \| 'IT' \| [lon0, lat0, lon1, lat1])`, or keep it static; hover shows the value and its share of the total; [options below](#world-maps)) · `sankey(links, { nodes, columns })` (flows from sources to targets) · `treemap(items, { color, other })` (parts of a whole, nested in groups, or colored by value; click a group to open it) · `network({ nodes, links }, { layout, group, onclick, onmove })` (machines or services and the links between them, with stats and flowing dots; `layout: 'tree'` hangs a network top down from its ISP, router or busiest node; a node with many leaves shows them as one, "24 hosts", opened with a click; names and stats show as there's room, zoom in for more; search by name or IP, ⌂ fits it back; links of `kind` `cable` straight, `wifi` curved, `vpn` dashed, `virtual` dotted, fainter with `guess: true`, each kind's curve, dashes and dots set by the theme; quick with thousands of nodes; [as a layout element](#network-maps)) · `chart3d(data, { type })` (3D `bars`, `surface` or `scatter`; drag to turn) · `logs(lines, { numbers, wrap, filters, mark })` (a log viewer: colors by level, filters, search, follow, download, and a larger live view; `filters: false` leaves out the level buttons and the search, for lines filtered already; `mark` marks a text in them) |
 | Traces and profiles | `waterfall(spans, { onSelect })` (a trace's spans as a tree on a time axis: a row each under its parent, bars colored by service with a legend, errors marked, events as marks on the bars, the durations and a time ruler; spans as `/api/spans/trace/<id>` gives them, `{ span_id, parent_id, start, dur, name, resource: { 'service.name' }, status, … }` with times in nanoseconds; ▸ or ← → fold, + unfolds all under a span and − folds it, a click or Enter calls `onSelect(span)`; only the rows in sight are drawn, so thousands of spans stay quick) · `flame(tree, { base, icicle, unit })` (a flame graph from `/api/profiles/merge`'s JSON, or `/diff`'s, or nested `{ name, self, total, children }`; click to zoom, a search box, hover for self, total and share; `base` (another tree) or a diff tree colors by change, red grew and green shrank; `icicle: true` hangs it from the top; `find(text)` searches and `functions()` lists self and total by function; drawn on a canvas) · `duration(ns)` (nanoseconds as `1.25 ms`) · `spanColor(service)` (the color a service's spans have on the page) |
 | Messages | `toast(text, { tone, action })` (a few seconds at the bottom of the page, above everything) · `alert(text, { tone, title, actions, onclose })` (a box at the top of a widget or page) |
 | Text and layout | `label(text, icon)` · `text(text, { size, tone, muted, mono })` · `field(label, control, hint)` · `tabs([{ label, icon, content }])` (one page at a time; anything outside the tabs stays on every page) · `col(...)` · `row(...)` · `spread(...)` (to both ends) · `grid(n, ...)` · `divider()` · `icon(name, size)` (names in `ICONS`: general ones, and devices like `router`, `switch`, `firewall`, `nas` or `smartphone`; most devices also have a `-net` variant drawn as network diagrams do, like `router-net`; the gallery shows them all) · `format(value, { unit, digits })` · `level(value, { warn, bad })` · `h(tag, attrs, ...children)` |
@@ -552,7 +562,32 @@ ui.worldMap(traffic, { links, flow: 'comet', linkColor: '#22d3ee', flowColor: '#
 | `zoom` | `false` makes it static: no zooming or dragging and no buttons, while hovering still shows values (`zoomTo` still works) |
 | `highlight` | a continent or a country code, or a list of them: everything else is grayed out in the theme's `--land-dim`, data or not, and the map starts there unless `view` says otherwise. On the simplified map a country lights up its continent |
 | `scale`, `colors`, `tone` | the color scale: `{ min, max }` (default 0 to the highest value), `[low, high]` colors, or `tone` for its high end |
+| `field` | a grid of weather values, drawn as fields (below) |
+| `layer` | the grid's key shown in colors: `temp`, `precip`, `clouds`, `pressure`, `wind`, `wave`, or any other (the accent, faint to full) |
+| `particles` | `false` leaves out the moving wind |
 | others | `detail` (a larger view), `legend` (`false`, or names: `{ points: 'Cities', links: 'Traffic' }`), `onclick(item)`, `unit`, `digits`, `height`, `label`, `shapes`, `note`, `antarctica` |
+
+**Weather fields**: `field` is a grid of values over a region or the whole world, like the weather module's map:
+
+```js
+ui.worldMap({}, { layer: 'temp', field: {
+  lat: [60, 57, 54], lon: [-5, 0, 5, 10], times: [1764500400, 1764504000],   // rows north to south, columns west to east; Unix seconds
+  units: { temp: '°C', wind: 'km/h' }, place: { name: 'Home', lat: 55.7, lon: 4.2 },
+  temp: [[/* 12 values, row by row */], [/* the next hour */]], wind: [[…], […]], windDir: [[…], […]],
+} })
+```
+
+`layer` is drawn in smooth colors between the points, as meteorologists color it (temperature blue to red,
+rain and snow see-through to purple, clouds in the theme's text color, pressure with isobars every 4 hPa), in any of
+the units it knows (`°C`/`°F`, `mm`/`in`, `m/s`/`km/h`/`mph`/`kn`, `m`/`ft`), and the borders over them; the
+see-through ones (rain and snow, clouds) go over the land instead. `wind` and `windDir` (where it comes from, in
+degrees) move over it as particles in the theme's text color; on the `wave` layer, `wavePeriod` and `waveDir` do, at
+sea only, and the land hides the colors. A list's `null` has no value (waves on land). The legend shows the layer's
+colors over the values it has now (or says there are none, like waves inland), with a slider through `times`;
+hovering shows the weather there. A region's map starts on its grid, and ⌂ goes back to it; the world's shows it all.
+The particles stop while the map is off screen, and stay still as streaks when the system asks for less motion.
+`set(data, { field, layer })` changes them. Reports draw the layer at the report's hour on the same map, as smooth as
+on screen (an image in the PDF or PNG), with arrows where the wind blows (or the waves run).
 
 ### World map borders
 
@@ -583,7 +618,9 @@ still read.
 report's dashboard has it, for the report's range.
 
 - `"value"` is a path into the feed's latest message: `"cpu"`, `"temps.cpu"`, `"load.0"` (an array's first item). On a
-  dashboard each message updates the values in place.
+  dashboard each message updates the values in place. `records:<table>/<key>.<column>` is one value of a
+  [records](#records) row instead: `"records:intake/1-spans.rate"` is the `rate` of the `intake` row whose key is
+  `1-spans` (a key with dots works too, unless a shorter part of it is another row's key).
 - Text options (`text`, `label`, `detail`, `sub`, `unit`, `empty`, `title`, the values in `items` and a button's
   `args`, `confirm` and `feed`) fill in `{path}` from the latest message, with an optional format after `|`: a number of decimals
   (`{cpu|0}`), `bytes` or `kb` (a size in bytes or kibibytes, written as `1.5 GB`), `duration` (seconds, as `3d 4h`),
@@ -609,28 +646,58 @@ report's dashboard has it, for the report's range.
   item's `tones`).
 - `"when": "path"` draws the element only when that value is there (not missing, `null`, empty text, an empty object
   or `false`; `0` and an empty list count as there). `"when": { "state": "up" }` draws it when the value is that one,
-  `{ "state": ["up", "starting"] }` when it's one of those (a list's when it has one), and several paths must all
-  match. On a dashboard elements come and go as it changes.
+  `{ "state": ["up", "starting"] }` when it's one of those (a list's when it has one), `{ "down": { "not": 0 } }`
+  when it's none of those, `{ "agent": null }` when it isn't there, and several paths must all match. On a dashboard
+  elements come and go as it changes.
 - Lists: `table` and `list` take `"rows": "containers"`, a path to an array of objects, or `"rows": "*"`: the kept
   messages, newest first (with `"unique": "labels"`, only the newest of each value there: each series); table
-  columns are `{ "key", "label", "unit", "format", "type", "map" }` (`format` as after `|` above; `type: "check"`,
+  columns are `{ "key", "label", "unit", "format", "type", "map" }` (`label` defaults to the key, `""` for no header; `format` as after `|` above; `type: "check"`,
   `"badge"`, or `"time"`, which is the `time` format), a list's
   `"item"` is `{ "label", "sub", "value", "tone" }` with `{key}` placeholders from each object. A table can instead
   take a path to an array for each column, `{ "label": "High", "value": "daily.max", "unit": "°" }`: row *i* has item
   *i* of each. On a dashboard, lists of kept messages grow as they come. `"rows": "records:elements"` lists the
-  feed's rows of one of its module's [records](#records) tables; that path works wherever a list of rows does.
-- `logs` shows the kept log lines (`{ ts, line, level, labels }`), with `"source"` naming the label shown before each
-  line, like `"container"`.
+  feed's rows of one of its module's [records](#records) tables; that path works wherever a list of rows does. A
+  table without `columns` has a column for every key its rows have, in alphabetical order.
+- `"where"` on a `table`, `list` or `alertList` keeps the rows whose paths have those values, as a `when` asks:
+  `{ "state": ["down", "broken"], "group": "{opt.group}" }`, `{ "state": { "not": "up" } }`. An empty value, or an
+  option without one, lets every row through, so a choice of `""` can mean *All*. With `unique` it keeps the newest
+  of each first, then those it lets through.
+- A table column's `"link"` makes its cells links on a dashboard (reports show the text): a template like
+  `"/explore?kind=traces&trace={trace_id}"`, each `{path}` from the row and each `{opt.key}` URL-encoded, or one
+  `{path}` alone, a URL in the row as it is. Only paths on UniDash itself (`/…`) and `http`/`https` URLs become links; a cell whose link
+  is anything else, or misses a value, is plain text. `http`/`https` links open in a new tab.
+- On a `*/` feed, the kept messages are every machine's, each with its machine's name as `agent` (`server` for the
+  server's), and `"rows": "*"` lists them by machine name, each machine's newest first: `"rows": "*", "unique":
+  "agent"` is a row per machine, to compare places. Values and texts read the latest message of the first machine by
+  name; `"when": "agent"` draws an element only on a `*/` card, `"when": { "agent": null }` only on one machine's.
+- `logs` shows a log module's lines (`{ ts, line, level, labels }`), colored by level. `"source"` names the labels
+  shown before each line, a label or a list (each one the line has; `"a|b"` the first of those it has), like
+  `["agent", "identifier|unit"]`. `"where"` keeps the lines whose labels have those values (`{ "unit": "{opt.unit}" }`;
+  an empty value or an option without one lets every line through), `"level"` the lowest level shown (`error`,
+  `warn`, `info` or `debug`; a line of any other level counts as info), `"search"` the lines holding that text, in any
+  case (marked in them), and `"limit"` the newest that many. `"style"` is `lines` (the default), `counts` (how many
+  lines of each level came, as stacked bars over the range) or `both`. On a dashboard its lines and counts come from
+  the log store, over the dashboard's range, as its filters pick them (`{feed="desk/logs", unit="nginx.service"} |~
+  "(?i)timeout"`; a `*/` feed's `{module="logs", …}`), and new lines join as they come; reports and snapshots read the
+  same from the log store, as their maker may, when they're taken; visitors of a public dashboard read the feed's kept
+  lines. On a `*/` feed each line has its machine as its `agent` label (not the server's lines). Kept messages
+  without a `line`, like a receiver's counts beside its lines, aren't lines.
 
 **Elements**: `text`, `label`, `stat`, `bar`, `stackedBar` (`parts: [{ label, value, tone }]`, values as paths),
 `gauge`, `indicator`, `badge`, `keyValue` (`items`: `[label, text]` pairs, in their order, or an object of them, in
 alphabetical order; or `value`: a path to an object in the message, its keys in alphabetical order, its values with
 `format` and `unit`), `table`, `list`,
 `chart` (`series`, `type`, `stacked`, `unit`, `min`, `max`, `zones`, `warn`, `bad`, `curve`, `legend`; a series'
-`where` and `each`, above, and `keys`, in [Options and choices](#options-and-choices)), `sparkline`,
+`where` and `each`, above, and `keys`, in [Options and choices](#options-and-choices); or `rows`, a path to an array
+of rows like a forecast's, with `x` the key of each row's label and `xFormat` its format, and each series a key of
+the rows; a series takes its `label`, `tone`, `unit` and `axis` (`right`), and on a dashboard its own `type`, like
+`bar` under `line`s, in either kind), `sparkline`,
 `columns` (`value` and `labels`: paths to arrays), `logs`, `markdown`, `stateTimeline` (`value` and `states`),
-`statusHistory`, `histogram`, `worldMap` (`value`: a path to `{ "IT": 12 }` or to points `[{ lat, lon, value }]`;
-drawn simplified), `flame` (`value`: a path to a flame graph's JSON), `alertList` (`rows` of alerts, `{ name, state, since, value, severity, labels }`, `group` and `buttons`), `network` (below, in
+`statusHistory`, `histogram`, `worldMap` (`value`: a path to `{ "IT": 12 }`, to points `[{ lat, lon, value }]`, or
+to a grid of the weather drawn as [fields](#world-maps), its `layer` in colors;
+drawn simplified), `flame` (`value`: a path to a flame graph's JSON, as `/api/profiles/merge` gives it; with `rows`,
+the path in a row instead: the first row its `where` lets through, like a records table's row of a service and profile
+kind, `{ "rows": "records:flames", "where": { "service": "{opt.service}" }, "value": "tree" }`; `icicle: true` hangs it from the top, as reports draw it), `alertList` (`rows` of alerts, `{ name, state, since, value, severity, labels }`, `group` and `buttons`), `network` (below, in
 [Network maps](#network-maps)), `divider`, `empty`, and `row`, `col` and `grid` (`n` columns) holding more in
 `"items"`, and `tabs`, whose `items` are its pages, each one element (a `col` to hold several) named by its `label`,
 one at a time on a dashboard and one after another in a report, each under its name:
@@ -711,7 +778,8 @@ when node is installed). A change to what a layout means changes both renderers 
 Where they still differ: times without a zone are the viewer's on a dashboard and the report's time zone in a report;
 `upper` may change letters beyond A–Z differently; a value in two overlapping ranges of a `map` may take either; object
 keys that are numbers (`{"10": …, "9": …}`) are in another order as text; impossible dates (`2026-02-31`) are read
-as the next ones on a dashboard and not at all in a report.
+as the next ones on a dashboard and not at all in a report; `search` lowers case as each language does beyond A–Z; a choice from
+`*` sorts values beyond ASCII in another order.
 
 **Sizes**: text, values, bars and gauges take the height they need; charts, tables, lists, logs, timelines,
 histograms, maps, network maps and flame graphs share what's left of the card, unless `"height"` says how many pixels (at the
@@ -848,12 +916,16 @@ setting can move from one to the other without touching the layout. Declare them
 - A choice also has `"show"`: `"bar"` (the default) draws it at the top of the widget, `"menu"` behind a small button
   in its corner, for tablets and small cards. In the bar, a choice of several is one button saying what's picked
   (`Values: CPU, Memory`), which opens its buttons, so a long list doesn't push the widget's content out of its card.
+  On a phone or a card under 480 pixels wide, the bar's choices share rows, and a long picked value is cut short.
 - **Lists from the data**: `"from": "filesystems"` is a path to an array in the latest message (or any path a layout
   reads, like `records:views`), each element an item:
   `"value": "mount"` is the path of its value in the element (without it, the element is the value), and
   `"text": "{mount} ({type})"` what it shows. `"from": "history:filesystems/mount"` lists the values a
   [history key](#history-tables) had over the dashboard's time range. Values from the data are text (an index `0` is
   `"0"`, which a path reads as well), and a saved value that's no longer in the list takes the default.
+  `"from": "*"` lists the values of the kept messages (sorted), like `"value": "labels.unit"` for a log module's
+  units. A list from the data can start with fixed items too: `"options": [["", "All units"]]` before it, with
+  `"default": ""`. A choice from the data shows once the data has values of its own.
 
 The *Edit* dialog shows a form of the options, its lists filled from the card's feed. A viewer's choices are kept per
 card in their browser, also on public dashboards and wall screens, as they change only what that viewer sees. A
@@ -993,6 +1065,11 @@ numbers), `real` (decimals), `text` or `bool`. The time and the feed are added o
   into the kept messages after a restart, as other keys that aren't columns don't.
 - A new version can add columns; columns it no longer declares keep their data. A column whose type changes loses its
   saved values (a migrator is planned), so update every machine together when a type changes.
+- A module with `logs`, `traces` or `profiles` can't have a `table`, but can have `tables` from arrays, for figures
+  about what it takes in, like the receivers' by service. A message naming one of them in its `"table"` key
+  (`{"table": "services", "services": [ … ], "intake": [ … ]}`) fills all of them, and isn't a line or shown: its
+  kept messages stay its lines. Counting its lines in queries leaves these rows out (`count_over_time`, `rate`);
+  `unwrap` reads them.
 
 **Keys**: as history ages, its rows are averaged into points, one per feed and field every 5 minutes, then every
 hour. A module whose rows are about several things, like the probe's checks, names the text columns that tell them
@@ -1066,6 +1143,11 @@ A row is `{"id": "sw1", "name": "Core switch", …}`: the key and every column w
 doesn't have, or a value of the wrong type, gets *400* saying which (`x must be real, not "far"`). Keys with `/` or
 other special characters go in the path escaped (`a%2Fb`). A body is at most 1 MB for `PUT` and 16 MB for `POST`.
 
+**On an agent**, the records are on the server, so a module that must carry on while the server can't be reached
+keeps a copy of what it read in its `$UNIDASH_STATE`. The built-in probe does: it keeps the checks it read last in
+`records.checks.json` there (readable by the agent's user only, at most 16 MB), runs those when it starts while the
+server can't be reached, and reads the server's again, keeping them instead, once it's back.
+
 **Who may**: a server source's own token reads and writes its own feed's records only, an agent's token its own
 copies'. Users read a feed's records when they may see its module (in its organization, as for its data), and change
 a table only with its `write` action; visitors of a public dashboard don't get records, as they don't get history.
@@ -1081,7 +1163,8 @@ run script), as `{"f": "server/home", "m": "netmap", "records": "elements"}`, af
 something, so they read the table again; the feed's kept messages stay as they were.
 
 **In layouts**, `records:<table>` is the feed's rows of that table, wherever a list of rows goes: a table's or a
-list's `rows`, a chart's rows, a `when`. On a dashboard a widget loads the tables its layout reads, all their rows,
+list's `rows`, a chart's rows, a `when`; `records:<table>/<key>.<column>` is one value of the row with that key,
+wherever a value goes (a stat's `value`, a `when`). On a dashboard a widget loads the tables its layout reads, all their rows,
 and loads one again when it changes; reports and snapshots draw the rows they hold, the first 5000 of each table. A
 `widget.js` reads and writes them with `this.records`: `list(table, { where })` reads every row (`where` as
 `{ kind: "switch" }`), `put`, `remove` and `batch(table, { upsert, delete })` write as the API does, `canWrite(table)`
@@ -1096,6 +1179,24 @@ connectedCallback() {
 async load() { this.draw(await this.records.list('elements')); }
 async moved(id, x, y) { if (this.records.canWrite('elements')) await this.records.put('elements', id, { x, y }); }
 ```
+
+**Moving a setting into records**: a module whose list was a setting (checks, queries, channels) and is now a
+records table keeps the setting in `module.json` with `"moved": "<table>"`. Settings dialogs leave it out and nobody
+can set it any more; a source (or an agent's copy of the module) that still has a value keeps it, whatever a save
+sends, and the module gets it as `SETTING_<KEY>` as before. Once the module has copied it into the table, it takes it
+away, so it isn't copied again, and the source carries on without starting again:
+
+```sh
+"$UNIDASH_BIN" api DELETE /api/feeds/self/<module>/settings/<key>
+```
+
+Only the module itself may, for its own feed, and only a setting marked `moved`. A setting it can't read stays, so
+nothing is lost: say what's wrong with it in the module's messages. Settings that arrive whole keep a moved setting
+too: an agent's from the server, a provisioning file's (so a file can still give the list the old way, and the module
+moves it each time it starts: copy by stable keys, so that's harmless) and `module dev`'s. A secret setting can move
+and stays hidden as before: keep its secrets out of the records, which anyone who may see the module reads (the
+notify module keeps them in its `$UNIDASH_STATE` and its rows refer to them by name). `unidash module test` keeps what a module took away
+for its cases' `expect.deleted`.
 
 **Where they're kept**: in the log database, `logdb.sqlite`, as a table per module table, `_rec/<module>/<table>`:
 so backups hold them and restoring one brings them back, as for dashboard versions and annotations. With `-db`, and so
@@ -1153,6 +1254,7 @@ and the change is in the audit log as any other write.
 | `value` | `"<feed> <path>"`: a feed and a path in its latest message | offers the paths it has, and shows the value now |
 | `map` | an object of texts | `keyLabel`, `valueLabel`, `typed` |
 | `matchers` | label matchers, `{"unit": "=~nginx.*"}` | how each matches: `=`, `!=`, `=~` or `!~` |
+| `place` | a place, `{"name": "Berlin, Germany", "lat": 52.52, "lon": 13.41, "tz": "Europe/Berlin"}` | found by name with `search`, typed as a latitude and longitude, or *Use my location* (below) |
 | `group` | an object of `fields`; without a `key`, its fields are the object it's in | |
 | `list` | a list of `item` (a field) | `add` (its button's label), `length` (exactly that many), `max`; items move up and down |
 | `choice` | one of `variants`, told apart by the key each sets | below |
@@ -1177,8 +1279,16 @@ makes it a constant, like `"changed": true`); `fields` are more fields beside it
 ] }
 ```
 
+A `place` field finds a place three ways. `search` names one of the module's actions that returns json: the form
+presses it on its own feed with `{"args": {"q": "Berlin"}}` and offers what it answers, a list of `{ name, lat, lon,
+tz }`. So the search runs on the server, with the module's network and the viewer's permission to press it, and its
+`cache` keeps the answers. A latitude and longitude typed in take away the name and time zone of a place found. *Use
+my location* asks the browser for its position (only on HTTPS) and gives its time zone. Saving needs a latitude from
+-90 to 90 and a longitude from -180 to 180. The weather module's places are an example.
+
 `unidash module check` checks a form: its table and its `write` action, each field's type and what that type needs,
-that its `ref`s are in `defs`, and that its top fields' keys are columns. The scheduler module's forms are a full
+that its `ref`s are in `defs`, that a place field's `search` is an action that returns json, and that its top fields'
+keys are columns. The scheduler module's forms are a full
 example (rules with nested conditions and lists of actions).
 
 ## Log modules
@@ -1239,9 +1349,11 @@ drops the repeats). The queue holds 256 MB by default (*Server settings → Rule
 go first. The agent also stamps each line with the time it was printed, so lines keep their time however late they
 arrive; lines a module prints with their own time keep that.
 
-**Ready-made readers**: `$UNIDASH_BIN tail [-state DIR] [-multiline REGEX] [-from end|start] GLOB...` follows log files for a module: globs with `**`, new files within 5 seconds, rotation by rename or copy-truncate, and multi-line entries (a line matching REGEX starts one; it's sent on the next start or after 2 seconds with nothing new). It prints `{"ts", "line", "labels": {"file": …}}` per entry and keeps each file's position in DIR/positions.json (default `$UNIDASH_STATE`). `$UNIDASH_BIN docker-logs [-socket PATH] [-state DIR] [-since 1h]` follows every running Docker or Podman container through the API socket (default `$DOCKER_HOST`, else the first that exists of `/var/run/docker.sock`, `$XDG_RUNTIME_DIR/docker.sock`, `~/.docker/run/docker.sock`, `~/.docker/desktop/docker.sock`, `$XDG_RUNTIME_DIR/podman/podman.sock` and `/run/podman/podman.sock`), picking up ones that start, even ones already gone by then, and prints `{"ts", "line", "labels": {"container", "image", "compose_project", "compose_service", "stream"}}` with Docker's own times, keeping each container's last time in DIR/containers.json until it's removed, so restarts neither repeat lines nor miss ones written meanwhile, even by containers that stopped meanwhile. The `files` and `docker` modules wrap them.
+**Ready-made readers**: `$UNIDASH_BIN tail [-state DIR] [-multiline REGEX] [-from end|start] GLOB...` follows log files for a module: globs with `**`, new files within 5 seconds, rotation by rename or copy-truncate, and multi-line entries (a line matching REGEX starts one; it's sent on the next start or after 2 seconds with nothing new). It prints `{"ts", "line", "labels": {"file": …}}` per entry and keeps each file's position in DIR/positions.json (default `$UNIDASH_STATE`). `$UNIDASH_BIN docker-logs [-socket PATH] [-state DIR] [-since 1h]` follows every running Docker or Podman container through the API socket (default `$DOCKER_HOST`, else the first that exists of `/var/run/docker.sock`, `$XDG_RUNTIME_DIR/docker.sock`, `~/.docker/run/docker.sock`, `~/.docker/desktop/docker.sock`, `$XDG_RUNTIME_DIR/podman/podman.sock` and `/run/podman/podman.sock`), picking up ones that start, even ones already gone by then, and prints `{"ts", "line", "labels": {"container", "image", "compose_project", "compose_service", "stream"}}` with Docker's own times, keeping each container's last time in DIR/containers.json until it's removed, so restarts neither repeat lines nor miss ones written meanwhile, even by containers that stopped meanwhile. `docker-logs` stops at once when `-socket` names a socket that isn't there (the module is started again after a pause), sends again the lines of the whole second it stopped in when the engine writes whole seconds (Podman), for the log store to keep once, and takes podman-compose's labels for `compose_project` and `compose_service`. The `files` and `docker` modules wrap them.
 
-**Receivers**: `$UNIDASH_BIN receive syslog|loki|otlp|zipkin|jaeger|pyroscope` listens on its own ports and prints what it gets as log lines, spans as `{"spans": […]}` or profiles as `{"profiles": […]}`, for server sources that take logs, traces and profiles pushed from elsewhere (the `syslog`, `loki`, `otlp`, `zipkin`, `jaeger` and `pyroscope` modules). `syslog` takes RFC 5424 and BSD syslog over UDP and TCP (`:5514`); `loki` takes Loki pushes, JSON or protobuf (`POST /loki/api/v1/push`, `:3100`), so Promtail, Alloy, Fluent Bit, Vector and Docker's Loki driver can send to it; `otlp` takes OpenTelemetry logs and traces over HTTP, protobuf or JSON (`POST /v1/logs`, `POST /v1/traces`, `:4318`), and over gRPC (`-grpc :4317`), and profiles (`POST /v1development/profiles` and `/v1/profiles`, and gRPC; see [docs/profiles.md](profiles.md#getting-profiles-in)); `zipkin` takes Zipkin spans (`POST /api/v2/spans`, JSON or protobuf, and `/api/v1/spans`, JSON, `:9411`); `jaeger` takes Jaeger's Thrift over HTTP (`POST /api/traces`, `:14268`) and from clients over UDP (`-compact :6831`, `-binary :6832`), and agents' gRPC (`-grpc :14250`); `pyroscope` takes Pyroscope's pushes (`POST /ingest`, pprof, Java Flight Recorder recordings or folded stacks, and Connect's `push.v1.PusherService/Push` from Alloy, `:4040`). `off` turns one of those extra ports off. Bodies may be gzipped, and OTLP ones snappy too; gRPC messages gzipped. Flags: `-listen ADDR`, `-labels a,b,c` (log labels kept; the rest become fields), `-key KEY` (or `$SETTING_KEY`: HTTP and gRPC clients must send it as a bearer token or basic-auth password) and `-tls-cert`/`-tls-key` (HTTP and gRPC alike). Syslog and Jaeger's UDP ports have no key: limit who can send with a firewall or the listen address. **What one push may cost** is bounded, as anyone who can reach a port without a key may push, by flags a module's settings can pass (the defaults are the server profile's [rules for pushes](../README.md#searching-logs) to UniDash's own port): a body is 10 MB at most once unpacked and must arrive within `-body-time` (30s) of its headers, `-reading` (16) bodies read at once and `-decoding` (4) of them decoded; one request holds at most `-max-items` (100,000) lines, spans or profiles, and 5 times as many attributes, JSON objects and arrays, or Thrift structs and list elements; and what it prints is `-max-output` MB (64) at most, the labels, fields and resource attributes its lines or spans share counted for each (they're made once and shared, not copied). Past those a push is refused (spans: the ones past the output, as a partial success), saying to send smaller batches. Syslog over TCP takes 256 senders at once, `-host-conns` (32) from one address, and lets one go that sends nothing for `-idle` (5m), or takes longer for a message or its TLS handshake. The default addresses are all the machine's: senders in containers on Docker Engine come from the bridge (`host.docker.internal` with `--add-host=host.docker.internal:host-gateway`), so `-listen 127.0.0.1:…` shuts them out.
+**Receivers**: `$UNIDASH_BIN receive syslog|loki|otlp|zipkin|jaeger|pyroscope` listens on its own ports and prints what it gets as log lines, spans as `{"spans": […]}` or profiles as `{"profiles": […]}`, for server sources that take logs, traces and profiles pushed from elsewhere (the `syslog`, `loki`, `otlp`, `zipkin`, `jaeger` and `pyroscope` modules). `syslog` takes RFC 5424 and BSD syslog over UDP and TCP (`:5514`); `loki` takes Loki pushes, JSON or protobuf (`POST /loki/api/v1/push`, `:3100`), so Promtail, Alloy, Fluent Bit, Vector and Docker's Loki driver can send to it; `otlp` takes OpenTelemetry logs and traces over HTTP, protobuf or JSON (`POST /v1/logs`, `POST /v1/traces`, `:4318`), and over gRPC (`-grpc :4317`), and profiles (`POST /v1development/profiles` and `/v1/profiles`, and gRPC; see [docs/profiles.md](profiles.md#getting-profiles-in)); `zipkin` takes Zipkin spans (`POST /api/v2/spans`, JSON or protobuf, and `/api/v1/spans`, JSON, `:9411`); `jaeger` takes Jaeger's Thrift over HTTP (`POST /api/traces`, `:14268`) and from clients over UDP (`-compact :6831`, `-binary :6832`), and agents' gRPC (`-grpc :14250`); `pyroscope` takes Pyroscope's pushes (`POST /ingest`, pprof, Java Flight Recorder recordings or folded stacks, and Connect's `push.v1.PusherService/Push` from Alloy, `:4040`). `off` turns one of those extra ports off. Bodies may be gzipped, and OTLP ones snappy too; gRPC messages gzipped. Flags: `-listen ADDR`, `-labels a,b,c` (log labels kept; the rest become fields), `-key KEY` (or `$SETTING_KEY`: HTTP and gRPC clients must send it as a bearer token or basic-auth password) and `-tls-cert`/`-tls-key` (HTTP and gRPC alike). Syslog and Jaeger's UDP ports have no key: limit who can send with a firewall or the listen address. **What one push may cost** is bounded, as anyone who can reach a port without a key may push, by flags a module's settings can pass (the defaults are the server profile's [rules for pushes](../README.md#searching-logs) to UniDash's own port): a body is 10 MB at most once unpacked and must arrive within `-body-time` (30s) of its headers, `-reading` (16) bodies read at once and `-decoding` (4) of them decoded; one request holds at most `-max-items` (100,000) lines, spans or profiles, and 5 times as many attributes, JSON objects and arrays, or Thrift structs and list elements; and what it prints is `-max-output` MB (64) at most, the labels, fields and resource attributes its lines or spans share counted for each (they're made once and shared, not copied). Past those a push is refused (spans: the ones past the output, as a partial success), saying to send smaller batches. Syslog over TCP takes 256 senders at once, `-host-conns` (32) from one address, and lets one go that sends nothing for `-idle` (5m), or takes longer for a message or its TLS handshake. The default addresses are all the machine's: senders in containers on Docker Engine come from the bridge (`host.docker.internal` with `--add-host=host.docker.internal:host-gateway`), so `-listen 127.0.0.1:…` shuts them out. `unidash receive test syslog|loki [-listen ADDR] [-key KEY]` sends one test line to such a receiver on this machine (syslog over TCP, Loki with the key; an address of every network is reached on loopback), for the modules' *Send a test line*.
+
+Run as their modules (with `$UNIDASH_URL` and `$UNIDASH_TOKEN`), `otlp`, `zipkin`, `jaeger` and `pyroscope` also keep what they take in for their widgets. Every 15 seconds they write it into their module's own records (`intake`, `services`, `minutes`, `slowest`, `failing`, `traces`, `functions`, `flames`, `refused`, as its module.json declares them): spans, log lines and profiles a second by service, with errors and p95; the slowest and failing operations; the latest traces; the hottest functions of profiles, and once a minute a flame graph of each service's and kind's profiles lately (`flames`: `id` is `<service> · <kind>`, `tree` the graph as `/api/profiles/merge` gives it, with its `unit`, cut to fit 8 KB); and the requests they refused, with why. A table the module doesn't declare is left out. Once a minute (the first time 15 seconds after they start) they also print what came in that minute for their module's history tables from arrays, when its module.json has them: `services` (a row for each service, as the `services` records have it: `rate`, `errors`, `error_pct`, `p95`, `lines`, `profiles`; `p95` only when spans came) and `intake` (one row: how many `spans`, `errors`, `lines`, `profiles` and `refused` requests came), keyed by `services/service`, so charts follow them over a dashboard's range (`{ "key": "services/rate", "each": "service" }`) and queries by service (`avg_over_time({feed="server/otlp"} | services_service="shop" | unwrap services_rate [5m])`). A message saves up to 256 services, so up to 500 and *(other services)* take two.
 
 **Shaping lines on the machine**: `$UNIDASH_BIN pipe [-config FILE | -stages JSON]` (default `$SETTING_PIPELINE`; empty passes lines through) reads entries, `{"lines": […]}` batches or text on stdin, runs them through a list of stages in order and prints what's left at once; unchanged entries go out as they came. Parse into fields with `{"json": {}}` (or `{"fields": ["a", "b.c"]}`; nested keys joined with `_`), `{"logfmt": {}}` or `{"regex": "(?P<status>\\d{3})"}`; set the level and time from a field with `{"level": "lvl"}` and `{"time": {"field": "t", "format": "rfc3339|unix|unixms|2006-01-02 15:04:05"}}`; `{"labels": ["service"]}` moves fields to labels (declare them in `logs.labels` too, or they're stored as fields). `{"drop": M}`, `{"keep": M}` and `{"sample": {"rate": 0.1, "match": M}}` filter, with M as `{"line": "regex", "field": {"level": "debug|trace"}}`. `{"redact": {"builtin": true, "patterns": […], "replace": "***", "emails": true}}` hides passwords, tokens, API and AWS keys, Authorization headers, private keys and card numbers. `{"limit": {"rate": 1000, "burst": 2000, "by": "labels.service"}}` drops lines over the rate and warns `pipe: dropped N lines over the limit` once a minute. `{"template": "{{.fields.method}} {{.fields.path}}"}` rewrites the line, and `{"multiline": {"start": "^\\d{4}-", "wait": "2s"}}` joins continuation lines. A bad config stops it at start, naming the stage:
 
@@ -1252,8 +1364,8 @@ arrive; lines a module prints with their own time keep that.
 with a `pipeline` setting (`"lines": true`) such as `[{"logfmt": {}}, {"labels": ["service"]}, {"drop": {"field": {"level": "debug"}}}, {"redact": {"builtin": true}}]`.
 
 **Keeping its place**: a module that reads from a source with a position, like the journal or a file, should save it
-in `$UNIDASH_STATE` and carry on from there when it starts again (the `logs` module uses `journalctl --cursor-file`),
-so a restart neither repeats nor misses lines.
+in `$UNIDASH_STATE` and carry on from there when it starts again (the `logs` module's collector saves the cursor of the
+last line it printed), so a restart neither repeats nor misses lines.
 
 ## Trace and profile modules
 
@@ -1300,7 +1412,7 @@ the sender's labels `profiles.labels` keeps: label → the sender's label (an em
 **Limits**: a feed over *Spans a second per feed* (50,000; 2,000 with the Small profile) is slowed down, and a profile
 over *Longest profile* (4 MB uncompressed; 1 MB on Small) is refused, with that reason (*Server settings → Rules →
 Traces and profiles*). Organizations and users may have limits of *Spans a second* and *Profile bytes a second* too.
-Widgets don't get spans or profiles, only how many came in each message: `{"spans": 12, "t": <unix ms>}` or `{"profiles": 1, "t": …}`. Ask `/api/spans/search?feed=<feed>` for a source's traces (see [traces.md](traces.md)).
+Widgets don't get spans or profiles, only how many came in each message: `{"spans": 12, "t": <unix ms>}` or `{"profiles": 1, "t": …}` (not a module that's a log module too, like otlp, whose kept messages are its lines). Ask `/api/spans/search?feed=<feed>` for a source's traces (see [traces.md](traces.md)). The receivers keep their figures in records instead (see *Receivers*), which layouts read as `records:<table>`: a feed's kept messages are its lines and these counts, so a message of figures wouldn't stay the latest. Their figures over time go to history tables from arrays (see [History tables](#history-tables)).
 
 **Nothing is lost on the way**: agents keep the messages of modules with `traces` or `profiles` on their disk until the
 server says they're saved, as they do log lines. (Agents older than the server's traces and profiles keep only log
@@ -1552,12 +1664,17 @@ their options' and choices' defaults, and the history of each key's values), and
 }
 ```
 
+A top-level `"settings"` in `test.json` is what the run before the cases, and the preview, use when `-settings` gives
+none, for a module that can't run without some (a city to forecast).
+
 Each case runs the module afresh with its own `settings` (the flags' don't apply), `role` and `action`, pressed with
-`args` after its first message, and `pushes` sent to it as devices would ([Pushes from devices](#pushes-from-devices)). It passes once its expectations hold, and fails if they don't within `for` (default
+`args` after its first message, `pushes` sent to it as devices would ([Pushes from devices](#pushes-from-devices)),
+and `records`, rows of its records tables as it starts (`{"checks": [{"id": "c1", "url": "https://example.com"}]}`). It passes once its expectations hold, and fails if they don't within `for` (default
 10s): `fields` are paths some message has, `values` paths some message has with that value, `match` paths whose value,
 as text, matches a regular expression; with an action that returns json, they look at its answer instead. `output` is
 a regular expression the action's output matches, and `error` one its error matches: the action's, or in a case
-without one the run's, which must then fail. A failed run or action, or a message the server wouldn't save, fails the
+without one the run's, which must then fail. `records` is how many rows each of its tables has (`{"checks": 2}`), and
+`deleted` the moved settings it took away (`["checks"]`). A failed run or action, or a message the server wouldn't save, fails the
 case unless `error` expects it. Unknown keys are errors, so a misspelled expectation can't pass unnoticed.
 
 ## Installing, approving and publishing
@@ -1602,7 +1719,14 @@ Before publishing a module:
 - Bump `version` when anything changes, and sign it again if you publish it in a catalog: a signature covers the
   version and every file.
 
-The [UniDash-Modules](http://192.168.1.51:3000/tony/UniDash-Modules) repository has complete examples: `system` (two
-widgets, zoom and fill), `power` (actions), `logs` (all machines in one widget), `weather` (a script that exits) and
-`scheduler` (an editor in the widget), `probe` (a widget comparing several machines) and `load` (actions that
-start and stop a run of its long-running script; both run engines built into `unidash`, see [docs/checks.md](checks.md)).
+The [UniDash-Modules](http://192.168.1.51:3000/tony/UniDash-Modules) repository has complete examples: `system` (a
+stdlib Go collector in the module, options and choices, history by key), `power` (actions, a panel source), `weather`
+(a Go collector that keeps the last forecast through network failures, places as records with a place field, the
+layout choices bar), `logs` (the shared log view, all machines in
+one card), `netmap` (records, a network graph edited on the dashboard), `scheduler` (records edited with forms, tabs,
+an engine built into `unidash`), `notify` (channels as records, secrets kept apart, a moved setting), `prometheus`,
+`influxdb` and `jsonapi` (queries as records, polled into history), `sql` (an engine built into `unidash`, MySQL's
+protocol by hand), `otlp`, `zipkin`, `jaeger` and `pyroscope` (receivers that keep what they take in as records),
+`probe` (records edited with a form whose choice picks the kind of check, read live) and `load` (scenarios as records,
+live charts from a timeline in each message, past runs kept as records; both engines are built into `unidash`, see
+[docs/checks.md](checks.md)).

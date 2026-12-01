@@ -1,0 +1,48 @@
+[
+  {
+    "name": "a flame graph from the records row the choices pick",
+    "options": [
+      { "key": "service", "label": "Service", "from": "records:flames", "value": "service" },
+      { "key": "profile", "label": "Profile", "options": ["CPU", "Memory in use"] }
+    ],
+    "layout": [
+      { "element": "flame", "rows": "records:flames", "where": { "service": "{opt.service}", "profile": "{opt.profile}" }, "value": "tree" }
+    ],
+    "data": {
+      "records": {
+        "flames": [
+          { "id": "web CPU", "service": "web", "profile": "CPU", "tree": { "names": ["total", "main.main"], "nodes": [[0, 0, 0, 10], [1, 1, 10, 10]], "total": 10, "unit": "nanoseconds" } },
+          { "id": "api CPU", "service": "api", "profile": "CPU", "tree": { "names": ["total", "main.serve"], "nodes": [[0, 0, 0, 20], [1, 1, 20, 20]], "total": 20, "unit": "nanoseconds" } },
+          { "id": "api Memory in use", "service": "api", "profile": "Memory in use", "tree": { "names": ["total", "main.alloc"], "nodes": [[0, 0, 0, 30], [1, 1, 30, 30]], "total": 30, "unit": "bytes" } }
+        ]
+      },
+      "values": { "service": "api", "profile": "Memory in use" }
+    },
+    "expect": [
+      { "element": "flame", "value": { "names": ["total", "main.alloc"], "nodes": [[0, 0, 0, 30], [1, 1, 30, 30]], "total": 30, "unit": "bytes" } }
+    ],
+    "opts": { "service": "api", "profile": "Memory in use" },
+    "tables": ["flames"]
+  },
+  {
+    "name": "a flame graph's where without a value takes every row, the first one drawn; and a tree in the message",
+    "options": [{ "key": "service", "label": "Service", "type": "text" }],
+    "layout": [
+      { "element": "flame", "rows": "records:flames", "where": { "service": "{opt.service}" }, "value": "tree" },
+      { "element": "flame", "value": "profile.tree" }
+    ],
+    "data": {
+      "msgs": [{ "profile": { "tree": { "names": ["total"], "nodes": [[0, 0, 5, 5]], "total": 5 } } }],
+      "records": {
+        "flames": [
+          { "id": "a", "service": "web", "tree": { "names": ["total"], "nodes": [[0, 0, 1, 1]], "total": 1 } },
+          { "id": "b", "service": "api", "tree": { "names": ["total"], "nodes": [[0, 0, 2, 2]], "total": 2 } }
+        ]
+      }
+    },
+    "expect": [
+      { "element": "flame", "value": { "names": ["total"], "nodes": [[0, 0, 1, 1]], "total": 1 } },
+      { "element": "flame", "value": { "names": ["total"], "nodes": [[0, 0, 5, 5]], "total": 5 } }
+    ]
+  }
+]

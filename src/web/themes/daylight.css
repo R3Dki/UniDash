@@ -1,0 +1,48 @@
+/* UniDash theme
+ * Name: Daylight
+ *
+ * A bright morning: a sky-colored page with peach and blue light in its corners, white cards that float on soft
+ * layered shadows instead of borders, round corners, dark titles, clear series colors, and gently curved links.
+ * It prints well, so reports use it for paper.
+ */
+:root {
+  color-scheme: light;
+  --base: #eef1f7;
+  --text: #1a2130;
+  --accent: #3b6cf6;
+  --panel: #ffffff;
+  --bg: radial-gradient(55% 45% at 0% 0%, rgb(147 197 253 / 0.45), transparent 70%),
+    radial-gradient(50% 45% at 100% 0%, rgb(253 186 140 / 0.38), transparent 70%),
+    radial-gradient(60% 50% at 50% 110%, rgb(196 181 253 / 0.25), transparent 70%),
+    linear-gradient(180deg, #f6f8fc, #e9edf6);
+
+  --card: rgb(255 255 255 / 0.86);
+  --blur: 12px;
+  --card-line: rgb(255 255 255 / 0.9);
+  --card-shadow: 0 1px 2px rgb(16 24 40 / 0.06), 0 6px 16px rgb(16 24 40 / 0.06), 0 18px 40px rgb(16 24 40 / 0.06);
+
+  --good: #16a34a;
+  --warn: #d97706;
+  --bad: #dc2626;
+
+  --radius: 18px;
+  --radius-control: 10px;
+  --radius-pill: 999px;
+  --radius-nav: 14px;
+
+  --muted: rgb(26 33 48 / 0.58);
+  --line: rgb(26 33 48 / 0.09);
+  --control: rgb(26 33 48 / 0.05);
+  --control-hover: rgb(26 33 48 / 0.09);
+  --field: rgb(26 33 48 / 0.05);
+  --on-accent: #ffffff;
+  --scrim: rgb(26 33 48 / 0.3);
+  --shadow: 0 24px 60px rgb(16 24 40 / 0.18);
+
+  --s1: #3b6cf6; --s2: #f97316; --s3: #10b981; --s4: #eab308; --s5: #ec4899; --s6: #8b5cf6; --s7: #06b6d4; --s8: #ef4444;
+}
+
+.card > header h2 { color: var(--text); letter-spacing: 0.04em; font-weight: 650; }
+.ui-logs { --lv-error: #dc2626; --lv-warn: #b45309; --lv-info: #2563eb; --lv-debug: #7c3aed; }
+.ui-map { --land: rgb(59 108 246 / 0.12); --land-lit: rgb(59 108 246 / 0.4); --land-dim: rgb(26 33 48 / 0.05); }
+.ui-network { --wifi-curve: 0.25; --link-dots: 2.5; --link-dot-color: #3b6cf6; }

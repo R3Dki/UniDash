@@ -1,0 +1,49 @@
+/* UniDash theme
+ * Name: Ops Light
+ *
+ * The light side of Ops Dark, in the style of Grafana's light theme: white panels on a pale gray page, thin borders,
+ * small corners, plain panel titles, and series colors dark enough for white.
+ */
+:root {
+  color-scheme: light;
+  --base: #f4f5f5;
+  --text: #24292e;
+  --accent: #3871dc;
+  --panel: #ffffff;
+  --bg: #f4f5f5;
+
+  --card: #ffffff;
+  --blur: 0px;
+  --card-line: #dcdee1;
+  --card-shadow: none;
+
+  --good: #1b855e;
+  --warn: #bd4b00;
+  --bad: #d10e5c;
+  --weekend: #d10e5c;
+
+  --radius: 2px;
+  --radius-control: 2px;
+  --radius-pill: 2px;
+  --radius-nav: 2px;
+
+  --font: Inter, "Helvetica Neue", Arial, sans-serif;
+  --mono: "Roboto Mono", ui-monospace, monospace;
+
+  --muted: rgb(36 41 46 / 0.75);
+  --line: rgb(36 41 46 / 0.12);
+  --control: rgb(36 41 46 / 0.06);
+  --control-hover: rgb(36 41 46 / 0.12);
+  --field: #ffffff;
+  --raised: #ffffff;
+  --accent-soft: rgb(56 113 220 / 0.12);
+  --on-accent: #ffffff;
+  --scrim: rgb(36 41 46 / 0.35);
+  --shadow: 0 1px 2px rgb(24 26 27 / 0.2), 0 4px 16px rgb(24 26 27 / 0.12);
+
+  --s1: #56a64b; --s2: #e0b400; --s3: #3274d9; --s4: #e55400; --s5: #c4162a; --s6: #8f3bb8; --s7: #37872d; --s8: #1f60c4;
+}
+
+.card > header h2 { font-size: 13px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--text); }
+.ui-logs { --lv-error: #c4162a; --lv-warn: #bd4b00; --lv-info: #1b855e; --lv-debug: #3274d9; }
+.ui-map { --land: rgb(36 41 46 / 0.08); --land-lit: rgb(36 41 46 / 0.22); --land-dim: rgb(36 41 46 / 0.03); }

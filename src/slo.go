@@ -269,6 +269,7 @@ type sloRuntime struct {
 	given map[string]string        // scheduler source → the SLO alert rules it was last started with, as JSON
 	retry map[string]time.Time     // SLO → when its fill is tried again after a failure
 	chunk map[string]time.Duration // SLO → how much of the past its fill takes at once: less after a failure
+	late  int64                    // Unix ns: the earliest late message (an agent's, from while it was away) not yet filled again; 0: none
 
 	incMu sync.Mutex // incidents.go: one change of an incident at a time on this instance
 }
@@ -352,7 +353,54 @@ func (s *Server) sloLoop() {
 			}
 			last = at
 		}
+		s.rewindFills(last)
 		s.fillTick(now) // after recording: a fill done now took this mark too
+	}
+}
+
+// lateArrived notes a message an agent printed while it couldn't reach the server, saved now at when (hub.publishAt).
+// shortcut: in a cluster only the instance it arrived at notes it, so SLOs refill only when that one holds the rules
+// lease; pass these times between instances if late results through other instances turn out to matter.
+func (s *Server) lateArrived(when int64) {
+	s.slo.mu.Lock()
+	if s.slo.late == 0 || when < s.slo.late {
+		s.slo.late = when
+	}
+	s.slo.mu.Unlock()
+}
+
+// rewindFills has the SLOs fill in their marks again from the earliest late message on, once that falls before the
+// mark recorded last: the fill replaces those marks with what the data says now, and takes the live ones until it's
+// caught up (recordSLOs), so a late result counts in its own 5 minutes rather than not at all.
+func (s *Server) rewindFills(recorded time.Time) {
+	s.slo.mu.Lock()
+	late := s.slo.late
+	s.slo.mu.Unlock()
+	if late == 0 || recorded.IsZero() || !time.Unix(0, late).Before(recorded) {
+		return
+	}
+	from := time.Unix(0, late).Truncate(sloEvery).UnixMilli()
+	err := s.st.update(func(st *State) error {
+		changed := false
+		for id, f := range st.SLOFills {
+			if o := st.SLOs[id]; o == nil || f.Of != o.fillOf(id) || f.Until == 0 && f.Next <= from {
+				continue // gone, about to start over, or not filled that far yet
+			}
+			nf := *f
+			nf.Next, nf.Until = max(min(nf.Next, from), nf.From), 0
+			st.SLOFills[id], changed = &nf, true
+		}
+		if !changed {
+			return errUnchanged
+		}
+		return nil
+	})
+	if err == nil || errors.Is(err, errUnchanged) {
+		s.slo.mu.Lock()
+		if s.slo.late == late { // a later one may have come meanwhile: the next tick takes it
+			s.slo.late = 0
+		}
+		s.slo.mu.Unlock()
 	}
 }
 

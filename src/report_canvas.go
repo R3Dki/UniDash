@@ -6,6 +6,7 @@ package unidash
 
 import (
 	"cmp"
+	"image"
 	"image/color"
 	"math"
 	"regexp"
@@ -21,6 +22,7 @@ type canvas interface {
 	width(s string, f face) float64
 	clip(b rect) // drawing stays inside b until unclip; clips nest
 	unclip()
+	image(b rect, img image.Image) // img stretched over b, smoothly; see-through where it is
 }
 
 type rect struct{ x, y, w, h float64 }
@@ -249,14 +251,23 @@ type theme struct {
 	linkVars                                                           map[string]string // --<kind or link>-curve and -dash, as the sheet writes them
 }
 
-// themePresets are ui.js's PRESETS (their glow isn't drawn).
-var themePresets = map[string]map[string]string{
-	"Midnight": {"base": "#0a0d14", "cardColor": "#121826", "text": "#e9edf5", "accent": "#7c9cff", "good": "#4ade80", "warn": "#fbbf24", "bad": "#f87171"},
-	"Daylight": {"base": "#eef1f7", "cardColor": "#ffffff", "text": "#1a2130", "accent": "#3b6cf6", "good": "#16a34a", "warn": "#d97706", "bad": "#dc2626"},
-	"Ember":    {"base": "#140d0a", "cardColor": "#1e1512", "text": "#f5ebe6", "accent": "#ff8a4c", "good": "#86efac", "warn": "#fbbf24", "bad": "#fb7185"},
-	"Forest":   {"base": "#0b120f", "cardColor": "#121c17", "text": "#e6f0ea", "accent": "#5eead4", "good": "#86efac", "warn": "#fbbf24", "bad": "#fca5a5"},
-	"Mono":     {"base": "#0c0c0c", "cardColor": "#171717", "text": "#f2f2f2", "accent": "#f2f2f2", "good": "#d4d4d4", "warn": "#e5e5e5", "bad": "#a3a3a3"},
+// bundledTheme is the theme that comes with UniDash under this name (web/themes) as a dashboard's theme settings, nil
+// if there's none. Midnight is UniDash's own look, theme.css. A report can be drawn in one instead of its dashboard's.
+func bundledTheme(name string) map[string]string {
+	if name == "Midnight" {
+		return map[string]string{}
+	}
+	files, _ := webFiles.ReadDir("web/themes")
+	for _, f := range files {
+		css, _ := webFiles.ReadFile("web/themes/" + f.Name())
+		if m := themeNameRe.FindSubmatch(css); m != nil && strings.TrimSpace(string(m[1])) == name {
+			return map[string]string{"sheet": string(css)}
+		}
+	}
+	return nil
 }
+
+var themeNameRe = regexp.MustCompile(`Name: *(.+)`)
 
 // seriesColors are theme.css's --s1…--s8: for light themes, for dark ones.
 var seriesColors = [8][2]string{{"#2a78d6", "#3987e5"}, {"#eb6834", "#d95926"}, {"#1baf7a", "#199e70"}, {"#eda100", "#c98500"},
@@ -267,11 +278,11 @@ var (
 	linkVar  = regexp.MustCompile(`--([\w-]+-(?:curve|dash))\s*:\s*([^;}]+)`) // network links' look: --wifi-curve, --link-dash…
 )
 
-// themeOf works out the colors of a dashboard's theme settings (Dashboard.Theme), or of a preset by name instead.
+// themeOf works out the colors of a dashboard's theme settings (Dashboard.Theme), or of a bundled theme by name instead.
 // An imported theme's sheet gives its variables first; the style settings go on top, as in the browser.
 func themeOf(t map[string]string, preset string) *theme {
-	grid := t // the grid isn't part of a theme: a preset keeps the dashboard's
-	if p := themePresets[preset]; p != nil {
+	grid := t // the grid isn't part of a theme: a bundled one keeps the dashboard's
+	if p := bundledTheme(preset); p != nil {
 		t = p
 	}
 	vars := map[string]string{"base": "#0a0d14", "text": "#e9edf5", "accent": "#7c9cff", "panel": "#121826", "card": "rgb(18 24 38 / 0.72)",

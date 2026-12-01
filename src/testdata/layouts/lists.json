@@ -300,7 +300,7 @@
     ]
   },
   {
-    "name": "a table without columns",
+    "name": "a table without columns: every row's keys, sorted",
     "layout": [
       {
         "element": "table",
@@ -317,7 +317,8 @@
             },
             {
               "a": "y",
-              "c": true
+              "c": true,
+              "B": 2
             }
           ]
         }
@@ -328,22 +329,34 @@
         "element": "table",
         "columns": [
           {
+            "key": "B",
+            "label": "B"
+          },
+          {
             "key": "a",
             "label": "a"
           },
           {
             "key": "b",
             "label": "b"
+          },
+          {
+            "key": "c",
+            "label": "c"
           }
         ],
         "rows": [
           {
+            "B": null,
             "a": "x",
-            "b": 1
+            "b": 1,
+            "c": null
           },
           {
+            "B": 2,
             "a": "y",
-            "b": null
+            "b": null,
+            "c": "true"
           }
         ]
       }
@@ -685,6 +698,73 @@
           {
             "name": "tv",
             "state": "Unknown"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "a column with an empty label has no header; one without a label is headed by its key",
+    "layout": [
+      {
+        "element": "table",
+        "rows": "days",
+        "columns": [
+          {
+            "key": "icon",
+            "label": ""
+          },
+          {
+            "key": "day"
+          },
+          {
+            "key": "high",
+            "label": "High"
+          }
+        ]
+      }
+    ],
+    "data": {
+      "msgs": [
+        {
+          "days": [
+            {
+              "icon": "☀",
+              "day": "Mon",
+              "high": 4
+            }
+          ]
+        }
+      ]
+    },
+    "expect": [
+      {
+        "element": "table",
+        "columns": [
+          {
+            "key": "icon",
+            "label": "",
+            "unit": "",
+            "type": ""
+          },
+          {
+            "key": "day",
+            "label": "day",
+            "unit": "",
+            "type": ""
+          },
+          {
+            "key": "high",
+            "label": "High",
+            "unit": "",
+            "type": ""
+          }
+        ],
+        "rows": [
+          {
+            "icon": "☀",
+            "day": "Mon",
+            "high": 4
           }
         ]
       }

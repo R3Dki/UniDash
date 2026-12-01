@@ -268,18 +268,31 @@ func (c *pdfCanvas) embedType3(g *goFont, ids []uint16, runes []rune) int {
 		k, k, procs.String(), diffs.String(), len(ids), widths.String(), toUnicode))
 }
 
-// image draws img filling b, embedded once however often it's drawn. shortcut: as JPEG, so without transparency;
-// keep an alpha channel (an SMask) if images with see-through parts get drawn.
+// image draws img filling b, embedded once however often it's drawn: a photo (opaque) as JPEG, anything see-through
+// (a weather map's colors, cut to the earth's outline) as lossless pixels with an alpha mask; smoothed when stretched.
 func (c *pdfCanvas) image(b rect, img image.Image) {
 	name, ok := c.imgName[img]
 	if !ok {
-		var j bytes.Buffer
-		if jpeg.Encode(&j, img, &jpeg.Options{Quality: 82}) != nil {
-			return
-		}
 		r := img.Bounds()
-		c.images[img] = c.obj(fmt.Appendf(nil, "<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length %d >>\nstream\n%s\nendstream",
-			r.Dx(), r.Dy(), j.Len(), j.Bytes()))
+		if o, _ := img.(interface{ Opaque() bool }); o != nil && o.Opaque() {
+			var j bytes.Buffer
+			if jpeg.Encode(&j, img, &jpeg.Options{Quality: 82}) != nil {
+				return
+			}
+			c.images[img] = c.obj(fmt.Appendf(nil, "<< /Type /XObject /Subtype /Image /Width %d /Height %d /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length %d >>\nstream\n%s\nendstream",
+				r.Dx(), r.Dy(), j.Len(), j.Bytes()))
+		} else {
+			rgb, alpha := make([]byte, 0, 3*r.Dx()*r.Dy()), make([]byte, 0, r.Dx()*r.Dy())
+			for y := r.Min.Y; y < r.Max.Y; y++ {
+				for x := r.Min.X; x < r.Max.X; x++ {
+					p := color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
+					rgb, alpha = append(rgb, p.R, p.G, p.B), append(alpha, p.A)
+				}
+			}
+			dims := fmt.Sprintf("/Type /XObject /Subtype /Image /Width %d /Height %d /BitsPerComponent 8 /Interpolate true ", r.Dx(), r.Dy())
+			mask := c.obj(stream(alpha, dims+"/ColorSpace /DeviceGray "))
+			c.images[img] = c.obj(stream(rgb, dims+fmt.Sprintf("/ColorSpace /DeviceRGB /SMask %d 0 R ", mask)))
+		}
 		name = "I" + strconv.Itoa(len(c.imgName))
 		c.imgName[img] = name
 	}

@@ -6,7 +6,7 @@
 // what its field takes (a text or an object under the same key); a variant without a key is "none of the others".
 
 export const FIELD_TYPES = new Set(['text', 'number', 'bool', 'select', 'days', 'monthDays', 'time', 'date', 'datetime', 'duration',
-  'list', 'group', 'choice', 'ref', 'map', 'matchers', 'value', 'json']);
+  'list', 'group', 'choice', 'ref', 'map', 'matchers', 'value', 'place', 'json']);
 
 export const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 
@@ -36,7 +36,7 @@ export function takes(f, v, defs) {
     case 'number': return typeof v === 'number';
     case 'bool': return typeof v === 'boolean';
     case 'list': case 'days': case 'monthDays': return Array.isArray(v);
-    case 'group': case 'map': case 'matchers': case 'choice': return isObj(v);
+    case 'group': case 'map': case 'matchers': case 'choice': case 'place': return isObj(v);
     case 'select': return f.multi ? Array.isArray(v) : v == null || typeof v !== 'object';
     case 'json': return true;
     default: return typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean'; // texts, times, durations
@@ -57,7 +57,7 @@ export function blank(f, defs) {
   if ('default' in f) return structuredClone(f.default);
   switch (f.type) {
     case 'list': case 'days': case 'monthDays': return [];
-    case 'group': case 'map': case 'matchers': { const o = {}; if (f.type === 'group') fill(f, o, defs); return o; }
+    case 'group': case 'map': case 'matchers': case 'place': { const o = {}; if (f.type === 'group') fill(f, o, defs); return o; }
     case 'choice': { const o = {}; if (f.variants?.length) pick(f, o, 0, defs); return o; }
     case 'bool': return false;
     case 'select': return f.multi ? [] : '';
@@ -198,8 +198,13 @@ export function columns(form, row, key) {
 // letters, so two made in the same millisecond don't meet.
 export const newKey = (prefix = 'r') => prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 4);
 
-// valid says what's wrong with a value a field's kind checks: a duration (30s, 15m, 2h, 1d, 1w) or a time of day.
+// valid says what's wrong with a value a field's kind checks: a duration (30s, 15m, 2h, 1d, 1w), a time of day, a
+// number out of its range, or a place without a latitude and longitude on the earth.
 export function valid(f, v) {
+  if (f.type === 'place' && isObj(v) && Object.keys(v).length) {
+    const on = (x, lim) => typeof x === 'number' && Math.abs(x) <= lim;
+    return on(v.lat, 90) && on(v.lon, 180) ? '' : `${f.label || 'Place'}: search for it, or give a latitude from -90 to 90 and a longitude from -180 to 180`;
+  }
   if (v == null || v === '') return '';
   if (f.type === 'duration' && !/^\d+(\.\d+)?(ms|s|m|h|d|w)$/.test(String(v).trim())) return `${f.label || 'Duration'}: like 30s, 15m, 2h or 1d`;
   if (f.type === 'time' && !/^([01]?\d|2[0-3]):[0-5]\d$/.test(String(v))) return `${f.label || 'Time'}: like 07:30`;

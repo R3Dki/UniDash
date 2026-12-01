@@ -1,6 +1,8 @@
 package unidash
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -122,6 +124,7 @@ type hub struct {
 	orgOf   func(id string) int                      // a feed's organization (orgs.go); nil: 1
 	intake  func(f *feed, org int, lines, bytes int) // holds log lines to their organization's rates (quota.go); nil: none
 	signals func(f *feed, msg []byte) (int64, bool)  // saves a message of spans or profiles, if it's one (spanstore.go); nil: none
+	late    func(when int64)                         // told of a message an agent printed while away, saved at when (slo.go); nil: none
 
 	mu       sync.RWMutex
 	feeds    map[string]*feed
@@ -189,30 +192,75 @@ func (h *hub) ensureIn(org int, id, module string, off bool) *feed {
 // doesn't fit its module's table is still shown, and the feed says why it wasn't saved.
 // For a log module's message it returns the seq the log store must commit before its lines are
 // safe (0: nothing to wait for), so agents can be told when to forget them.
-func (h *hub) publish(f *feed, msg []byte) (seq int64) {
+func (h *hub) publish(f *feed, msg []byte) (seq int64) { return h.publishAt(f, msg, 0) }
+
+// publishAt is publish for a message printed at when (Unix ns; 0: now), which an agent sent late: it's saved at that
+// time, and viewers get it with that time as its "ts", which charts place it by, unless it has a time of its own.
+func (h *hub) publishAt(f *feed, msg []byte, when int64) (seq int64) {
+	if when != 0 && h.late != nil {
+		h.late(when)
+	}
 	if h.signals != nil {
 		if seq, ok := h.signals(f, msg); ok {
 			return seq
 		}
 	}
+	if h.figures(f, msg, when) {
+		return 0
+	}
 	if ls := h.logs.Load(); ls != nil {
 		if sp := ls.spec(f.module); sp != nil {
-			return h.publishLogs(ls, sp, f, msg)
+			return h.publishLogs(ls, sp, f, msg, when)
 		}
 	}
-	h.add(f, msg)
+	h.add(f, withTime(msg, when))
 	db := h.db.Load()
 	if db == nil || h.unsaved(f) {
 		return 0
 	}
-	h.saved(f, db.append(f, msg))
+	h.saved(f, db.append(f, msg, when))
 	return 0
+}
+
+// withTime is a message printed at when (0: now) with that time as its "ts", unless it has ts, time or t already.
+func withTime(msg []byte, when int64) []byte {
+	var top map[string]json.RawMessage
+	if when == 0 || json.Unmarshal(msg, &top) != nil || top == nil || top["time"] != nil || top["t"] != nil {
+		return msg
+	}
+	return stampLog(msg, &LogSpec{}, time.Unix(0, when)) // adds "ts" to an object without one
+}
+
+// figures saves a message of a module with logs, traces or profiles that names one of its tables in its "table" key,
+// like a receiver's figures by service, and says whether it was one. Viewers don't get it: such a module's kept
+// messages are its lines and counts, which rows of figures would push out.
+func (h *hub) figures(f *feed, msg []byte, when int64) bool {
+	db, ls := h.db.Load(), h.logs.Load()
+	if db == nil || ls == nil || !bytes.Contains(msg, []byte(`"table"`)) {
+		return false
+	}
+	db.tmu.RLock()
+	tabs := db.tables[f.module]
+	db.tmu.RUnlock()
+	if tr, pr := ls.signalSpecs(f.module); len(tabs) == 0 || ls.spec(f.module) == nil && tr == nil && pr == nil {
+		return false
+	}
+	var m struct {
+		Table string `json:"table"`
+	}
+	if json.Unmarshal(msg, &m) != nil || m.Table == "" || tabs[m.Table] == nil {
+		return false
+	}
+	if !h.unsaved(f) {
+		h.saved(f, db.append(f, msg, when))
+	}
+	return true
 }
 
 // publishLogs sends a log module's message to viewers as log lines, one frame each, the same
 // for every module, and saves them in the log store.
-func (h *hub) publishLogs(ls *logStore, sp *LogSpec, f *feed, msg []byte) (seq int64) {
-	return h.saveLines(ls, f, sp.parse(msg, time.Now().UnixNano(), h.rules.Load().MaxLogLine), 0)
+func (h *hub) publishLogs(ls *logStore, sp *LogSpec, f *feed, msg []byte, when int64) (seq int64) {
+	return h.saveLines(ls, f, sp.parse(msg, cmp.Or(when, time.Now().UnixNano()), h.rules.Load().MaxLogLine), 0) // lines without a time of their own get when
 }
 
 // saveLines is publishLogs once the message is lines; later more of the same push will follow them.

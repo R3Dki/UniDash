@@ -38,7 +38,7 @@ type Report struct {
 	Paper     string              `json:"paper,omitempty"` // "a4" (default) or "letter"
 	Landscape bool                `json:"landscape,omitempty"`
 	Width     int                 `json:"width,omitempty"`    // a PNG's width in pixels; 0 = 1200
-	Theme     string              `json:"theme,omitempty"`    // "" = the dashboard's colors, or a preset, like Daylight for paper
+	Theme     string              `json:"theme,omitempty"`    // "" = the dashboard's colors, or a bundled theme's name, like Daylight for paper
 	Every     string              `json:"every,omitempty"`    // "daily", "weekly" or "monthly"; "" = only by hand
 	At        string              `json:"at,omitempty"`       // the time of day, like 08:00
 	Day       string              `json:"day,omitempty"`      // weekly: mon … sun; monthly: 1 … 28, or last
@@ -102,8 +102,8 @@ func (rp *Report) check() error {
 		return errors.New("paper is a4 or letter")
 	case rp.Width != 0 && (rp.Width < 400 || rp.Width > 4000):
 		return errors.New("a PNG is 400 to 4000 pixels wide")
-	case rp.Theme != "" && themePresets[rp.Theme] == nil:
-		return errors.New("theme is left out for the dashboard's, or one of Midnight, Daylight, Ember, Forest and Mono")
+	case rp.Theme != "" && bundledTheme(rp.Theme) == nil:
+		return errors.New("theme is left out for the dashboard's, or the name of a theme that comes with UniDash, like Daylight")
 	case rp.Keep < 0 || rp.Keep > 365:
 		return errors.New("keep is 1 to 365 days")
 	case len(rp.Message) > 2000:

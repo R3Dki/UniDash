@@ -65,6 +65,10 @@ shows how far it is, and what went wrong if a part failed (that part is tried ag
 the SLO isn't recorded live: the fill takes the marks as they come, then hands over. An SLO counting recording rules
 (`goodRule`, `totalRule`) reads their own past, so it needs no filling in.
 
+When an agent comes back after losing the server, the results it kept are saved at the time they ran, often in 5
+minutes already recorded. SLOs then fill in again from the earliest of them, the same way, so those results count in
+their own 5 minutes. In a cluster this happens when the instance the agent came back to holds the rules lease.
+
 ## The error budget
 
 - **SLI**: the percent of good events over the window, from the recorded counts.

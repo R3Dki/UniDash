@@ -327,3 +327,82 @@ func TestSnapshotAnnotations(t *testing.T) {
 		t.Errorf("ed's snapshot: %s", got)
 	}
 }
+
+// TestSnapshotLogStore: a log card's snapshot and report hold the log store's newest lines and counts over the range,
+// as the dashboard's card reads them, though its feed keeps fewer; the feed's kept ones aren't shown twice.
+func TestSnapshotLogStore(t *testing.T) {
+	st, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.lock.Close() })
+	usePGForTest(t, st)
+	j := &Module{ID: "j", Manifest: Manifest{Keep: 3, Logs: journalSpec, Layout: []map[string]any{{"element": "logs", "style": "both", "limit": 20.0}}}}
+	s := newServer(t.Context(), st, map[string]*Module{"j": j}, "")
+	sharedForTest(t, s)
+	s.openLogDB()
+	s.openLogStore()
+	t.Cleanup(func() { s.closeLogStore(); s.closeLogDB() })
+	snapRate.Lock()
+	clear(snapRate.times)
+	snapRate.Unlock()
+	call := shareRig(t, s, func(st *State) {
+		st.Users["admin"] = &User{Admin: true}
+		st.Users["ann"] = &User{Modules: []string{"other"}, Dashboards: map[string]string{"home": "edit"}}
+		st.Dashboards["home"] = &Dashboard{Slug: "home", Name: "Home", Theme: map[string]string{}, Widgets: []*Widget{{ID: "a", Feed: "desk/j", W: 4, H: 3}}}
+	})
+	f := s.hub.ensure("desk/j", "j", false)
+	f.setKeep(3)
+	now := time.Now().Unix()
+	for i := range 30 { // every fifth an error
+		s.hub.publish(f, journal(now-100+int64(i), map[bool]string{true: "3", false: "6"}[i%5 == 0], "a.service", fmt.Sprint("line ", i)))
+	}
+	s.hub.logs.Load().sync()
+
+	key, _ := takeSnap(t, call, "admin", 0)
+	_, body, _ := call("GET", "/api/snapshots/"+key, "", "")
+	var sn snapshot
+	if err := json.Unmarshal([]byte(body), &sn); err != nil {
+		t.Fatal(err)
+	}
+	a := logAsk{query: `{feed="desk/j"}`, limit: 20, step: 60} // an hour in 60 bars of a minute
+	if !strings.Contains(string(sn.Queries[a.linesKey()].Data), `"line 10"`) || strings.Contains(string(sn.Queries[a.linesKey()].Data), `"line 9"`) ||
+		!strings.Contains(string(sn.Queries[a.volumeKey()].Data), `"series"`) {
+		t.Fatalf("the snapshot's log store answers: %v", sn.Queries)
+	}
+
+	var bv boardView
+	json.Unmarshal(sn.Dashboard, &bv)
+	msgs := map[string][]any{}
+	for _, fr := range sn.Frames {
+		var m struct {
+			F string
+			D any
+		}
+		if json.Unmarshal(fr, &m) == nil && m.D != nil {
+			msgs[m.F] = append(msgs[m.F], m.D)
+		}
+	}
+	if len(msgs["desk/j"]) != 3 {
+		t.Fatalf("the feed keeps %d lines", len(msgs["desk/j"]))
+	}
+	els := moduleCard(&sn, &bv, bv.Widgets[0], map[string]string{}, msgs)
+	if len(els) != 1 || len(els[0].lines) != 20 || els[0].lines[0].text != "line 10" || els[0].lines[19].text != "line 29" || els[0].lines[18].text != "line 28" {
+		t.Fatalf("the report's lines: %+v", els)
+	}
+	counts := map[string]float64{}
+	for _, se := range els[0].series {
+		for _, p := range se.pts {
+			counts[se.labels["level"]] += p[1]
+		}
+	}
+	if counts["error"] != 6 || counts["info"] != 24 {
+		t.Errorf("the report's counts are the store's: %v", counts)
+	}
+
+	// Taken by someone who may not read the module, it holds none of its lines.
+	key, _ = takeSnap(t, call, "ann", 0)
+	if _, body, _ := call("GET", "/api/snapshots/"+key, "", ""); strings.Contains(body, "line ") {
+		t.Errorf("ann's snapshot holds lines ann may not read: %s", body)
+	}
+}

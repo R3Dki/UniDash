@@ -1,16 +1,18 @@
 package unidash
 
-// unidash probe: synthetic checks, for the probe module. It reads its checks from $SETTING_CHECKS (a JSON list, or
-// one check per line as "name: target"), runs each on its own interval and prints one message per run of a check:
+// unidash probe: synthetic checks, for the probe module. Its checks are rows of the module's checks table
+// (probe_engine.go), or with -checks (or an older module.json) a JSON list or one check per line as "name: target".
+// It runs each on its own interval and prints one message per run of a check:
 //
-//	{"check": "site", "type": "http", "target": "https://example.com/health", "up": 1, "duration": 0.231,
-//	 "dns": 0.012, "connect": 0.02, "tls": 0.045, "ttfb": 0.18, "status": 200, "days_left": 63.2,
-//	 "down": 0, "checks": {"site": 1, "nas": 1}}
+//	{"check": "site", "type": "http", "target": "https://example.com/health", "up": 1, "uptime": 100,
+//	 "duration": 0.231, "dns": 0.012, "connect": 0.02, "tls": 0.045, "ttfb": 0.18, "status": 200,
+//	 "days_left": 63.2, "down": 0, "checks": {"site": 1, "nas": 1}, "list": [...], ...}
 //
-// up is 1 or 0, times are in seconds, error says why a run failed and note what it did instead (ping without ICMP).
-// down is how many checks fail now and checks each one's latest up, so a rule can watch one check
-// ("desk/probe checks.site") although each message is about one. Kinds: http, steps (several HTTP requests, values
-// from one answer into the next as ${name}), tcp, ping, dns and cert. docs/checks.md describes them all.
+// up is 1 or 0 (uptime 100 or 0, which averages to a percentage), times are in seconds, error says why a run failed
+// and note what it did instead (ping without ICMP). down is how many checks fail now and checks each one's latest up,
+// so a rule can watch one check ("desk/probe checks.site") although each message is about one; list and the rest are
+// every check's state, for the widget (probeView). Kinds: http, steps (several HTTP requests, values from one answer
+// into the next as ${name}), tcp, ping, dns and cert. docs/checks.md describes them all.
 
 import (
 	"bytes"
@@ -22,10 +24,8 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
-	"log"
 	"maps"
 	"math"
 	"net"
@@ -35,7 +35,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"os/signal"
 	"regexp"
 	"slices"
 	"strconv"
@@ -282,7 +281,7 @@ func (s *httpStep) extract(h http.Header, body []byte, vars map[string]string) e
 	return nil
 }
 
-// probeCheck is one check of the Checks setting.
+// probeCheck is one check: a row of the checks table, or one of the old Checks setting.
 type probeCheck struct {
 	httpStep
 	Type      string     `json:"type"`
@@ -373,65 +372,89 @@ func (c *probeCheck) prepare(every float64) error {
 	return nil
 }
 
-// parseChecks reads the Checks setting: a JSON list, or one check per line as "name: target", like
-// "site: https://example.com", "nas: tcp nas.lan:445", "gw: ping 192.168.1.1", "mail: dns example.com MX @1.1.1.1"
-// or "shop: cert shop.example.com". every is the default seconds between runs.
-func parseChecks(text string, every float64) ([]*probeCheck, error) {
-	var checks []*probeCheck
+// rawChecks reads checks written as the old Checks setting was, each as a JSON object: a JSON list, or one check per
+// line as "name: target", like "site: https://example.com", "nas: tcp nas.lan:445", "gw: ping 192.168.1.1",
+// "mail: dns example.com MX @1.1.1.1" or "shop: cert shop.example.com".
+func rawChecks(text string) ([]map[string]any, error) {
+	var out []map[string]any
 	text = strings.TrimSpace(text)
 	if strings.HasPrefix(text, "[") {
 		dec := json.NewDecoder(strings.NewReader(text))
-		dec.DisallowUnknownFields() // a misspelt key would otherwise be dropped without a word
-		if err := dec.Decode(&checks); err != nil {
+		dec.UseNumber() // as the records API reads a body
+		if err := dec.Decode(&out); err != nil {
 			return nil, fmt.Errorf("the checks aren't a valid JSON list: %v", err)
 		}
-	} else {
-		for n, line := range strings.Split(text, "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" || strings.HasPrefix(line, "#") {
-				continue
-			}
-			name, rest, _ := strings.Cut(line, ":")
-			f := strings.Fields(rest)
-			if len(f) == 0 || !checkNameRe.MatchString(strings.TrimSpace(name)) {
-				return nil, fmt.Errorf("line %d: write it as name: target, like site: https://example.com", n+1)
-			}
-			c := &probeCheck{Type: f[0]}
-			c.Name = strings.TrimSpace(name)
-			if strings.HasPrefix(f[0], "http://") || strings.HasPrefix(f[0], "https://") {
-				c.Type, f = "http", append([]string{"http"}, f...)
-			}
-			if len(f) < 2 {
-				return nil, fmt.Errorf("line %d: %s needs a target", n+1, f[0])
-			}
-			c.URL, c.Host = f[1], f[1]
-			for _, a := range f[2:] {
-				if s, ok := strings.CutPrefix(a, "@"); ok && c.Type == "dns" {
-					c.Server = s
-				} else if c.Type == "dns" && c.Record == "" {
-					c.Record = a
-				} else {
-					return nil, fmt.Errorf("line %d: what's %q? Use the JSON list for more options", n+1, a)
-				}
-			}
-			checks = append(checks, c)
-		}
+		return out, nil
 	}
-	if len(checks) > probeMaxChecks {
+	for n, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		name, rest, _ := strings.Cut(line, ":")
+		f := strings.Fields(rest)
+		if name = strings.TrimSpace(name); len(f) == 0 || !checkNameRe.MatchString(name) {
+			return nil, fmt.Errorf("line %d: write it as name: target, like site: https://example.com", n+1)
+		}
+		if strings.HasPrefix(f[0], "http://") || strings.HasPrefix(f[0], "https://") {
+			f = append([]string{"http"}, f...)
+		}
+		if len(f) < 2 {
+			return nil, fmt.Errorf("line %d: %s needs a target", n+1, f[0])
+		}
+		c := map[string]any{"name": name, "type": f[0], map[bool]string{true: "url", false: "host"}[f[0] == "http"]: f[1]}
+		for _, a := range f[2:] {
+			if s, ok := strings.CutPrefix(a, "@"); ok && f[0] == "dns" {
+				c["server"] = s
+			} else if f[0] == "dns" && c["record"] == nil {
+				c["record"] = a
+			} else {
+				return nil, fmt.Errorf("line %d: what's %q? Use the JSON list for more options", n+1, a)
+			}
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+// checkFrom makes a check of one written as JSON, with its defaults; every is the module's seconds between runs.
+func checkFrom(m map[string]any, every float64) (*probeCheck, error) {
+	if m == nil {
+		return nil, errors.New("it's empty")
+	}
+	b, _ := json.Marshal(m)
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields() // a misspelt key would otherwise be dropped without a word
+	c := &probeCheck{}
+	if err := dec.Decode(c); err != nil {
+		return nil, errors.New(strings.TrimPrefix(err.Error(), "json: "))
+	}
+	return c, c.prepare(every)
+}
+
+// parseChecks reads checks written as the old Checks setting was (rawChecks), all of which must be right. every is
+// the default seconds between runs.
+func parseChecks(text string, every float64) ([]*probeCheck, error) {
+	raw, err := rawChecks(text)
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > probeMaxChecks {
 		return nil, fmt.Errorf("more than %d checks", probeMaxChecks)
 	}
+	var checks []*probeCheck
 	seen := map[string]bool{}
-	for i, c := range checks {
-		if c == nil {
-			return nil, fmt.Errorf("check %d is empty", i+1)
-		}
-		if err := c.prepare(every); err != nil {
-			return nil, fmt.Errorf("check %d (%s): %v", i+1, c.Name, err)
+	for i, m := range raw {
+		c, err := checkFrom(m, every)
+		if err != nil {
+			name, _ := m["name"].(string)
+			return nil, fmt.Errorf("check %d (%s): %v", i+1, name, err)
 		}
 		if seen[c.Name] {
 			return nil, fmt.Errorf("two checks are called %s", c.Name)
 		}
 		seen[c.Name] = true
+		checks = append(checks, c)
 	}
 	return checks, nil
 }
@@ -458,6 +481,7 @@ type probeResult struct {
 	Type     string          `json:"type"`
 	Target   string          `json:"target,omitempty"`
 	Up       int             `json:"up"`
+	Uptime   float64         `json:"uptime"` // 100 or 0: its average over a while is the share of runs that passed
 	Duration float64         `json:"duration"`
 	DNS      float64         `json:"dns,omitempty"`
 	Connect  float64         `json:"connect,omitempty"`
@@ -470,8 +494,7 @@ type probeResult struct {
 	Steps    []probeStepDone `json:"steps,omitempty"`
 	Error    string          `json:"error,omitempty"`
 	Note     string          `json:"note,omitempty"`
-	Down     int             `json:"down"`
-	Checks   map[string]int  `json:"checks"`
+	probeView
 }
 
 type probeStepDone struct {
@@ -497,14 +520,6 @@ func sayErr(err error, timeout float64) string {
 	return err.Error()
 }
 
-type prober struct {
-	out   io.Writer
-	vars  map[string]string // the secrets
-	mu    sync.Mutex
-	state map[string]int    // each check's latest up
-	hide  *strings.Replacer // the secrets' values, out of what it prints; made on the first report
-}
-
 // secretHider hides secrets' values in text the modules print: an error can quote what was sent, like a host name or
 // an expected answer made with ${name}. Values under 4 characters stay, as hiding them would garble every message.
 func secretHider(vars map[string]string) *strings.Replacer {
@@ -523,83 +538,6 @@ func secretHider(vars map[string]string) *strings.Replacer {
 		pairs = append(pairs, v, "***")
 	}
 	return strings.NewReplacer(pairs...)
-}
-
-func probeCmd(args []string) {
-	fs := flag.NewFlagSet("probe", flag.ExitOnError)
-	text := fs.String("checks", os.Getenv("SETTING_CHECKS"), "the checks: a JSON list, or one per line as name: target")
-	once := fs.Bool("once", false, "run each check once, print the results and exit")
-	fs.Parse(args)
-	every, _ := strconv.ParseFloat(os.Getenv("SETTING_EVERY"), 64)
-	checks, err := parseChecks(*text, every)
-	if err != nil {
-		log.Fatalf("probe: %v", err)
-	}
-	vars, err := parseSecrets(os.Getenv("SETTING_SECRETS"))
-	if err != nil {
-		log.Fatalf("probe: %v", err)
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	p := &prober{out: os.Stdout, vars: vars, state: map[string]int{}}
-	if len(checks) == 0 {
-		fmt.Println(`{"down":0,"checks":{},"note":"No checks yet: add them in the probe module's Checks setting"}`)
-		if !*once {
-			<-ctx.Done()
-		}
-		return
-	}
-	var wg sync.WaitGroup
-	for i, c := range checks {
-		wg.Go(func() {
-			if *once {
-				p.report(p.run(ctx, c))
-				return
-			}
-			p.loop(ctx, c, time.Duration(i)*200*time.Millisecond) // not all at once
-		})
-	}
-	wg.Wait()
-}
-
-// loop runs a check every c.Every seconds, from its start to the next one's.
-func (p *prober) loop(ctx context.Context, c *probeCheck, wait time.Duration) {
-	t := time.NewTimer(wait)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-		start := time.Now()
-		r := p.run(ctx, c)
-		if ctx.Err() != nil {
-			return // stopped meanwhile: not a failure of the check
-		}
-		p.report(r)
-		t.Reset(max(time.Duration(c.Every*float64(time.Second))-time.Since(start), 0))
-	}
-}
-
-// report prints a run's result, with every check's latest up.
-func (p *prober) report(r probeResult) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.state[r.Check] = r.Up
-	if p.hide == nil {
-		p.hide = secretHider(p.vars)
-	}
-	r.Error, r.Note = p.hide.Replace(r.Error), p.hide.Replace(r.Note)
-	for i := range r.Steps {
-		r.Steps[i].Error = p.hide.Replace(r.Steps[i].Error)
-	}
-	r.Checks, r.Down = maps.Clone(p.state), 0
-	for _, up := range p.state {
-		r.Down += 1 - up
-	}
-	b, _ := json.Marshal(r)
-	p.out.Write(append(b, '\n'))
 }
 
 // run runs a check once.

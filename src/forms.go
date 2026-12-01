@@ -21,7 +21,7 @@ type Form struct {
 
 var formTypes = map[string]bool{"text": true, "number": true, "bool": true, "select": true, "days": true, "monthDays": true, "time": true,
 	"date": true, "datetime": true, "duration": true, "list": true, "group": true, "choice": true, "ref": true, "map": true, "matchers": true,
-	"value": true, "json": true}
+	"value": true, "place": true, "json": true}
 
 var formFroms = map[string]bool{"feeds": true, "actions": true, "chains": true}
 
@@ -52,6 +52,11 @@ func (m *Manifest) checkForm(name string, f Form, bad func(key, format string, a
 	}
 	for i, fl := range f.Fields {
 		checkField(fl, fmt.Sprintf("%s.fields[%d]", k, i), f.Defs, true, bad)
+	}
+	for _, s := range placeSearches(f) { // the place field presses it for what it finds, and reads the answer as data
+		if !slices.ContainsFunc(m.Actions, func(a Action) bool { return a.Name == s && a.Returns == "json" }) {
+			bad(k, "a place field's search %q isn't one of the module's actions that returns json", s)
+		}
 	}
 	if ok {
 		for _, c := range formKeys(map[string]any{"type": "group", "fields": anyList(f.Fields)}, f.Defs, 0) {
@@ -180,6 +185,33 @@ func formKeys(f map[string]any, defs map[string]map[string]any, depth int) []str
 				fields(v["fields"])
 			}
 		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// placeSearches are the actions a form's place fields search with, wherever they are in its fields and defs.
+func placeSearches(f Form) []string {
+	var out []string
+	var walk func(v any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case map[string]any:
+			if s, ok := x["search"].(string); ok && x["type"] == "place" {
+				out = append(out, s)
+			}
+			for _, y := range x {
+				walk(y)
+			}
+		case []any:
+			for _, y := range x {
+				walk(y)
+			}
+		}
+	}
+	walk(anyList(f.Fields))
+	for _, d := range f.Defs {
+		walk(d)
 	}
 	slices.Sort(out)
 	return slices.Compact(out)

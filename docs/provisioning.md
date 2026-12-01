@@ -152,7 +152,10 @@ This file adds a Prometheus source, a notify channel set and a scheduler, with n
 ```
 
 The scheduler's `rules` setting is its rules as JSON (the format is at the top of `src/schedule.go`); keeping them in a
-file of their own, as here, keeps the sources file readable. A `runAs` user must already exist.
+file of their own, as here, keeps the sources file readable. The scheduler keeps its rules in its records: as the
+source starts, the server moves the file's rules there (by their ids, so a rule changed in the file replaces the one
+in the records each time the server starts). The notify module does the same with its `channels`. A `runAs` user must
+already exist.
 
 ## Recording rules
 

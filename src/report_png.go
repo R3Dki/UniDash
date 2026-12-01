@@ -11,6 +11,7 @@ import (
 	"image/png"
 	"math"
 
+	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/opentype"
 	"golang.org/x/image/math/fixed"
@@ -62,6 +63,12 @@ func (c *pngCanvas) unclip() {
 	if len(c.clips) > 0 {
 		c.clips = c.clips[:len(c.clips)-1]
 	}
+}
+
+// image draws img stretched over b (in CSS pixels), smoothly, within the clip.
+func (c *pngCanvas) image(b rect, img image.Image) {
+	dst := image.Rect(int(math.Round(b.x*c.k)), int(math.Round(b.y*c.k)), int(math.Round((b.x+b.w)*c.k)), int(math.Round((b.y+b.h)*c.k)))
+	xdraw.BiLinear.Scale(c.img.SubImage(c.bounds()).(*image.RGBA), dst, img, img.Bounds(), xdraw.Over, nil)
 }
 
 // raster fills polygons (in CSS pixels) with col, within the clip.

@@ -31,10 +31,14 @@ type profileMsg struct {
 	TS     string            `json:"ts,omitempty"`     // RFC 3339
 	Labels map[string]string `json:"labels,omitempty"` // service_name, __name__ when the sender says, and the sender's others
 	Pprof  []byte            `json:"pprof"`            // gzipped; base64 in JSON
+	p      *pprofProfile     // decoded, for a receiver's figures (receive_stats.go)
 }
 
 // profiles prints profiles as {"profiles":[...]} messages: a big profile goes alone in one.
-func (o *rcvOut) profiles(ms []profileMsg) { rcvPrint(o, "profiles", ms) }
+func (o *rcvOut) profiles(ms []profileMsg) {
+	rcvPrint(o, "profiles", ms)
+	o.stats.profilesIn(ms)
+}
 
 // pyroscopeHandler answers one of Pyroscope's push endpoints with decode; connect ones answer as Connect does. gRPC
 // pushes (Alloy with gRPC on) go to the gRPC handler.
@@ -601,5 +605,5 @@ func profileMsgOf(p *pprofProfile, gz []byte, labels map[string]string) profileM
 	}
 	kept := maps.Clone(labels)
 	maps.DeleteFunc(kept, func(k, v string) bool { return v == "" || strings.HasPrefix(k, "__") && k != "__name__" })
-	return profileMsg{TS: rcvNanos(cmp.Or(p.timeNanos, time.Now().UnixNano())), Labels: kept, Pprof: gz}
+	return profileMsg{TS: rcvNanos(cmp.Or(p.timeNanos, time.Now().UnixNano())), Labels: kept, Pprof: gz, p: p}
 }

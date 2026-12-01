@@ -1,0 +1,119 @@
+[
+  {
+    "name": "log lines filtered by labels, level and search, the newest few",
+    "layout": [
+      { "element": "logs", "source": ["agent", "identifier|unit"], "where": { "unit": "{opt.unit}", "agent": "" }, "level": "{opt.level}", "search": "{opt.search}", "limit": "{opt.lines}" }
+    ],
+    "options": [
+      { "key": "unit", "label": "Unit", "from": "*", "value": "labels.unit", "options": [["", "All units"]], "default": "" },
+      { "key": "level", "label": "Level", "options": [["debug", "Everything"], ["info", "Info and up"], ["warn", "Warnings and errors"], ["error", "Errors"]], "default": "debug" },
+      { "key": "search", "label": "Search", "type": "text" },
+      { "key": "lines", "label": "Lines", "type": "number" }
+    ],
+    "data": { "logs": true, "values": { "unit": "ssh.service", "level": "info", "search": "AUTH", "lines": 2 }, "msgs": [
+      { "line": "auth ok for tony", "ts": 1764400004000, "level": "info", "labels": { "unit": "ssh.service", "identifier": "sshd", "agent": "desk" } },
+      { "line": "auth debug detail", "ts": 1764400003000, "level": "debug", "labels": { "unit": "ssh.service", "identifier": "sshd" } },
+      { "line": "Auth failed", "ts": 1764400002000, "level": "error", "labels": { "unit": "ssh.service" } },
+      { "line": "auth from cron", "ts": 1764400001000, "level": "notice", "labels": { "unit": "cron.service", "identifier": "CRON" } },
+      { "line": "first auth", "ts": 1764400000500, "level": "unknown", "labels": { "unit": "ssh.service" } },
+      { "line": "no unit, no auth", "ts": 1764400000100, "level": "warn" }
+    ] },
+    "expect": [
+      { "element": "logs", "style": "lines", "query": "", "search": "AUTH", "lines": [
+        { "t": 1764400002000, "text": "Auth failed", "level": "error", "source": "ssh.service" },
+        { "t": 1764400004000, "text": "auth ok for tony", "level": "info", "source": "desk sshd" }
+      ] }
+    ],
+    "opts": { "unit": "ssh.service", "level": "info", "search": "AUTH", "lines": 2 },
+    "lists": { "unit": [["", "All units"], ["cron.service", "cron.service"], ["ssh.service", "ssh.service"]] }
+  },
+  {
+    "name": "an option without a value yet lets every line through",
+    "layout": [{ "element": "logs", "source": "unit", "where": { "unit": "{opt.missing}" }, "level": "all", "search": "" }],
+    "data": { "logs": true, "msgs": [
+      { "line": "b", "ts": 1764400002000, "level": "debug", "labels": { "unit": "b.service" } },
+      { "line": "a", "ts": 1764400001000, "level": "info", "labels": { "unit": "a.service" } }
+    ] },
+    "expect": [
+      { "element": "logs", "style": "lines", "lines": [
+        { "t": 1764400001000, "text": "a", "level": "info", "source": "a.service" },
+        { "t": 1764400002000, "text": "b", "level": "debug", "source": "b.service" }
+      ] }
+    ]
+  },
+  {
+    "name": "counts by level over the range, from the lines",
+    "layout": [
+      { "element": "logs", "style": "both", "limit": 1 },
+      { "element": "logs", "style": "counts", "level": "warn" }
+    ],
+    "data": { "logs": true, "from": 1764400000000, "to": 1764400005000, "msgs": [
+      { "line": "at the start: before the first bar", "ts": 1764400000000, "level": "info" },
+      { "line": "e", "ts": 1764400001000, "level": "critical" },
+      { "line": "w", "ts": 1764400001500, "level": "warning" },
+      { "line": "i", "ts": 1764400004000, "level": "info" },
+      { "line": "u", "ts": 1764400004500, "level": "unknown" },
+      { "line": "d", "ts": 1764400005000, "level": "trace" },
+      { "line": "after the range", "ts": 1764400006000, "level": "error" },
+      { "line": "no time", "level": "error" }
+    ] },
+    "expect": [
+      { "element": "logs", "style": "both", "lines": [{ "t": 1764400006000, "text": "after the range", "level": "error" }], "counts": [
+        { "level": "error", "label": "Errors", "tone": "bad", "points": [[1764400001000, 1], [1764400002000, 0], [1764400003000, 0], [1764400004000, 0], [1764400005000, 0]] },
+        { "level": "warn", "label": "Warnings", "tone": "warn", "points": [[1764400001000, 0], [1764400002000, 1], [1764400003000, 0], [1764400004000, 0], [1764400005000, 0]] },
+        { "level": "info", "label": "Info", "tone": "accent", "points": [[1764400001000, 0], [1764400002000, 0], [1764400003000, 0], [1764400004000, 1], [1764400005000, 1]] },
+        { "level": "debug", "label": "Debug", "tone": "neutral", "points": [[1764400001000, 0], [1764400002000, 0], [1764400003000, 0], [1764400004000, 0], [1764400005000, 1]] }
+      ] },
+      { "element": "logs", "style": "counts", "lines": [], "counts": [
+        { "level": "error", "points": [[1764400001000, 1], [1764400002000, 0], [1764400003000, 0], [1764400004000, 0], [1764400005000, 0]] },
+        { "level": "warn", "points": [[1764400001000, 0], [1764400002000, 1], [1764400003000, 0], [1764400004000, 0], [1764400005000, 0]] }
+      ] }
+    ]
+  },
+  {
+    "name": "counts from the log store, by the element's query",
+    "layout": [{ "element": "logs", "style": "counts", "where": { "container": "web" }, "search": "a.b (x)" }],
+    "data": { "logs": true, "feed": "desk/docker", "from": 1764400000000, "to": 1764400003000,
+      "volume": { "{feed=\"desk/docker\", container=\"web\"} |~ \"(?i)a\\\\.b \\\\(x\\\\)\"": { "kind": "series", "series": [
+        { "labels": { "level": "error" }, "points": [{ "t": 1764400001000000000, "v": 3 }, { "t": 1764400003000000000, "v": 1 }] },
+        { "labels": { "level": "unknown" }, "points": [{ "t": 1764400002000000000, "v": 7 }, { "t": 1764400000000000000, "v": 9 }] }
+      ] } },
+      "msgs": [{ "line": "a.b (x) left out: the store counts", "ts": 1764400001000, "level": "warn", "labels": { "container": "web" } }] },
+    "expect": [
+      { "element": "logs", "style": "counts", "query": "{feed=\"desk/docker\", container=\"web\"} |~ \"(?i)a\\\\.b \\\\(x\\\\)\"", "counts": [
+        { "level": "error", "points": [[1764400001000, 3], [1764400002000, 0], [1764400003000, 1]] },
+        { "level": "info", "points": [[1764400001000, 0], [1764400002000, 7], [1764400003000, 0]] }
+      ] }
+    ]
+  },
+  {
+    "name": "a store that counted nothing, and the queries of every machine's feed",
+    "layout": [
+      { "element": "logs", "style": "counts" },
+      { "element": "logs", "where": { "agent": "desk", "bad-name": "x", "app": "a\"b" }, "level": "info" },
+      { "element": "logs", "level": "error" }
+    ],
+    "data": { "logs": true, "feed": "*/syslog", "from": 1764400000000, "to": 1764400002000,
+      "volume": { "{module=\"syslog\"}": { "kind": "series" } },
+      "msgs": [{ "line": "x", "ts": 1764400001000, "level": "error", "labels": { "agent": "desk", "app": "a\"b", "bad-name": "x" } }] },
+    "expect": [
+      { "element": "logs", "query": "{module=\"syslog\"}", "counts": [] },
+      { "element": "logs", "query": "{module=\"syslog\", agent=\"desk\", app=\"a\\\"b\", level!~\"debug|trace\"}", "lines": [{ "text": "x" }] },
+      { "element": "logs", "query": "{module=\"syslog\", level=~\"critical|error\"}", "lines": [{ "text": "x" }] }
+    ]
+  },
+  {
+    "name": "a log module's messages without a line, like a receiver's counts kept beside its lines, aren't lines",
+    "layout": [{ "element": "logs" }],
+    "data": {
+      "logs": true,
+      "msgs": [
+        { "line": "GET /", "level": "info" },
+        { "spans": 12, "t": 1795000000000 },
+        { "line": "", "level": "warn" },
+        { "line": null }
+      ]
+    },
+    "expect": [{ "element": "logs", "lines": [{ "text": "GET /", "level": "info" }, { "text": "", "level": "warn" }] }]
+  }
+]

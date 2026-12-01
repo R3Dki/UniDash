@@ -124,7 +124,11 @@ func testModule(w io.Writer, dir string, o testOpts) bool {
 	}
 	defer os.RemoveAll(t.tmp)
 
-	sp := runSpec{settings: o.settings, role: t.o.role, dur: o.dur, action: o.action, args: o.args}
+	set := o.settings
+	if len(set) == 0 {
+		set = t.fileSettings() // test.json's, for a module that can't run without some
+	}
+	sp := runSpec{settings: set, role: t.o.role, dur: o.dur, action: o.action, args: o.args}
 	t.say("\n== run %s", t.describe(sp))
 	if res, err := t.run(sp, nil); err != nil {
 		t.fail("%v", err)
@@ -167,6 +171,7 @@ type runSpec struct {
 	action   string
 	args     map[string]string
 	pushes   []testPush
+	records  map[string][]map[string]any // its tables' rows as it starts
 }
 
 // testPush is a push from a device in a test case: a body, or a GET's fields (devpush.go).
@@ -225,7 +230,7 @@ type runResult struct {
 // (if not nil) says enough. done is called with res.mu held.
 func (t *tester) run(sp runSpec, done func(*runResult) bool) (*runResult, error) {
 	m := t.m
-	set, err := checkSettings(&m.Manifest, sp.settings, nil, sp.role)
+	set, err := checkSettings(&m.Manifest, sp.settings, movedOf(&m.Manifest, sp.settings), sp.role) // a moved setting it still has goes too
 	if err != nil {
 		return nil, fmt.Errorf("settings: %v", err)
 	}
@@ -247,6 +252,9 @@ func (t *tester) run(sp runSpec, done func(*runResult) bool) (*runResult, error)
 		return nil, err
 	}
 	defer api.close()
+	if err := api.seed(sp.records); err != nil {
+		return nil, fmt.Errorf("records: %v", err)
+	}
 	state, err := os.MkdirTemp(t.tmp, "state-")
 	if err != nil {
 		return nil, err
@@ -441,7 +449,7 @@ func (t *tester) report(res *runResult, sp runSpec) {
 		t.fail("the script failed: %v", res.runErr)
 	case res.stopped > 3*time.Second:
 		t.warn("it took %.1fs to stop after SIGTERM: stop within 3 seconds, or in a cluster it may still run when another instance starts it", res.stopped.Seconds())
-	case len(res.msgs) == 0 && m.Push == "": // a push module's come from devices: test.json's pushes check them
+	case len(res.msgs) == 0 && m.Push == "" && !m.spools(): // a push module's come from devices, a receiver's from senders
 		t.warn("it printed no messages in %s (give it longer with -for)", sp.dur)
 	}
 	if res.long > 0 {
@@ -550,7 +558,9 @@ func checkMessages(m *Module, msgs [][]byte) (f *findings, notes []string) {
 				add(false, "not saved: %v", err)
 				break
 			}
-			if len(m.Table) > 0 && !slices.ContainsFunc(recs, func(r record) bool { return r.td.extra == "" }) {
+			if len(m.Table) > 0 && !slices.ContainsFunc(recs, func(r record) bool { // a message naming another table goes there
+				return r.td.extra == "" || db.from[m.ID][r.td.extra] == ""
+			}) {
 				add(true, "has none of its table's columns: it isn't saved")
 			}
 			for _, r := range recs {
@@ -860,6 +870,9 @@ func (t *tester) preview(res *runResult) error {
 	}
 	sn := &snapshot{Name: m.Name + " · module test", From: from.UnixMilli(), To: to.UnixMilli(), Dashboard: dash, Frames: frames,
 		History: map[string]json.RawMessage{feed: hist}}
+	if res.api != nil && len(res.api.finalRows) > 0 { // what its records held as the run ended
+		sn.Records = map[string]map[string]json.RawMessage{feed: res.api.finalRows}
+	}
 	files := []string{t.o.preview}
 	b, err := render(&reportData{sn: sn}, renderOpts{Format: "png", Loc: time.Local})
 	if err == nil {
@@ -880,24 +893,39 @@ func (t *tester) preview(res *runResult) error {
 
 // A testCase is one of test.json's cases.
 type testCase struct {
-	Name     string            `json:"name"`
-	Settings map[string]string `json:"settings,omitempty"`
-	Role     string            `json:"role,omitempty"`   // server or agent; default server, unless it runs on agents only
-	For      string            `json:"for,omitempty"`    // how long it may run, like "10s" (the default); it ends once the expectations hold
-	Action   string            `json:"action,omitempty"` // pressed after its first message, or a second
-	Args     map[string]string `json:"args,omitempty"`
-	Pushes   []testPush        `json:"pushes,omitempty"` // sent as it starts, as devices would (devpush.go)
-	Expect   testExpect        `json:"expect"`
+	Name     string                      `json:"name"`
+	Settings map[string]string           `json:"settings,omitempty"`
+	Role     string                      `json:"role,omitempty"`   // server or agent; default server, unless it runs on agents only
+	For      string                      `json:"for,omitempty"`    // how long it may run, like "10s" (the default); it ends once the expectations hold
+	Action   string                      `json:"action,omitempty"` // pressed after its first message, or a second
+	Args     map[string]string           `json:"args,omitempty"`
+	Pushes   []testPush                  `json:"pushes,omitempty"`  // sent as it starts, as devices would (devpush.go)
+	Records  map[string][]map[string]any `json:"records,omitempty"` // its records tables' rows as it starts
+	Expect   testExpect                  `json:"expect"`
 }
 
 // testExpect is what a case expects. fields, values and match look at the messages, or at the answer of an action that
 // returns json; each holds when some message has it.
 type testExpect struct {
-	Fields []string          `json:"fields,omitempty"` // paths that are there
-	Values map[string]any    `json:"values,omitempty"` // path → its value
-	Match  map[string]string `json:"match,omitempty"`  // path → a regular expression its value matches
-	Output string            `json:"output,omitempty"` // a regular expression the action's output matches
-	Error  string            `json:"error,omitempty"`  // it fails (the action, else the run) with an error matching this regular expression
+	Fields  []string          `json:"fields,omitempty"`  // paths that are there
+	Values  map[string]any    `json:"values,omitempty"`  // path → its value
+	Match   map[string]string `json:"match,omitempty"`   // path → a regular expression its value matches
+	Output  string            `json:"output,omitempty"`  // a regular expression the action's output matches
+	Error   string            `json:"error,omitempty"`   // it fails (the action, else the run) with an error matching this regular expression
+	Records map[string]int    `json:"records,omitempty"` // table → how many rows it has
+	Deleted []string          `json:"deleted,omitempty"` // moved settings the module took away
+}
+
+// fileSettings are test.json's own "settings": what the run before its cases, and the preview, use when -settings
+// gives none, for a module that can't run without some (a city to forecast).
+func (t *tester) fileSettings() map[string]string {
+	var tf struct {
+		Settings map[string]string `json:"settings"`
+	}
+	if b, err := os.ReadFile(filepath.Join(t.m.Dir, "test.json")); err == nil {
+		json.Unmarshal(b, &tf)
+	}
+	return tf.Settings
 }
 
 func (t *tester) cases() {
@@ -907,7 +935,8 @@ func (t *tester) cases() {
 		return
 	}
 	var tf struct {
-		Cases []testCase `json:"cases"`
+		Settings map[string]string `json:"settings,omitempty"` // for the run without a case's, and the preview
+		Cases    []testCase        `json:"cases"`
 	}
 	if err == nil {
 		dec := json.NewDecoder(bytes.NewReader(b))
@@ -976,7 +1005,7 @@ func (t *tester) runCase(c *testCase) (time.Duration, []string) {
 	if c.Expect.Output != "" && c.Action == "" {
 		return 0, []string{"expect.output is the answer of an action: name one in action"}
 	}
-	res, err := t.run(runSpec{settings: c.Settings, role: role, dur: dur, action: c.Action, args: c.Args, pushes: c.Pushes},
+	res, err := t.run(runSpec{settings: c.Settings, role: role, dur: dur, action: c.Action, args: c.Args, pushes: c.Pushes, records: c.Records},
 		func(r *runResult) bool { return len(c.unmet(t.m, r, re)) == 0 })
 	if err != nil {
 		return 0, []string{err.Error()}
@@ -1049,7 +1078,17 @@ func (c *testCase) unmet(m *Module, r *runResult, re caseRegexps) (fails []strin
 			fails = append(fails, why(path, last, seen)+fmt.Sprintf(", not matching %q", e.Match[path]))
 		}
 	}
-	if !acted && e.Error == "" && len(e.Fields)+len(e.Values)+len(e.Match) == 0 && len(r.msgs) == 0 {
+	for _, t := range slices.Sorted(maps.Keys(e.Records)) {
+		if n, err := r.api.rows(t); err != nil || n != e.Records[t] {
+			fails = append(fails, fmt.Sprintf("records %s has %d rows, not %d %v", t, n, e.Records[t], cmp.Or[any](err, "")))
+		}
+	}
+	for _, k := range e.Deleted {
+		if !r.api.wasDeleted(k) {
+			fails = append(fails, fmt.Sprintf("it didn't take away the setting %s", k))
+		}
+	}
+	if !acted && e.Error == "" && len(e.Fields)+len(e.Values)+len(e.Match)+len(e.Records)+len(e.Deleted) == 0 && len(r.msgs) == 0 {
 		fails = append(fails, "it printed no messages")
 	}
 	return fails
@@ -1079,11 +1118,71 @@ type fakeAPI struct {
 	srv         *http.Server
 	recs        *sqlDB
 
-	mu    sync.Mutex
-	env   []string // the module's, for its actions
-	msgs  []json.RawMessage
-	calls map[string]int // "GET /api/feeds → 200"
-	order []string
+	mu        sync.Mutex
+	env       []string // the module's, for its actions
+	msgs      []json.RawMessage
+	calls     map[string]int // "GET /api/feeds → 200"
+	order     []string
+	deleted   []string                   // moved settings it took away
+	final     map[string]int             // each table's rows when it closed
+	finalRows map[string]json.RawMessage // and the rows themselves, for the preview
+}
+
+// seed puts rows into its records tables before the module starts, as a test case gives them.
+func (a *fakeAPI) seed(rows map[string][]map[string]any) error {
+	for _, t := range slices.Sorted(maps.Keys(rows)) {
+		rt, ok := a.m.Records[t]
+		if !ok {
+			return fmt.Errorf("%s isn't one of its records tables", t)
+		}
+		q, err := openRecords(a.recs, a.m.ID, t, a.feed, rt, defaultRules.MaxRecords)
+		if err != nil {
+			return err
+		}
+		var ups []recordUpsert
+		for _, r := range rows[t] {
+			b, _ := json.Marshal(r) // as the API reads a body: numbers as json.Number
+			dec := json.NewDecoder(bytes.NewReader(b))
+			dec.UseNumber()
+			var in map[string]any
+			dec.Decode(&in)
+			var u recordUpsert
+			if u.key, u.vals, err = q.values(in, ""); err != nil {
+				return fmt.Errorf("%s: %v", t, err)
+			}
+			ups = append(ups, u)
+		}
+		if _, err := q.batch(ups, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// rows counts a table's rows, as they are, or as they were when the run ended.
+func (a *fakeAPI) rows(table string) (int, error) {
+	rt, ok := a.m.Records[table]
+	if !ok {
+		return 0, fmt.Errorf("%s isn't one of its records tables", table)
+	}
+	a.mu.Lock()
+	n, over := a.final[table], a.final != nil
+	a.mu.Unlock()
+	if over {
+		return n, nil
+	}
+	q, err := openRecords(a.recs, a.m.ID, table, a.feed, rt, defaultRules.MaxRecords)
+	if err != nil {
+		return 0, err
+	}
+	rows, _, err := q.list(defaultRules.MaxRecords, "", nil)
+	return len(rows), err
+}
+
+func (a *fakeAPI) wasDeleted(key string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Contains(a.deleted, key)
 }
 
 func startFakeAPI(m *Module, feed string) (*fakeAPI, error) {
@@ -1145,6 +1244,20 @@ func startFakeAPI(m *Module, feed string) (*fakeAPI, error) {
 		}
 		serveRecords(w, r, q, true)
 	}
+	mux.HandleFunc("DELETE /api/feeds/{src}/{name}/settings/{key}", func(w http.ResponseWriter, r *http.Request) { // settings.go
+		if (r.PathValue("src") != "self" || r.PathValue("name") != m.ID) && !own(w, r) {
+			return
+		}
+		key := r.PathValue("key")
+		if !slices.ContainsFunc(m.Settings, func(x Setting) bool { return x.Key == key && x.Moved != "" }) {
+			http.Error(w, "that isn't a setting of the module that moved into its records", http.StatusNotFound)
+			return
+		}
+		a.mu.Lock()
+		a.deleted = append(a.deleted, key)
+		a.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
 	for _, p := range []string{"GET {table}", "POST {table}", "GET {table}/{key}", "PUT {table}/{key}", "DELETE {table}/{key}"} {
 		method, rest, _ := strings.Cut(p, " ")
 		mux.HandleFunc(method+" /api/feeds/{src}/{name}/records/"+rest, records)
@@ -1162,7 +1275,7 @@ func startFakeAPI(m *Module, feed string) (*fakeAPI, error) {
 		<-r.Context().Done()
 	})
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "not in unidash module test's API: it has the feeds, records, history, query and stream", http.StatusNotFound)
+		http.Error(w, "not in unidash module test's API: it has the feeds, records, moved settings, history, query and stream", http.StatusNotFound)
 	})
 	a.srv = &http.Server{Handler: a.count(mux), ReadHeaderTimeout: 10 * time.Second}
 	go a.srv.Serve(ln)
@@ -1171,6 +1284,18 @@ func startFakeAPI(m *Module, feed string) (*fakeAPI, error) {
 
 func (a *fakeAPI) close() {
 	a.srv.Close()
+	final, rows := map[string]int{}, map[string]json.RawMessage{} // what expect.records and the preview look at once it's over
+	for t, rt := range a.m.Records {
+		final[t], _ = a.rows(t)
+		if q, err := openRecords(a.recs, a.m.ID, t, a.feed, rt, defaultRules.MaxRecords); err == nil {
+			if list, _, err := q.list(defaultRules.MaxRecords, "", nil); err == nil {
+				rows[t], _ = json.Marshal(list)
+			}
+		}
+	}
+	a.mu.Lock()
+	a.final, a.finalRows = final, rows
+	a.mu.Unlock()
 	a.recs.Close()
 }
 

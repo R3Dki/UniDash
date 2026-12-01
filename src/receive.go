@@ -126,6 +126,7 @@ type rcvConfig struct {
 
 	more      []net.Listener    // more ports the HTTP handler serves, like OTLP's and Jaeger's gRPC ports
 	jaegerUDP [2]net.PacketConn // Jaeger's agent ports: Thrift compact (6831) and binary (6832); either may be nil
+	stats     *rcvStats         // what it takes in and refuses, for its module's widgets (receive_stats.go); nil: not kept
 }
 
 var rcvDefaults = map[string][2]string{ // listen address and labels
@@ -150,6 +151,10 @@ func receiveCmd(args []string) {
 	}
 	if len(args) > 0 && args[0] == "snmptrap" {
 		receiveSNMPTrap(args[1:])
+		return
+	}
+	if len(args) > 0 && args[0] == "test" { // the syslog and loki modules' Send a test line
+		receiveTest(args[1:])
 		return
 	}
 	if len(args) == 0 || rcvDefaults[args[0]][0] == "" {
@@ -180,7 +185,7 @@ func receiveCmd(args []string) {
 	if *key == "" {
 		*key = os.Getenv("SETTING_KEY") // so the key doesn't show in ps
 	}
-	c := rcvConfig{kind: kind, key: *key, labels: map[string]bool{}}
+	c := rcvConfig{kind: kind, key: *key, labels: map[string]bool{}, stats: newRcvStats(kind)}
 	for _, l := range strings.Split(*labels, ",") {
 		if l = strings.TrimSpace(l); l != "" {
 			c.labels[l] = true
@@ -217,6 +222,51 @@ func receiveCmd(args []string) {
 		log.Fatalf("receive %s: %v", kind, err)
 	}
 }
+
+// receiveTest sends one test line to this machine's syslog or Loki receiver listening on -listen, for its module's
+// Send a test line: what it prints is what the person who pressed it reads.
+func receiveTest(args []string) {
+	send := map[string]func(addr, key string) error{"syslog": rcvTestSyslog, "loki": rcvTestLoki}
+	if len(args) == 0 || send[args[0]] == nil {
+		fmt.Fprintln(os.Stderr, "usage: unidash receive test syslog|loki [-listen ADDR] [-key KEY]")
+		os.Exit(2)
+	}
+	kind := args[0]
+	fs := flag.NewFlagSet("receive test "+kind, flag.ExitOnError)
+	listen := fs.String("listen", rcvDefaults[kind][0], "the address the receiver listens on")
+	key := fs.String("key", "", "the Loki receiver's push key (default $SETTING_KEY)")
+	fs.Parse(args[1:])
+	if *key == "" {
+		*key = os.Getenv("SETTING_KEY")
+	}
+	addr, err := rcvLocal(*listen)
+	if err == nil {
+		err = send[kind](addr, *key)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "The test line didn't get there: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Sent a test line to %s. It shows in the widget in a moment, from the app unidash.\n", addr)
+}
+
+// rcvLocal is where this machine reaches a receiver listening on listen: one listening on every address (:5514,
+// 0.0.0.0, [::]) on its loopback.
+func rcvLocal(listen string) (string, error) {
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil {
+		return "", err
+	}
+	if ip := net.ParseIP(host); host == "" || ip != nil && ip.IsUnspecified() {
+		host = "127.0.0.1"
+		if ip != nil && ip.To4() == nil {
+			host = "::1"
+		}
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
+const rcvTestLine = "UniDash test line: the receiver works"
 
 // rcvLimitFlags adds the flags of what one push may cost to fs, the server profile's by default (a module's settings
 // may pass them); limits reads them once fs is parsed.
@@ -280,9 +330,13 @@ func receiveServe(ctx context.Context, c rcvConfig, ln net.Listener, pc net.Pack
 	outer := ctx
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	out := &rcvOut{w: bufio.NewWriterSize(w, 64<<10)}
+	out := &rcvOut{w: bufio.NewWriterSize(w, 64<<10), stats: c.stats}
 	errc := make(chan error, 4+len(c.more))
 	var wg sync.WaitGroup
+	if c.stats != nil {
+		c.stats.print = out.line
+		wg.Go(func() { c.stats.run(ctx) })
+	}
 	if c.kind == "syslog" {
 		if pc != nil {
 			wg.Go(func() {
@@ -295,7 +349,7 @@ func receiveServe(ctx context.Context, c rcvConfig, ln net.Listener, pc net.Pack
 		}
 		wg.Go(func() { errc <- rcvTCP(ctx, ln, c, out) })
 	} else {
-		srv := &http.Server{Handler: rcvHandler(c, out), ReadHeaderTimeout: 10 * time.Second,
+		srv := &http.Server{Handler: c.stats.counted(rcvHandler(c, out)), ReadHeaderTimeout: 10 * time.Second,
 			ReadTimeout: 2 * time.Minute, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: 64 << 10}
 		srv.Protocols = new(http.Protocols) // HTTP/2 without TLS too, for gRPC
 		srv.Protocols.SetHTTP1(true)
@@ -312,9 +366,10 @@ func receiveServe(ctx context.Context, c rcvConfig, ln net.Listener, pc net.Pack
 		for i, u := range c.jaegerUDP {
 			if u != nil {
 				wg.Go(func() {
-					errc <- rcvUDP(ctx, u, func(pkt []byte, _ net.Addr) {
+					errc <- rcvUDP(ctx, u, func(pkt []byte, from net.Addr) {
 						if _, err := out.took(jaegerAgentSpans(pkt, i == 0)); err != nil {
 							rcvWarn("bad packet from a Jaeger client: %v", err) // UDP: nobody to tell
+							c.stats.refuse("UDP", rcvHost(from), []string{"Thrift compact", "Thrift binary"}[i], 0, err.Error(), "")
 						}
 					})
 				})
@@ -337,8 +392,9 @@ func receiveServe(ctx context.Context, c rcvConfig, ln net.Listener, pc net.Pack
 
 // rcvOut prints entries for UniDash, one message per line, from any goroutine.
 type rcvOut struct {
-	mu sync.Mutex
-	w  *bufio.Writer
+	mu    sync.Mutex
+	w     *bufio.Writer
+	stats *rcvStats // counts what it prints; nil: not kept
 }
 
 // emit prints one entry as one line, or several as {"lines":[...]} messages, and flushes.
@@ -347,6 +403,7 @@ func (o *rcvOut) emit(es []rcvEntry) {
 		es[i].dated()
 	}
 	rcvPrint(o, "lines", es)
+	o.stats.linesIn(es)
 }
 
 // rcvSpan is a span as modules print it, in {"spans":[...]}: the traceSpan JSON with its start (unix ns) and name.
@@ -372,6 +429,7 @@ func (o *rcvOut) took(ss []traceSpan, err error) (*droppedSpans, error) {
 		msgs[i] = rcvSpan{sp.Start, sp.Name, sp}
 	}
 	rcvPrint(o, "spans", msgs)
+	o.stats.spansIn(ss, d)
 	return d, nil
 }
 

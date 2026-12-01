@@ -295,7 +295,7 @@ func textRuns(s string, st int, miss func(rune)) []textRun {
 	primary := goFonts()[st]
 	var out []textRun
 	for _, r := range s {
-		if unicode.Is(unicode.Cf, r) {
+		if unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Variation_Selector, r) { // U+FE0F asks for an emoji's colours: no glyph of its own
 			continue
 		}
 		g := primary
