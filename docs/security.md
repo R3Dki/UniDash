@@ -203,6 +203,10 @@ also writes its own entries to the local journal, where the server can't erase t
   the shell's history and sudo's log (shipped by the logs module) would keep. Modules call the API with
   `"$UNIDASH_BIN" api METHOD PATH`, which reads `$UNIDASH_TOKEN` from the environment: any local user can read
   another's command line, so `curl -H "Authorization: Bearer $UNIDASH_TOKEN"` gives the key away.
+- **API tokens act as their user, and no more** ([the API](api.md)): within their scope (`read`: GET only), their
+  organization and their expiry, audited like the web app with the token's name. A token can't change its user's
+  own password or switch organization, both kept to a person logged in, and a token made with a token expires no
+  later than it. Module approval and trusted keys stay in root's local policy, which no API reaches.
 - **Never back to plain HTTP.** In a cluster, an agent on HTTPS takes only `https://` ingesters from the list an
   instance sends it, and one that checks a pin only ingesters with a pin.
 - **Requests between a cluster's instances** are signed (HMAC-SHA256, the cluster key) over the method, path, time,

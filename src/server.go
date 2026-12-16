@@ -78,6 +78,9 @@ type Server struct {
 	release string         // the release bundle's binaries, offered to agents (-release, selfupdate.go)
 	cat     catalogRuntime // catalog.go: how the catalogs' pulls went
 	fleet   fleetRuntime   // fleet.go: requests to agents on their way
+
+	mux     *http.ServeMux // handler's routes, unwrapped: openapi_test.go checks them against openapi.json
+	started time.Time      // for GET /api/info (apiinfo.go)
 }
 
 type serverRunner struct {
@@ -87,7 +90,7 @@ type serverRunner struct {
 }
 
 func newServer(ctx context.Context, st *store, mods map[string]*Module, url string) *Server {
-	s := &Server{ctx: ctx, st: st, url: url, internal: rand.Text(),
+	s := &Server{ctx: ctx, st: st, url: url, internal: rand.Text(), started: time.Now(),
 		agents: map[string]*agentConn{}, runners: map[string]*serverRunner{}, oncallWake: make(chan struct{}, 1)}
 	s.setModules(mods, nil)
 	st.view(func(state *State) {
@@ -272,6 +275,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /modules/{name}/widget.js", s.widgetJS)
 
 	mux.HandleFunc("GET /api/me", s.me)
+	mux.HandleFunc("GET /api/info", s.loggedIn(s.info))  // apiinfo.go: version, uptime, what this instance is
+	mux.HandleFunc("GET /api/openapi.json", s.openAPI) // apiinfo.go: this API, described (no login)
 	mux.HandleFunc("POST /api/login", s.login)
 	mux.HandleFunc("POST /api/logout", s.logout)
 	mux.HandleFunc("POST /api/password", s.password)
@@ -324,6 +329,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("PUT /api/feeds/{src}/{name}/records/{table}/{key}", s.feedRecords)
 	mux.HandleFunc("DELETE /api/feeds/{src}/{name}/records/{table}/{key}", s.feedRecords)
 	mux.HandleFunc("DELETE /api/feeds/{src}/{name}/settings/{key}", s.deleteMovedSetting) // settings.go
+	s.terminalRoutes(mux)                                                                 // terminal.go: terminal actions, typed into from the browser
 
 	mux.HandleFunc("GET /api/modules", s.admin(s.listModules))
 	mux.HandleFunc("GET /api/instances", s.admin(s.listInstances))
@@ -348,6 +354,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("PUT /api/backups/settings", s.serverAdmin(s.putBackupSettings))
 	mux.HandleFunc("POST /api/backups", s.serverAdmin(s.createBackup))
 	mux.HandleFunc("POST /api/backups/{name}/restore", s.serverAdmin(s.restoreBackup))
+	mux.HandleFunc("DELETE /api/backups/{name}", s.serverAdmin(s.deleteBackup))
 	mux.HandleFunc("GET /api/availability", s.admin(s.getAvailability))
 	mux.HandleFunc("GET /api/history", s.getHistory)
 	s.logRoutes(mux)       // logroutes.go: queries, Loki, pushes, tokens, recording
@@ -375,6 +382,7 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/agent/upload", s.agentUpload)
 	mux.HandleFunc("POST /api/agent/bye", s.agentBye)
 
+	s.mux = mux
 	h := s.clustered(securityHeaders(http.NewCrossOriginProtection().Handler(s.audited(s.orgGate(s.provGuard(mux)))))) // roles.go, orgs.go, provision_server.go
 	s.assist.api = h                                                                                                   // the assistant's tools send the viewer's requests through all of it
 	return h

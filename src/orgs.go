@@ -571,6 +571,10 @@ func (s *Server) switchOrg(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &in) {
 		return
 	}
+	if byKey(r) {
+		http.Error(w, "a token acts in the organization it was made in; make one there", http.StatusBadRequest)
+		return
+	}
 	name, u, _ := s.account(r)
 	if u == nil || name == "" {
 		http.Error(w, "login required", http.StatusUnauthorized)

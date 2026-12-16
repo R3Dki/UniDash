@@ -64,6 +64,8 @@ type agentCommand struct {
 	Update   string `json:"update,omitempty"`
 	Revert   string `json:"revert,omitempty"` // back to this version, the binary it kept
 	SHA256   string `json:"sha256,omitempty"` // for Revert: the kept binary's
+
+	Term *agentTerm `json:"term,omitempty"` // a terminal's opening, input or closing (terminal.go)
 }
 
 // ---- server side
@@ -363,6 +365,8 @@ func (s *Server) ingest(c *agentConn, line []byte) {
 		if ch, ok := s.pending.LoadAndDelete(string(tag[1:])); ok {
 			ch.(chan []byte) <- bytes.Clone(payload)
 		}
+	case '%':
+		s.termFrame(c, string(tag[1:]), payload) // terminal.go
 	case '!':
 		id, off := string(tag[1:]), false
 		s.st.view(func(st *State) { off = st.Agents[c.name] != nil && disabled(st.Agents[c.name].Config, id) })
@@ -514,6 +518,8 @@ type agent struct {
 
 	seen     map[string]bool // the last commands' ids, so a repeated one is ignored; only handle uses them
 	seenList []string
+
+	terms sync.Map // open terminals: id → *agentTermProc (terminal.go)
 
 	ipMu sync.Mutex // the public address, cached
 	ip   string
@@ -1149,6 +1155,8 @@ func (a *agent) handle(c agentCommand) {
 		go func() { out, err := a.updateAgent(c.Update, ""); a.result(c.ID, out, err) }()
 	case c.Revert != "" && c.SHA256 != "":
 		go func() { out, err := a.updateAgent(c.Revert, c.SHA256); a.result(c.ID, out, err) }()
+	case c.Term != nil:
+		a.terminal(c.Term)
 	case c.Module == "": // ping
 	case c.Module == "agent" && c.Refresh:
 		a.wakeReport()

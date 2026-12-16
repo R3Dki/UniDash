@@ -24,8 +24,31 @@ func apiTokenOf(r *http.Request) string {
 	return ""
 }
 
+// byKey says whether a request authenticates with a key rather than a person's login: an API token, or a
+// server source's or the server's own key.
+func byKey(r *http.Request) bool {
+	return apiTokenOf(r) != "" || strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ")
+}
+
+// tokenOf returns a copy of the valid API token r carries, or nil.
+func (s *Server) tokenOf(r *http.Request) *APIToken {
+	t := apiTokenOf(r)
+	if t == "" {
+		return nil
+	}
+	var out *APIToken
+	now := time.Now().Unix()
+	s.st.view(func(st *State) {
+		if tok := st.Tokens[hashToken(t)]; tok != nil && (tok.Expires == 0 || now < tok.Expires) {
+			c := *tok
+			out = &c
+		}
+	})
+	return out
+}
+
 func (s *Server) listTokens(w http.ResponseWriter, r *http.Request) {
-	var out []*APIToken
+	out := []*APIToken{} // [] rather than null for none
 	org := s.orgOf(r)
 	s.st.view(func(st *State) {
 		for _, t := range st.Tokens {
@@ -61,6 +84,9 @@ func (s *Server) createToken(w http.ResponseWriter, r *http.Request) {
 	t := &APIToken{ID: rand.Text()[:8], Name: in.Name, User: in.User, Scope: in.Scope, Created: time.Now().Unix(), Org: orgTag(s.orgOf(r))}
 	if in.Days > 0 {
 		t.Expires = time.Now().AddDate(0, 0, in.Days).Unix()
+	}
+	if mine := s.tokenOf(r); mine != nil && mine.Expires != 0 && (t.Expires == 0 || t.Expires > mine.Expires) {
+		t.Expires = mine.Expires // a token can't make one that outlives it; its scope is full already, or it couldn't POST
 	}
 	_, me := s.who(r)
 	err := s.st.update(func(st *State) error {

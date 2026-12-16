@@ -24,9 +24,10 @@ import (
 var userRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._@-]{0,63}$`)
 
 // readOnlyRPC says whether a POST to path only reads, so a read token may send it: Pyroscope's queries and Tempo's
-// streaming ones, as Grafana sends them (Connect and gRPC calls are POSTs).
+// streaming ones, as Grafana sends them (Connect and gRPC calls are POSTs), and Loki's series, which may be a form.
 func readOnlyRPC(path string) bool {
-	return strings.HasPrefix(path, "/querier.v1.QuerierService/") || strings.HasPrefix(path, "/tempopb.StreamingQuerier/")
+	return strings.HasPrefix(path, "/querier.v1.QuerierService/") || strings.HasPrefix(path, "/tempopb.StreamingQuerier/") ||
+		path == "/loki/api/v1/series" || path == "/api/v1/series"
 }
 
 // who returns the logged-in user as they act in the request's organization (orgs.go), with their groups'
@@ -229,6 +230,9 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 		out["invites"] = len(s.invitesFor(name))       // orgs.go: invitations waiting for an answer
 	}
 	maps.Copy(out, s.orgInfo(name, u)) // orgs.go
+	if t := s.tokenOf(r); t != nil && u != nil {
+		out["token"] = map[string]any{"id": t.ID, "name": t.Name, "scope": t.Scope, "expires": t.Expires} // tokens.go
+	}
 	if out["serverAdmin"] == true && s.cluster != nil {
 		out["cluster"] = true // Settings → Cluster (cluster.js); a single instance has no /api/cluster/status
 	}
@@ -476,8 +480,13 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// password changes the logged-in user's own password.
+// password changes the logged-in user's own password. Only a person logged in may: a program's token or key
+// mustn't take over its user's login (an admin resets another's with PUT /api/users/{name}).
 func (s *Server) password(w http.ResponseWriter, r *http.Request) {
+	if byKey(r) {
+		http.Error(w, "change your password in the web app; an API token can't", http.StatusForbidden)
+		return
+	}
 	name, _ := s.who(r)
 	if name == "" {
 		http.Error(w, "login required", http.StatusUnauthorized)

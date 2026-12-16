@@ -939,6 +939,7 @@ function dropped(n) {
 async function runAction(w, name, args, to) {
   const a = cur.d.modules[w.module]?.actions?.find(x => x.name === name);
   const label = a?.label || name;
+  if (a?.terminal) return cur.d.guest ? toast('Log in to open a terminal', true) : ui.terminalDialog(to || resolve(w.feed), name, args, label); // terminal.go
   if (a?.confirm && !confirm(`${label}?`)) return;
   const call = () => api(`/dashboards/${cur.d.slug}/widgets/${w.id}/actions/${name}?${to ? new URLSearchParams({ feed: to }) + '&' : ''}${varQuery(cur.vars)}`, { method: 'POST', body: args ? { args } : undefined });
   if (a?.returns === 'json') return attempt(call);

@@ -128,7 +128,7 @@ func testModule(w io.Writer, dir string, o testOpts) bool {
 	if len(set) == 0 {
 		set = t.fileSettings() // test.json's, for a module that can't run without some
 	}
-	sp := runSpec{settings: set, role: t.o.role, dur: o.dur, action: o.action, args: o.args}
+	sp := runSpec{settings: set, role: t.o.role, dur: o.dur, action: o.action, args: o.args, socket: t.fileSocket()}
 	t.say("\n== run %s", t.describe(sp))
 	if res, err := t.run(sp, nil); err != nil {
 		t.fail("%v", err)
@@ -172,6 +172,7 @@ type runSpec struct {
 	args     map[string]string
 	pushes   []testPush
 	records  map[string][]map[string]any // its tables' rows as it starts
+	socket   map[string]json.RawMessage  // a stand-in API on a unix socket, {socket} in its settings (modtest_socket.go)
 }
 
 // testPush is a push from a device in a test case: a body, or a GET's fields (devpush.go).
@@ -258,6 +259,19 @@ func (t *tester) run(sp runSpec, done func(*runResult) bool) (*runResult, error)
 	state, err := os.MkdirTemp(t.tmp, "state-")
 	if err != nil {
 		return nil, err
+	}
+	if sp.socket != nil {
+		dir, err := os.MkdirTemp(t.tmp, "sock-")
+		if err != nil {
+			return nil, err
+		}
+		path, stop, err := startFakeSocket(dir, sp.socket)
+		if err != nil {
+			return nil, err
+		}
+		defer stop()
+		set = maps.Clone(set)
+		withSocket(set, path)
 	}
 	env := m.env(baseEnv(api.url, api.token, sp.role), set)
 	if t.o.bin != "" {
@@ -550,7 +564,7 @@ func checkMessages(m *Module, msgs [][]byte) (f *findings, notes []string) {
 		add := func(warn bool, format string, a ...any) { f.add(warn, i+1, format, a...) }
 		switch {
 		case checkSignals(m, msg, add):
-		case m.Logs != nil:
+		case m.Logs != nil && !(db != nil && namesTable(m, msg)): // a log module's figures go to its tables, as logdb.go's
 			checkLogMessage(m.Logs, msg, now, labels, add)
 		case db != nil:
 			recs, err := db.rows(m.ID, msg)
@@ -800,13 +814,16 @@ func (t *tester) preview(res *runResult) error {
 			}
 			continue
 		}
-		if m.Logs != nil {
+		figures := db != nil && m.Logs != nil && namesTable(m, msg) // a log module's: rows, not a line or kept
+		if m.Logs != nil && !figures {
 			for _, l := range m.Logs.parse(msg, res.at[i].UnixNano(), defaultRules.MaxLogLine) {
 				keep(l.frame())
 			}
 			continue
 		}
-		keep(msg)
+		if !figures {
+			keep(msg)
+		}
 		if db == nil {
 			continue
 		}
@@ -901,6 +918,7 @@ type testCase struct {
 	Args     map[string]string           `json:"args,omitempty"`
 	Pushes   []testPush                  `json:"pushes,omitempty"`  // sent as it starts, as devices would (devpush.go)
 	Records  map[string][]map[string]any `json:"records,omitempty"` // its records tables' rows as it starts
+	Socket   map[string]json.RawMessage  `json:"socket,omitempty"`  // answers of a stand-in API on a unix socket; default test.json's
 	Expect   testExpect                  `json:"expect"`
 }
 
@@ -935,8 +953,9 @@ func (t *tester) cases() {
 		return
 	}
 	var tf struct {
-		Settings map[string]string `json:"settings,omitempty"` // for the run without a case's, and the preview
-		Cases    []testCase        `json:"cases"`
+		Settings map[string]string          `json:"settings,omitempty"` // for the run without a case's, and the preview
+		Socket   map[string]json.RawMessage `json:"socket,omitempty"`   // modtest_socket.go
+		Cases    []testCase                 `json:"cases"`
 	}
 	if err == nil {
 		dec := json.NewDecoder(bytes.NewReader(b))
@@ -1005,7 +1024,7 @@ func (t *tester) runCase(c *testCase) (time.Duration, []string) {
 	if c.Expect.Output != "" && c.Action == "" {
 		return 0, []string{"expect.output is the answer of an action: name one in action"}
 	}
-	res, err := t.run(runSpec{settings: c.Settings, role: role, dur: dur, action: c.Action, args: c.Args, pushes: c.Pushes, records: c.Records},
+	res, err := t.run(runSpec{settings: c.Settings, role: role, dur: dur, action: c.Action, args: c.Args, pushes: c.Pushes, records: c.Records, socket: c.socket(t)},
 		func(r *runResult) bool { return len(c.unmet(t.m, r, re)) == 0 })
 	if err != nil {
 		return 0, []string{err.Error()}

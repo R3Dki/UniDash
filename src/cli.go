@@ -55,6 +55,8 @@ func Main() {
 		tailCmd(args)
 	case "docker-logs":
 		dockerLogsCmd(args)
+	case "docker":
+		dockerCmd(args) // docker.go: the docker module's engine
 	case "receive":
 		receiveCmd(args)
 	case "pipe":
@@ -112,6 +114,7 @@ func usage() {
   unidash tail [-state DIR] [-multiline REGEX] [-from end|start] GLOB...
                  inside a log module: follows files, through rotation, as log entries
   unidash docker-logs [-socket PATH] [-state DIR] [-since DURATION]
+  unidash docker watch [-socket PATH] [-state DIR] [-since DURATION] [-every DURATION] | docker ACTION (ARG_* variables)
                  inside a log module: follows every Docker or Podman container's logs
   unidash receive syslog|loki|otlp [-listen ADDR] [-key KEY] [-labels a,b] [-tls-cert F -tls-key F]
                  inside a log module: takes logs pushed to it (syslog, Loki push, OpenTelemetry)

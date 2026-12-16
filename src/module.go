@@ -370,6 +370,8 @@ type Action struct {
 	Hidden  bool   `json:"hidden,omitempty"`  // no button, but callable through the feeds API
 	Returns string `json:"returns,omitempty"` // "json": its output is data for the widget, not a message
 	Cache   int    `json:"cache,omitempty"`   // seconds an answer is reused for the same arguments; only for actions that just read
+	// Terminal: it runs in a pseudo-terminal the viewer types into, opened from the browser (terminal.go)
+	Terminal bool `json:"terminal,omitempty"`
 }
 
 // manifestAPI is the newest module.json format ("api") this UniDash reads. A module without "api" is api 0, read as
@@ -506,6 +508,9 @@ func (m *Manifest) check(id string) error {
 		}
 		if a.Cache != 0 && (a.Returns != "json" || a.Cache < 0 || a.Cache > 3600) {
 			bad(fmt.Sprintf("actions[%d].cache", i), "is up to 3600 seconds, and only for actions that return json")
+		}
+		if a.Terminal && (a.Returns != "" || !slices.Contains(m.Capabilities, "shell")) {
+			bad(fmt.Sprintf("actions[%d].terminal", i), "needs the shell capability, and no returns")
 		}
 	}
 	if m.Logs != nil {
@@ -996,6 +1001,9 @@ func (m *Module) act(ctx context.Context, env []string, action string, args map[
 	}
 	if m.Blocked != "" {
 		return "", errors.New(m.Blocked)
+	}
+	if m.isTerminal(action) {
+		return "", errors.New(action + " opens a terminal: open it from a dashboard")
 	}
 	if err := checkArgs(args); err != nil {
 		return "", err

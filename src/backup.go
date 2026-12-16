@@ -354,6 +354,28 @@ func (s *Server) restoreBackup(w http.ResponseWriter, r *http.Request) {
 	}()
 }
 
+// deleteBackup removes one backup, as pruning would; its log objects go when nothing else holds them.
+func (s *Server) deleteBackup(w http.ResponseWriter, r *http.Request) {
+	backupMu.Lock()
+	defer backupMu.Unlock()
+	name := r.PathValue("name")
+	dir := filepath.Join(s.backupDir(), name)
+	if fi, err := os.Lstat(dir); !backupRe.MatchString(name) || err != nil || !fi.IsDir() {
+		http.Error(w, "no such backup", http.StatusNotFound)
+		return
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if ls := s.hub.logs.Load(); ls != nil {
+		if err := ls.releaseOrphans(s.backupDir()); err != nil {
+			log.Printf("backup: %v", err)
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // restore replaces the log database with the backup in src, after backing up the current data
 // and settings, and reloads every dashboard. With settings, it also puts back the backup's
 // settings, except signed-in devices: the current ones stay, minus those of users the backup

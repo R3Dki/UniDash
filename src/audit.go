@@ -462,6 +462,8 @@ func (s *Server) audited(next http.Handler) http.Handler {
 		e := auditEntry{User: name, Device: device(r), What: what, Target: target, OK: rec.status < 400, Org: max(s.orgOf(r), 1)}
 		if src != "" {
 			e.Via, e.Device = "source "+src, ""
+		} else if t := s.tokenOf(r); t != nil {
+			e.Via = "token " + t.Name + " (" + t.ID + ")" // tokens.go: which program it was, not only whose
 		}
 		if via, _ := r.Context().Value(viaKey{}).(string); via != "" { // the assistant's proposal, approved by the user (assistant.go)
 			e.Via = via
@@ -601,6 +603,8 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 			return "", ""
 		}
 		return s.pressed(feed, v("action"), in.Args), "feed:" + feed
+	case "POST /api/feeds/{src}/{name}/terminal/{action}", "POST /api/feeds/{src}/{name}/terminal/{action}/{id}":
+		return "", "" // terminal.go records opening and closing one itself, never what's typed
 	case "PUT /api/feeds/{src}/{name}/records/{table}/{key}", "DELETE /api/feeds/{src}/{name}/records/{table}/{key}", "POST /api/feeds/{src}/{name}/records/{table}":
 		if note, _ := r.Context().Value(recordsNoteKey{}).(*string); note != nil && *note != "" {
 			return "Edited records of " + v("src") + "/" + v("name") + ": " + *note, "feed:" + v("src") + "/" + v("name")
@@ -638,6 +642,8 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 		return "Changed how long history is kept", ""
 	case "POST /api/backups":
 		return "Made a backup", ""
+	case "DELETE /api/backups/{name}":
+		return "Deleted backup " + v("name"), ""
 	case "POST /api/backups/{name}/restore":
 		if in.Settings {
 			return "Restored backup " + v("name") + " with its settings", ""
