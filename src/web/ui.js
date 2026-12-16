@@ -803,7 +803,7 @@ export function chart(data, o = {}) {
     const xn = xs.map(Number), x0 = Math.min(...xn), x1 = Math.max(...xn), band = (right - left) / n;
     const slots = vis.some(s => kind(s) === 'bar'); // bars need a slot each; lines run from edge to edge
     const P = xn.map((v, i) => slots ? left + band * (i + 0.5) : cat ? (n > 1 ? left + i / (n - 1) * (right - left) : (left + right) / 2)
-      : x1 === x0 ? (left + right) / 2 : left + (v - x0) / (x1 - x0) * (right - left));
+      : x1 === x0 ? left : left + (v - x0) / (x1 - x0) * (right - left)); // a lone point in time starts the line at the left
     const base = y(clamp(0, lo, hi));
     for (const z of zoneList()) { // bands behind everything
       const a = y(clamp(Math.min(z.to, hi), lo, hi)), b = y(clamp(Math.max(z.from, lo), lo, hi));

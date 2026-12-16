@@ -139,7 +139,7 @@ for name, (mod, settings) in SOURCES.items():
     print("source", name, call("PUT", "/instances/" + name, {"module": mod, "settings": settings})[0])
 # Weather's first place, unless it has places already (moved from an old City setting, or added by hand).
 code, b = call("GET", "/feeds/server/weather/records/places")
-if code == 200 and not json.loads(b or "[]"):
+if code == 200 and not (json.loads(b or "{}").get("rows") or []):  # the records API answers {"rows": [...], "next": ...}
     RECORDS["weather"] = {"places": [{"id": "p1", "name": None, "place": {"name": "Rome, Lazio, Italy", "lat": 41.8919, "lon": 12.5113, "tz": "Europe/Rome"}}]}
 for name, tables in RECORDS.items():
     for t, rows in tables.items():

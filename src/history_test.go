@@ -576,3 +576,35 @@ func TestHistoryKeysPerTable(t *testing.T) {
 		t.Fatal("5 keys in one table passed")
 	}
 }
+
+// TestHistoryNewFeed: a feed whose rows began two minutes ago, asked for 6 hours in 300 points, gets its two minutes
+// spread over many points rather than one or two of the range's last buckets, so its chart fills the card.
+func TestHistoryNewFeed(t *testing.T) {
+	s := newTestServer(t)
+	s.openLogDB()
+	defer s.closeLogDB()
+	define(t, s, "system", Manifest{Table: Columns{"cpu": "real"}})
+	now := time.Now().Unix()
+	for ago := int64(0); ago < 120; ago += 5 {
+		insert(t, s, now, ago, "desk/system", "system", fmt.Sprintf(`{"cpu":%d}`, ago))
+	}
+	ts := httptest.NewServer(s.handler())
+	defer ts.Close()
+	s.st.update(func(st *State) error {
+		st.Users["admin"] = &User{Admin: true}
+		st.Logins[hashToken("sess")] = &Login{User: "admin"}
+		return nil
+	})
+	req, _ := http.NewRequest("GET", ts.URL+fmt.Sprintf("/api/history?feed=desk/system&fields=cpu&from=%d&to=%d&points=300", now-6*3600, now+1), nil)
+	req.AddCookie(&http.Cookie{Name: "session", Value: "sess"})
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var h struct{ Points []point }
+	json.NewDecoder(resp.Body).Decode(&h)
+	if len(h.Points) < 20 || h.Points[0].T < now-130 {
+		t.Errorf("%d points, the first at %d s ago", len(h.Points), now-h.Points[0].T)
+	}
+}

@@ -565,7 +565,7 @@ func (m *modData) latest() any {
 	return m.msgs[len(m.msgs)-1]
 }
 
-var tplRe = regexp.MustCompile(`\{([\w.@-]+)(?:\|(\w+))?\}`)
+var tplRe = regexp.MustCompile(`\{([\w.@—-]+)(?:\|(\w+))?\}`) // — where a missing option was: that path is missing too
 
 // fill puts the values of a template's {path} and {path|format} in, from msg.
 func fillTpl(s string, msg any) string {

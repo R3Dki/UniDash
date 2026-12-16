@@ -275,10 +275,11 @@ export function formatAs(v, how = '') {
   return fmtVal(v);
 }
 
-// fillTpl puts the values of a template's {path} and {path|format} in, from msg; a missing value is —.
+// fillTpl puts the values of a template's {path} and {path|format} in, from msg; a missing value is —. A path may hold
+// — where a missing option was (withOpts): {at.—.sky} is then missing too, not left as it is.
 export function fillTpl(s, msg) {
   if (!s.includes('{')) return s;
-  return s.replace(/\{([\w.@-]+)(?:\|(\w+))?\}/g, (_, path, how) => {
+  return s.replace(/\{([\w.@—-]+)(?:\|(\w+))?\}/g, (_, path, how) => {
     const [v, ok] = lookup(msg, path);
     return !ok || v == null ? '—' : formatAs(v, how || '');
   });

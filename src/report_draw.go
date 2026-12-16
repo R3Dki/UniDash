@@ -1442,8 +1442,11 @@ func (d *dc) chart(e *elem, b rect) {
 			i, _ := slices.BinarySearch(xl, x)
 			return p.x + (float64(i)+0.5)*p.w/slots
 		}
-		if x1 == x0 {
-			return p.x + p.w/2
+		if x1 == x0 { // one category in the middle; a lone point in time starts the line at the left, as on screens
+			if cat {
+				return p.x + p.w/2
+			}
+			return p.x
 		}
 		return p.x + (x-x0)/(x1-x0)*p.w
 	}

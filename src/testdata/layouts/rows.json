@@ -169,5 +169,12 @@
         ]
       }
     ]
+  },
+  {
+    "name": "a missing option inside a path: the value is missing (—), not the template left as it is",
+    "options": [{ "key": "place", "label": "Place" }],
+    "layout": [{ "element": "text", "text": "Sky: {at.{opt.place}.sky}" }],
+    "data": { "msgs": [{ "at": { "p0": { "sky": "Clear" } } }] },
+    "expect": [{ "element": "text", "text": "Sky: —" }]
   }
 ]

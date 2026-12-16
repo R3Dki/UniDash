@@ -13,6 +13,7 @@ package unidash
 // others the server's.
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -832,7 +833,7 @@ func (s *Server) getHistory(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	fields, buckets, values, err := s.feedHistory(r.Context(), peerHistoryAsk{feed, from, to, max((to-from+n-1)/n, 1), want, keys}) // cluster_history.go
+	fields, buckets, values, err := s.historyOver(r.Context(), peerHistoryAsk{feed, from, to, max((to-from+n-1)/n, 1), want, keys}, n)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -842,6 +843,25 @@ func (s *Server) getHistory(w http.ResponseWriter, r *http.Request) {
 		out.Points = append(out.Points, buckets[t])
 	}
 	writeJSON(w, out)
+}
+
+// historyOver is feedHistory (cluster_history.go) in about n points. When the rows start well inside the range (a
+// source added a few minutes ago, on a chart of the last 6 hours) it asks again over just the part with rows, so their
+// points spread across the chart instead of filling one or two of its last buckets.
+func (s *Server) historyOver(ctx context.Context, ask peerHistoryAsk, n int64) ([]string, map[int64]*point, map[string][]string, error) {
+	fields, buckets, values, err := s.feedHistory(ctx, ask)
+	if err != nil || len(buckets) == 0 {
+		return fields, buckets, values, err
+	}
+	first := slices.Min(slices.Collect(maps.Keys(buckets))) // the start of the first bucket with rows
+	if first-ask.From < (ask.To-ask.From)/10 {
+		return fields, buckets, values, err
+	}
+	ask.From, ask.Width = first, max((ask.To-first+n-1)/n, 1)
+	if f, b, v, err := s.feedHistory(ctx, ask); err == nil && len(b) > 0 {
+		return f, b, v, nil
+	}
+	return fields, buckets, values, err
 }
 
 // feedHistory reads a feed's numbers (fields) and its history of the fields asked for (all of them
