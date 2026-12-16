@@ -11,6 +11,7 @@ also **update themselves** to the version the server has, when their policy allo
 - [Trusting publishers](#trusting-publishers)
 - [The fleet page](#the-fleet-page)
 - [Rolling out a module](#rolling-out-a-module)
+- [Uninstalling a module](#uninstalling-a-module)
 - [Agent updates](#agent-updates)
 - [In a cluster](#in-a-cluster)
 - [Provisioning](#provisioning)
@@ -193,6 +194,26 @@ privileges` on the agent.
 The server's widget for a module counts as high risk whatever its capabilities: `widget.js` runs in the browser of
 everyone who views it, with their permissions. The install question on *Server settings → Modules* says so.
 
+## Uninstalling a module
+
+*Uninstall…* next to an installed module on *Server settings → Modules* takes the catalog's copy off the server
+(`data/installed/<module>`), and off every instance of a cluster. While something still uses it, the server refuses
+and says what: its own sources of that module, agents that run it (their widgets come from the server's copy) or
+modules that depend on it. The page then asks whether to remove those too: the sources are deleted (as on *Sources*;
+provisioned ones can't be), and an **uninstall roll-out** takes the module off those agents. Modules that depend on it
+are never removed with it: uninstall them first.
+
+What root put on a machine is root's. If root installed the module in `/usr/local/lib/unidash/modules` (`sudo unidash
+module install`, approved in the local policy) and that's the only copy, the server refuses: only root removes it.
+If root's copy is there under the catalog's, only the catalog's goes; root's runs again, and its sources keep running
+on it.
+
+To take a module off agents only, *Remove a module from agents* on the fleet page starts an uninstall roll-out (it
+needs no copy on the server). Each agent removes the copy the fleet installed in its state folder, and the copy it
+kept for a roll-back, and restarts without it; it **refuses** if root installed the module there, and says it isn't
+installed if it isn't. Its state is then *removed*. Like any roll-out it can go in stages and pause, but it can't be
+rolled back: roll the module out again instead.
+
 ## Agent updates
 
 The server keeps the release bundle's binaries for every CPU: `install.sh server` copies `bin/unidash-amd64`,
@@ -278,10 +299,13 @@ For server admins (also through their API tokens with full access):
   modules: [{id, name, version, description, capabilities, runs, signature, sigError, signer, trusted, installed,
   update, blocked}]}]}`; `PUT /api/catalogs` with the whole list; `POST /api/catalogs/<name>/pull`;
   `POST /api/catalogs/<name>/modules/<id>/install` (answers `{"version", "restarting", "why"}`: why it needs a restart, if it does;
-  *409* for a module whose signature is invalid or by another key than the catalog's, unless `?anyway=1`).
+  *409* for a module whose signature is invalid or by another key than the catalog's, unless `?anyway=1`);
+  `DELETE /api/modules/<id>` (answers `{"sources", "rollout", "rootCopy", "restarting", "why"}`; *409* naming the
+  sources, agents or modules that use it, unless `?remove=1`, and for a module only root installed). Each module in
+  the list says `removable` when a catalog's copy is installed.
 - `GET /api/fleet`: `{"agents", "modules", "release": {version, arches, error}, "rollouts"}`;
   `PUT /api/fleet/agents/<name>/tags` with `{"tags": [...]}`.
-- `POST /api/fleet/rollouts` with `{"kind": "module" | "agent", "module", "agents": [...] | "tag" | "all": true,
+- `POST /api/fleet/rollouts` with `{"kind": "module" | "agent" | "uninstall", "module", "agents": [...] | "tag" | "all": true,
   "first" | "percent"}`; `POST /api/fleet/rollouts/<id>/pause | resume | rollback`; `DELETE /api/fleet/rollouts/<id>`.
 
 Agents use `GET /api/agent/fleet/modules/<id>`, `GET /api/agent/fleet/release?arch=` (the offer, `"revert": true`

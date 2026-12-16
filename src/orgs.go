@@ -23,10 +23,11 @@ import (
 )
 
 type Org struct {
-	Name    string           `json:"name"`
-	Limits  Limits           `json:"limits"`            // quota.go
-	History *HistorySettings `json:"history,omitempty"` // its own (history.go), nil: the server's; replaced, never changed in place
-	Prov                     // from a provisioning file? See provision_server.go
+	Name       string           `json:"name"`
+	Limits     Limits           `json:"limits"`               // quota.go
+	History    *HistorySettings `json:"history,omitempty"`    // its own (history.go), nil: the server's; replaced, never changed in place
+	Require2FA string           `json:"require2fa,omitempty"` // its members ("all") or admins ("admins") must use two-factor login (totp.go)
+	Prov                        // from a provisioning file? See provision_server.go
 }
 
 // A Membership is what a user may do in an organization other than 1.
@@ -607,7 +608,8 @@ type orgView struct {
 	Name   string         `json:"name"`
 	Limits Limits         `json:"limits"`
 	Usage  Usage          `json:"usage"`
-	Counts map[string]int `json:"counts"` // what it has, which deleting it removes
+	Counts map[string]int `json:"counts"`     // what it has, which deleting it removes
+	Req2FA string         `json:"require2fa"` // totp.go
 }
 
 // orgCounts counts what an organization has. The caller holds the store's lock.
@@ -680,7 +682,7 @@ func orgCounts(st *State, id int) map[string]int {
 func (s *Server) orgView(id int) (v orgView, ok bool) {
 	s.st.view(func(st *State) {
 		if o := orgByID(st, id); o != nil {
-			v, ok = orgView{ID: id, Name: o.Name, Limits: o.Limits, Counts: orgCounts(st, id)}, true
+			v, ok = orgView{ID: id, Name: o.Name, Limits: o.Limits, Counts: orgCounts(st, id), Req2FA: o.Require2FA}, true
 		}
 	})
 	if ok {
@@ -777,6 +779,9 @@ func (s *Server) putOrg(w http.ResponseWriter, r *http.Request) {
 	err := checkOrgName(in.Name)
 	if err == nil {
 		err = in.Limits.check()
+	}
+	if err == nil {
+		err = check2FAReq(in.Require2FA) // totp.go
 	}
 	if err != nil {
 		httpError(w, err)

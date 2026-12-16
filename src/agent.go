@@ -58,12 +58,13 @@ type agentCommand struct {
 	Stamps  bool                    `json:"stamps,omitempty"` // with Agent: the server takes "<module>@<ms ago>" (agent.put)
 
 	// The fleet (fleet.go, selfupdate.go): install a module at a version, roll a module back, update the agent itself.
-	Install  string `json:"install,omitempty"`
-	Version  string `json:"version,omitempty"`
-	Rollback string `json:"rollback,omitempty"`
-	Update   string `json:"update,omitempty"`
-	Revert   string `json:"revert,omitempty"` // back to this version, the binary it kept
-	SHA256   string `json:"sha256,omitempty"` // for Revert: the kept binary's
+	Install   string `json:"install,omitempty"`
+	Version   string `json:"version,omitempty"`
+	Rollback  string `json:"rollback,omitempty"`
+	Uninstall string `json:"uninstall,omitempty"`
+	Update    string `json:"update,omitempty"`
+	Revert    string `json:"revert,omitempty"` // back to this version, the binary it kept
+	SHA256    string `json:"sha256,omitempty"` // for Revert: the kept binary's
 
 	Term *agentTerm `json:"term,omitempty"` // a terminal's opening, input or closing (terminal.go)
 }
@@ -177,6 +178,10 @@ func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
 	_, name := s.bearer(r)
 	if name == "" {
 		http.Error(w, "unknown agent token", http.StatusUnauthorized)
+		return
+	}
+	if s.drain.on.Load() {
+		http.Error(w, "this UniDash instance is stopping: connect to another", http.StatusServiceUnavailable)
 		return
 	}
 	var hello struct {
@@ -300,7 +305,7 @@ func (s *Server) agentConnect(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-c.kicked:
 			return
-		case <-s.ctx.Done():
+		case <-s.ending(): // draining, or stopping: the agent moves to its next address
 			return
 		case msg = <-c.cmds:
 		case <-ping.C:
@@ -655,7 +660,7 @@ func newAgent(ctx context.Context, server, token string, mods map[string]*Module
 		}
 		modURL = u
 	}
-	a.env = baseEnv(modURL, token, "agent")
+	a.env = append(baseEnv(modURL, token, "agent"), "UNIDASH_SERVERS="+server) // the server's own addresses, which $UNIDASH_URL may proxy (the firewall's protection)
 	a.setup.Store(&AgentSetup{Every: 30})
 	a.status.Store("running")
 	for id, m := range mods {
@@ -1151,6 +1156,8 @@ func (a *agent) handle(c agentCommand) {
 		go func() { out, err := a.installModule(c.Install, c.Version); a.result(c.ID, out, err) }()
 	case c.Rollback != "":
 		go func() { out, err := a.rollbackModule(c.Rollback); a.result(c.ID, out, err) }()
+	case c.Uninstall != "":
+		go func() { out, err := a.uninstallModule(c.Uninstall); a.result(c.ID, out, err) }()
 	case c.Update != "":
 		go func() { out, err := a.updateAgent(c.Update, ""); a.result(c.ID, out, err) }()
 	case c.Revert != "" && c.SHA256 != "":

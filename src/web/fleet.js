@@ -18,7 +18,7 @@ addStyle(`
 `);
 
 const STATE = { running: 'warn', paused: 'neutral', done: 'good', failed: 'bad', 'rolling back': 'warn', 'rolled back': 'neutral' };
-const AGENT = { waiting: 'neutral', sent: 'warn', installed: 'good', refused: 'bad', failed: 'bad', reverting: 'warn', 'rolled back': 'neutral', 'rollback failed': 'bad' };
+const AGENT = { waiting: 'neutral', sent: 'warn', installed: 'good', removed: 'good', refused: 'bad', failed: 'bad', reverting: 'warn', 'rolled back': 'neutral', 'rollback failed': 'bad' };
 
 const card = (title, tools, ...kids) => h('section', { class: 'fl-card' }, h('header', {}, h('h2', {}, title), tools && ui.row(tools)), ...kids);
 
@@ -60,13 +60,13 @@ export async function fleetPage(main) {
     return by.length === 1 && by[0] ? ui.badge('signed · ' + by[0], 'good') : ui.badge(by.some(Boolean) ? 'partly signed' : 'unsigned', 'warn');
   };
   const rollout = ro => h('div', { class: 'fl-roll' },
-    ui.row(h('b', {}, ro.kind === 'agent' ? `Agent ${ro.version}` : `${ro.module} ${ro.version}`), h('small', {}, '→ ' + ro.target),
+    ui.row(h('b', {}, ro.kind === 'agent' ? `Agent ${ro.version}` : ro.kind === 'uninstall' ? `Remove ${ro.module}` : `${ro.module} ${ro.version}`), h('small', {}, '→ ' + ro.target),
       ui.badge(ro.state, STATE[ro.state]), ro.kind === 'agent' && sigBadge(ro),
       ro.state === 'running' && ro.stage < 2 && h('small', {}, `first stage: ${ro.first} of ${ro.agents.length}`),
       h('small', {}, `started ${new Date(ro.started * 1000).toLocaleString()}${ro.by ? ' by ' + ro.by : ''}`),
       ro.state === 'running' && ui.button('Pause', () => op(ro, 'pause'), { small: true }),
       ro.state === 'paused' && ui.button('Resume', () => op(ro, 'resume'), { small: true }),
-      ['running', 'paused', 'done', 'failed'].includes(ro.state) && ui.button('Roll back', () => op(ro, 'rollback'),
+      ro.kind !== 'uninstall' && ['running', 'paused', 'done', 'failed'].includes(ro.state) && ui.button('Roll back', () => op(ro, 'rollback'),
         { small: true, kind: 'danger', confirm: ro.kind === 'agent' ? 'Roll back? Agents it reached go back to the binary they kept, and it stops going out.' : `Roll ${ro.module} back on these agents, to the copy they had before?` }),
       !['running', 'rolling back'].includes(ro.state) && ui.button('Remove', async () => await attempt(() => api('/fleet/rollouts/' + ro.id, { method: 'DELETE' })) !== undefined && load(), { small: true })),
     ro.note && h('p', { class: 'warn' }, ro.note),
@@ -87,7 +87,8 @@ export async function fleetPage(main) {
     const rows = agents.map(agentRow); // only what's shown: uptimes and traffic don't redraw the table
     sync(page, [
       part('rollouts', { release, n: modules.length }, () => card('Roll-outs', [ui.button('Roll out a module', () => rolloutDialog('module'), { small: true, kind: 'primary', disabled: !modules.length }),
-        ui.button(release.version ? `Roll out agent ${release.version}` : 'Roll out the agent', () => rolloutDialog('agent'), { small: true, disabled: !release.version })],
+        ui.button(release.version ? `Roll out agent ${release.version}` : 'Roll out the agent', () => rolloutDialog('agent'), { small: true, disabled: !release.version }),
+        ui.button('Remove a module from agents', () => rolloutDialog('uninstall'), { small: true })],
       h('p', { class: 'hint' }, 'A roll-out reaches the first stage\'s agents, then the rest once those come back healthy; any agent refusing or failing pauses it. Each agent checks what it gets against its own local policy: a module needs a publisher it trusts or root\'s approval, and the agent itself updates only if its policy says "updates": "signed" (and a release key it trusts signed the version) or "server". ',
         release.version ? `The server has agent ${release.version} for ${release.arches.join(', ')}, ` + (release.unsigned?.length
           ? `${release.signers?.length ? 'not signed for ' + release.unsigned.join(', ') : 'unsigned'}: agents whose policy says "updates": "signed" won't take it.`
@@ -108,7 +109,10 @@ export async function fleetPage(main) {
       : [part('none', null, () => h('p', { class: 'hint' }, 'No roll-outs yet.'))]);
   };
   function rolloutDialog(kind) {
-    const mod = h('select', {}, data.modules.map(m => h('option', { value: m.id }, `${m.name} ${m.version}`)));
+    // to remove: whatever the agents run, also modules the server no longer has
+    const running = [...new Set(data.agents.flatMap(a => Array.isArray(a.info?.modules) ? a.info.modules.map(m => m?.id) : []))].filter(id => id && id !== 'agent').sort();
+    const mod = h('select', {}, kind === 'uninstall' ? running.map(id => h('option', { value: id }, id))
+      : data.modules.map(m => h('option', { value: m.id }, `${m.name} ${m.version}`)));
     const allTags = [...new Set(data.agents.flatMap(a => a.tags || []))].sort();
     const who = h('select', { onchange: () => { tag.hidden = who.value !== 'tag'; picks.hidden = who.value !== 'pick'; } },
       h('option', { value: 'all' }, 'All agents'), allTags.length > 0 && h('option', { value: 'tag' }, 'Agents with a tag'), h('option', { value: 'pick' }, 'Chosen agents'));
@@ -117,10 +121,10 @@ export async function fleetPage(main) {
     const picks = h('div', { class: 'picks', hidden: true }, boxes);
     const first = h('input', { type: 'number', min: 0, step: 1, value: 1 });
     const unit = h('select', {}, h('option', { value: 'first' }, 'agents'), h('option', { value: 'percent' }, '% of them'));
-    const d = modal(kind === 'agent' ? `Roll out agent ${data.release.version}` : 'Roll out a module', h('form', {
+    const d = modal(kind === 'agent' ? `Roll out agent ${data.release.version}` : kind === 'uninstall' ? 'Remove a module from agents' : 'Roll out a module', h('form', {
       onsubmit: async e => {
         e.preventDefault();
-        const body = { kind, module: kind === 'module' ? mod.value : '', [unit.value]: +first.value };
+        const body = { kind, module: kind === 'agent' ? '' : mod.value, [unit.value]: +first.value };
         if (who.value === 'all') body.all = true;
         else if (who.value === 'tag') body.tag = tag.value;
         else body.agents = boxes.filter(b => b.firstChild.checked).map(b => b.firstChild.value);
@@ -129,6 +133,7 @@ export async function fleetPage(main) {
         load();
       },
     }, kind === 'module' && field('Module', mod, 'The server\'s copy, at its version.'),
+    kind === 'uninstall' && field('Module', mod, 'Each agent removes the copy the fleet installed and restarts without it; one root installed there stays (the agent refuses). It can\'t be rolled back.'),
     field('To', who), tag, picks,
     field('First stage', ui.row(first, unit), 'These go first; the rest follow once they come back healthy. 0 sends it to all at once.'),
     buttons(cancel(() => d), h('button', { class: 'primary' }, 'Start'))));

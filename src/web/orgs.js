@@ -94,15 +94,17 @@ export async function orgsSection(fill) {
 function orgDialog(o, fill) {
   const name = h('input', { value: o.name, required: true, maxlength: 100 });
   const lim = limitsFields(o.limits, o.usage);
+  const req = h('select', {}, [['', 'Nobody'], ['admins', 'Its administrators'], ['all', 'Everyone in it']].map(([v, t]) => h('option', { value: v, selected: (o.require2fa || '') === v }, t)));
   const d = modal(`Edit ${o.name}`, h('form', {
     onsubmit: async e => {
       e.preventDefault();
-      if (await attempt(() => api('/orgs/' + o.id, { method: 'PUT', body: { name: name.value.trim(), limits: lim.read() } }), 'Saved') === undefined) return;
+      if (await attempt(() => api('/orgs/' + o.id, { method: 'PUT', body: { name: name.value.trim(), limits: lim.read(), require2fa: req.value } }), 'Saved') === undefined) return;
       d.close();
       fill();
     },
   }, field('Name', name, 'Not a number: Grafana can name it in the X-Scope-OrgID header.'),
   h('fieldset', {}, h('legend', {}, 'Limits'), h('p', { class: 'hint' }, 'Empty or 0 is no limit. Lines over the rate wait, pushes get “too many requests”, and things over a count aren’t made.'), lim.els),
+  field('Must use two-factor login', req, 'For those who log in with a password; they set it up at their next login. Single sign-on leaves it to the provider.'),
   buttons(cancel(() => d), h('button', { class: 'primary' }, 'Save'))));
 }
 

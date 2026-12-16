@@ -504,6 +504,8 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 		return "Changed the cluster settings", ""
 	case "POST /api/cluster/key":
 		return "Made a new cluster key", ""
+	case "POST /api/cluster/drain":
+		return "Drained cluster instance " + cmp.Or(r.URL.Query().Get("name"), s.cluster.name), ""
 	case "PUT /api/logs/objectstore":
 		return "Changed the object storage settings", ""
 	case "POST /api/logs/objectstore/test":
@@ -520,6 +522,16 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 		return "Removed user " + v("name"), "user:" + v("name")
 	case "DELETE /api/logins/{id}":
 		return "Signed out a device", ""
+	case "DELETE /api/users/{name}/2fa": // totp.go
+		return "Reset the two-factor login of user " + v("name"), "user:" + v("name")
+	case "POST /api/me/2fa/setup":
+		return "", "" // nothing changes until a code confirms it
+	case "POST /api/me/2fa/confirm":
+		return "Turned on two-factor login", ""
+	case "POST /api/me/2fa/off":
+		return "Turned off two-factor login", ""
+	case "POST /api/me/2fa/recovery":
+		return "Made new two-factor recovery codes", ""
 	case "PUT /api/login-settings":
 		return "Changed the login settings", ""
 	case "POST /api/dashboards":
@@ -644,6 +656,14 @@ func (s *Server) describe(r *http.Request, body []byte) (what, target string) {
 		return "Made a backup", ""
 	case "DELETE /api/backups/{name}":
 		return "Deleted backup " + v("name"), ""
+	case "POST /api/backups/upload":
+		return "Uploaded a backup", ""
+	case "PUT /api/backups/encryption":
+		return "Changed backup encryption", ""
+	case "PUT /api/backups/offsite":
+		return "Changed the off-site backup settings", ""
+	case "POST /api/backups/offsite/{file}/import":
+		return "Copied off-site backup " + v("file") + " here", ""
 	case "POST /api/backups/{name}/restore":
 		if in.Settings {
 			return "Restored backup " + v("name") + " with its settings", ""

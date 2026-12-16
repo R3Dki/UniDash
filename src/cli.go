@@ -19,9 +19,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -39,6 +41,8 @@ func Main() {
 	switch os.Args[1] {
 	case "serve":
 		serveCmd(args)
+	case "vip-helper":
+		vipHelperCmd(args) // vip.go: the floating address's root part
 	case "agent":
 		agentCmd(args)
 	case "passwd":
@@ -57,6 +61,10 @@ func Main() {
 		dockerLogsCmd(args)
 	case "docker":
 		dockerCmd(args) // docker.go: the docker module's engine
+	case "kubernetes":
+		kubeCmd(args) // kube.go: the kubernetes module's engine
+	case "firewall":
+		firewallCmd(args) // firewall.go: the firewall module's engine
 	case "receive":
 		receiveCmd(args)
 	case "pipe":
@@ -95,6 +103,10 @@ func usage() {
                  [-db-file FILE (or UNIDASH_DB_FILE): the URL from a file only root and the service read]
                  [-peers LIST -roles all|web,ingest,query,rules,compact -advertise URL -name NAME]
                  (cluster mode; each also from UNIDASH_PEERS, UNIDASH_ROLES, UNIDASH_ADVERTISE, UNIDASH_NAME)
+                 [-vip ADDR/LEN -vip-role web -vip-socket PATH] (a floating address, Linux; also UNIDASH_VIP…)
+                 [-drain 15s] (how long a stop drains: UNIDASH_DRAIN)
+  unidash vip-helper -vip ADDR/LEN -interface IF [-socket PATH] [-group unidash]
+                 as root: puts the floating address on IF for the server (docs/cluster.md)
   unidash agent  [-server URL] [-token TOKEN] [-pin PIN] [-modules DIR] [-policy FILE]
                  (or set UNIDASH_SERVER, UNIDASH_TOKEN and UNIDASH_PIN; URL and PIN may be
                  comma-separated lists, to fail over between servers)
@@ -115,7 +127,10 @@ func usage() {
                  inside a log module: follows files, through rotation, as log entries
   unidash docker-logs [-socket PATH] [-state DIR] [-since DURATION]
   unidash docker watch [-socket PATH] [-state DIR] [-since DURATION] [-every DURATION] | docker ACTION (ARG_* variables)
+  unidash kubernetes watch [-kubeconfig PATH] [-context NAME] [-namespaces a,b] [-logs '*'|a,b] [-state DIR] [-every DURATION] | kubernetes ACTION
                  inside a log module: follows every Docker or Podman container's logs
+  unidash firewall watch | firewall ACTION (ARG_* variables)
+                 the firewall module's engine: its rules, what it passes and blocks, changes rolled back unless confirmed
   unidash receive syslog|loki|otlp [-listen ADDR] [-key KEY] [-labels a,b] [-tls-cert F -tls-key F]
                  inside a log module: takes logs pushed to it (syslog, Loki push, OpenTelemetry)
   unidash receive mqtt [-broker mqtt://HOST:1883 | -listen :1883] [-topic T]...
@@ -187,7 +202,14 @@ func serveCmd(args []string) {
 	roles := fs.String("roles", os.Getenv("UNIDASH_ROLES"), "in a cluster: all (the default), or some of web,ingest,query,rules,compact")
 	advertise := fs.String("advertise", os.Getenv("UNIDASH_ADVERTISE"), "in a cluster: how other instances reach this one (default https://<hostname>:<port>)")
 	name := fs.String("name", os.Getenv("UNIDASH_NAME"), "in a cluster: this instance's name (default the hostname)")
+	vipAddr := fs.String("vip", os.Getenv("UNIDASH_VIP"), "in a cluster, on Linux: a floating address one instance holds, like 192.168.1.50/24; needs unidash vip-helper")
+	vipRole := fs.String("vip-role", os.Getenv("UNIDASH_VIP_ROLE"), "the role an instance needs to hold the floating address (default web)")
+	vipSock := fs.String("vip-socket", os.Getenv("UNIDASH_VIP_SOCKET"), "the vip-helper's socket (default "+vipSocket+")")
+	drainFor := fs.Duration("drain", 15*time.Second, "how long a stop drains: a third for load balancers to see /ready fail (in a cluster), the rest for requests to finish (or UNIDASH_DRAIN)")
 	args, pprofAddr := pprofFlag(args)
+	if d, err := time.ParseDuration(os.Getenv("UNIDASH_DRAIN")); err == nil {
+		*drainFor = d
+	}
 	fs.Parse(args)
 	*db = dbURL(*db, *dbFile)
 	if pprofAddr != "" {
@@ -226,7 +248,9 @@ func serveCmd(args []string) {
 			log.Fatal(err)
 		}
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	sig := make(chan os.Signal, 2)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	modules, all := loadAll(*mods, filepath.Join(*data, "installed"), "server", *policy) // installed: from catalogs (catalog.go)
 	s := newServer(ctx, st, modules, localURL(own.Addr()))
@@ -240,6 +264,16 @@ func serveCmd(args []string) {
 		if err := s.startCluster(*peers, *roles, *advertise, *name, ln.Addr()); err != nil {
 			log.Fatal(err)
 		}
+		if *vipAddr != "" {
+			if runtime.GOOS != "linux" {
+				log.Fatal("-vip, the floating address, works on Linux only: put a load balancer in front instead (docs/cluster.md)")
+			}
+			if err := s.cluster.startVIP(*vipAddr, *vipSock, *vipRole); err != nil {
+				log.Fatal(err)
+			}
+		}
+	} else if *vipAddr != "" {
+		log.Fatal("-vip needs a cluster (-peers): its instances decide which one holds the address")
 	}
 	var restarting atomic.Bool
 	s.restart = func() {
@@ -257,8 +291,30 @@ func serveCmd(args []string) {
 		return srv
 	}
 	srv, ownSrv := newHTTP(s.handler()), newHTTP(s.handler())
-	go func() {
-		<-ctx.Done()
+	stopped := make(chan struct{})
+	go func() { // SIGTERM or POST /api/cluster/drain drains first (drain.go); a restart or a second signal doesn't
+		defer close(stopped)
+		select {
+		case <-sig:
+		case <-s.drain.ask:
+		case <-ctx.Done():
+		}
+		if ctx.Err() == nil {
+			go func() {
+				<-sig
+				log.Print("stopping now, without waiting for the drain")
+				stop()
+			}()
+			wait := s.drainWait(*drainFor)
+			s.drainNow(wait)
+			sctx, cancel := context.WithTimeout(ctx, *drainFor-wait)
+			var wg sync.WaitGroup
+			wg.Go(func() { srv.Shutdown(sctx) })
+			wg.Go(func() { ownSrv.Shutdown(sctx) })
+			wg.Wait()
+			cancel()
+		}
+		stop()
 		srv.Close()
 		ownSrv.Close()
 	}()
@@ -273,7 +329,9 @@ func serveCmd(args []string) {
 	}
 	if err != http.ErrServerClosed {
 		log.Print(err)
+		stop()
 	}
+	<-stopped // Serve returns as soon as a drain's Shutdown starts
 	note := "stopped"
 	if restarting.Load() {
 		note = "restarted to load restored settings"

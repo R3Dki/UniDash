@@ -43,7 +43,8 @@ func parseRoles(s string) ([]string, error) {
 // roleFor is the role that answers requests for path; "" means every instance does.
 func roleFor(path string) string {
 	switch {
-	case strings.HasPrefix(path, "/api/cluster/"), strings.HasPrefix(path, "/api/push/"): // devpush.go: on to the source's instance
+	case strings.HasPrefix(path, "/api/cluster/"), strings.HasPrefix(path, "/api/push/"), // devpush.go: on to the source's instance
+		path == "/ready": // each instance answers for itself, for load balancers (drain.go)
 		return ""
 	case strings.HasPrefix(path, "/api/agent/"), path == "/loki/api/v1/push", path == "/v1/logs", path == "/v1/traces", path == "/v1/profiles",
 		path == "/v1development/profiles", path == "/api/v2/spans", path == "/api/v1/spans", path == "/api/traces", path == "/ingest",

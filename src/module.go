@@ -54,6 +54,11 @@ type Manifest struct {
 	Layout      []map[string]any `json:"layout,omitempty"` // what its widget shows, on screen (ui-layout.js) and in reports (report_module.go)
 	Report      []map[string]any `json:"report,omitempty"` // the old name of Layout, still read; moved to Layout when loading
 
+	// Elements are its own layout elements, expanded into its layouts as it loads (layout_custom.go); ElementsJS says
+	// it has an elements.js drawing its script elements, set when loading.
+	Elements   map[string]*ElementDef `json:"elements,omitempty"`
+	ElementsJS bool                   `json:"elementsJS,omitempty"`
+
 	Runs         []string `json:"runs,omitempty"`         // "server" and/or "agent": where it runs; none = both
 	Capabilities []string `json:"capabilities,omitempty"` // what it can do, from the capabilities table
 	Requires     []string `json:"requires,omitempty"`     // programs it needs on the machine
@@ -449,6 +454,7 @@ func (m *Manifest) check(id string) error {
 		}
 	}
 	m.renameReport()
+	m.expandElements(bad)
 	layout := func(list []map[string]any, key string) {
 		if err := checkLayout(list, 0); err != nil {
 			bad(key, "%v", err)
@@ -494,6 +500,10 @@ func (m *Manifest) check(id string) error {
 				rowButtons(el, func(bk string, b map[string]any) { button(k+bk, b) })
 			case name == "alertList":
 				rowButtons(el, func(bk string, b map[string]any) { button(k+bk, b) })
+			case name == "script":
+				if d := m.Elements[optS(el, "name")]; d == nil || !d.Script {
+					bad(k+".name", "%q isn't one of the module's script elements", optS(el, "name"))
+				}
 			}
 			return true
 		})

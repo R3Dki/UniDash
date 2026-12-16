@@ -1,0 +1,36 @@
+{
+  "api": 1,
+  "name": "Load ring",
+  "version": "1.0.0",
+  "description": "This machine's load averages as rings: an example of a module's own layout elements.",
+  "capabilities": ["read"],
+  "requires": ["awk"],
+  "size": [3, 3],
+  "settings": [
+    { "key": "every", "label": "Seconds between readings", "hint": "Default 5" }
+  ],
+  "table": { "use.0": "real", "use.1": "real", "use.2": "real" },
+  "elements": {
+    "load-bar": {
+      "description": "One load average as a bar, full at one per core.",
+      "params": { "label": null, "i": null },
+      "layout": [
+        { "element": "bar", "label": "{param.label}", "value": "use.{param.i}", "detail": "{load.{param.i}} · {use.{param.i}|0}% of {cores} cores", "warn": 70, "bad": 100 }
+      ]
+    },
+    "load-ring": {
+      "description": "The 1, 5 and 15 minute load averages as rings, drawn by elements.js; reports draw the bars.",
+      "script": true,
+      "params": { "use": "{use}", "load": "{load}" },
+      "fallback": [
+        { "element": "load-bar", "label": "1 minute", "i": 0 },
+        { "element": "load-bar", "label": "5 minutes", "i": 1 },
+        { "element": "load-bar", "label": "15 minutes", "i": 2 }
+      ]
+    }
+  },
+  "layout": [
+    { "element": "load-ring" },
+    { "element": "sparkline", "value": "use.0" }
+  ]
+}

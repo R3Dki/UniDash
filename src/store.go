@@ -44,6 +44,7 @@ type State struct {
 	ObjStore   ObjectStoreSettings   `json:"objectStore"`         // older log chunks in a bucket; see objstore.go
 	Cluster    ClusterSettings       `json:"cluster"`             // shared by a cluster's instances; see cluster.go
 	Traces     TraceSettings         `json:"traces"`              // tail sampling; see tailsample.go
+	Places     PlacesSettings        `json:"places"`              // where IP addresses are; see places.go
 
 	// Widgets shared by dashboards, by id; see library.go.
 	Library map[string]*LibraryWidget `json:"library,omitempty"`
@@ -119,7 +120,14 @@ type User struct {
 	LastOrg  int                 `json:"lastOrg,omitempty"`  // the one they last switched to
 	Limits   *Limits             `json:"limits,omitempty"`   // quota.go; nil = none
 	SSO      string              `json:"sso,omitempty"`      // the provider's issuer and subject single sign-on tied it to (oidc.go)
-	Prov                         // from a provisioning file? See provision_server.go
+
+	// Two-factor login (totp.go): the codes' secret once set up; a secret being set up, until a first code confirms it;
+	// when a required setup can no longer be put off; and whether this user must have it.
+	TOTP       *TOTP  `json:"totp,omitempty"`
+	TOTPNew    string `json:"totpNew,omitempty"`
+	TOTPDue    int64  `json:"totpDue,omitempty"`
+	Require2FA bool   `json:"require2fa,omitempty"`
+	Prov              // from a provisioning file? See provision_server.go
 
 	org    int  // who() acts in this organization (0: 1, as stored)
 	server bool // who()'s copy for an organization: the stored Admin, a server admin
@@ -152,8 +160,10 @@ type LoginSettings struct {
 	AdminPasswordsOnly bool              `json:"adminPasswordsOnly"` // only admins log in with a password; everyone else through single sign-on
 	OIDC               OIDCSettings      `json:"oidc"`
 	Proxy              ProxySettings     `json:"proxy"`
-	GroupMap           map[string]string `json:"groupMap"`    // the provider's or proxy's group → a UniDash group; empty = the same names
-	CreateUsers        bool              `json:"createUsers"` // single sign-on and proxy users without an account get one, with only their groups' permissions
+	GroupMap           map[string]string `json:"groupMap"`     // the provider's or proxy's group → a UniDash group; empty = the same names
+	CreateUsers        bool              `json:"createUsers"`  // single sign-on and proxy users without an account get one, with only their groups' permissions
+	Require2FA         string            `json:"require2fa"`   // who must use two-factor login with a password (totp.go): "", "admins" or "all"
+	Grace2FA           int               `json:"grace2faDays"` // the days they may put setting it up off, from their first login after it's required
 }
 
 // OIDCSettings are single sign-on with an OpenID Connect provider (Authentik, Keycloak, Google, Entra…); see oidc.go.
@@ -182,6 +192,9 @@ type BackupSettings struct {
 	Interval int64  `json:"interval"` // seconds between backups when Every is "custom"
 	MaxAge   int64  `json:"maxAge"`   // seconds a backup is kept; 0 means forever
 	Limit    int    `json:"limit"`    // most backups kept, the oldest go first; 0 means no limit
+
+	Offsite    OffsiteSettings  `json:"offsite"`    // a copy of each backup in a bucket (backup_offsite.go)
+	Encryption BackupEncryption `json:"encryption"` // a passphrase for downloads and off-site copies (backup_archive.go)
 }
 
 type AgentInfo struct {

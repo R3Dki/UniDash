@@ -20,6 +20,10 @@ fi
 
 systemctl disable --now "$unit.service" 2> /dev/null || true
 rm -f "/etc/systemd/system/$unit.service"
+if [ "$role" = server ]; then # the floating address's helper, if installed
+	systemctl disable --now unidash-vip.service 2> /dev/null || true
+	rm -f /etc/systemd/system/unidash-vip.service
+fi
 if [ "$role" = agent ]; then
 	systemctl disable --now unidash-agent-update.path 2> /dev/null || true
 	rm -f /etc/systemd/system/unidash-agent-update.path /etc/systemd/system/unidash-agent-update.service

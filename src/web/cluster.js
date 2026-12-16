@@ -1,5 +1,5 @@
-// Settings → Cluster: the instances of a cluster, how the ring is shared, who holds the leases, and the cluster's
-// settings. It shows only in cluster mode (unidash serve -peers …); see docs/cluster.md.
+// Settings → Cluster: the instances of a cluster (and draining one), how the ring is shared, who holds the leases and
+// the floating address, and the cluster's settings. It shows only in cluster mode (unidash serve -peers …); see docs/cluster.md.
 import { h, api, attempt, buttons, field } from '/static/app.js';
 import { table } from '/static/ui.js';
 
@@ -22,8 +22,20 @@ export async function clusterSection() {
     c.oldSigners?.length > 0 && h('p', { class: 'warn' }, `${c.oldSigners.join(', ')} (or someone using that name) sent requests signed the old way, as UniDash before 2026.11.17 did. Versions from 2026.11.17 on and older ones refuse each other's requests: upgrade every instance.`),
     table([{ key: 'name', label: 'Instance' }, { key: 'addr', label: 'Address' }, { key: 'roles', label: 'Roles' },
       { key: 'state', label: 'State', type: 'badge', tones: STATES }, { key: 'heard', label: 'Last heard', format: ago },
-      { key: 'version', label: 'Version' }],
-    c.members.map(m => ({ ...m, name: m.self ? `${m.name} (this one)` : m.name, roles: m.roles.join(', ') }))),
+      { key: 'version', label: 'Version' },
+      { key: 'drain', label: '', format: (_, m) => m.state === 'alive' && h('button', {
+        type: 'button',
+        title: 'It stops taking requests, hands its work and the floating address over, and stops (docs/cluster.md, Draining)',
+        onclick: () => confirm(`Drain ${m.id} and stop it? It stays stopped until it's started again.`) &&
+          attempt(() => api(`/cluster/drain?name=${encodeURIComponent(m.id)}`, { method: 'POST' }), `Draining ${m.id}`),
+      }, 'Drain') }],
+    c.members.map(m => ({ ...m, id: m.name, name: m.self ? `${m.name} (this one)` : m.name, roles: m.roles.join(', ') }))),
+    c.vip && h('h4', {}, 'Floating address'),
+    c.vip && h('p', { class: 'hint' }, c.vip.holder
+      ? `${c.vip.address} is on ${c.vip.holder} (${c.vip.on}) since ${new Date(c.vip.since * 1000).toLocaleString()}.`
+      : `${c.vip.address} isn't on any instance right now.`,
+    ` Standing for it, lowest name first: ${c.vip.standing?.join(', ') || 'none'}.`),
+    c.vip?.error && h('p', { class: 'warn' }, `This instance's vip-helper: ${c.vip.error}`),
     h('h4', {}, 'Ring'),
     h('p', { class: 'hint' }, 'The part of the log streams each ingester is the first to keep.'),
     table([{ key: 'name', label: 'Ingester' }, { key: 'share', label: 'Share', unit: '%', digits: 1 }],

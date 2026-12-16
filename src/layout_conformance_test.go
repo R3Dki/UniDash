@@ -38,6 +38,8 @@ type layoutCase struct {
 	Lists  map[string]any `json:"lists"`  // what each option's list offers, [value, text] pairs, when given
 	Keys   map[string]any `json:"keys"`   // the history keys and fields the layout reads, when given
 	Tables any            `json:"tables"` // the records tables the layout reads, when given
+	// Elements are the module's custom elements, expanded into the layout first (layout_custom.go)
+	Elements map[string]*ElementDef `json:"elements"`
 }
 
 func TestLayoutConformance(t *testing.T) {
@@ -56,6 +58,11 @@ func TestLayoutConformance(t *testing.T) {
 		}
 		for _, c := range cases {
 			t.Run(filepath.Base(f)+"/"+c.Name, func(t *testing.T) {
+				l, err := expandLayout(c.Layout, c.Elements)
+				if err != nil {
+					t.Fatalf("the custom elements don't expand: %v", err)
+				}
+				c.Layout = l
 				if err := checkLayout(c.Layout, 0); err != nil {
 					t.Fatalf("the layout doesn't load: %v", err)
 				}
@@ -228,7 +235,7 @@ func elemTree(e *elem) map[string]any {
 		return out
 	}
 	switch e.kind {
-	case "row", "col", "grid", "tabs":
+	case "row", "col", "grid", "tabs", "script":
 		items := []any{}
 		for _, k := range e.kids {
 			items = append(items, elemTree(k))
@@ -296,7 +303,7 @@ func elemTree(e *elem) map[string]any {
 		if e.regions != nil {
 			m["regions"] = e.regions
 		}
-		if _, ok := e.value.([]any); ok {
+		if _, ok := e.value.([]any); ok || e.points != nil {
 			list := []any{}
 			for _, p := range e.points {
 				list = append(list, map[string]any{"lat": p.lat, "lon": p.lon, "value": p.value, "label": p.label})

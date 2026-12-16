@@ -58,6 +58,12 @@ PostgreSQL: the settings and backgrounds in `settings/`, the versions, snapshots
 backup made before `-db` can be restored into PostgreSQL, and one made with it can be restored without. These
 backups don't replace backing up the database itself, with `pg_dump`.
 
+Off-site copies (README, *History and backups*) are set once for all instances. In a cluster only the holder of the
+`offsite` lease copies, its own newest backup, which with `-db` holds the shared settings; if it stops, another
+instance takes the lease and copies its own. Instances on one database without `-peers` each copy theirs into the
+same prefix, side by side (a backup's name is its time, to the second), and the bucket's limit counts them together.
+Any instance can restore a copy.
+
 ## A cluster
 
 Instances started with `-peers` form a cluster: they find each other, share out the work, and take over from one
@@ -70,6 +76,8 @@ start.
 | `-roles LIST` | `UNIDASH_ROLES` | `all` (the default) or some of `web,ingest,query,rules,compact`; see [Roles](#roles). |
 | `-advertise URL` | `UNIDASH_ADVERTISE` | How the other instances reach this one. The default is `https://<hostname>:<port>`, or `http://` with `-tls=false`. |
 | `-name NAME` | `UNIDASH_NAME` | This instance's name in the cluster. The default is the hostname. Each instance needs its own. |
+| `-vip ADDR/LEN` | `UNIDASH_VIP` | A [floating address](#the-floating-address) the instances share. |
+| `-drain DURATION` | `UNIDASH_DRAIN` | How long a stop [drains](#draining): 15 seconds by default. |
 
 **Finding each other.** Every second, each instance tells up to three others what it knows about the cluster, and
 they answer with what they know, so news spreads in a few seconds. One that isn't heard from for 5 seconds is
@@ -127,7 +135,8 @@ database. Then do the same on `pi-2` and `pi-3`. Each takes its hostname as its 
 `Environment=UNIDASH_ADVERTISE=https://192.168.1.11:8080`. Within a few seconds *Server settings → Cluster* lists all
 three as *alive*.
 
-Browsers can open any of the three. Agents get all three addresses, with each Pi's pin (each Pi logs its own
+Browsers can open any of the three (for one address that always reaches a live one, see [One address for the
+cluster](#one-address-for-the-cluster)). Agents get all three addresses, with each Pi's pin (each Pi logs its own
 `key pin for agents` on start):
 
 ```bash
@@ -138,6 +147,296 @@ sudo ./install.sh agent https://pi-1:8080,https://pi-2:8080,https://pi-3:8080 sh
 
 When `pi-2` is unplugged, the others mark it suspect, then dead; its agents move to the next address, and if it held
 the rules lease another Pi takes it.
+
+## One address for the cluster
+
+Any instance takes any request ([Roles](#roles)), so all a cluster still needs is one address that always reaches a
+live instance. There are three ways to get it, which work together: a **floating address** that the instances move
+between themselves (built in, for a LAN), a **load balancer** in front, or **DNS** with every instance's address.
+Planned stops [drain](#draining) first, so nobody notices them.
+
+### The floating address
+
+The instances share one more IP address, like `192.168.1.50`. One instance holds it at a time; when it dies the
+address moves to another within about 8 seconds, and when it stops or drains, within a second or two. Browsers and
+agents use that address and never need to know which instance answers.
+
+| Flag | Environment | Meaning |
+|---|---|---|
+| `-vip ADDR/LEN` | `UNIDASH_VIP` | The floating address with its prefix length, like `192.168.1.50/24` or `fd00::50/64`. Give every instance that may hold it the same one. Needs `-peers` and Linux. |
+| `-vip-role ROLE` | `UNIDASH_VIP_ROLE` | The role an instance needs to hold it: `web` (the default), or another. An instance without it refuses to start with `-vip`. |
+| `-vip-socket PATH` | `UNIDASH_VIP_SOCKET` | Where the helper (below) listens: `/run/unidash-vip/vip.sock` by default. |
+
+**Who holds it.** The live instances started with the same `-vip` stand for it, and the one with the lowest name is
+the first choice. Holding it takes its lease, `vip:<address>`, in PostgreSQL, like the rules lease but shorter: it
+lasts 6 seconds and is renewed every 2. When the holder dies, its lease runs out and the next instance takes it, so
+the address moves within about 8 seconds. When it stops or drains, it takes the address off and frees the lease at
+once, and the next takes it within a second or two. An instance with a lower name that comes back gets the address
+once it has been up 30 seconds (once for each start of it, so one that can't take it doesn't pull it back and forth),
+with a gap of a few seconds while it moves. The instance that took it says so in its log, `cluster: this instance
+holds the floating address …`, and in the audit log (*Took the floating address … on pi-1 (eth0)*, and *Gave up …*
+with the reason).
+
+**Two holders can't happen.** The lease in the database decides, never the instances' view of each other:
+
+- *The holder loses the database* but still sees the others: it can't renew its lease, takes the address off while
+  2 seconds of the lease are left, by its own clock counted from before it last asked, and only then does the
+  database let another instance take the lease.
+- *The holder loses the others* but still reaches the database: they think it's dead, but its lease is still
+  renewed, so none of them can take it. It keeps the address.
+- *The holder hangs* (stuck, or out of memory): every second it tells the helper how long it may keep the address,
+  a little less than its lease has left, and the helper takes it off when that runs out, before another instance
+  can take the lease. If the server dies, its connection to the helper goes, and so does the address.
+- *An instance can't reach the database* at all: it doesn't stand for the address meanwhile, so the others don't
+  wait for it.
+- *The database is down for everyone*: nobody can hold the lease, so the address is on no instance until it's back.
+  The cluster can't work without its database in any case.
+- *A machine freezes whole* (a paused VM): its helper freezes too. The next instance takes the address after the
+  lease, and announces it; when the frozen one wakes, its helper's time has run out and it takes the address off
+  at once, but may answer for it for a moment.
+
+The instances' clocks don't matter for this: the database's clock says when a lease ran out, and each instance
+counts its own time from before it asked.
+
+**The helper.** Putting an address on an interface and announcing it needs root (`CAP_NET_ADMIN` and
+`CAP_NET_RAW`), and the server runs as its own unprivileged user. So a small helper, `unidash vip-helper`, runs as
+root in a unit of its own and does only this: it puts on and takes off the one address, on the one interface, named
+on its own command line in its root-owned unit file, never any the server names. The server reaches it on a unix
+socket only root and the `unidash` group can use (`/run/unidash-vip/vip.sock`, 0660, in a folder 0750), and says
+two things: *up, for so many milliseconds*, and *down*. The helper answers with the address and interface it holds,
+and the server refuses to go on when that isn't its `-vip`. When it puts the address on, it sends a gratuitous ARP
+(IPv4) or an unsolicited neighbour advertisement (IPv6) three times, a second apart, so switches and neighbours send
+the traffic to it at once; IPv6 addresses skip duplicate address detection, to be usable at once. It talks to the
+kernel over netlink itself, so it needs no `ip` command. When it starts, and when it stops, it takes the address
+off. An instance whose helper doesn't answer, or holds another address, doesn't stand for the address for 30
+seconds, and *Server settings → Cluster* shows why.
+
+Install it on each instance that may hold the address, with the server:
+
+```bash
+sudo VIP=192.168.1.50/24 VIP_INTERFACE=eth0 ./install.sh server
+sudo systemctl edit unidash
+```
+
+and add, with the cluster's other settings:
+
+```ini
+[Service]
+Environment=UNIDASH_VIP=192.168.1.50/24
+```
+
+`install.sh` writes `/etc/systemd/system/unidash-vip.service`, which runs
+`unidash vip-helper -vip 192.168.1.50/24 -interface eth0 -group unidash` with only `CAP_NET_ADMIN`, `CAP_NET_RAW`
+and `CAP_CHOWN` (for the socket), and `uninstall.sh server` removes it. To change the address or the interface,
+run `install.sh` again with the new ones.
+
+**Choosing the address.** A free address in the instances' own network, outside the DHCP server's range, with the
+network's prefix length (`/24`, as the interface has) or `/32`. All instances that stand for it must be on the same
+network segment (the same VLAN): the address moves by ARP, which doesn't cross routers. Cloud networks (AWS, GCP,
+Azure, most VPS providers) ignore ARP announcements: use their load balancer instead. Switches with dynamic ARP
+inspection or port security must allow the address on each instance's port. It works on Linux only; elsewhere, use a
+load balancer or DNS.
+
+**HTTPS and pins.** Each instance makes its own HTTPS key, so whoever uses the floating address meets a different
+key after it moves: browsers warn again, and an agent given the floating address with one pin refuses the other
+instances. Either give agents the instances' own addresses with their pins, as in [Three Raspberry
+Pis](#three-raspberry-pis) (they fail over by themselves, and the floating address is for browsers), or give every
+instance the same key: before an instance's first start, copy `tls.key` and `tls.crt` from the first instance's
+data folder into its own (owned by `unidash`, `tls.key` mode 600). Then every instance has the same pin, and agents
+need only that one. `-advertise` and `-peers` stay each instance's own address, never the floating one.
+
+*Server settings → Cluster* shows the address, which instance holds it, on which interface and since when, and the
+instances standing for it, lowest name first.
+
+### A load balancer in front
+
+Any load balancer works, with these settings:
+
+- **Health check** `GET /ready`, which answers `200 ready` with no login, and `503` while the instance
+  [drains](#draining). Each instance answers for itself, also one without the `web` role. Check every 2 seconds or
+  so, and take an instance out after 2 failures: the draining instance gives load balancers 5 seconds to notice.
+- **No sticky sessions.** Logins are kept in PostgreSQL, so a browser logged in through one instance is logged in
+  on all of them. Requests for a feed (its actions, its terminal and what's typed into it) go to the instance its
+  agent is connected to or its source runs on, whichever instance the load balancer picked.
+- **Long streams.** Dashboards follow `/api/dashboards/{slug}/events` and the log explorer's live view
+  `/api/query/tail` (server-sent events), programs `/api/stream` (JSON lines), agents keep `POST
+  /api/agent/connect` (a streamed answer) and `POST /api/agent/upload` (a request body streamed for as long as the
+  agent is connected) open, and a terminal is a streamed answer to `POST /api/feeds/…/terminal/…`, with what's
+  typed sent in short requests of their own. Each sends something at least every 25 seconds, so an idle timeout of
+  a minute is enough, but a long one (an hour) costs nothing. Don't buffer requests or answers, and talk HTTP/1.1
+  or newer to the instances. No WebSockets are used.
+- **TLS** either ends at the load balancer, which then holds the certificate browsers see (a real one, so they don't
+  warn), or passes through it to the instances (TCP mode), which then show their own. Ending it there, the load
+  balancer talks to the instances over HTTPS without checking their self-signed certificates (they're on your
+  network), or over plain HTTP with `-tls=false` on a private network (see *Talking to each other* in [A
+  cluster](#a-cluster): instances then talk plain HTTP among themselves too). Passing it through, agents and
+  browsers meet each instance's own key, as with the floating address: give agents the instances' addresses, or
+  every instance the same key. Either way, `-advertise` and `-peers` are each instance's own address: instances
+  talk to each other directly, never through the load balancer.
+- **Clients' addresses.** Behind a load balancer that ends TLS, UniDash sees the load balancer's address. List it
+  under *Server settings → Login → Trusted proxy addresses*, and the load balancer's `X-Forwarded-For` then counts
+  for slowing password guessing ([security.md](security.md)); the audit log still shows the load balancer's
+  address. It must also pass the `Host` header on as the browser sent it, and set `X-Forwarded-Proto`. Passing TLS through, UniDash sees only the load
+  balancer's address (it doesn't read the PROXY protocol).
+
+**HAProxy**, ending TLS, the instances on their own HTTPS (`/etc/haproxy/haproxy.cfg`):
+
+```
+defaults
+    mode http
+    timeout connect 5s
+    timeout client 1h
+    timeout server 1h
+    timeout tunnel 1h
+
+frontend unidash
+    bind :443 ssl crt /etc/haproxy/unidash.pem
+    bind :80
+    http-request redirect scheme https unless { ssl_fc }
+    http-request set-header X-Forwarded-Proto https
+    option forwardfor
+    default_backend unidash
+
+backend unidash
+    option httpchk
+    http-check send meth GET uri /ready
+    http-check expect status 200
+    default-server check inter 2s fall 2 rise 2 ssl verify none
+    server pi-1 192.168.1.11:8080
+    server pi-2 192.168.1.12:8080
+    server pi-3 192.168.1.13:8080
+```
+
+Passing TLS through instead, the frontend and backend are `mode tcp`, the frontend `bind :443` without `ssl crt`
+and without the `http-request` and `forwardfor` lines, and the servers
+`server pi-1 192.168.1.11:8080 check check-ssl verify none`, with the same `option httpchk` lines.
+
+**Caddy**, with a certificate of its own for the name (`Caddyfile`):
+
+```
+unidash.example.com {
+    reverse_proxy 192.168.1.11:8080 192.168.1.12:8080 192.168.1.13:8080 {
+        transport http {
+            tls
+            tls_insecure_skip_verify
+        }
+        health_uri /ready
+        health_interval 2s
+        health_status 200
+        lb_try_duration 5s
+        flush_interval -1
+    }
+}
+```
+
+Caddy passes on the `Host` header and sets `X-Forwarded-For` and `X-Forwarded-Proto` by itself, and streams
+request bodies. Without `transport http { tls … }`, with the instances on `-tls=false`, it talks plain HTTP.
+
+**nginx**:
+
+```nginx
+upstream unidash {
+    server 192.168.1.11:8080 max_fails=1 fail_timeout=10s;
+    server 192.168.1.12:8080 max_fails=1 fail_timeout=10s;
+    server 192.168.1.13:8080 max_fails=1 fail_timeout=10s;
+    keepalive 16;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name unidash.example.com;
+    ssl_certificate     /etc/nginx/unidash.crt;
+    ssl_certificate_key /etc/nginx/unidash.key;
+
+    location / {
+        proxy_pass https://unidash;
+        proxy_ssl_verify off;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        client_max_body_size 0;
+        proxy_read_timeout 1h;
+        proxy_send_timeout 1h;
+        proxy_next_upstream error timeout http_502 http_503;
+    }
+}
+```
+
+`proxy_request_buffering off` matters: without it nginx waits for the end of an agent's upload, which never
+comes. The free nginx doesn't poll `/ready` (only nginx Plus has active health checks): it notices an instance is
+gone when it stops answering, and tries the next. A draining instance still answers until it stops, so with nginx
+the drain's wait is only for requests to finish.
+
+**keepalived** puts a floating address in front instead of the built-in one, on two load balancers or on the
+instances themselves (`/etc/keepalived/keepalived.conf`; `priority 101` on the preferred one):
+
+```
+global_defs {
+    enable_script_security
+    script_user nobody
+}
+
+vrrp_script unidash_ready {
+    script "/usr/bin/curl -fsk -m 2 https://127.0.0.1:8080/ready"
+    interval 2
+    fall 2
+    rise 2
+}
+
+vrrp_instance unidash {
+    state BACKUP
+    interface eth0
+    virtual_router_id 51
+    priority 100
+    advert_int 1
+    virtual_ipaddress {
+        192.168.1.50/24
+    }
+    track_script {
+        unidash_ready
+    }
+}
+```
+
+On the instances, it also moves the address away from one that drains. Unlike the built-in address, keepalived
+decides by VRRP between the machines, not by a lease in the database, so two machines that can't hear each other
+both hold the address until they can; give each pair its own `virtual_router_id`.
+
+**DNS** with every instance's address under one name (`unidash.lan` with three A records) needs nothing else:
+browsers try the next address when one refuses the connection, as a stopped instance does. One that's down without
+refusing (unplugged) makes them wait for a timeout first, so it's the plainest way but not the quickest. Keep the
+time to live short (60 seconds). Agents are better given the addresses themselves, with each one's pin, as above.
+
+### Draining
+
+On `SIGTERM` (`systemctl stop` or `restart`, `docker stop`), or *Drain* on an instance under *Server settings →
+Cluster* (`POST /api/cluster/drain?name=NAME`, server admins), an instance hands its work over before it stops:
+
+1. At once, `GET /ready` answers `503 draining`, so load balancers stop sending it new requests. In a cluster, it
+   takes the floating address off and frees its lease, frees its other leases (rules, compact, off-site copies),
+   and tells the others it's leaving: they stop passing it requests and take its work over (its server sources go
+   to their next choice once that has been up 30 seconds, or else when it stops).
+2. After a third of `-drain` (`UNIDASH_DRAIN`, 15 seconds by default, so 5 seconds) for load balancers to notice,
+   it ends its live streams: dashboards reconnect within a second, through the load balancer or the floating
+   address to another instance; `unidash watch` reconnects; agents disconnect and connect to their next address
+   (or the same one, now another instance) a second later. Agents that try it again meanwhile are turned away
+   with a 503.
+3. It stops taking connections and waits the rest of `-drain` for the requests left, then exits. A terminal still
+   open on it ends then: open it again.
+
+Outside a cluster there's nowhere else to go, so step 2 comes at once. A second `SIGTERM` stops it at once. A drain
+asked for in *Server settings* stops the instance for good: start it again with `systemctl start unidash`. Keep
+systemd's `TimeoutStopSec` (90 seconds by default) above `-drain`. Restarting to load a restored backup doesn't drain.
+
+**The web app across a move.** Logins are in PostgreSQL, so nobody is logged out when the instance behind the
+address changes. A dashboard's live data reconnects by itself, and if a load balancer answers with an error
+meanwhile (no instance ready yet), it tries again every 2 seconds. Buttons pressed during the move may fail once
+with an error: press again. The log explorer's live view stops when its stream fails: turn it on again.
 
 ## Roles
 
@@ -414,7 +713,11 @@ In cluster mode, admins find *Server settings → Cluster*. It shows:
 - **Ring**: the part of the log streams each live ingester is the first to keep. Each ingester has 128 points on a
   ring, and a stream belongs to the ingesters at the first points after its hash, so the parts are about even and
   only the streams of an ingester that comes or goes move.
-- **Leases**: each lease, the instance that holds it, and until when; `module:<name>` is a server source's.
+- **Leases**: each lease, the instance that holds it, and until when; `module:<name>` is a server source's, and
+  `vip:<address>` the [floating address](#the-floating-address)'s.
+- **Floating address**, with `-vip`: which instance holds it, on which interface and since when, the instances
+  standing for it, and this instance's helper's last error.
+- **Drain** on each live instance: it hands its work over and stops ([Draining](#draining)).
 - **Storage** and **Copies of each log stream**, which apply to the whole cluster: see
   [Storage modes](#storage-modes). Shared storage needs object storage set up first. The copies are capped at the
   number of ingesters.

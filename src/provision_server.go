@@ -49,6 +49,7 @@ type provUser struct {
 	NoMain       bool                `json:"noMain"` // not a member of organization 1
 	Orgs         map[int]*provMember `json:"orgs"`   // the other organizations, by id
 	Limits       *Limits             `json:"limits"`
+	Require2FA   bool                `json:"require2fa"` // must set up two-factor login (totp.go); its secret is never in a file
 	Editable     bool                `json:"editable"`
 }
 
@@ -101,6 +102,9 @@ func (s *Server) provServerItem(p *provisioner, kind, rel string, raw []byte, f 
 		err := checkOrgName(o.Name)
 		if err == nil {
 			err = o.Limits.check()
+		}
+		if err == nil {
+			err = check2FAReq(o.Require2FA) // totp.go
 		}
 		if err == nil && f.orgs[key] != nil {
 			err = errors.New("it's in the file twice")
@@ -333,7 +337,7 @@ func (s *Server) userFromFile(p *provisioner, x *provUser, rel string) (*User, e
 	case x.Orgs[1] != nil:
 		return nil, errors.New("organization 1's permissions are the user's own fields, not under orgs")
 	}
-	u := setMember(&User{Admin: x.Admin, Prov: Prov{rel, x.Editable}}, 1, nil)
+	u := setMember(&User{Admin: x.Admin, Require2FA: x.Require2FA, Prov: Prov{rel, x.Editable}}, 1, nil)
 	ms := map[int]*provMember{}
 	maps.Copy(ms, x.Orgs)
 	if !x.NoMain {
@@ -757,7 +761,8 @@ func (s *Server) putServer(st *State, p *provisioner, w *provServer, changed map
 			n := *x
 			if old != nil { // what the user sets for themselves stays
 				n.Favorites, n.Home, n.LastOrg, n.Orgs = old.Favorites, old.Home, old.LastOrg, maps.Clone(x.Orgs)
-				n.SSO = old.SSO // its single sign-on link (oidc.go)
+				n.SSO = old.SSO                                                   // its single sign-on link (oidc.go)
+				n.TOTP, n.TOTPNew, n.TOTPDue = old.TOTP, old.TOTPNew, old.TOTPDue // two-factor login, which is never in files (totp.go)
 				for id, m := range n.Orgs {
 					if om := old.Orgs[id]; om != nil {
 						nm := *m
@@ -1169,7 +1174,7 @@ func (s *Server) provGuard(next http.Handler) http.Handler {
 		}
 		return Prov{}, 0
 	}, "PUT /api/org/history", "DELETE /api/org/history")
-	for pat, k := range map[string]string{"PUT /api/rules": "rules", "PUT /api/history/settings": "history", "PUT /api/backups/settings": "backup",
+	for pat, k := range map[string]string{"PUT /api/rules": "rules", "PUT /api/history/settings": "history", "PUT /api/backups/settings": "backup", "PUT /api/backups/offsite": "backup", "PUT /api/backups/encryption": "backup",
 		"PUT /api/login-settings": "login", "PUT /api/audit/settings": "audit", "PUT /api/logs/objectstore": "objectStore",
 		"PUT /api/cluster/settings": "cluster", "PUT /api/orgs/settings": "orgsOn", "PUT /api/orgs/modules": "orgModules", "PUT /api/sampling": "traces", "PUT /api/oncall/settings": "oncall",
 		"PUT /api/assistant/settings": "assistant", "PUT /api/catalogs": "catalogs"} {

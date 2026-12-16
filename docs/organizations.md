@@ -44,7 +44,9 @@ The server's own log feeds come one per organization: each has its own `server/p
 Organizations are off until a server admin turns them on in *Server settings → Organizations*. While they're off
 everything works as before there were any. Organization 1, *Main* (rename it there), is everything the server had,
 so turning them on changes nothing until a second organization is made. *Add organization* makes one; *Edit* renames
-it and sets its [limits](#limits); *Delete* deletes it with everything in it, after saying what goes. Organization 1
+it, sets its [limits](#limits) and whether its administrators or all its members must use
+[two-factor login](security.md#14-two-factor-login-built) (`require2fa`: `"admins"` or `"all"`, in orgs files too;
+a user must when any organization they're in says so); *Delete* deletes it with everything in it, after saying what goes. Organization 1
 can't be deleted, and organizations can only be turned off again once it's the only one.
 
 A deleted organization's number is never given again, also after restoring an older backup, so nothing of it can

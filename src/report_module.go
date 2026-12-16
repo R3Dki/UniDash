@@ -24,10 +24,11 @@ import (
 var layoutElements = map[string]bool{"text": true, "label": true, "stat": true, "bar": true, "stackedBar": true, "gauge": true,
 	"indicator": true, "badge": true, "keyValue": true, "table": true, "list": true, "chart": true, "sparkline": true, "columns": true,
 	"logs": true, "markdown": true, "stateTimeline": true, "statusHistory": true, "histogram": true, "worldMap": true, "flame": true,
-	"alertList": true, "divider": true, "empty": true, "row": true, "col": true, "grid": true, "tabs": true, "network": true}
+	"alertList": true, "divider": true, "empty": true, "row": true, "col": true, "grid": true, "tabs": true, "network": true, "script": true}
 
-// containerElements hold more elements in "items"; a tab of tabs is one of them, named by its label.
-var containerElements = map[string]bool{"row": true, "col": true, "grid": true, "tabs": true}
+// containerElements hold more elements in "items"; a tab of tabs is one of them, named by its label. A script element's
+// items are its fallback, drawn in reports (layout_custom.go).
+var containerElements = map[string]bool{"row": true, "col": true, "grid": true, "tabs": true, "script": true}
 
 var interactiveElements = map[string]bool{"button": true, "select": true, "input": true}
 
@@ -413,6 +414,9 @@ func wanted(v, want any) bool {
 		if not, ok := m["not"]; ok {
 			return !wanted(v, not)
 		}
+		if p, ok := m["ports"]; ok {
+			return inPorts(v, p)
+		}
 	}
 	wants, ok := want.([]any)
 	if !ok {
@@ -425,6 +429,36 @@ func wanted(v, want any) bool {
 	return slices.ContainsFunc(vals, func(x any) bool {
 		return slices.ContainsFunc(wants, func(y any) bool { return fmtRaw(x) == fmtRaw(y) })
 	})
+}
+
+// inPorts says whether v (a number, or a list having one) is in spec, port numbers and ranges like "22, 80, 8000-8100";
+// an empty spec, or an option without a value, lets everything through. The same as layout-data.js's inPorts.
+func inPorts(v, spec any) bool {
+	if !isSet(spec) || strings.TrimSpace(fmtRaw(spec)) == "" {
+		return true
+	}
+	vals, ok := v.([]any)
+	if !ok {
+		vals = []any{v}
+	}
+	for _, x := range vals {
+		n, ok := toNum(x)
+		if !ok {
+			continue
+		}
+		for _, part := range strings.Split(fmtRaw(spec), ",") {
+			lo, hi, isRange := strings.Cut(strings.TrimSpace(part), "-")
+			if !isRange {
+				hi = lo
+			}
+			a, err1 := strconv.ParseFloat(strings.TrimSpace(lo), 64)
+			b, err2 := strconv.ParseFloat(strings.TrimSpace(hi), 64)
+			if err1 == nil && err2 == nil && n >= a && n <= b {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // keyOf is the field of a history key named by its column in a where or each, for the field it splits: mount of
@@ -771,7 +805,7 @@ func (md *modData) build(spec map[string]any) *elem {
 		e.o["text"] = fmtVal(e.value, -1, "")
 	}
 	switch kind {
-	case "row", "col", "grid", "tabs":
+	case "row", "col", "grid", "tabs", "script":
 		items, _ := spec["items"].([]any)
 		for _, it := range items {
 			if m, ok := it.(map[string]any); ok {
@@ -894,6 +928,10 @@ func (md *modData) build(spec map[string]any) *elem {
 			e.sh = []shRow{r}
 		}
 	case "worldMap":
+		if optS(spec, "rows") != "" {
+			md.mapRows(e, spec)
+			break
+		}
 		switch v := e.value.(type) {
 		case map[string]any:
 			e.regions = map[string]float64{}
@@ -930,6 +968,47 @@ func (md *modData) build(spec map[string]any) *elem {
 		e.net = md.graph(spec)
 	}
 	return e
+}
+
+// mapRows is a world map of rows, like a firewall's traffic by place and port: those its where lets through, each
+// row's "value" key (default value) summed by place: by its "region" key's country code when it has one, else as
+// points by lat and lon, rounded to an "area" grid of that many degrees when it has one. As layout-data.js's mapRows.
+func (md *modData) mapRows(e *elem, spec map[string]any) {
+	vk, region, area := cmp.Or(optS(spec, "value"), "value"), optS(spec, "region"), optOr(spec, "area", 0.0)
+	e.value = nil
+	type at struct{ lat, lon float64 }
+	sums, labels, order := map[at]float64{}, map[at]string{}, []at{}
+	for _, r := range md.rows(spec) {
+		m, _ := r.(map[string]any)
+		n, ok := toNum(m[vk])
+		if !ok {
+			continue
+		}
+		if region != "" {
+			if c := optS(m, region); c != "" {
+				if e.regions == nil {
+					e.regions = map[string]float64{}
+				}
+				e.regions[c] += n
+			}
+			continue
+		}
+		p := at{optOr(m, "lat", math.NaN()), optOr(m, "lon", math.NaN())}
+		if math.IsNaN(p.lat) || math.IsNaN(p.lon) {
+			continue
+		}
+		if area > 0 {
+			p = at{math.Floor(p.lat/area)*area + area/2, math.Floor(p.lon/area)*area + area/2}
+		}
+		if _, seen := sums[p]; !seen {
+			order = append(order, p)
+			labels[p] = optS(m, "label")
+		}
+		sums[p] += n
+	}
+	for _, p := range order {
+		e.points = append(e.points, mapPoint{lat: p.lat, lon: p.lon, value: sums[p], label: labels[p]})
+	}
 }
 
 // rows are a table's or list's rows: the array at its "rows" path, or with "*" the kept messages, newest first,

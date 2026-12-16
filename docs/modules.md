@@ -213,7 +213,9 @@ esac
 It also gets `$UNIDASH_URL`, `$UNIDASH_TOKEN` and `$UNIDASH_BIN` to talk to UniDash, and `$UNIDASH_STATE`, a folder
 to keep things in (see [Keeping things](#keeping-things)). `$UNIDASH_URL` is the address modules reach the server at,
 often a local one; for links people open (in a notification, say), a server source also gets `$UNIDASH_PUBLIC_URL`
-when the server has a public address (*Server settings → Login*).
+when the server has a public address (*Server settings → Login*). On an agent, `$UNIDASH_URL` may be a local proxy to
+the server; `$UNIDASH_SERVERS` is the server's own address as the agent was given it (comma separated when several),
+for a module that must know where the server really is, like the firewall's, which never blocks it.
 
 A server source of an organization other than the main one gets `UNIDASH_OUTBOUND=restricted`, unless a server admin
 ticked *May reach internal addresses* for it: the organization's admin chose where it connects, so it must not reach
@@ -273,6 +275,7 @@ built-in `unidash probe`, `unidash load` and `unidash sql` do (see [docs/securit
 | `traces`, `profiles` | it may print spans and profiles, kept in the log store too (see [Trace and profile modules](#trace-and-profile-modules)); not with `table` |
 | `push` | its server sources take pushes from devices: `"message"` or `"stdin"` (see [Pushes from devices](#pushes-from-devices)) |
 | `layout` | what its widget shows, on dashboards and in [reports](reports.md) (see [Layouts](#layouts)); also on each of `widgets`. `report` is its old name, still read |
+| `elements` | layout elements of its own, for its layouts: templates of built-in ones, and script elements its `elements.js` draws (see [Custom elements](#custom-elements)) |
 
 `capabilities` says what the module does, from this list: `read` (only reports data), `network` (contacts other hosts), `power` (wakes, shuts down or restarts machines), `control` (changes the machine: services, files, settings), `shell` (runs any command or opens a terminal) and `remote-desktop` (sees the screen or sends input). People see them before installing. Without the field, a module counts as `read`, or `control` if it has actions. `requires` lists programs it needs on the PATH; if one is missing, the module is blocked and says which. `depends` lists modules it needs on the same machine (see [Installing](#installing-approving-and-publishing)).
 
@@ -675,7 +678,9 @@ report's dashboard has it, for the report's range.
   table without `columns` has a column for every key its rows have, in alphabetical order.
 - `"where"` on a `table`, `list` or `alertList` keeps the rows whose paths have those values, as a `when` asks:
   `{ "state": ["down", "broken"], "group": "{opt.group}" }`, `{ "state": { "not": "up" } }`. An empty value, or an
-  option without one, lets every row through, so a choice of `""` can mean *All*. With `unique` it keeps the newest
+  option without one, lets every row through, so a choice of `""` can mean *All*. `{ "port": { "ports": "{opt.ports}" } }`
+  is a **port filter**: it keeps the rows whose value is one of those ports or in one of those ranges (`22`,
+  `8000-8100`, `22, 80, 443, 8000-8100`), and lets every row through when it's empty; anything else lets none through. With `unique` it keeps the newest
   of each first, then those it lets through.
 - A table column's `"link"` makes its cells links on a dashboard (reports show the text): a template like
   `"/explore?kind=traces&trace={trace_id}"`, each `{path}` from the row and each `{opt.key}` URL-encoded, or one
@@ -710,7 +715,11 @@ the rows; a series takes its `label`, `tone`, `unit` and `axis` (`right`), and o
 `columns` (`value` and `labels`: paths to arrays), `logs`, `markdown`, `stateTimeline` (`value` and `states`),
 `statusHistory`, `histogram`, `worldMap` (`value`: a path to `{ "IT": 12 }`, to points `[{ lat, lon, value }]`, or
 to a grid of the weather drawn as [fields](#world-maps), its `layer` in colors;
-drawn simplified), `flame` (`value`: a path to a flame graph's JSON, as `/api/profiles/merge` gives it; with `rows`,
+drawn simplified; or `rows`, a path to an array of rows, like a firewall's traffic by place: `where` filters them as
+a table's, `value` names the key summed (default `value`), and each row is a point at its `lat` and `lon` labeled by
+its `label`, or summed into squares of `area` degrees, or into countries by the code in the key `region` names;
+`credit` and `creditLink` put a line in its corner saying where the places came from, like `"IP geolocation by
+DB-IP"` and `"https://db-ip.com"`, which a map of [IP places](#ip-places) must show), `flame` (`value`: a path to a flame graph's JSON, as `/api/profiles/merge` gives it; with `rows`,
 the path in a row instead: the first row its `where` lets through, like a records table's row of a service and profile
 kind, `{ "rows": "records:flames", "where": { "service": "{opt.service}" }, "value": "tree" }`; `icicle: true` hangs it from the top, as reports draw it), `alertList` (`rows` of alerts, `{ name, state, since, value, severity, labels }`, `group` and `buttons`), `network` (below, in
 [Network maps](#network-maps)), `divider`, `empty`, and `row`, `col` and `grid` (`n` columns) holding more in
@@ -978,6 +987,76 @@ A disk widget with a style set in the *Edit* dialog, a disk picked in the corner
 }]
 ```
 
+### Custom elements
+
+A module can bring layout elements of its own in `"elements"`, and use them in its layouts like the built-in ones.
+Their names have a dash (`stat-tile`, `load-ring`), which built-in names never will, and they're the module's own:
+only its layouts (and its widgets') use them, so two modules can each have a `stat-tile`.
+
+**Templates** are built-in elements (and other templates) with `{param.name}` where a use's values go:
+
+```json
+"elements": {
+  "stat-tile": {
+    "description": "A value as a big number over its sparkline",
+    "params": { "label": null, "value": null, "sub": "" },
+    "layout": [{ "element": "col", "items": [
+      { "element": "stat", "label": "{param.label}", "value": "{param.value}", "unit": "%", "sub": "{param.sub}" },
+      { "element": "sparkline", "value": "{param.value}" }
+    ] }]
+  }
+},
+"layout": [{ "element": "grid", "n": 2, "items": [
+  { "element": "stat-tile", "label": "CPU", "value": "cpu", "sub": "load {load.0}" },
+  { "element": "stat-tile", "label": "Memory", "value": "mem", "when": "mem" }
+] }]
+```
+
+`params` names each parameter with its default; `null` means every use must give it. A use gives them as its keys,
+beside `element` and `when` (which goes on what it becomes); a key that isn't one of its params is an error. A text
+that's `{param.name}` alone takes the value as it is, a number or a list (`"warn": "{param.warn}"`); in other texts it
+is written in, so `"{{param.value}|0}%"` becomes `"{cpu|0}%"`, read from the message as usual, and `{opt.…}` in a value
+works as it does anywhere. A template of one element becomes that element, of several a `col` of them. Templates are
+put in when the module loads, the same for dashboards, reports and `module check`; custom elements nest up to 8 deep,
+never in themselves, and a layout's may make up to 1000 elements.
+
+**Script elements** are drawn by the module's `elements.js` on dashboards. module.json declares each with
+`"script": true`, its `params` (a use's values, as above) and a `fallback`: built-in elements or templates (with
+`{param.…}`) that reports and previews draw instead, since they run no JavaScript. Without one, reports show a box
+saying it's drawn on dashboards.
+
+```json
+"load-ring": {
+  "script": true,
+  "params": { "use": "{use}", "load": "{load}" },
+  "fallback": [{ "element": "bar", "label": "1 minute", "value": "use.0" }]
+}
+```
+
+```js
+// elements.js
+export default {
+  'load-ring': {
+    render(params, ctx) { … return element; },
+    update(element, params, ctx) { … }, // optional: return false to render again
+  },
+};
+```
+
+Its params come filled in from the latest message as a form button's values are: `"{use}"` alone is the value there
+(a list here), other texts are written in. `render` makes its element, and `update` follows new data in place (without
+it, `render` runs again). `ctx` has `ui` (the [standard UI elements](#standard-ui-elements)), `feed`, `module`, `opts`
+(the widget's options and choices), `message` (the latest) and `act(action, args)`. `elements.js` is loaded the first
+time one of its elements is drawn; whatever `render` or `update` throws stays in that element's box, said there and on
+the browser's console, so the rest of the card and the page carry on. It isn't sandboxed beyond that: like
+`widget.js`, it runs in every viewer's browser with their permissions, so it shows as `elements.js high` before
+installing, a catalog's signature and an approval's hash cover it as they cover every file, and a module that isn't
+approved serves none. Only `elements.js` itself is served: put everything in it. `ui.layout(spec, this)` in a
+`widget.js` puts the module's custom elements into a layout of its own too.
+
+[`docs/examples/loadring`](examples/loadring) is a small module with both: a `load-bar` template and a `load-ring`
+script element whose fallback is three `load-bar`s. The `system` module's overview tiles are a template.
+
 ## Talking to UniDash
 
 A module can fetch any feed's latest data, or trigger a fresh reading, through the API. It gets `$UNIDASH_URL` and
@@ -1035,6 +1114,19 @@ done
 ### Keeping things
 
 A module gets `$UNIDASH_STATE`, a private folder of its own, for whatever it keeps between runs (the scheduler keeps its last runs there, the journal where it stopped reading). A server source's is in the server's data directory; it lasts through restarts of the source and the server, and goes when the source is removed. In a cluster it moves with the source: the instance running it copies the folder to the database when its files change (it looks every second, and copies only the files that changed) and once the source has stopped, and the next instance writes it back before starting the source. So write it often enough that losing the last second is fine, and keep it under 64 MB (*Largest source folder copied* under Settings → Cluster): a bigger folder isn't copied, and an instance the source moves to starts with what it last got of it. On an agent it's in the agent's state folder (`/var/lib/unidash-agent/modules/<module>`), when the agent runs as a service; check that it's set before using it.
+
+### IP places
+
+With *Server settings → IP places* on (a server admin's choice, off by default), UniDash downloads DB-IP's free
+city database (DB-IP Lite, CC BY 4.0, about 130 MB) into its data folder, and again each month, and tells where
+addresses are: `GET $UNIDASH_URL/api/places?ip=203.0.113.9&ip=…` (up to 256) or `POST /api/places` with `{"ips":
+[…]}` (up to 10,000) answers `{"places": {"203.0.113.9": {"country": "IT", "countryName": "Italy", "region":
+"Lombardy", "city": "Milan", "lat": 45.46, "lon": 9.19, "known": true}}, "ready": true, "credit": "IP geolocation by
+DB-IP", "link": "https://db-ip.com"}`; private and reserved addresses are `"local": true`, without the database too.
+`ready` is false while it's off or downloading. Any user's or module's token may ask. Whatever shows the places must
+credit DB-IP with a link to it, as its licence asks: world maps of rows do it with `credit` and `creditLink`
+([Layouts](#layouts)). Turning it off deletes the database. The firewall module looks up its traffic's addresses this
+way.
 
 ### Reading history
 
@@ -1364,7 +1456,7 @@ drops the repeats). The queue holds 256 MB by default (*Server settings → Rule
 go first. The agent also stamps each line with the time it was printed, so lines keep their time however late they
 arrive; lines a module prints with their own time keep that.
 
-**Ready-made readers**: `$UNIDASH_BIN tail [-state DIR] [-multiline REGEX] [-from end|start] GLOB...` follows log files for a module: globs with `**`, new files within 5 seconds, rotation by rename or copy-truncate, and multi-line entries (a line matching REGEX starts one; it's sent on the next start or after 2 seconds with nothing new). It prints `{"ts", "line", "labels": {"file": …}}` per entry and keeps each file's position in DIR/positions.json (default `$UNIDASH_STATE`). `$UNIDASH_BIN docker-logs [-socket PATH] [-state DIR] [-since 1h]` follows every running Docker or Podman container through the API socket (default `$DOCKER_HOST`, else the first that exists of `/var/run/docker.sock`, `$XDG_RUNTIME_DIR/docker.sock`, `~/.docker/run/docker.sock`, `~/.docker/desktop/docker.sock`, `$XDG_RUNTIME_DIR/podman/podman.sock` and `/run/podman/podman.sock`), picking up ones that start, even ones already gone by then, and prints `{"ts", "line", "labels": {"container", "image", "compose_project", "compose_service", "stream"}}` with Docker's own times, keeping each container's last time in DIR/containers.json until it's removed, so restarts neither repeat lines nor miss ones written meanwhile, even by containers that stopped meanwhile. `docker-logs` stops at once when `-socket` names a socket that isn't there (the module is started again after a pause), sends again the lines of the whole second it stopped in when the engine writes whole seconds (Podman), for the log store to keep once, and takes podman-compose's labels for `compose_project` and `compose_service`. `$UNIDASH_BIN docker watch [-socket PATH] [-state DIR] [-since 1h] [-every 15s] [-logs=false]` does what `docker-logs` does and also follows the engine's events as log lines labeled `stream=events`, and every `-every` reads the containers, images, volumes, networks, compose projects and the engine into the module's records (through `$UNIDASH_URL`) and prints the running containers' stats for its history tables; `$UNIDASH_BIN docker <action>` runs one of the `docker` module's actions on the socket of `$SETTING_SOCKET` with its `ARG_*` (see its README). The `files` and `docker` modules wrap them.
+**Ready-made readers**: `$UNIDASH_BIN tail [-state DIR] [-multiline REGEX] [-from end|start] GLOB...` follows log files for a module: globs with `**`, new files within 5 seconds, rotation by rename or copy-truncate, and multi-line entries (a line matching REGEX starts one; it's sent on the next start or after 2 seconds with nothing new). It prints `{"ts", "line", "labels": {"file": …}}` per entry and keeps each file's position in DIR/positions.json (default `$UNIDASH_STATE`). `$UNIDASH_BIN docker-logs [-socket PATH] [-state DIR] [-since 1h]` follows every running Docker or Podman container through the API socket (default `$DOCKER_HOST`, else the first that exists of `/var/run/docker.sock`, `$XDG_RUNTIME_DIR/docker.sock`, `~/.docker/run/docker.sock`, `~/.docker/desktop/docker.sock`, `$XDG_RUNTIME_DIR/podman/podman.sock` and `/run/podman/podman.sock`), picking up ones that start, even ones already gone by then, and prints `{"ts", "line", "labels": {"container", "image", "compose_project", "compose_service", "stream"}}` with Docker's own times, keeping each container's last time in DIR/containers.json until it's removed, so restarts neither repeat lines nor miss ones written meanwhile, even by containers that stopped meanwhile. `docker-logs` stops at once when `-socket` names a socket that isn't there (the module is started again after a pause), sends again the lines of the whole second it stopped in when the engine writes whole seconds (Podman), for the log store to keep once, and takes podman-compose's labels for `compose_project` and `compose_service`. `$UNIDASH_BIN docker watch [-socket PATH] [-state DIR] [-since 1h] [-every 15s] [-logs=false]` does what `docker-logs` does and also follows the engine's events as log lines labeled `stream=events`, and every `-every` reads the containers, images, volumes, networks, compose projects and the engine into the module's records (through `$UNIDASH_URL`) and prints the running containers' stats for its history tables; `$UNIDASH_BIN docker <action>` runs one of the `docker` module's actions on the socket of `$SETTING_SOCKET` with its `ARG_*` (see its README). The `files` and `docker` modules wrap them. `$UNIDASH_BIN kubernetes watch [-kubeconfig PATH] [-context NAME] [-namespaces a,b] [-logs '*'|a,b] [-state DIR] [-since 1h] [-every 15s]` reads a Kubernetes cluster through its API server (a kubeconfig with client certificates, tokens or an exec plugin, `in-cluster`, or `kubectl proxy`'s address; the standard library only) into the `kubernetes` module's records, prints its totals and metrics-server's CPU and memory per node and pod for its history tables, writes its events as log lines labeled `stream=events`, and follows the chosen namespaces' pods' logs (`stream=pods`); `$UNIDASH_BIN kubernetes <action>` restarts or scales a workload, deletes a pod, cordons a node, or runs a command or a shell in a pod over the API server's websocket exec (see that module's README). `$UNIDASH_BIN firewall watch` and `$UNIDASH_BIN firewall <action>` are the `firewall` module's engine: a firewall's traffic, counters and rules from Linux (nftables, iptables, ufw), OPNsense, pfSense, MikroTik, OpenWrt or syslog, with its settings as `SETTING_*` (see its README).
 
 **Receivers**: `$UNIDASH_BIN receive syslog|loki|otlp|zipkin|jaeger|pyroscope` listens on its own ports and prints what it gets as log lines, spans as `{"spans": […]}` or profiles as `{"profiles": […]}`, for server sources that take logs, traces and profiles pushed from elsewhere (the `syslog`, `loki`, `otlp`, `zipkin`, `jaeger` and `pyroscope` modules). `syslog` takes RFC 5424 and BSD syslog over UDP and TCP (`:5514`); `loki` takes Loki pushes, JSON or protobuf (`POST /loki/api/v1/push`, `:3100`), so Promtail, Alloy, Fluent Bit, Vector and Docker's Loki driver can send to it; `otlp` takes OpenTelemetry logs and traces over HTTP, protobuf or JSON (`POST /v1/logs`, `POST /v1/traces`, `:4318`), and over gRPC (`-grpc :4317`), and profiles (`POST /v1development/profiles` and `/v1/profiles`, and gRPC; see [docs/profiles.md](profiles.md#getting-profiles-in)); `zipkin` takes Zipkin spans (`POST /api/v2/spans`, JSON or protobuf, and `/api/v1/spans`, JSON, `:9411`); `jaeger` takes Jaeger's Thrift over HTTP (`POST /api/traces`, `:14268`) and from clients over UDP (`-compact :6831`, `-binary :6832`), and agents' gRPC (`-grpc :14250`); `pyroscope` takes Pyroscope's pushes (`POST /ingest`, pprof, Java Flight Recorder recordings or folded stacks, and Connect's `push.v1.PusherService/Push` from Alloy, `:4040`). `off` turns one of those extra ports off. Bodies may be gzipped, and OTLP ones snappy too; gRPC messages gzipped. Flags: `-listen ADDR`, `-labels a,b,c` (log labels kept; the rest become fields), `-key KEY` (or `$SETTING_KEY`: HTTP and gRPC clients must send it as a bearer token or basic-auth password) and `-tls-cert`/`-tls-key` (HTTP and gRPC alike). Syslog and Jaeger's UDP ports have no key: limit who can send with a firewall or the listen address. **What one push may cost** is bounded, as anyone who can reach a port without a key may push, by flags a module's settings can pass (the defaults are the server profile's [rules for pushes](../README.md#searching-logs) to UniDash's own port): a body is 10 MB at most once unpacked and must arrive within `-body-time` (30s) of its headers, `-reading` (16) bodies read at once and `-decoding` (4) of them decoded; one request holds at most `-max-items` (100,000) lines, spans or profiles, and 5 times as many attributes, JSON objects and arrays, or Thrift structs and list elements; and what it prints is `-max-output` MB (64) at most, the labels, fields and resource attributes its lines or spans share counted for each (they're made once and shared, not copied). Past those a push is refused (spans: the ones past the output, as a partial success), saying to send smaller batches. Syslog over TCP takes 256 senders at once, `-host-conns` (32) from one address, and lets one go that sends nothing for `-idle` (5m), or takes longer for a message or its TLS handshake. The default addresses are all the machine's: senders in containers on Docker Engine come from the bridge (`host.docker.internal` with `--add-host=host.docker.internal:host-gateway`), so `-listen 127.0.0.1:…` shuts them out. `unidash receive test syslog|loki [-listen ADDR] [-key KEY]` sends one test line to such a receiver on this machine (syslog over TCP, Loki with the key; an address of every network is reached on loopback), for the modules' *Send a test line*.
 
@@ -1646,7 +1738,8 @@ with (a module with an error there doesn't load) and an author's: keys `module.j
 should be a number column of its tables, a button's action one of its actions, an `opt.` one of the widget's options
 or choices, a `where` or `each` one of the history's keys), options and choices, tables from arrays, `run`'s `#!` line (no carriage
 return, an interpreter that's there and listed in `requires`) and the scripts it names, what `widget.js` exports and
-imports (only `widget.js` itself is served), and `module.sig` when there is one. Each line names the file and the key;
+imports (only `widget.js` itself is served), custom elements (their names, params and uses, that `elements.js` exports
+the script ones and imports nothing, and that each is used), and `module.sig` when there is one. Each line names the file and the key;
 it exits with 1 on an error, and with `-strict` on a warning too.
 
 `unidash module test DIR` runs the module as the server or an agent would: its settings as `SETTING_*`,
@@ -1712,7 +1805,7 @@ It copies the module first, then shows what it can do and needs, asks, moves the
 files: a module whose files change afterwards is blocked until it's installed again (or approved again with
 `sudo unidash policy update`). A module may hold only folders and plain files: **a symlink is refused**, since an
 approval couldn't pin the file it points to. A `widget.js` shows as `can: widget.js high`: it runs in every viewer's
-browser with their permissions, whatever the capabilities say. The README's
+browser with their permissions, whatever the capabilities say; an `elements.js` likewise. The README's
 [Installing modules](../README.md#installing-modules) has the details.
 
 If the module has the `power` capability and runs on agents, installing it adds the agent's sudo rule for shutting down
@@ -1724,7 +1817,8 @@ sign them with `unidash catalog sign`, install them on the server from *Server s
 out to agents from the *Fleet* page. Each machine still decides: it runs a module only if root approved its files
 there or trusts the key it's signed with (`unidash policy trust`). Agents take roll-outs only over HTTPS, and not a
 version older than the one they run (unless `sudo unidash policy downgrades allow`). On a machine whose policy is off,
-nothing is checked: it runs what the server sends. See [catalog.md](catalog.md).
+nothing is checked: it runs what the server sends. *Uninstall…* takes a catalog's module off the server again, and an
+uninstall roll-out off agents; what root installed on a machine stays. See [catalog.md](catalog.md).
 
 `widget.js` and report layouts are served by the server, from its own copy of the module. So a module that only runs
 on agents still needs installing on the server (by root, or from a catalog) for its widget to show; the server doesn't

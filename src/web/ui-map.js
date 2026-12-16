@@ -594,6 +594,8 @@ let uid = 0;
 //   shapes   where the country borders load from (default /static/world.json). Without that file, or with false,
 //            it's a simplified world where regions are continents: data by country adds up into its continent's
 //   note     false hides the small note saying the map is simplified
+//   credit   a line in its corner saying where its data came from, like 'IP geolocation by DB-IP'; creditLink its
+//            http(s) link, opened in a new tab
 //   antarctica  shows it (default false)
 //   onclick(item) runs on a click or Enter with { kind: 'region', id, name, value }, or the point or link with its kind
 //   unit, digits (values as in format), height (px; default about half the width), label (for screen readers and
@@ -626,12 +628,14 @@ export function worldMap(data, o = {}) {
   const flow2 = h('canvas', { style: 'position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none' }); // a field's particles
   const tip = h('div', { class: 'ui-tip', hidden: true, 'aria-live': 'polite' });
   const note = h('div', { class: 'note', hidden: true }, 'Simplified map: add world.json for country borders');
+  const credit = o.credit ? /^https?:\/\//.test(o.creditLink ?? '') ? h('a', { class: 'credit', href: o.creditLink, target: '_blank', rel: 'noopener' }, o.credit)
+    : h('span', { class: 'credit' }, o.credit) : '';
   const tools = !fixed && h('div', { class: 'tools' },
     button('', () => zoomAt(1.6, W / 2, H / 2, true), { icon: 'plus', title: 'Zoom in', small: true }),
     button('', () => zoomAt(1 / 1.6, W / 2, H / 2, true), { icon: 'minus', title: 'Zoom out', small: true }),
     button('', () => (moved = false, go(start())), { icon: 'home', title: o.view ?? one ? 'Back to the start' : 'Whole world', small: true }));
   const box = h('div', { class: 'box' + (fixed ? ' static' : ''), tabIndex: 0, style: o.height ? null : `aspect-ratio: ${((X1 - X0) / (Y1 - Y0)).toFixed(3)}` },
-    plot, flow2, tip, tools || '', note);
+    plot, flow2, tip, tools || '', note, credit);
   if (o.height) _.tall(box, o.height, 300);
   const keys = h('div', { class: 'ui-legend', hidden: true });
   const probe = h('i', { hidden: true }); // reads the theme's colors for the canvases

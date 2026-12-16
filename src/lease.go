@@ -12,13 +12,25 @@ import (
 	"log"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 )
 
 var (
 	leaseFor   = 15 * time.Second
 	leaseEvery = 5 * time.Second
+	// The floating address's lease (vip.go) is shorter, so it moves within seconds of its holder dying.
+	vipLeaseFor   = 6 * time.Second
+	vipLeaseEvery = 2 * time.Second
 )
+
+// leaseTimes is how long a lease lasts and how often it's renewed.
+func leaseTimes(name string) (lasts, every time.Duration) {
+	if strings.HasPrefix(name, "vip:") {
+		return vipLeaseFor, vipLeaseEvery
+	}
+	return leaseFor, leaseEvery
+}
 
 // holds says whether this instance should do a lease's work. Outside cluster mode it always should.
 func (s *Server) holds(name string) bool {
@@ -57,6 +69,9 @@ func (c *cluster) wantLate(name string) {
 
 // add wants a lease, and wakes the lease loop to try for it now. The caller holds c.mu.
 func (c *cluster) add(name string) {
+	if c.s.drain.on.Load() && !strings.HasPrefix(name, "module:") { // drain.go: it gave these up for good
+		return
+	}
 	if !slices.Contains(c.wanted, name) {
 		c.wanted = append(c.wanted, name)
 	}
@@ -150,10 +165,11 @@ func (c *cluster) renew() time.Time {
 		start := time.Now()
 		since, isLate := late[name]
 		when := due[name]
+		lasts, _ := leaseTimes(name)
 		switch {
 		case start.Before(when):
-		case isLate && !c.s.holds(name) && start.Sub(since) < leaseFor:
-			when = since.Add(leaseFor) // the first choice goes first
+		case isLate && !c.s.holds(name) && start.Sub(since) < lasts:
+			when = since.Add(lasts) // the first choice goes first
 		default:
 			when = c.try(name, start, isLate)
 		}
@@ -168,11 +184,12 @@ func (c *cluster) renew() time.Time {
 // the moment it runs out, or in leaseEvery if it's given up sooner. The database's clock decides when a lease ran
 // out; this instance counts its own from before it asked, so it stops first.
 func (c *cluster) try(name string, start time.Time, isLate bool) time.Time {
+	lasts, every := leaseTimes(name)
 	out := 0.0 // how long the lease must have run out before this instance takes it
 	if isLate {
-		out = leaseEvery.Seconds()
+		out = every.Seconds()
 	}
-	ctx, cancel := context.WithDeadline(c.s.ctx, start.Add(leaseFor))
+	ctx, cancel := context.WithDeadline(c.s.ctx, start.Add(lasts))
 	var holder string
 	var left float64 // seconds until the lease runs out, by the database's clock
 	err := c.s.pg.QueryRowContext(ctx, `WITH took AS (
@@ -183,17 +200,18 @@ func (c *cluster) try(name string, start time.Time, isLate bool) time.Time {
 		SELECT holder, extract(epoch FROM until - now())::float8 FROM took
 		UNION ALL
 		SELECT holder, extract(epoch FROM until - now())::float8 FROM unidash_leases WHERE name = $1 AND NOT EXISTS (SELECT 1 FROM took)`,
-		name, c.name, leaseFor.Seconds(), out).Scan(&holder, &left)
+		name, c.name, lasts.Seconds(), out).Scan(&holder, &left)
 	cancel()
-	when := start.Add(leaseEvery)
+	when := start.Add(every)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	had := start.Before(c.held[name])
+	c.dbDown = err != nil && !errors.Is(err, sql.ErrNoRows) && c.s.ctx.Err() == nil
 	switch {
 	case !slices.Contains(c.wanted, name): // dropped or handed over meanwhile
 		return when
 	case err == nil && holder == c.name:
-		c.held[name] = start.Add(leaseFor)
+		c.held[name] = start.Add(lasts)
 		if !had {
 			log.Printf("cluster: this instance now holds the %s lease", name)
 		}

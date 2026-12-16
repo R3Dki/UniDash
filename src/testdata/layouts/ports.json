@@ -1,0 +1,46 @@
+[
+  {
+    "name": "a port filter: rows whose port is in a list of ports and ranges, every row while it's empty",
+    "options": [{ "key": "ports", "label": "Ports", "type": "text" }],
+    "layout": [
+      { "element": "table", "rows": "flows", "where": { "port": { "ports": "{opt.ports}" } }, "columns": [{ "key": "port" }] },
+      { "element": "table", "rows": "flows", "where": { "port": { "ports": "" } }, "columns": [{ "key": "port" }] },
+      { "element": "table", "rows": "flows", "where": { "port": { "ports": "nope" } }, "columns": [{ "key": "port" }] }
+    ],
+    "data": {
+      "msgs": [{ "flows": [{ "port": 22 }, { "port": "80" }, { "port": 443 }, { "port": 8080 }, { "port": 53 }, { "port": "x" }] }],
+      "values": { "ports": "22, 50-90 ,8000-8100" }
+    },
+    "expect": [
+      { "element": "table", "rows": [{ "port": 22 }, { "port": "80" }, { "port": 8080 }, { "port": 53 }] },
+      { "element": "table", "rows": [{ "port": 22 }, { "port": "80" }, { "port": 443 }, { "port": 8080 }, { "port": 53 }, { "port": "x" }] },
+      { "element": "table", "rows": [] }
+    ],
+    "opts": { "ports": "22, 50-90 ,8000-8100" }
+  },
+  {
+    "name": "a world map of rows: points summed by place, by area, and countries, for the ports picked",
+    "options": [{ "key": "ports", "label": "Ports", "type": "text" }],
+    "layout": [
+      { "element": "worldMap", "rows": "flows", "where": { "port": { "ports": "{opt.ports}" } } },
+      { "element": "worldMap", "rows": "flows", "value": "blocked", "area": 10 },
+      { "element": "worldMap", "rows": "flows", "value": "blocked", "region": "country" }
+    ],
+    "data": {
+      "msgs": [{ "flows": [
+        { "lat": 45.46, "lon": 9.19, "country": "IT", "label": "Milan, IT", "port": 22, "value": 5, "blocked": 5 },
+        { "lat": 45.46, "lon": 9.19, "country": "IT", "label": "Milan, IT", "port": 443, "value": 7, "blocked": 0 },
+        { "lat": 41.9, "lon": 12.5, "country": "IT", "label": "Rome, IT", "port": 22, "value": 2, "blocked": 2 },
+        { "lat": 52.52, "lon": 13.4, "country": "DE", "label": "Berlin, DE", "port": 22, "value": 1, "blocked": 1 },
+        { "lat": "x", "country": "FR", "port": 22, "value": 3, "blocked": 3 }
+      ] }],
+      "values": { "ports": "22" }
+    },
+    "expect": [
+      { "element": "worldMap", "points": [{ "lat": 45.46, "lon": 9.19, "value": 5, "label": "Milan, IT" }, { "lat": 41.9, "lon": 12.5, "value": 2, "label": "Rome, IT" }, { "lat": 52.52, "lon": 13.4, "value": 1, "label": "Berlin, DE" }] },
+      { "element": "worldMap", "points": [{ "lat": 45, "lon": 5, "value": 5, "label": "Milan, IT" }, { "lat": 45, "lon": 15, "value": 2, "label": "Rome, IT" }, { "lat": 55, "lon": 15, "value": 1, "label": "Berlin, DE" }] },
+      { "element": "worldMap", "regions": { "IT": 7, "DE": 1, "FR": 3 } }
+    ],
+    "opts": { "ports": "22" }
+  }
+]

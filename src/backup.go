@@ -24,7 +24,7 @@ import (
 // dashboard backgrounds, and a copy of the audit log for safekeeping. With -db, the state, backgrounds, versions,
 // snapshots and annotations come from PostgreSQL into the same files, and a restore writes them back there.
 var (
-	backupRe = regexp.MustCompile(`^\d{8}-\d{6}-(auto|manual|before-restore)(-\d+)?$`)
+	backupRe = regexp.MustCompile(`^\d{8}-\d{6}-(auto|manual|before-restore|uploaded|offsite)(-\d+)?$`)
 	backupMu sync.Mutex // one backup or restore at a time
 )
 
@@ -48,6 +48,11 @@ func (s *Server) backupSettings() (b BackupSettings) {
 
 // backupLoop makes the scheduled backups.
 func (s *Server) backupLoop() {
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.offsiteLoop() // backup_offsite.go
+	}()
 	for {
 		wait := time.Minute // also how soon changed settings take effect
 		if next := s.nextBackup(); !next.IsZero() {
@@ -58,6 +63,7 @@ func (s *Server) backupLoop() {
 				_, err := s.backup("auto")
 				backupMu.Unlock()
 				if err == nil {
+					s.offsite.poke()
 					continue
 				}
 				log.Printf("backup: %v", err)
@@ -139,20 +145,12 @@ func (s *Server) backup(reason string) (backupInfo, error) {
 		return backupInfo{}, err
 	}
 	now := time.Now()
-	base := now.Format(backupTime) + "-" + reason
-	name := base
-	for i := 2; ; i++ {
-		err := os.Mkdir(filepath.Join(s.backupDir(), name), 0o750)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, fs.ErrExist) {
-			return backupInfo{}, err
-		}
-		name = fmt.Sprintf("%s-%d", base, i)
+	name, err := s.freeBackupName(now.Format(backupTime)+"-"+reason, true)
+	if err != nil {
+		return backupInfo{}, err
 	}
 	dir := filepath.Join(s.backupDir(), name)
-	err := db.snapshot(filepath.Join(dir, "logdb.sqlite"))
+	err = db.snapshot(filepath.Join(dir, "logdb.sqlite"))
 	if err == nil && s.pg != nil { // dashboard data from PostgreSQL goes where it would be without it
 		err = copyDashData(s.pg, filepath.Join(dir, "logdb.sqlite"), true)
 	}
@@ -168,6 +166,29 @@ func (s *Server) backup(reason string) (backupInfo, error) {
 	}
 	s.pruneBackups()
 	return backupInfo{Name: name, Time: now.Unix(), Size: dirSize(dir), Reason: reason, Settings: true}, nil
+}
+
+// freeBackupName returns base, or base-2, base-3… if that's taken; with mkdir, it makes the folder too. The caller
+// holds backupMu.
+func (s *Server) freeBackupName(base string, mkdir bool) (string, error) {
+	name := base
+	for i := 2; ; i++ {
+		var err error
+		if p := filepath.Join(s.backupDir(), name); mkdir {
+			err = os.Mkdir(p, 0o750)
+		} else if _, err = os.Lstat(p); err == nil {
+			err = fs.ErrExist
+		} else if errors.Is(err, fs.ErrNotExist) {
+			err = nil
+		}
+		if err == nil {
+			return name, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return "", err
+		}
+		name = fmt.Sprintf("%s-%d", base, i)
+	}
 }
 
 // settingsFiles are the files of the data folder that belong with the settings.
@@ -272,7 +293,26 @@ func (s *Server) listBackups(w http.ResponseWriter, r *http.Request) {
 	if t := s.nextBackup(); !t.IsZero() {
 		next = t.Unix()
 	}
-	writeJSON(w, map[string]any{"settings": s.backupSettings(), "backups": s.backups(), "next": next})
+	set := s.backupSettings()
+	var shown struct { // the keys and the passphrase never leave the server
+		BackupSettings
+		Offsite struct {
+			OffsiteSettings
+			HasKeys bool `json:"hasKeys"`
+		} `json:"offsite"`
+		Encryption struct {
+			Enabled       bool   `json:"enabled"`
+			HasPassphrase bool   `json:"hasPassphrase"`
+			KDF           string `json:"kdf"`
+			Cipher        string `json:"cipher"`
+		} `json:"encryption"`
+	}
+	shown.BackupSettings, shown.Offsite.OffsiteSettings = set, set.Offsite
+	shown.Offsite.HasKeys = set.Offsite.AccessKey != "" && set.Offsite.SecretKey != ""
+	shown.Offsite.AccessKey, shown.Offsite.SecretKey = "", ""
+	shown.Encryption.Enabled, shown.Encryption.HasPassphrase = set.Encryption.Enabled, set.Encryption.Passphrase != ""
+	shown.Encryption.KDF, shown.Encryption.Cipher = cmp.Or(set.Encryption.KDF, "argon2id"), cmp.Or(set.Encryption.Cipher, "aes-256-gcm")
+	writeJSON(w, map[string]any{"settings": shown, "backups": s.backups(), "next": next})
 }
 
 // check says what's wrong with the backup settings, if anything.
@@ -285,7 +325,10 @@ func (b *BackupSettings) check() error {
 	case b.MaxAge < 0 || b.Limit < 0:
 		return errors.New("how long backups are kept and how many can't be negative")
 	}
-	return nil
+	if err := b.Offsite.check(); err != nil {
+		return fmt.Errorf("off-site copies: %w", err)
+	}
+	return b.Encryption.check()
 }
 
 func (s *Server) putBackupSettings(w http.ResponseWriter, r *http.Request) {
@@ -297,7 +340,12 @@ func (s *Server) putBackupSettings(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := s.st.update(func(st *State) error { st.Backup = in; return nil }); err != nil {
+	err := s.st.update(func(st *State) error {
+		in.Offsite, in.Encryption = st.Backup.Offsite, st.Backup.Encryption // their own endpoints change them
+		st.Backup = in
+		return nil
+	})
+	if err != nil {
 		httpError(w, err)
 		return
 	}
@@ -313,6 +361,7 @@ func (s *Server) createBackup(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "backup failed: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+	s.offsite.poke()
 	writeJSON(w, b)
 }
 

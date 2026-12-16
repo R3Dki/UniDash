@@ -367,6 +367,7 @@ type InstalledModule struct {
 	Sum     string `json:"sum"` // moduleSum: its id, version and every file
 	By      string `json:"by,omitempty"`
 	T       int64  `json:"t"`
+	Removed bool   `json:"removed,omitempty"` // uninstalled: every instance takes its copy away
 }
 
 // moduleSum identifies a module's exact files, signed or not: the sha256 of its signed text. "" if it can't be signed.
@@ -493,6 +494,14 @@ func (s *Server) syncInstalled() bool {
 	errs := map[string]string{}
 	for _, id := range slices.Sorted(maps.Keys(want)) {
 		w := want[id]
+		if w.Removed {
+			if _, err := os.Stat(filepath.Join(s.installedDir(), id)); err == nil {
+				os.RemoveAll(filepath.Join(s.installedDir(), id))
+				log.Printf("module %s: uninstalled here, as on the other instances", id)
+				changed = append(changed, id)
+			}
+			continue
+		}
 		if m, err := loadModule(filepath.Join(s.installedDir(), id)); w.Sum == "" || err == nil && moduleSum(m) == w.Sum {
 			continue
 		}
@@ -570,16 +579,18 @@ type catalogModule struct {
 	Version      string   `json:"version"`
 	Description  string   `json:"description,omitempty"`
 	Capabilities []string `json:"capabilities"`
-	Widget       bool     `json:"widget,omitempty"` // has a widget.js, which runs in viewers' browsers whatever its capabilities
+	Widget       bool     `json:"widget,omitempty"`     // has a widget.js, which runs in viewers' browsers whatever its capabilities
+	ElementsJS   bool     `json:"elementsJS,omitempty"` // has an elements.js, which does too
 	Runs         []string `json:"runs,omitempty"`
 	Signature    string   `json:"signature"` // "valid", "unsigned", "wrong key" or "invalid"
 	SigError     string   `json:"sigError,omitempty"`
-	Signer       string   `json:"signer,omitempty"`  // module.sig's publisher
-	Trusted      bool     `json:"trusted"`           // this server's policy trusts the signer's key
-	Installed    string   `json:"installed"`         // the version on this server; "" = none
-	Update       bool     `json:"update"`            // the catalog's is newer
-	Blocked      string   `json:"blocked,omitempty"` // why this server's policy wouldn't run it, for modules that run here
-	Sync         string   `json:"sync,omitempty"`    // why this instance hasn't the copy installed on the others
+	Signer       string   `json:"signer,omitempty"`    // module.sig's publisher
+	Trusted      bool     `json:"trusted"`             // this server's policy trusts the signer's key
+	Installed    string   `json:"installed"`           // the version on this server; "" = none
+	Removable    bool     `json:"removable,omitempty"` // a catalog's copy is installed, which DELETE /api/modules/{id} takes away
+	Update       bool     `json:"update"`              // the catalog's is newer
+	Blocked      string   `json:"blocked,omitempty"`   // why this server's policy wouldn't run it, for modules that run here
+	Sync         string   `json:"sync,omitempty"`      // why this instance hasn't the copy installed on the others
 }
 
 // listCatalogs: GET /api/catalogs, the catalogs with their modules.
@@ -622,7 +633,7 @@ func (s *Server) listCatalogs(w http.ResponseWriter, r *http.Request) {
 		want := cmp.Or(c.Key, cf.Key)
 		for _, id := range slices.Sorted(maps.Keys(mods)) {
 			m := mods[id]
-			cm := catalogModule{ID: id, Name: m.Name, Version: m.Version, Description: m.Description, Capabilities: m.Capabilities, Widget: m.Widget, Runs: m.Runs}
+			cm := catalogModule{ID: id, Name: m.Name, Version: m.Version, Description: m.Description, Capabilities: m.Capabilities, Widget: m.Widget, ElementsJS: m.ElementsJS, Runs: m.Runs}
 			var sig *moduleSig
 			var err error
 			cm.Signature, sig, err = signature(m, want)
@@ -638,6 +649,9 @@ func (s *Server) listCatalogs(w http.ResponseWriter, r *http.Request) {
 			if old := have[id]; old != nil {
 				cm.Installed = old.Version
 				cm.Update = newerVersion(m.Version, old.Version)
+			}
+			if _, err := os.Stat(filepath.Join(s.installedDir(), id)); err == nil {
+				cm.Removable = true
 			}
 			s.cat.mu.Lock()
 			cm.Sync = s.cat.sync[id]
@@ -800,9 +814,16 @@ func (s *Server) installFromCatalog(w http.ResponseWriter, r *http.Request) {
 		httpError(w, err)
 		return
 	}
+	s.answerReload(w, map[string]any{"version": m.Version}, id)
+}
+
+// answerReload puts module id's copy on disk now to use, and answers with out, plus whether the server restarts to do
+// that ("restarting") and why ("why"); then it restarts, if it must.
+func (s *Server) answerReload(w http.ResponseWriter, out map[string]any, id string) {
 	why := s.reloadModules(id)
 	restart := why != "" && s.restart != nil
-	writeJSON(w, map[string]any{"version": m.Version, "restarting": restart, "why": why})
+	out["restarting"], out["why"] = restart, why
+	writeJSON(w, out)
 	if restart {
 		go func() {
 			time.Sleep(500 * time.Millisecond) // the answer goes out first
@@ -810,6 +831,139 @@ func (s *Server) installFromCatalog(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 }
+
+// uninstallModule: DELETE /api/modules/{id} takes a catalog's installed copy off the server, and through the state off
+// every instance of a cluster. What root put on the machine (its modules folder, approved in the local policy) stays:
+// only root removes that, and if root's copy is all there is, the answer is 409 saying so. If root's copy is there
+// too, it runs again and nothing else changes. Otherwise, while the server's sources use the module, agents run it
+// (their feeds show its widget, which the server serves) or other modules depend on it, the answer is 409 naming them;
+// with ?remove=1 those sources are removed too, and a roll-out uninstalls it from those agents. Dependent modules are
+// never removed with it.
+func (s *Server) uninstallModule(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if !nameRe.MatchString(id) {
+		http.NotFound(w, r)
+		return
+	}
+	dir := filepath.Join(s.installedDir(), id)
+	_, err := os.Stat(dir)
+	installed := err == nil
+	s.st.view(func(st *State) { installed = installed || st.Installed[id] != nil && !st.Installed[id].Removed })
+	rootCopy := false
+	if s.modDir != "" {
+		_, err := loadModule(filepath.Join(s.modDir, id))
+		rootCopy = err == nil
+	}
+	switch {
+	case !installed && rootCopy:
+		http.Error(w, "root installed module "+id+" on this machine, in "+s.modDir+" and its local policy (sudo unidash module install): only root can remove it, not the API", http.StatusConflict)
+		return
+	case !installed:
+		http.Error(w, "module "+id+" isn't installed from a catalog here", http.StatusNotFound)
+		return
+	}
+	var sources, agents, needs []string
+	if !rootCopy {
+		s.st.view(func(st *State) {
+			for name, in := range st.Instances {
+				if in.Module == id {
+					sources = append(sources, name)
+				}
+			}
+		})
+		here := s.agentsHere(true)
+		for name, a := range s.connectedAgents(r.Context()) {
+			if l, ok := here[name]; ok {
+				a = l
+			}
+			if a.Modules[id] != nil {
+				agents = append(agents, name)
+			}
+		}
+		for _, m := range s.serverModules() {
+			if slices.Contains(m.Depends, id) {
+				needs = append(needs, m.ID)
+			}
+		}
+		slices.Sort(sources)
+		slices.Sort(agents)
+		slices.Sort(needs)
+	}
+	remove := r.URL.Query().Get("remove") == "1"
+	var used []string
+	if len(sources) > 0 {
+		used = append(used, "the server's sources "+strings.Join(sources, ", ")+" use it")
+	}
+	if len(agents) > 0 {
+		used = append(used, "agents "+strings.Join(agents, ", ")+" run it")
+	}
+	switch {
+	case len(needs) > 0:
+		http.Error(w, id+" isn't uninstalled: modules "+strings.Join(needs, ", ")+" depend on it; uninstall them first", http.StatusConflict)
+		return
+	case len(used) > 0 && !remove:
+		http.Error(w, id+" isn't uninstalled: "+strings.Join(used, ", and ")+". Uninstall it with remove=1 to remove those sources too and uninstall it from those agents", http.StatusConflict)
+		return
+	}
+	by, _ := s.who(r)
+	var ro *Rollout
+	if len(agents) > 0 {
+		ro = &Rollout{ID: strings.ToLower(rand.Text()[:10]), Kind: "uninstall", Module: id, Target: strings.Join(agents, ", "), Agents: agents,
+			First: len(agents), Stage: 2, State: "running", Started: time.Now().Unix(), By: by, Status: map[string]*RolloutAgent{}}
+	}
+	err = s.st.update(func(st *State) error {
+		for _, name := range sources {
+			if in := st.Instances[name]; in != nil {
+				if err := in.locked(); err != nil {
+					return err
+				}
+				bury(st, "server/"+name, in.Org) // orgs.go
+				delete(st.Instances, name)
+			}
+		}
+		if ro != nil {
+			for _, o := range st.Rollouts {
+				if o.active() && o.Module == id {
+					return conflictError(fmt.Sprintf("roll-out %s of %s is still %s: finish, stop or roll it back first", o.ID, id, o.State))
+				}
+			}
+			if st.Rollouts == nil {
+				st.Rollouts = map[string]*Rollout{}
+			}
+			st.Rollouts[ro.ID] = ro
+		}
+		if st.Installed == nil {
+			st.Installed = map[string]*InstalledModule{}
+		}
+		st.Installed[id] = &InstalledModule{Removed: true, By: by, T: time.Now().Unix()}
+		return nil
+	})
+	if err != nil {
+		if errors.As(err, new(conflictError)) {
+			http.Error(w, err.Error(), http.StatusConflict)
+		} else {
+			httpError(w, err) // a provisioned source: 409 too
+		}
+		return
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	for _, name := range sources {
+		s.sourceGone(name)
+	}
+	out := map[string]any{"sources": append([]string{}, sources...), "rollout": "", "rootCopy": rootCopy}
+	if ro != nil {
+		out["rollout"] = ro.ID
+		go s.fleetStep()
+	}
+	s.answerReload(w, out, id)
+}
+
+type conflictError string
+
+func (e conflictError) Error() string { return string(e) }
 
 // copyModule replaces dst with a copy of the module folder src, all at once.
 func copyModule(src, dst string) error {
@@ -850,7 +1004,7 @@ func loadAll(dir, installed, role, policy string) (run, all map[string]*Module) 
 			case mods[id] != nil:
 				log.Printf("module %s: keeping version %s, the installed %s can't run: %s", id, mods[id].Version, m.Version, why)
 			default:
-				m.Widget = false // nobody approved it, so browsers don't get its code either
+				m.Widget, m.ElementsJS = false, false // nobody approved it, so browsers don't get its code either
 				mods[id] = m
 			}
 		}
@@ -941,4 +1095,5 @@ func (s *Server) catalogRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/catalogs", s.serverAdmin(s.putCatalogs))
 	mux.HandleFunc("POST /api/catalogs/{name}/pull", s.serverAdmin(s.pullCatalog))
 	mux.HandleFunc("POST /api/catalogs/{name}/modules/{id}/install", s.serverAdmin(s.installFromCatalog))
+	mux.HandleFunc("DELETE /api/modules/{id}", s.serverAdmin(s.uninstallModule))
 }

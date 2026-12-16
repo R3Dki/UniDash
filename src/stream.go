@@ -92,7 +92,7 @@ func (s *Server) stream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.ctx.Done():
+		case <-s.ending(): // draining, or stopping: the reader reconnects
 			return
 		case <-c.wake:
 		case <-beat.C:

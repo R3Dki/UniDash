@@ -1,6 +1,7 @@
 #!/bin/sh
 # Installs or upgrades the UniDash server or agent as a systemd service with its own system user.
-#   sudo ./install.sh server        (PORT=9000 for another port than 8080, TLS=off behind an HTTPS reverse proxy)
+#   sudo ./install.sh server        (PORT=9000 for another port than 8080, TLS=off behind an HTTPS reverse proxy;
+#   VIP=192.168.1.50/24 VIP_INTERFACE=eth0 also installs unidash-vip, the floating address's helper: docs/cluster.md)
 #   sudo ./install.sh agent https://SERVER:8080 [PIN]   (asks for the agent's token; or pipe it in, or give a file
 #   holding it as UNIDASH_TOKEN_FILE, or UNIDASH_TOKEN in a root shell. Never on the command line: ps, the shell's
 #   history and sudo's log would keep it)
@@ -95,6 +96,37 @@ LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target
 EOF
+	if [ -n "${VIP:-}" ]; then
+		[ -n "${VIP_INTERFACE:-}" ] || { echo "VIP needs VIP_INTERFACE, the network interface to put it on" >&2; exit 2; }
+		# The floating address's root part: it puts only this address on only this interface, when the server says.
+		cat > /etc/systemd/system/unidash-vip.service << EOF
+[Unit]
+Description=UniDash floating address helper
+After=network-online.target
+Wants=network-online.target
+Before=unidash.service
+
+[Service]
+ExecStart=/usr/local/bin/unidash vip-helper -vip $VIP -interface $VIP_INTERFACE -group unidash
+Restart=always
+RestartSec=1
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RuntimeDirectory=unidash-vip
+RuntimeDirectoryMode=0750
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_PACKET AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
+EOF
+		systemctl daemon-reload
+		systemctl enable unidash-vip.service
+		systemctl restart unidash-vip.service
+		echo "unidash-vip holds $VIP on $VIP_INTERFACE when this instance is chosen: start the server with UNIDASH_VIP=$VIP (docs/cluster.md)"
+	fi
 	systemctl daemon-reload
 	systemctl enable unidash.service
 	systemctl restart unidash.service

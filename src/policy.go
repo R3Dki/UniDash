@@ -129,7 +129,7 @@ func applyPolicy(mods map[string]*Module, path string) {
 			why = p.blocks(m)
 		}
 		if why != "" { // also for a module blocked already, say for a missing program, whose widget would still load
-			m.Blocked, m.Widget = why, false // nobody approved it, so browsers don't get its code either
+			m.Blocked, m.Widget, m.ElementsJS = why, false, false // nobody approved it, so browsers don't get its code either
 		}
 	}
 }
@@ -246,6 +246,13 @@ func describe(w io.Writer, m *Module, old *Module) {
 			isNew = "  NEW"
 		}
 		fmt.Fprintf(w, "  can: %-15s %-8s %s%s\n", "widget.js", "high", "runs its code in every viewer's browser, with their permissions", isNew)
+	}
+	if m.ElementsJS { // as widget.js: its elements' code runs in the browser of whoever looks at them
+		isNew := ""
+		if old != nil && !old.ElementsJS {
+			isNew = "  NEW"
+		}
+		fmt.Fprintf(w, "  can: %-15s %-8s %s%s\n", "elements.js", "high", "runs its code in every viewer's browser, with their permissions", isNew)
 	}
 	if len(m.Requires) > 0 {
 		missing := m.missing()

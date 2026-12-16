@@ -365,6 +365,9 @@ func fills(e *elem) bool {
 		return slices.ContainsFunc(e.kids, fills)
 	case "col", "tabs":
 		return slices.ContainsFunc(e.kids, fills)
+	case "script": // its fallback, else a placeholder
+		_, fb := e.o["items"]
+		return !fb || slices.ContainsFunc(e.kids, fills)
 	}
 	return false
 }
@@ -418,7 +421,7 @@ func (d *dc) natural(e *elem, w float64) float64 {
 			h = max(h, d.natural(k, w/float64(max(1, len(e.kids)))))
 		}
 		return h
-	case "col":
+	case "col", "script":
 		h := 0.0
 		for i, k := range e.kids {
 			h += d.natural(k, w) + float64(min(i, 1))*8
@@ -574,6 +577,12 @@ func (d *dc) draw(e *elem, b rect) {
 		}
 	case "col":
 		d.stack(b, e.kids, 8)
+	case "script": // drawn by the module's elements.js on dashboards: here its fallback, else a placeholder saying so
+		if _, fb := e.o["items"]; fb {
+			d.stack(b, e.kids, 8)
+		} else {
+			d.empty(b, optS(e.o, "name")+" is drawn on dashboards")
+		}
 	case "tabs":
 		d.stack(b, tabPages(e), 8)
 	case "panelGrid": // a query panel's stats or gauges: tiles sharing the box, as many across as its shape suits

@@ -245,7 +245,7 @@ func TestPermissionsHTTP(t *testing.T) {
 		{"PUT", "/api/users/new", admin, `{"password":"password2","actions":["tick/x y"]}`, 400, "bad action"},
 		{"PUT", "/api/users/Bad", admin, `{"password":"password2"}`, 400, "name"},
 		{"PUT", "/api/users/kid", admin, `{"edit":true,"modules":["tick"],"actions":["tick/hello"],"dashboards":{"*":"edit","gone":"view"}}`, 204, ""},
-		{"GET", "/api/users", admin, "", 200, `{"name":"kid","admin":false,"edit":true,"modules":["tick"],"actions":["tick/hello"],"dashboards":{"*":"edit"},"groups":[],"password":true}`},
+		{"GET", "/api/users", admin, "", 200, `{"name":"kid","admin":false,"edit":true,"modules":["tick"],"actions":["tick/hello"],"dashboards":{"*":"edit"},"groups":[],"password":true,"twoFactor":false,"require2fa":false}`},
 		{"PUT", "/api/users/new", admin, `{"password":"password2","dashboards":{"home":"own"}}`, 400, "view or edit"},
 		{"GET", "/api/permissions", admin, "", 200, `"other":{"name":"Other","actions":[{"name":"poke","label":"Poke"}]}`},
 		{"GET", "/api/logins", admin, "", 200, `"current":true`},

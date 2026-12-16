@@ -101,6 +101,11 @@ type member struct {
 	Mods    []string `json:"mods,omitempty"` // the server modules it can run: installed, and allowed by its policy
 	// Use is its counts of what limits hold (quota.go's report), so limits hold for the cluster as a whole.
 	Use map[string][2]float64 `json:"use,omitempty"`
+	// The floating address (vip.go): the -vip it stands for, and the interface it's on here and since when, while
+	// it holds it.
+	Vip      string `json:"vip,omitempty"`
+	VipOn    string `json:"vipOn,omitempty"`
+	VipSince int64  `json:"vipSince,omitempty"`
 
 	heard time.Time // when its heartbeat last grew, here
 	up    time.Time // when it came up, as seen here: its start, or its return from dead or left
@@ -132,6 +137,8 @@ type cluster struct {
 	due     map[string]time.Time    // wanted lease → when to try for it next (lease.go)
 	poke    chan struct{}           // wakes the lease loop for a lease newly wanted
 	live    *live                   // live data from the other members (cluster_live.go)
+	vip     *vip                    // the floating address (-vip, vip.go); nil without
+	dbDown  bool                    // the last lease taken or renewed failed: the database can't be reached (lease.go)
 	old     map[string]time.Time    // names that signed the old way (errOldSig) → when, for the cluster page
 	tm      clusterTimes
 	use     atomic.Pointer[clusterUse] // the others' counts, added up, for quota.go
@@ -786,6 +793,7 @@ func (s *Server) clusterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/cluster/status", s.serverAdmin(s.getClusterStatus))
 	mux.HandleFunc("PUT /api/cluster/settings", s.serverAdmin(s.putClusterSettings))
 	mux.HandleFunc("POST /api/cluster/key", s.serverAdmin(s.newClusterKey))
+	mux.HandleFunc("POST /api/cluster/drain", s.serverAdmin(s.postDrain))
 	s.liveRoutes(mux)           // cluster_live.go: feeds from the other members, and requests for feeds they hold
 	s.clusterHistoryRoutes(mux) // cluster_history.go
 	s.clusterLogRoutes(mux)     // cluster_logs.go: log lines to ingesters, and reading them back
@@ -838,6 +846,9 @@ func (s *Server) getClusterStatus(w http.ResponseWriter, r *http.Request) {
 	sort.Slice(members, func(i, j int) bool { return members[i].Name < members[j].Name })
 	sort.Slice(ring, func(i, j int) bool { return ring[i].Name < ring[j].Name })
 	out := map[string]any{"self": c.name, "members": members, "ring": ring, "oldSigners": old}
+	if v := c.vipStatus(); v != nil {
+		out["vip"] = v // vip.go
+	}
 	if leases, err := c.leases(r.Context()); err != nil {
 		out["leaseError"] = err.Error()
 	} else {

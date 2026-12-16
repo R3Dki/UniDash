@@ -529,6 +529,54 @@ Modules' [records](modules.md#records), rows people edit like a network map's de
   their own, so whoever is on call may silence without editing rules. New rules count against the organization's
   *Alert rules* limit as they're written (a write past it answers *409*).
 
+### 14. Two-factor login (built)
+
+Optional per user, set up under *Your account*; *Server settings → Login* can require it of admins or of everyone,
+an organization of its admins or members, and a users file of one user (`require2fa`).
+
+- **Codes** are RFC 6238 TOTP: HMAC-SHA1, 6 digits, 30-second steps, accepted one step early or late for clocks that
+  drift. Each code works once: the last step used is saved with the user in the same state update that checks it,
+  and a later code must be of a later step. State updates are one at a time, in a cluster too (PostgreSQL's advisory
+  lock, and each update first reads what other instances wrote), so a code used on one instance is refused on all.
+- **The secret** is 20 random bytes, shown once while setting up, as text and as a QR code that UniDash draws itself
+  (no outside service sees it). After that it's never sent back. It's kept in the state like the server's other
+  secrets: plain, in `state.json` (mode 600) or the cluster's database, and in backups (encrypt those).
+- **Recovery codes**: ten, 50 random bits each, shown once and kept as SHA-256 hashes; each works once instead of a
+  code. New ones replace all the old ones and need a code.
+- **Logging in**: a right password answers with a step instead of a session; the session cookie is only set once the
+  code is right. So the password's answer does tell that it was right, as with most two-factor logins; the
+  password's tries stay slowed as before. The step's ticket is signed with the server's key (shared by a cluster's
+  instances), names the user and their password's hash, and lasts 5 minutes; a new password ends it. Wrong codes
+  count as failed tries under the same throttle as passwords (per name and address, name, and address), and are in
+  the audit log.
+- **Requiring it**: those without it are asked to set it up at their next password login, before they get a
+  session; the first code finishes both. With *days they may put it off* above 0 they can choose *Later* until that
+  many days after their first login once it was required. It can't be turned off by its user while it's required.
+- **Trust this device** sets a signed cookie, only sent to `/api/login`, for 30 days. It's signed over the user, the
+  password's hash and the secret, so a new password, turning two-factor login off or an admin's reset ends it on
+  every device.
+- **Turning it off** takes the password and a code (or a recovery code). **An admin's reset** (*Edit* the user → *Reset
+  it*, `DELETE /api/users/{name}/2fa`, server admins only) turns it off for a lost phone and is in the audit log.
+- **Not covered, on purpose**: single sign-on and a logging-in proxy, whose provider does its own; API tokens, a
+  second credential already, made by someone logged in, and revocable (setting up and turning off two-factor login
+  refuse them); an agent's token and a source's key. Turning login off (only while the admin is the only user) turns
+  it all off.
+
+### 15. Encrypted backups (built)
+
+Downloads and off-site copies can be encrypted with a passphrase (README, *History and backups*). The file's header
+names the key derivation, the cipher and their parameters by number, so the setting can change and new algorithms
+can be added without old files failing to open; it's bound to every chunk, so changing it fails the file.
+
+- **Key derivation**: Argon2id (default; 64 MiB, 3 passes, 4 lanes: RFC 9106's second choice, 35 ms on a desktop,
+  roughly a second on a Raspberry Pi 4 by estimate), scrypt (N 2^16, r 8, p 1: 64 MiB) or PBKDF2-SHA256 (600,000 rounds), with a
+  random 16-byte salt per file. Opening a file refuses parameters that would need more than 1 GiB or absurd time,
+  so a crafted upload can't exhaust the server.
+- **Cipher**: AES-256-GCM (default) or XChaCha20-Poly1305, over 64 KiB chunks, each nonce the chunk's number with
+  the last one marked, under a key new for every file. A chunk changed, moved, dropped or cut off fails the whole
+  file before anything is restored. A 16-byte check tells a wrong passphrase from a damaged file.
+- Files from before the choice (header `v1`) are PBKDF2-SHA256 and AES-256-GCM and open as they always did.
+
 ## What's next
 
 1. **With the first remote module**:

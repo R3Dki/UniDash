@@ -33,7 +33,7 @@ export async function catalogSection(fill) {
     const anyway = !!BROKEN[m.signature];
     const warn = anyway ? `Its signature doesn't hold: ${m.sigError || BROKEN[m.signature]}, so its files may not be what the publisher made. Install it anyway only if you know why; the audit log records that you did.\n\n`
       : m.signature === 'unsigned' ? 'It\'s unsigned: nobody vouches for its files.\n\n' : '';
-    const can = `It can: ${(m.capabilities || []).join(', ')}.${m.widget ? ' Its widget.js (high risk) runs in the browser of everyone who views it, with their permissions, whatever it says it can do.' : ''}\n\n`;
+    const can = `It can: ${(m.capabilities || []).join(', ')}.${m.widget ? ' Its widget.js (high risk) runs in the browser of everyone who views it, with their permissions, whatever it says it can do.' : ''}${m.elementsJS ? ' Its elements.js (high risk) does too.' : ''}\n\n`;
     if (!confirm(`${warn}${can}${what} on the server${anyway ? ' anyway' : ''}?${runsHere ? ' Its sources restart with it.' : ''} Agents get it only through a roll-out on the fleet page, and only if their own policy allows it.`)) return;
     const r = await attempt(() => api(`/catalogs/${c.name}/modules/${m.id}/install${anyway ? '?anyway=1' : ''}`, { method: 'POST' }), 'Installed');
     if (r?.restarting) {
@@ -43,6 +43,24 @@ export async function catalogSection(fill) {
       if (r.why) toast(`Installed, but it isn't loaded until the server restarts: ${r.why}`, true);
       fill();
     }
+  };
+  // uninstall asks the server, and if it says what still uses the module (409), whether to remove those too
+  const uninstall = async m => {
+    if (!confirm(`Uninstall ${m.name} ${m.installed} from the server? A copy root installed on this machine stays.`)) return;
+    let r;
+    try {
+      r = await api(`/modules/${m.id}`, { method: 'DELETE' });
+    } catch (e) {
+      if (e.status !== 409 || !/remove=1/.test(e.message)) return toast(e.message, true);
+      if (!confirm(`${e.message.replace(/ Uninstall it with remove=1.*/, '')}.\n\nRemove those sources too, and uninstall ${m.name} from those agents?`)) return;
+      r = await attempt(() => api(`/modules/${m.id}?remove=1`, { method: 'DELETE' }));
+      if (!r) return;
+    }
+    toast(r.rollout ? 'Uninstalled; a roll-out on the fleet page takes it off the agents' : r.rootCopy ? 'Uninstalled; root\'s copy runs again' : 'Uninstalled');
+    if (r.restarting) {
+      toast(`The server restarts: ${r.why}`);
+      setTimeout(() => location.reload(), 5000);
+    } else fill();
   };
   const draw = () => {
     const q = search.value.trim().toLowerCase();
@@ -66,8 +84,9 @@ export async function catalogSection(fill) {
           m.sigError && h('p', { class: 'warn' }, m.sigError),
           m.blocked && h('p', { class: 'warn' }, "Won't run on this server: " + m.blocked),
           m.sync && h('p', { class: 'warn' }, 'Installed on another instance, not yet on this one: ' + m.sync)),
-          ui.button((m.installed ? (m.update ? 'Update' : 'Reinstall') : 'Install') + (BROKEN[m.signature] ? ' anyway…' : ''), () => install(c, m),
-            { small: true, kind: BROKEN[m.signature] ? 'danger' : m.update || !m.installed ? 'primary' : undefined }))),
+          ui.row(ui.button((m.installed ? (m.update ? 'Update' : 'Reinstall') : 'Install') + (BROKEN[m.signature] ? ' anyway…' : ''), () => install(c, m),
+            { small: true, kind: BROKEN[m.signature] ? 'danger' : m.update || !m.installed ? 'primary' : undefined }),
+          m.removable && ui.button('Uninstall…', () => uninstall(m), { small: true, kind: 'danger' })))),
         !mods.length && h('p', { class: 'hint' }, c.modules.length ? 'No module matches.' : 'No modules yet.'));
     }));
   };

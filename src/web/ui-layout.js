@@ -10,7 +10,7 @@
 // A layout that reads records:<table> loads those rows with ctx.records (app.js gives widgets one: list, put, remove,
 // batch, canWrite, onChange) and loads a table again when the event stream says it changed.
 import * as ui from './ui.js';
-import { modData, feedMsgs, build, shows, msgTime, toNum, fmtVal, optList, historyKeys, recordTables, logQueries, countSteps, CONTAINERS, INTERACTIVE } from './layout-data.js';
+import { modData, feedMsgs, build, shows, msgTime, toNum, fmtVal, optList, historyKeys, recordTables, logQueries, countSteps, expand, CONTAINERS, INTERACTIVE } from './layout-data.js';
 import { netElement } from './ui-netedit.js';
 import { openForm } from './ui-form.js';
 
@@ -50,7 +50,7 @@ const kindOf = ctx => ctx.manifest?.widgets?.find(k => k.name === (ctx.kind || '
 // when the time range changes, options(o) when the card's options do, and set(data) to show data of your own:
 // { msgs, history, records, from, to } as layout-data.js's modData takes it.
 export function layout(spec, ctx = {}) {
-  spec = [].concat(spec || []).filter(isObj);
+  spec = expand([].concat(spec || []).filter(isObj), ctx.manifest?.elements); // a widget.js's own layout may use the module's custom elements
   const feeds = new Map(); // feed → its kept messages, oldest first
   let given = null, history = null, keyed = null, need = '', fields = new Set(), live = [], range = null, queued = 0, seq = 0, kseq = 0;
   let recs = {}; // table → the feed's rows of it, once loaded
@@ -308,7 +308,7 @@ function slot(spec, env, forms) {
     s.node.replaceWith(n);
     s.node = n;
   };
-  if (CONTAINERS.has(spec.element)) {
+  if (CONTAINERS.has(spec.element) && spec.element !== 'script') { // a script element draws itself: its items are for reports
     const inner = [...forms, new Map()];
     const kids = (Array.isArray(spec.items) ? spec.items : []).filter(isObj).map(k => slot(k, env, inner));
     const els = kids.map(k => k.node);
@@ -503,6 +503,7 @@ const KINDS = {
       }),
   },
   divider: { make: () => ui.divider() },
+  script: { make: (n, spec, env) => scriptElement(n, env), live: ['params', 'items'], set: (el, n) => void el.follow(n) },
   empty: { make: n => ui.empty(n.text || 'Nothing to show') },
   // A button presses one of the module's actions with its args, and the values of the inputs beside it.
   button: {
@@ -556,6 +557,51 @@ const KINDS = {
     live: ['value'], set: (el, n) => void el.follow(n.value ?? ''),
   },
 };
+// scriptElement draws one of the module's script elements (docs/modules.md, Custom elements) with its elements.js,
+// loaded the first time one is drawn: render(params, ctx) makes its element, update(el, params, ctx) (if it has one,
+// returning false to make it again) follows new data. Whatever it throws stays in its box, said there and on the
+// console, so one broken element can't break the card or the page.
+const scripts = new Map(); // module → its elements.js's default export, as a promise
+function scriptElement(n, env) {
+  const { ctx } = env, box = ui.h('div', { class: 'ui-script', 'data-element': `${ctx.module}:${n.name}` });
+  let cur = n, def = null, el = null;
+  const args = m => [m.params || {}, { ui, feed: ctx.feed, module: ctx.module, opts: env.md?.opts || {}, message: env.md?.msgs.at(-1), act: ctx.act }];
+  const fail = err => {
+    console.error(`${ctx.module} element ${n.name}:`, err);
+    def = null;
+    box.replaceChildren(ui.empty(`${n.name}: ${err?.message || err}`));
+  };
+  const draw = () => {
+    try {
+      el = def.render(...args(cur));
+      box.replaceChildren(el instanceof Node ? el : ui.text(String(el ?? '')));
+    } catch (err) {
+      fail(err);
+    }
+  };
+  box.follow = m => {
+    cur = m;
+    if (!def) return;
+    try {
+      if (def.update && el instanceof Node && def.update(el, ...args(m)) !== false) return;
+    } catch (err) {
+      return fail(err);
+    }
+    draw();
+  };
+  if (!ctx.module || !ctx.manifest?.elementsJS) box.append(ui.empty(`${n.name}: the module's elements.js isn't there or isn't approved`));
+  else {
+    if (!scripts.has(ctx.module)) scripts.set(ctx.module, import(`/modules/${encodeURIComponent(ctx.module)}/elements.js`).then(x => x.default));
+    scripts.get(ctx.module).then(all => {
+      const d = isObj(all) && Object.hasOwn(all, n.name) ? all[n.name] : null;
+      if (typeof d?.render !== 'function') throw new Error(`elements.js has no render for ${n.name}`);
+      def = d;
+      draw();
+    }).catch(fail);
+  }
+  return box;
+}
+
 // An alert list draws each alert with its state, age, severity and labels, and the buttons the viewer may press.
 KINDS.alertList = {
   make: (n, spec, env) => {

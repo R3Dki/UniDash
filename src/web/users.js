@@ -23,7 +23,7 @@ export async function usersSection(fill, orgsOn) {
     h('ul', { class: 'list' }, list.map(u => h('li', {},
       h('span', {}, u.name, u.admin ? badge('Admin')
         : [u.edit && badge('Creates dashboards'), ' ', h('small', {}, summary(u) + (u.groups?.length ? ' · ' + u.groups.join(', ') : ''))],
-      !u.password && badge('single sign-on only'), provBadge(u)),
+      !u.password && badge('single sign-on only'), u.twoFactor && badge('two-factor'), provBadge(u)),
       h('button', { onclick: () => userDialog(u, mods, boards, groups, fill, orgsOn), disabled: provLocked(u) }, 'Edit'),
       h('button', { onclick: () => limits(u.name), disabled: provLocked(u) }, 'Limits'),
       h('button', { onclick: () => remove('user', u.name), disabled: provLocked(u) }, 'Remove')))),
@@ -132,15 +132,25 @@ function userDialog(u, mods, boards, groups, fill, orgsOn) {
   const ssoRow = u && h('p', { class: 'hint' }, 'Single sign-on: ', { linked: 'linked. ', next: 'its next login links it. ', '': u.password ? 'not linked (it has a password, so it must be linked first). ' : 'its first login links it. ' }[u.sso || ''],
     u.sso !== 'next' && h('button', { type: 'button', onclick: () => sso(true) }, u.sso ? 'Link again' : 'Let its next login link it'), ' ',
     u.sso && h('button', { type: 'button', onclick: () => sso(false) }, 'Unlink'));
+  // Two-factor login (totp.go): required of this user, and an admin's reset for a lost phone.
+  const req2fa = check('Must use two-factor login', u?.require2fa);
+  const reset2fa = async () => {
+    if (!confirm(`Turn off two-factor login for ${u.name}? They log in with only their password until they set it up again (at once, if it's required).`)) return;
+    if (await attempt(() => api(`/users/${encodeURIComponent(u.name)}/2fa`, { method: 'DELETE' }), 'Two-factor login reset') === undefined) return;
+    d.close();
+    fill();
+  };
+  const twoRow = u?.twoFactor && h('p', { class: 'hint' }, 'Two-factor login is on. ', h('button', { type: 'button', onclick: reset2fa }, 'Reset it'));
   const d = modal(u ? `Edit ${u.name}` : 'Add user', h('form', {
     onsubmit: async e => {
       e.preventDefault();
-      const body = { password: pw.value, admin: on(admin), groups: groupBox.read(), ...perms.read() };
+      const body = { password: pw.value, admin: on(admin), groups: groupBox.read(), require2fa: on(req2fa), ...perms.read() };
       if (await attempt(() => api('/users/' + encodeURIComponent(name.value.trim()), { method: 'PUT', body }), 'Saved') === undefined) return;
       d.close();
       fill();
     },
   }, field('Username', name), field('Password', pw, u ? 'Leave empty to keep it.' : 'At least 8 characters. Leave empty for a user who only logs in with single sign-on.'), ssoRow,
+  req2fa, twoRow,
   admin, orgsOn && h('p', { class: 'hint' }, 'Administrators manage the whole server and every organization. The groups and permissions below are in organization 1; Members sets them in the others.'),
   groupBox.el, ...perms.els,
   buttons(cancel(() => d), h('button', { class: 'primary' }, 'Save'))));
@@ -202,6 +212,8 @@ export async function loginSection(fill) {
   const groupMap = h('textarea', { rows: 3, spellcheck: false, placeholder: 'unidash-admins = ops\n7f3c…-…-… = family',
     value: Object.entries(s.groupMap || {}).map(([k, v]) => `${k} = ${v}`).join('\n') });
   const list = v => v.split(/[\s,]+/).filter(Boolean);
+  const req2fa = h('select', {}, [['', 'Nobody'], ['admins', 'Administrators'], ['all', 'Everyone']].map(([v, t]) => h('option', { value: v, selected: (s.require2fa || '') === v }, t)));
+  const grace = h('input', { type: 'number', min: 0, max: 365, value: s.grace2faDays || 0 });
   return h('section', {}, h('h3', {}, 'Login'),
     h('form', {
       'data-setting': 'login',
@@ -212,6 +224,7 @@ export async function loginSection(fill) {
         if (ask && !confirm(ask)) return;
         const body = {
           disabled: off.checked, autoLogin: auto.checked, adminPasswordsOnly: on(adminPw), createUsers: on(create), publicUrl: publicUrl.value.trim(),
+          require2fa: req2fa.value, grace2faDays: +grace.value || 0,
           oidc: { enabled: on(sso), issuer: issuer.value.trim(), clientId: clientId.value.trim(), clientSecret: secret.value, scopes: scopes.value.trim(),
             userClaim: userClaim.value.trim(), groupsClaim: groupsClaim.value.trim(), label: label.value.trim() },
           proxy: { header: header.value.trim(), groupsHeader: groupsHeader.value.trim(), trusted: list(trusted.value) },
@@ -230,6 +243,10 @@ export async function loginSection(fill) {
     h('p', { class: 'warn' }, 'For local setups only. Such a device stays logged in until it is removed under Signed-in devices, ' +
       "and anyone using it has that user's access."),
     field('Public address', publicUrl, 'The address people open UniDash at. Empty: taken from each request (or from a trusted proxy).'),
+    h('fieldset', {}, h('legend', {}, 'Two-factor login'),
+      h('p', { class: 'hint' }, 'A code from an authenticator app after the password. Anyone can turn it on under Your account; here you can require it. Single sign-on and a logging-in proxy leave it to their provider; API tokens are unaffected.'),
+      field('Required of', req2fa, 'Those without it set it up at their next login. Organizations can require it of their own members too.'),
+      field('Days they may put it off', grace, 'From their first login after it’s required. 0: they must set it up at once.')),
     h('fieldset', {}, h('legend', {}, 'Single sign-on'),
       sso,
       h('p', { class: 'hint' }, 'Register UniDash at your provider (Authentik, Keycloak, Google, Microsoft Entra…) as a web app with this redirect URI: ',

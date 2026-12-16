@@ -354,7 +354,7 @@ func (s *Server) getQueryTail(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.ctx.Done():
+		case <-s.ending():
 			return
 		case <-ping.C:
 			ls.mu.Lock()

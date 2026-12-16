@@ -1,0 +1,65 @@
+[
+  {
+    "name": "custom: a template's params fill its texts, a param alone keeps its value, defaults fill the rest, templates nest, a use's when goes on what it becomes",
+    "elements": {
+      "stat-tile": {
+        "params": { "label": null, "value": null, "sub": "", "warn": 80 },
+        "layout": [{ "element": "col", "items": [
+          { "element": "stat", "label": "{param.label}", "value": "{param.value}", "sub": "{param.sub}", "unit": "%" },
+          { "element": "bar", "value": "{param.value}", "warn": "{param.warn}", "detail": "{param.label} at {{param.value}|0}%" }
+        ] }]
+      },
+      "tile-pair": {
+        "params": { "first": null, "second": null },
+        "layout": [
+          { "element": "stat-tile", "label": "{param.first}", "value": "{param.first}" },
+          { "element": "stat-tile", "label": "{param.second}", "value": "{param.second}", "sub": "of {opt.host}" }
+        ]
+      }
+    },
+    "layout": [
+      { "element": "stat-tile", "label": "CPU", "value": "cpu", "sub": "load {load}", "warn": 70 },
+      { "element": "stat-tile", "label": "GPU", "value": "gpu", "when": "gpu" },
+      { "element": "tile-pair", "first": "cpu", "second": "mem", "when": "mem" }
+    ],
+    "options": [{ "key": "host", "type": "text", "default": "desk" }],
+    "data": { "msgs": [{ "cpu": 42.4, "mem": 61, "load": 1.5 }] },
+    "expect": [
+      { "element": "col", "items": [
+        { "element": "stat", "label": "CPU", "value": 42.4, "sub": "load 1.5", "unit": "%" },
+        { "element": "bar", "value": 42.4, "detail": "CPU at 42%" }
+      ] },
+      { "element": "col", "items": [
+        { "element": "col", "items": [
+          { "element": "stat", "label": "cpu", "value": 42.4, "sub": "" },
+          { "element": "bar", "value": 42.4, "detail": "cpu at 42%" }
+        ] },
+        { "element": "col", "items": [
+          { "element": "stat", "label": "mem", "value": 61, "sub": "of desk" },
+          { "element": "bar", "value": 61, "detail": "mem at 61%" }
+        ] }
+      ] }
+    ]
+  },
+  {
+    "name": "custom: a script element is its fallback in reports, built as any elements are; without one it has none; its when hides it",
+    "elements": {
+      "core-grid": {
+        "script": true,
+        "params": { "cores": "{coreUse}", "title": "Cores" },
+        "fallback": [{ "element": "columns", "value": "coreUse", "label": "{param.title}" }]
+      },
+      "spark-ring": { "script": true, "params": { "value": null } }
+    },
+    "layout": [
+      { "element": "core-grid", "title": "CPU cores" },
+      { "element": "spark-ring", "value": "{cpu}" },
+      { "element": "spark-ring", "value": "{gpu}", "when": "gpu" }
+    ],
+    "data": { "msgs": [{ "cpu": 12, "coreUse": [10, 20, 30] }] },
+    "expect": [
+      { "element": "script", "items": [{ "element": "columns", "label": "CPU cores", "value": [10, 20, 30] }] },
+      { "element": "script", "items": [] }
+    ]
+  }
+]

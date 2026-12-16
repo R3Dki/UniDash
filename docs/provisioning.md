@@ -223,6 +223,9 @@ A user has the fields of *Server settings → Users*. Their permissions are thos
   `actions`, `dashboards` and `groups` (of that organization).
 - `limits`: their own [limits](organizations.md#limits): `linesPerSec`, `bytesPerSec`, `queries`, `queriesPerMin`,
   `queryRange` and `dashboards`.
+- `require2fa`: they must use [two-factor login](security.md#14-two-factor-login-built); without it set up, their
+  next login sets it up. Its secret is never in a file: each user sets it up with their own phone, and it stays when
+  the file changes.
 - `editable`: see [Read-only in the UI](#read-only-in-the-ui).
 
 ```json
@@ -234,8 +237,8 @@ A user has the fields of *Server settings → Users*. Their permissions are thos
 ]
 ```
 
-What users set for themselves stays when their file changes: their stars, their home dashboard and the organization
-they last switched to. A new password logs them out everywhere, as in the UI; the same one doesn't, and isn't hashed
+What users set for themselves stays when their file changes: their stars, their home dashboard, the organization
+they last switched to and their two-factor login. A new password logs them out everywhere, as in the UI; the same one doesn't, and isn't hashed
 again (hashing is slow on purpose, so for hundreds of users `passwordHash` reads faster at start). Single sign-on and
 the proxy don't change a provisioned user's groups: the file has them.
 

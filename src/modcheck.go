@@ -96,6 +96,8 @@ func checkModule(dir string, author bool) (*Module, []issue) {
 	}
 	_, err = os.Stat(filepath.Join(dir, "widget.js"))
 	m.Widget = err == nil
+	_, err = os.Stat(filepath.Join(dir, "elements.js"))
+	m.ElementsJS = err == nil
 	if author && orig.API <= manifestAPI {
 		out = append(out, authorIssues(m, &orig, b)...)
 	}
@@ -128,6 +130,15 @@ func authorIssues(m *Module, orig *Manifest, raw []byte) (out []issue) {
 	unknownKeys(raw, reflect.TypeOf(Manifest{}), "", func(key string) {
 		add(orig.API == 0, "module.json", key, "isn't a key module.json has: a typo?")
 	})
+	var defs struct {
+		Elements map[string]json.RawMessage `json:"elements"`
+	}
+	json.Unmarshal(raw, &defs)
+	for _, name := range slices.Sorted(maps.Keys(defs.Elements)) {
+		unknownKeys(defs.Elements[name], reflect.TypeOf(ElementDef{}), "elements."+name+".", func(key string) {
+			add(false, "module.json", key, "isn't a key a custom element has: a typo?")
+		})
+	}
 	if orig.Version == "" {
 		add(true, "module.json", "version", "give it a version, and raise it with every change: installs and roll-outs compare them")
 	}
@@ -171,6 +182,7 @@ func authorIssues(m *Module, orig *Manifest, raw []byte) (out []issue) {
 		}
 	}
 	widgetIssues(m, add)
+	elementsIssues(m, raw, add)
 	runIssues(m, add)
 	for _, p := range m.missing() {
 		add(true, "module.json", "requires", "%s isn't on this machine's PATH: here the module would be blocked", p)
@@ -184,7 +196,7 @@ func authorIssues(m *Module, orig *Manifest, raw []byte) (out []issue) {
 }
 
 // loadedKeys are Manifest fields UniDash sets when loading a module, not keys of module.json.
-var loadedKeys = map[string]bool{"widget": true, "blocked": true}
+var loadedKeys = map[string]bool{"widget": true, "elementsJS": true, "blocked": true}
 
 // unknownKeys calls bad with the path of every key of the JSON object raw that t, a struct, doesn't have, also in
 // the objects and lists of objects its fields hold.
@@ -273,7 +285,7 @@ func init() {
 		rightUnit states marks annotations buckets pointColor start end from to schedule at lat lon key name icon trend
 		steps values gap style action args confirm options placeholder arg kind small where feed nodes links positions view
 		node link nodeStats linkStats nodeFields linkFields flow edit layout group form remove copy buttons level search limit icicle
-		layer particles`) {
+		layer particles region area credit creditLink params`) {
 		layoutOptions[k] = true
 	}
 }
@@ -351,9 +363,9 @@ func layoutRefs(el map[string]any, report func(path, rows string, hist bool)) {
 			fn(s, "", false)
 		}
 	}
-	if v := optS(el, "value"); v != "" && (name != "flame" || rows == "") {
+	if v := optS(el, "value"); v != "" && (name != "flame" && name != "worldMap" || rows == "") {
 		fn(v, "", historyElems[name])
-	} else if v != "" { // a flame graph of rows reads its tree, and what its where compares, in a row
+	} else if v != "" { // a flame graph or world map of rows reads its tree or values, and what its where compares, in a row
 		fn(v, in, false)
 		w, _ := el["where"].(map[string]any)
 		for _, p := range slices.Sorted(maps.Keys(w)) {
@@ -602,6 +614,51 @@ func widgetIssues(m *Module, add func(warn bool, file, key, format string, a ...
 	}
 	for _, mm := range localImportRe.FindAllStringSubmatch(src, -1) {
 		add(false, "widget.js", "", "imports %s, but only widget.js is served: put it in widget.js", mm[1])
+	}
+}
+
+// elementsIssues checks the custom elements against elements.js (docs/modules.md, Custom elements): it exports a
+// default object holding each script element by its name, only elements.js itself is served, and each element is
+// used by a layout.
+func elementsIssues(m *Module, raw []byte, add func(warn bool, file, key, format string, a ...any)) {
+	var used struct {
+		Layout   any `json:"layout"`
+		Report   any `json:"report"`
+		Widgets  any `json:"widgets"`
+		Elements any `json:"elements"`
+	}
+	json.Unmarshal(raw, &used)
+	uses, _ := json.Marshal(used)
+	scripts := 0
+	for _, name := range slices.Sorted(maps.Keys(m.Elements)) {
+		if d := m.Elements[name]; d != nil && d.Script {
+			scripts++
+		}
+		if !bytes.Contains(uses, []byte(`"element":"`+name+`"`)) {
+			add(true, "module.json", "elements."+name, "no layout uses it")
+		}
+	}
+	b, err := os.ReadFile(filepath.Join(m.Dir, "elements.js"))
+	switch {
+	case err != nil && scripts > 0:
+		add(false, "module.json", "elements", "its script elements need elements.js, which draws them on dashboards")
+		return
+	case err != nil:
+		return
+	case scripts == 0:
+		add(true, "elements.js", "", "the module has no script elements (\"script\": true in elements): it's never used")
+	}
+	src := string(b)
+	if !exportDefaultRe.MatchString(src) {
+		add(false, "elements.js", "", "export default an object with each script element by its name: export default { 'temp-dial': { render(params, ctx) { … } } }")
+	}
+	for _, name := range slices.Sorted(maps.Keys(m.Elements)) {
+		if d := m.Elements[name]; d != nil && d.Script && !strings.Contains(src, `'`+name+`'`) && !strings.Contains(src, `"`+name+`"`) {
+			add(true, "elements.js", "", "doesn't name %s: dashboards draw it from export default { '%s': { render } }", name, name)
+		}
+	}
+	for _, mm := range localImportRe.FindAllStringSubmatch(src, -1) {
+		add(false, "elements.js", "", "imports %s, but only elements.js is served: put it in elements.js", mm[1])
 	}
 }
 

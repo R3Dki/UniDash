@@ -44,6 +44,9 @@ which is how Grafana and log shippers send one. `GET /api/me` says who a request
 
 **Sessions** are the web app's: `POST /api/login` with `{"user", "password"}` sets a `session` cookie. A script can
 log in that way too, but a token is better: it can be scoped, revoked on its own and it never holds a password.
+With two-factor login on, the password's answer is `200` with `{"step": "code", "ticket"}` instead of a cookie: send
+`{"ticket", "code"}` to `POST /api/login` again (see [Security](security.md#14-two-factor-login-built)). API tokens are
+unaffected by two-factor login: a token is already a second thing you have, made by someone who logged in.
 Behind a trusted reverse proxy that logs people in, the proxy's header works as in the web app.
 
 Other credentials aren't API tokens: an agent's token (its connection, and the feeds its modules read), a server
@@ -90,6 +93,8 @@ A token can do anything its user can in the web app, with these exceptions, each
 - **Changing one's own password** (`POST /api/password`) answers `403` to a token: a program mustn't take over the
   login of the person it acts for, and it would log them out everywhere. An admin sets another user's password with
   `PUT /api/users/{name}`, as in the web app.
+- **Two-factor login** (`POST /api/me/2fa/…`) answers `403` to a token: setting it up, turning it off and new
+  recovery codes are the person's own. Reading its status works.
 - **Switching organization** (`POST /api/me/org`) answers `400` to a token, which acts in the organization it was
   made in. Make a token in each organization you script.
 - **A token can't outlast itself**: one made with a token expires no later than the token that made it, and a read
@@ -97,8 +102,9 @@ A token can do anything its user can in the web app, with these exceptions, each
 - **Approving modules and trusting publishers** is root's, on each machine, in its local policy (`sudo unidash
   policy …`, `sudo unidash module install`): it decides what runs there, so neither the web app nor the API can
   change it ([security](security.md#2-local-policy-built)). The API installs modules from catalogs
-  (`POST /api/catalogs/{name}/modules/{id}/install`) and rolls them out to agents (`/api/fleet/rollouts`); each
-  machine's policy still decides whether they run.
+  (`POST /api/catalogs/{name}/modules/{id}/install`), uninstalls them (`DELETE /api/modules/{id}`) and rolls them
+  out to agents or off them (`/api/fleet/rollouts`); each machine's policy still decides whether they run, and a
+  module root installed on a machine stays until root removes it.
 - **What the server starts with** (`unidash serve` flags, `unidash passwd` when nobody can log in) is set on its
   machine.
 
@@ -169,7 +175,8 @@ Every endpoint by area, with who may call it. The parameters, bodies and answers
 
 ### Server
 
-Health: `GET /ready` answers `ready` with no login, for load balancers and monitors.
+Health: `GET /ready` answers `ready` with no login, for load balancers and monitors; each instance of a cluster answers
+for itself, and one that's [draining](cluster.md#draining) answers 503.
 
 | | | Who |
 |---|---|---|
@@ -189,6 +196,11 @@ ud /api/info
 | `POST /api/logout` | Log out | no login |
 | `GET /api/me` | Who is logged in | no login |
 | `POST /api/password` | Change your own password | logged in |
+| `GET /api/me/2fa` | Your two-factor login | logged in |
+| `POST /api/me/2fa/setup` | Start setting up two-factor login | logged in, not a token |
+| `POST /api/me/2fa/confirm` | Turn on two-factor login | logged in, not a token |
+| `POST /api/me/2fa/off` | Turn off two-factor login | logged in, not a token |
+| `POST /api/me/2fa/recovery` | New recovery codes | logged in, not a token |
 
 ```sh
 ud /api/me
@@ -196,7 +208,7 @@ ud /api/me
 
 ### Users and access
 
-`PUT /api/users/{name}` replaces the whole user: `GET /api/users` first and send every field back. Only the password and the groups may be left out, and then stay as they are.
+`PUT /api/users/{name}` replaces the whole user: `GET /api/users` first and send every field back. Only the password, the groups and `require2fa` may be left out, and then stay as they are.
 
 | | | Who |
 |---|---|---|
@@ -214,6 +226,7 @@ ud /api/me
 | `GET /api/users/{name}/limits` | Get a user's limits and usage | server admin |
 | `PUT /api/users/{name}/limits` | Set a user's limits | server admin |
 | `PUT /api/users/{name}/sso` | Link or unlink single sign-on | server admin |
+| `DELETE /api/users/{name}/2fa` | Reset a user's two-factor login | server admin |
 
 ```sh
 ud /api/users
@@ -421,11 +434,17 @@ See [catalogs and the fleet](catalog.md). Approving modules stays with root on e
 | `POST /api/catalogs/{name}/modules/{id}/install` | Install a module from a catalog | server admin |
 | `POST /api/catalogs/{name}/pull` | Pull a catalog now | server admin |
 | `GET /api/modules` | List installed modules | admin |
+| `DELETE /api/modules/{id}` | Uninstall a module installed from a catalog | server admin |
+
+`DELETE /api/modules/{id}` answers 409, naming them, while the server's sources use the module, agents run it or
+other modules depend on it; `?remove=1` removes those sources too and starts a roll-out that uninstalls it from those
+agents. It never removes what root installed on a machine: if that's all there is, 409 says so.
 
 ```sh
 ud /api/modules
 ud /api/catalogs/main/pull -X POST
 ud /api/catalogs/main/modules/docker/install -X POST
+ud '/api/modules/docker?remove=1' -X DELETE
 ```
 
 ### Fleet
@@ -441,6 +460,7 @@ ud /api/catalogs/main/modules/docker/install -X POST
 ```sh
 ud /api/fleet
 ud /api/fleet/rollouts --json '{"kind": "module", "module": "docker", "tag": "servers", "first": 1, "percent": 50}'
+ud /api/fleet/rollouts --json '{"kind": "uninstall", "module": "docker", "all": true}'   # take it off them again
 ```
 
 ### Settings
@@ -470,18 +490,36 @@ ud /api/rules
 | `PUT /api/backups/settings` | Change backup settings | server admin |
 | `DELETE /api/backups/{name}` | Delete a backup | server admin |
 | `POST /api/backups/{name}/restore` | Restore a backup | server admin |
+| `GET /api/backups/{name}/download` | Download a backup | server admin, full-scope token |
+| `POST /api/backups/upload` | Upload a backup | server admin |
+| `PUT /api/backups/encryption` | Set backup encryption | server admin |
+| `GET /api/backups/offsite` | List off-site backups | server admin |
+| `PUT /api/backups/offsite` | Set off-site copies | server admin |
+| `POST /api/backups/offsite/test` | Test off-site settings | server admin |
+| `POST /api/backups/offsite/{file}/import` | Copy an off-site backup here | server admin |
 
 ```sh
 ud /api/backups
 ud /api/backups -X POST
 ud /api/backups/20261216-031500-auto/restore --json '{"settings": false}'
 ud /api/backups/20261101-031500-auto -X DELETE
+ud /api/backups/20261216-031500-auto/download -o unidash-backup.tar.gz
+ud /api/backups/upload --data-binary @unidash-backup.tar.gz -H 'Content-Type: application/octet-stream'
+ud /api/backups/upload --data-binary @unidash-backup.tar.gz.enc -H @passphrase.hdr  # a file with "X-Backup-Passphrase: …", kept off the command line
+ud /api/backups/offsite/20261216-031500-auto.tar.gz.enc/import -X POST
 ```
+
+A download is one file, streamed: a tar.gz of the backup, or with encryption on, that file encrypted
+(`….tar.gz.enc`). It holds the server's secrets, so a read-only token can't download, and every download is
+audited. An upload or a copy from the bucket becomes a new backup (`…-uploaded`, `…-offsite`) once all of it was
+checked; restore it as any other. Plain files are always taken; an encrypted one opens with the saved passphrase or
+the one in `X-Backup-Passphrase` (or `passphrase` in the import's JSON). A wrong one is a 400 and nothing is kept.
 
 ### Cluster
 
 | | | Who |
 |---|---|---|
+| `POST /api/cluster/drain` | Drain an instance (`?name=`, this one by default): it hands its work over and stops ([Draining](cluster.md#draining)) | server admin |
 | `POST /api/cluster/key` | Make a new cluster key | server admin |
 | `PUT /api/cluster/settings` | Set cluster settings | server admin |
 | `GET /api/cluster/status` | Get cluster status | server admin |
@@ -710,6 +748,25 @@ See [the assistant](assistant.md).
 | `POST /api/assistant/proposals/{id}` | Approve or reject a proposal | logged in |
 | `GET /api/assistant/settings` | Get assistant settings | server admin |
 | `PUT /api/assistant/settings` | Set assistant settings | server admin |
+
+### IP places
+
+Where IP addresses are, from [DB-IP](https://db-ip.com)'s free IP to City Lite database (CC BY 4.0), once a server
+admin turned it on (*Settings → IP places*: it downloads about 130 MB, and the new version each month). Private and
+reserved addresses answer `{"local": true}` whether it's on or not; others `{"country", "countryName", "region",
+"city", "lat", "lon", "known": true}`, or `"known": false` when the database doesn't have them. Maps that use it show
+the `credit` line the answer gives, *IP geolocation by DB-IP*, linked to `link`.
+
+| | | Who |
+|---|---|---|
+| `GET /api/places` | Look up where IP addresses are (`?ip=…&ip=…`, up to 256) | logged in, server sources, agents' modules |
+| `POST /api/places` | Look up where many IP addresses are (`{"ips": […]}`, up to 10,000) | logged in, server sources, agents' modules |
+| `GET /api/places/settings` | Get IP places settings | server admin |
+| `PUT /api/places/settings` | Change IP places settings (`{"enabled": true}`) | server admin |
+
+```sh
+ud '/api/places?ip=8.8.8.8&ip=192.168.1.10'
+```
 
 ```sh
 ud /api/assistant/chat -N --json '{"message": "Why did nas go offline last night?"}'

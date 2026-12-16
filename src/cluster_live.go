@@ -629,7 +629,7 @@ func (s *Server) clusterStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.ctx.Done():
+		case <-s.ending(): // draining (drain.go): it left, so the other doesn't follow it again
 			return
 		case <-ps.done:
 			return

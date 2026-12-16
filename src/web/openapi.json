@@ -116,6 +116,10 @@
    "name": "Assistant"
   },
   {
+   "name": "IP places",
+   "description": "Where IP addresses are, from DB-IP's free database, when a server admin turned it on (places.go)."
+  },
+  {
    "name": "Annotations"
   },
   {
@@ -2600,6 +2604,53 @@
             },
             "limit": {
              "type": "integer"
+            },
+            "offsite": {
+             "type": "object",
+             "properties": {
+              "enabled": {
+               "type": "boolean"
+              },
+              "endpoint": {
+               "type": "string",
+               "description": "like https://s3.eu-west-1.amazonaws.com"
+              },
+              "region": {
+               "type": "string"
+              },
+              "bucket": {
+               "type": "string"
+              },
+              "prefix": {
+               "type": "string",
+               "description": "\"\" or folders ending in /"
+              },
+              "pathStyle": {
+               "type": "boolean"
+              },
+              "limit": {
+               "type": "integer",
+               "description": "most copies kept in the bucket; 0 = no limit"
+              },
+              "maxAge": {
+               "type": "integer",
+               "description": "seconds a copy is kept; 0 = forever"
+              },
+              "hasKeys": {
+               "type": "boolean"
+              }
+             }
+            },
+            "encryption": {
+             "type": "object",
+             "properties": {
+              "enabled": {
+               "type": "boolean"
+              },
+              "hasPassphrase": {
+               "type": "boolean"
+              }
+             }
             }
            }
           },
@@ -3029,6 +3080,10 @@
                 },
                 "sync": {
                  "type": "string"
+                },
+                "removable": {
+                 "type": "boolean",
+                 "description": "a catalog's copy is installed here, which DELETE /api/modules/{id} takes away"
                 }
                }
               }
@@ -4857,7 +4912,7 @@
      "Cluster"
     ],
     "summary": "Get cluster status",
-    "description": "The cluster's members, ring shares, leases, recent old-key signers and settings. Only in cluster mode (404 otherwise).\n\n**Permission:** A server admin. **Token scope:** read.",
+    "description": "The cluster's members, ring shares, leases, floating address, recent old-key signers and settings. Only in cluster mode (404 otherwise).\n\n**Permission:** A server admin. **Token scope:** read.",
     "x-permission": "serverAdmin",
     "x-token-scope": "read",
     "responses": {
@@ -4961,6 +5016,38 @@
             "folderMax": {
              "type": "integer",
              "description": "bytes of a source folder copied; 0 = 64 MB"
+            }
+           }
+          },
+          "vip": {
+           "type": "object",
+           "description": "the floating address (serve -vip), when an instance of the cluster has one",
+           "properties": {
+            "address": {
+             "type": "string"
+            },
+            "holder": {
+             "type": "string",
+             "description": "the instance it's on; missing while on none"
+            },
+            "on": {
+             "type": "string",
+             "description": "the holder's network interface"
+            },
+            "since": {
+             "type": "integer",
+             "description": "unix seconds"
+            },
+            "standing": {
+             "type": "array",
+             "items": {
+              "type": "string"
+             },
+             "description": "the live instances standing for it, lowest name (the first choice) first"
+            },
+            "error": {
+             "type": "string",
+             "description": "this instance's vip-helper's last error"
             }
            }
           }
@@ -9764,7 +9851,8 @@
               "type": "string",
               "enum": [
                "module",
-               "agent"
+               "agent",
+               "uninstall"
               ]
              },
              "module": {
@@ -9963,7 +10051,7 @@
      "Fleet"
     ],
     "summary": "Start a roll-out",
-    "description": "Rolls the server's copy of a module, or its agent release, out to agents picked by name, tag or all. With first or percent, that many go first and the rest once they're healthy.\n\n**Permission:** A server admin. **Token scope:** full.",
+    "description": "Rolls the server's copy of a module, or its agent release, out to agents picked by name, tag or all; kind uninstall takes a module's installed copy off them instead (not root's, and it can't be rolled back). With first or percent, that many go first and the rest once they're healthy.\n\n**Permission:** A server admin. **Token scope:** full.",
     "x-permission": "serverAdmin",
     "x-token-scope": "full",
     "requestBody": {
@@ -9978,7 +10066,8 @@
           "type": "string",
           "enum": [
            "module",
-           "agent"
+           "agent",
+           "uninstall"
           ]
          },
          "module": {
@@ -10027,7 +10116,8 @@
            "type": "string",
            "enum": [
             "module",
-            "agent"
+            "agent",
+            "uninstall"
            ]
           },
           "module": {
@@ -12582,13 +12672,13 @@
      "Session"
     ],
     "summary": "Log in with a password",
-    "description": "Checks the user name and password and sets the session cookie. Wrong tries are slowed down per name and address. With remember (and automatic login allowed) the session never expires, else it lasts 7 days.\n\n**Permission:** No login.",
+    "description": "Checks the user name and password and sets the session cookie. Wrong tries are slowed down per name and address. With remember (and automatic login allowed) the session never expires, else it lasts 7 days.\n\nWith two-factor login on for the user, or required and not set up yet, a right password answers 200 with a step instead of a session: `{\"step\":\"code\",\"ticket\"}`, or `{\"step\":\"setup\",\"ticket\",\"secret\",\"uri\",\"qr\",\"skipUntil\"}` (qr is an SVG; skipUntil, unix seconds, only while it may be put off). Send the ticket back to this endpoint with a code (or a recovery code), or for a setup its first code (the answer is 200 with the recovery codes), or skip; trust sets a cookie that skips the code on this device for 30 days. Tickets last 5 minutes. Codes count as tries like passwords. A device trusted before answers 204 at once.\n\n**Permission:** No login.",
     "x-permission": "public",
     "x-token-scope": "full",
     "security": [],
     "requestBody": {
      "required": true,
-     "description": "credentials",
+     "description": "credentials, or a ticket and a code",
      "content": {
       "application/json": {
        "schema": {
@@ -12602,12 +12692,24 @@
          },
          "remember": {
           "type": "boolean"
+         },
+         "ticket": {
+          "type": "string",
+          "description": "the second step: the first step's ticket"
+         },
+         "code": {
+          "type": "string",
+          "description": "6 digits from the app, or a recovery code"
+         },
+         "trust": {
+          "type": "boolean",
+          "description": "trust this device for 30 days"
+         },
+         "skip": {
+          "type": "boolean",
+          "description": "put a required setup off, while that's allowed"
          }
-        },
-        "required": [
-         "user",
-         "password"
-        ]
+        }
        }
       }
      }
@@ -12627,7 +12729,7 @@
       }
      },
      "401": {
-      "description": "wrong user name or password",
+      "description": "wrong user name or password; a wrong code; or the ticket expired",
       "content": {
        "text/plain": {
         "schema": {
@@ -12652,6 +12754,47 @@
        "text/plain": {
         "schema": {
          "type": "string"
+        }
+       }
+      }
+     },
+     "200": {
+      "description": "the password is right, and a two-factor step follows; or a setup step finished (recovery codes, and the session cookie)",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "step": {
+           "type": "string",
+           "enum": [
+            "code",
+            "setup"
+           ]
+          },
+          "ticket": {
+           "type": "string"
+          },
+          "secret": {
+           "type": "string"
+          },
+          "uri": {
+           "type": "string"
+          },
+          "qr": {
+           "type": "string"
+          },
+          "skipUntil": {
+           "type": "integer"
+          },
+          "recovery": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           },
+           "description": "ten recovery codes, shown this once"
+          }
+         }
         }
        }
       }
@@ -12849,6 +12992,21 @@
          },
          "createUsers": {
           "type": "boolean"
+         },
+         "require2fa": {
+          "type": "string",
+          "enum": [
+           "",
+           "admins",
+           "all"
+          ],
+          "description": "who must use two-factor login with a password"
+         },
+         "grace2faDays": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 365,
+          "description": "days they may put setting it up off, from their first login after it's required"
          }
         }
        }
@@ -13620,6 +13778,393 @@
     }
    }
   },
+  "/api/me/2fa": {
+   "get": {
+    "operationId": "get_me_2fa",
+    "tags": [
+     "Session"
+    ],
+    "summary": "Your two-factor login",
+    "description": "Whether it's on, since when, how many recovery codes are left, whether it's required of you, and whether you have a password (single sign-on users' provider handles it). The secret is never sent.\n\n**Permission:** Any logged-in user (session or API token). **Token scope:** full.",
+    "x-permission": "login",
+    "x-token-scope": "full",
+    "responses": {
+     "200": {
+      "description": "status",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "enabled": {
+           "type": "boolean"
+          },
+          "since": {
+           "type": "integer"
+          },
+          "recoveryLeft": {
+           "type": "integer"
+          },
+          "required": {
+           "type": "boolean"
+          },
+          "password": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "login required",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/me/2fa/setup": {
+   "post": {
+    "operationId": "post_me_2fa_setup",
+    "tags": [
+     "Session"
+    ],
+    "summary": "Start setting up two-factor login",
+    "description": "Makes a new secret for an authenticator app, which POST /api/me/2fa/confirm turns on with its first code. Only for a user with a password, from the web app.\n\n**Permission:** Any logged-in user, from a web-app login (an API token gets 403). **Token scope:** full.",
+    "x-permission": "login",
+    "x-token-scope": "full",
+    "responses": {
+     "200": {
+      "description": "the secret, its otpauth:// link, and that as a QR code (SVG)",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "secret": {
+           "type": "string"
+          },
+          "uri": {
+           "type": "string"
+          },
+          "qr": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "it's on already, or the user has no password",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "login required",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "sent with an API token or key",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "429": {
+      "description": "too many failed tries; Retry-After says when",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/me/2fa/confirm": {
+   "post": {
+    "operationId": "post_me_2fa_confirm",
+    "tags": [
+     "Session"
+    ],
+    "summary": "Turn on two-factor login",
+    "description": "Checks the new secret's first code and turns it on. The answer has ten recovery codes, shown this once.\n\n**Permission:** Any logged-in user, from a web-app login (an API token gets 403). **Token scope:** full.",
+    "x-permission": "login",
+    "x-token-scope": "full",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "code"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "on",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "recovery": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           },
+           "description": "ten recovery codes, shown this once"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "bad JSON, a wrong code, or no setup started",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "login required",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "sent with an API token or key",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "429": {
+      "description": "too many failed tries; Retry-After says when",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/me/2fa/off": {
+   "post": {
+    "operationId": "post_me_2fa_off",
+    "tags": [
+     "Session"
+    ],
+    "summary": "Turn off two-factor login",
+    "description": "Turns it off with the password and a code (or a recovery code). Not while it's required of the user.\n\n**Permission:** Any logged-in user, from a web-app login (an API token gets 403). **Token scope:** full.",
+    "x-permission": "login",
+    "x-token-scope": "full",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "password": {
+          "type": "string"
+         },
+         "code": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "password",
+         "code"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "204": {
+      "description": "off"
+     },
+     "400": {
+      "description": "bad JSON, a wrong password or code, or it's required",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "login required",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "sent with an API token or key",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "429": {
+      "description": "too many failed tries; Retry-After says when",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/me/2fa/recovery": {
+   "post": {
+    "operationId": "post_me_2fa_recovery",
+    "tags": [
+     "Session"
+    ],
+    "summary": "New recovery codes",
+    "description": "Replaces the recovery codes with ten new ones, with a code (or a recovery code). The old ones stop working.\n\n**Permission:** Any logged-in user, from a web-app login (an API token gets 403). **Token scope:** full.",
+    "x-permission": "login",
+    "x-token-scope": "full",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "code": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "code"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "the new codes",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "recovery": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           },
+           "description": "ten recovery codes, shown this once"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "bad JSON, a wrong code, or it isn't on",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "login required",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "sent with an API token or key",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "429": {
+      "description": "too many failed tries; Retry-After says when",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
   "/api/me/invites": {
    "get": {
     "operationId": "get_me_invites",
@@ -14222,6 +14767,110 @@
      },
      "403": {
       "$ref": "#/components/responses/Forbidden"
+     }
+    }
+   }
+  },
+  "/api/modules/{id}": {
+   "delete": {
+    "operationId": "delete_modules_id",
+    "tags": [
+     "Modules and catalogs"
+    ],
+    "summary": "Uninstall a module installed from a catalog",
+    "description": "Takes the catalog's copy off the server, and off every instance of a cluster. What root put on the machine (`sudo unidash module install`, its local policy) stays: if that's all there is, 409 says only root can remove it; if root's copy is there too, it runs again. While the server's sources use the module, agents run it or other modules depend on it, 409 names them; with `remove=1` those sources are removed too and an `uninstall` roll-out takes it off those agents (modules that depend on it never go with it).\n\n**Permission:** A server admin. **Token scope:** full.",
+    "x-permission": "serverAdmin",
+    "x-token-scope": "full",
+    "parameters": [
+     {
+      "name": "id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "module id"
+     },
+     {
+      "name": "remove",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "1: also remove the server's sources that use it, and uninstall it from the agents that run it"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "uninstalled",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "sources": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           },
+           "description": "the server's sources removed with it"
+          },
+          "rollout": {
+           "type": "string",
+           "description": "the roll-out uninstalling it from agents; empty for none"
+          },
+          "rootCopy": {
+           "type": "boolean",
+           "description": "root's copy is on the machine and runs again"
+          },
+          "restarting": {
+           "type": "boolean"
+          },
+          "why": {
+           "type": "string",
+           "description": "why the server restarts, if it does"
+          }
+         }
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/Forbidden"
+     },
+     "404": {
+      "description": "it isn't installed from a catalog here",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "root installed it, or sources, agents or modules use it (the text says which), or a roll-out of it is still going",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "500": {
+      "description": "removing the files failed",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
      }
     }
    }
@@ -17295,6 +17944,15 @@
            }
           },
           "description": "Limits; 0 or left out is no limit. retention and queryRange are seconds."
+         },
+         "require2fa": {
+          "type": "string",
+          "enum": [
+           "",
+           "admins",
+           "all"
+          ],
+          "description": "its members or its admins must use two-factor login"
          }
         },
         "required": [
@@ -25051,6 +25709,10 @@
           "items": {
            "type": "string"
           }
+         },
+         "require2fa": {
+          "type": "boolean",
+          "description": "must use two-factor login; left out keeps it"
          }
         }
        }
@@ -25413,6 +26075,50 @@
         }
        }
       }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/Forbidden"
+     },
+     "404": {
+      "description": "no such user",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/users/{name}/2fa": {
+   "delete": {
+    "operationId": "delete_users_name_2fa",
+    "tags": [
+     "Users and access"
+    ],
+    "summary": "Reset a user's two-factor login",
+    "description": "Turns it off, for a lost phone; it's recorded in the audit log. They set it up again, at their next login if it's required.\n\n**Permission:** A server admin. **Token scope:** full.",
+    "x-permission": "serverAdmin",
+    "x-token-scope": "full",
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "user name"
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "done"
      },
      "401": {
       "$ref": "#/components/responses/Unauthorized"
@@ -26952,6 +27658,909 @@
         }
        }
       }
+     }
+    }
+   }
+  },
+  "/api/backups/{name}/download": {
+   "get": {
+    "operationId": "get_backups_name_download",
+    "tags": [
+     "Backups"
+    ],
+    "summary": "Download a backup",
+    "description": "Streams the backup as one file: a tar.gz, or with backup encryption on, that tar.gz encrypted with the passphrase (AES-256-GCM, key from PBKDF2-SHA256), named …tar.gz.enc. Audited. A read-only token gets 403: a backup holds the server's secrets.\n\n**Permission:** A server admin. **Token scope:** full.",
+    "x-permission": "serverAdmin",
+    "x-token-scope": "full",
+    "parameters": [
+     {
+      "name": "name",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "the backup's name, as GET /api/backups lists it"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "the file",
+      "content": {
+       "application/octet-stream": {
+        "schema": {
+         "type": "string",
+         "format": "binary"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/Forbidden"
+     },
+     "404": {
+      "description": "no such backup",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/backups/upload": {
+   "post": {
+    "operationId": "post_backups_upload",
+    "tags": [
+     "Backups"
+    ],
+    "summary": "Upload a backup",
+    "description": "Takes a file from GET /api/backups/{name}/download as the raw body and adds it to the backups as <time>-uploaded, to restore from there. Everything in it is checked first (only the files a backup holds, no links, a format this version reads); nothing is kept if any of it is wrong. Plain files are always taken; an encrypted one needs the X-Backup-Passphrase header, or opens with the saved passphrase.\n\n**Permission:** A server admin. **Token scope:** full.",
+    "x-permission": "serverAdmin",
+    "x-token-scope": "full",
+    "parameters": [
+     {
+      "name": "X-Backup-Passphrase",
+      "in": "header",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "for an encrypted file; empty tries the saved passphrase"
+     }
+    ],
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/octet-stream": {
+       "schema": {
+        "type": "string",
+        "format": "binary"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "the new backup",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "name": {
+           "type": "string"
+          },
+          "time": {
+           "type": "integer"
+          },
+          "size": {
+           "type": "integer"
+          },
+          "reason": {
+           "type": "string"
+          },
+          "settings": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "not a backup, damaged, too large, or a wrong or missing passphrase",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/Forbidden"
+     }
+    }
+   }
+  },
+  "/api/backups/encryption": {
+   "put": {
+    "operationId": "put_backups_encryption",
+    "tags": [
+     "Backups"
+    ],
+    "summary": "Set backup encryption",
+    "description": "Off by default. On, with a passphrase of at least 12 characters, downloads and off-site copies are encrypted; backups on this server stay as they are. An empty passphrase keeps the saved one. Off forgets the passphrase. kdf and cipher choose the algorithms for new files (Argon2id and AES-256-GCM by default); each file's header names its own, so older files open whatever they are now. Losing the passphrase loses the encrypted copies: nothing can open them without it.\n\n**Permission:** A server admin. **Token scope:** full.",
+    "x-permission": "serverAdmin",
+    "x-token-scope": "full",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "enabled": {
+          "type": "boolean"
+         },
+         "passphrase": {
+          "type": "string"
+         },
+         "kdf": {
+          "type": "string",
+          "enum": [
+           "argon2id",
+           "scrypt",
+           "pbkdf2-sha256"
+          ],
+          "description": "key derivation for new files; empty: argon2id"
+         },
+         "cipher": {
+          "type": "string",
+          "enum": [
+           "aes-256-gcm",
+           "xchacha20-poly1305"
+          ],
+          "description": "for new files; empty: aes-256-gcm"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "204": {
+      "description": "saved"
+     },
+     "400": {
+      "description": "no passphrase, too short, or an unknown algorithm",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/Forbidden"
+     }
+    }
+   }
+  },
+  "/api/backups/offsite": {
+   "get": {
+    "operationId": "get_backups_offsite",
+    "tags": [
+     "Backups"
+    ],
+    "summary": "List off-site backups",
+    "description": "How copying goes (the backup last copied, when copying last worked, the last error) and the copies in the bucket, newest first. error says why the bucket couldn't be listed.\n\n**Permission:** A server admin. **Token scope:** read.",
+    "x-permission": "serverAdmin",
+    "x-token-scope": "read",
+    "responses": {
+     "200": {
+      "description": "status and copies",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "status": {
+           "type": "object",
+           "properties": {
+            "last": {
+             "type": "string"
+            },
+            "lastOk": {
+             "type": "integer"
+            },
+            "error": {
+             "type": "string"
+            },
+            "errorAt": {
+             "type": "integer"
+            },
+            "busy": {
+             "type": "boolean"
+            }
+           }
+          },
+          "error": {
+           "type": "string"
+          },
+          "backups": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "file": {
+              "type": "string"
+             },
+             "name": {
+              "type": "string"
+             },
+             "time": {
+              "type": "integer"
+             },
+             "size": {
+              "type": "integer"
+             },
+             "reason": {
+              "type": "string"
+             },
+             "encrypted": {
+              "type": "boolean"
+             }
+            }
+           }
+          }
+         }
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/Forbidden"
+     }
+    }
+   },
+   "put": {
+    "operationId": "put_backups_offsite",
+    "tags": [
+     "Backups"
+    ],
+    "summary": "Set off-site copies",
+    "description": "Where each new backup is copied: an S3-compatible bucket. Keys left empty keep the saved ones unless the endpoint changed; they're never sent back.\n\n**Permission:** A server admin. **Token scope:** full.",
+    "x-permission": "serverAdmin",
+    "x-token-scope": "full",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "enabled": {
+          "type": "boolean"
+         },
+         "endpoint": {
+          "type": "string",
+          "description": "like https://s3.eu-west-1.amazonaws.com"
+         },
+         "region": {
+          "type": "string"
+         },
+         "bucket": {
+          "type": "string"
+         },
+         "prefix": {
+          "type": "string",
+          "description": "\"\" or folders ending in /"
+         },
+         "pathStyle": {
+          "type": "boolean"
+         },
+         "accessKey": {
+          "type": "string"
+         },
+         "secretKey": {
+          "type": "string"
+         },
+         "limit": {
+          "type": "integer",
+          "description": "most copies kept in the bucket; 0 = no limit"
+         },
+         "maxAge": {
+          "type": "integer",
+          "description": "seconds a copy is kept; 0 = forever"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "204": {
+      "description": "saved"
+     },
+     "400": {
+      "description": "bad or incomplete settings",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/Forbidden"
+     }
+    }
+   }
+  },
+  "/api/backups/offsite/test": {
+   "post": {
+    "operationId": "post_backups_offsite_test",
+    "tags": [
+     "Backups"
+    ],
+    "summary": "Test off-site settings",
+    "description": "Tries the settings sent (saved or not): writes, reads, lists and deletes a small object, within 30 s. Saves nothing.\n\n**Permission:** A server admin. **Token scope:** full.",
+    "x-permission": "serverAdmin",
+    "x-token-scope": "full",
+    "requestBody": {
+     "required": true,
+     "description": "the settings; keys left empty keep the saved ones unless the endpoint changed",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "enabled": {
+          "type": "boolean"
+         },
+         "endpoint": {
+          "type": "string",
+          "description": "like https://s3.eu-west-1.amazonaws.com"
+         },
+         "region": {
+          "type": "string"
+         },
+         "bucket": {
+          "type": "string"
+         },
+         "prefix": {
+          "type": "string",
+          "description": "\"\" or folders ending in /"
+         },
+         "pathStyle": {
+          "type": "boolean"
+         },
+         "accessKey": {
+          "type": "string"
+         },
+         "secretKey": {
+          "type": "string"
+         },
+         "limit": {
+          "type": "integer",
+          "description": "most copies kept in the bucket; 0 = no limit"
+         },
+         "maxAge": {
+          "type": "integer",
+          "description": "seconds a copy is kept; 0 = forever"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "204": {
+      "description": "the bucket works"
+     },
+     "400": {
+      "description": "bad or incomplete settings",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/Forbidden"
+     },
+     "502": {
+      "description": "the bucket's error",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/backups/offsite/{file}/import": {
+   "post": {
+    "operationId": "post_backups_offsite_file_import",
+    "tags": [
+     "Backups"
+    ],
+    "summary": "Copy an off-site backup here",
+    "description": "Downloads a copy from the bucket and checks it into a new backup, <time>-offsite, as an upload is; restore it with POST /api/backups/{name}/restore.\n\n**Permission:** A server admin. **Token scope:** full.",
+    "x-permission": "serverAdmin",
+    "x-token-scope": "full",
+    "parameters": [
+     {
+      "name": "file",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "the copy's file, as GET /api/backups/offsite lists it"
+     }
+    ],
+    "requestBody": {
+     "required": false,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "passphrase": {
+          "type": "string",
+          "description": "for an encrypted copy; empty tries the saved one"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "the new backup",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "name": {
+           "type": "string"
+          },
+          "time": {
+           "type": "integer"
+          },
+          "size": {
+           "type": "integer"
+          },
+          "reason": {
+           "type": "string"
+          },
+          "settings": {
+           "type": "boolean"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "damaged, or a wrong or missing passphrase",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/Forbidden"
+     },
+     "404": {
+      "description": "no such copy",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "502": {
+      "description": "the bucket's error",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "/api/cluster/drain": {
+   "post": {
+    "operationId": "post_cluster_drain",
+    "tags": [
+     "Cluster"
+    ],
+    "summary": "Drain an instance",
+    "description": "The instance named (this one by default) drains and stops: GET /ready answers 503, it hands its leases and the floating address over and leaves the cluster, then ends its live streams and agents' sessions so they reconnect elsewhere, waits for the requests left (serve -drain), and exits. It stays stopped until it's started again. See docs/cluster.md, Draining.\n\n**Permission:** A server admin. **Token scope:** full.",
+    "x-permission": "serverAdmin",
+    "x-token-scope": "full",
+    "parameters": [
+     {
+      "name": "name",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "the instance to drain; this one if left out"
+     }
+    ],
+    "responses": {
+     "202": {
+      "description": "draining",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "name": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/Forbidden"
+     },
+     "404": {
+      "description": "no live instance has that name"
+     }
+    }
+   }
+  },
+  "/api/places": {
+   "get": {
+    "operationId": "get_places",
+    "tags": [
+     "IP places"
+    ],
+    "summary": "Look up where IP addresses are",
+    "description": "Country, region, city and coordinates of up to 256 addresses, from DB-IP's IP to City Lite database while IP places are on; private and reserved addresses are local, on or off.\n\n**Permission:** Any logged-in user (session or API token), a server source's key or an agent's modules. **Token scope:** read.",
+    "x-permission": "login",
+    "x-token-scope": "read",
+    "parameters": [
+     {
+      "name": "ip",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "an IPv4 or IPv6 address; repeat for more"
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "where each address is; those it can't say are left out",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "places": {
+           "type": "object",
+           "additionalProperties": {
+            "type": "object",
+            "properties": {
+             "country": {
+              "type": "string",
+              "description": "ISO 3166 alpha-2"
+             },
+             "countryName": {
+              "type": "string"
+             },
+             "region": {
+              "type": "string"
+             },
+             "city": {
+              "type": "string"
+             },
+             "lat": {
+              "type": "number"
+             },
+             "lon": {
+              "type": "number"
+             },
+             "known": {
+              "type": "boolean",
+              "description": "the database had the address"
+             },
+             "local": {
+              "type": "boolean",
+              "description": "private, loopback, link-local, CGNAT or reserved"
+             }
+            }
+           }
+          },
+          "ready": {
+           "type": "boolean",
+           "description": "the database is on and loaded"
+          },
+          "credit": {
+           "type": "string",
+           "description": "the credit line maps using it show: IP geolocation by DB-IP"
+          },
+          "link": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "an address that isn't one, or too many",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     }
+    }
+   },
+   "post": {
+    "operationId": "post_places",
+    "tags": [
+     "IP places"
+    ],
+    "summary": "Look up where many IP addresses are",
+    "description": "As GET, for up to 10,000 addresses in the body.\n\n**Permission:** Any logged-in user (session or API token), a server source's key or an agent's modules. **Token scope:** read.",
+    "x-permission": "login",
+    "x-token-scope": "read",
+    "requestBody": {
+     "required": true,
+     "description": "the addresses",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "ips": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "where each address is; those it can't say are left out",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "places": {
+           "type": "object",
+           "additionalProperties": {
+            "type": "object",
+            "properties": {
+             "country": {
+              "type": "string",
+              "description": "ISO 3166 alpha-2"
+             },
+             "countryName": {
+              "type": "string"
+             },
+             "region": {
+              "type": "string"
+             },
+             "city": {
+              "type": "string"
+             },
+             "lat": {
+              "type": "number"
+             },
+             "lon": {
+              "type": "number"
+             },
+             "known": {
+              "type": "boolean",
+              "description": "the database had the address"
+             },
+             "local": {
+              "type": "boolean",
+              "description": "private, loopback, link-local, CGNAT or reserved"
+             }
+            }
+           }
+          },
+          "ready": {
+           "type": "boolean",
+           "description": "the database is on and loaded"
+          },
+          "credit": {
+           "type": "string",
+           "description": "the credit line maps using it show: IP geolocation by DB-IP"
+          },
+          "link": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "an address that isn't one, or too many",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     }
+    }
+   }
+  },
+  "/api/places/settings": {
+   "get": {
+    "operationId": "get_places_settings",
+    "tags": [
+     "IP places"
+    ],
+    "summary": "Get IP places settings",
+    "description": "Whether IP places are on, and how the database's download went.\n\n**Permission:** A server admin. **Token scope:** read.",
+    "x-permission": "serverAdmin",
+    "x-token-scope": "read",
+    "responses": {
+     "200": {
+      "description": "the settings",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "enabled": {
+           "type": "boolean"
+          },
+          "ready": {
+           "type": "boolean"
+          },
+          "downloading": {
+           "type": "boolean"
+          },
+          "error": {
+           "type": "string"
+          },
+          "built": {
+           "type": "integer",
+           "description": "unix seconds: the database's build"
+          },
+          "size": {
+           "type": "integer",
+           "description": "bytes"
+          },
+          "credit": {
+           "type": "string"
+          },
+          "link": {
+           "type": "string"
+          }
+         }
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/Forbidden"
+     }
+    }
+   },
+   "put": {
+    "operationId": "put_places_settings",
+    "tags": [
+     "IP places"
+    ],
+    "summary": "Change IP places settings",
+    "description": "Turns IP places on, which downloads DB-IP's database (about 130 MB) and its new version each month, or off, which removes it.\n\n**Permission:** A server admin. **Token scope:** full.",
+    "x-permission": "serverAdmin",
+    "x-token-scope": "full",
+    "requestBody": {
+     "required": true,
+     "description": "the settings",
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "enabled": {
+          "type": "boolean"
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "204": {
+      "description": "done"
+     },
+     "400": {
+      "description": "bad JSON",
+      "content": {
+       "text/plain": {
+        "schema": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "401": {
+      "$ref": "#/components/responses/Unauthorized"
+     },
+     "403": {
+      "$ref": "#/components/responses/Forbidden"
      }
     }
    }

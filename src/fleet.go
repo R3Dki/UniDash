@@ -35,7 +35,7 @@ import (
 // A Rollout is one module version, or one agent version, going out to chosen agents.
 type Rollout struct {
 	ID      string                   `json:"id"`
-	Kind    string                   `json:"kind"`             // "module", or "agent": the agent itself
+	Kind    string                   `json:"kind"`             // "module", "agent" (the agent itself) or "uninstall" (a module's installed copy, taken away)
 	Module  string                   `json:"module,omitempty"` // kind module: which
 	Version string                   `json:"version"`
 	Target  string                   `json:"target"` // how the agents were picked, for people: "all agents", "tag web" or their names
@@ -62,8 +62,8 @@ type releaseBin struct {
 
 // RolloutAgent is how a roll-out went on one agent.
 type RolloutAgent struct {
-	// "" (not asked yet), "sent", "installed", "refused", "failed", and while rolling back "reverting" (an agent going
-	// back to its kept binary), "rolled back" or "rollback failed"
+	// "" (not asked yet), "sent", "installed", "removed" (uninstalled), "refused", "failed", and while rolling back
+	// "reverting" (an agent going back to its kept binary), "rolled back" or "rollback failed"
 	State string `json:"state"`
 	Error string `json:"error,omitempty"` // why it was refused or failed, or what the agent said
 	T     int64  `json:"t,omitempty"`     // since when
@@ -113,13 +113,13 @@ func (r *Rollout) advance(old map[string]*RolloutAgent) {
 				return
 			}
 		}
-		if r.Stage < 2 && final(r.inStage(), "installed", "refused", "failed") {
+		if r.Stage < 2 && final(r.inStage(), "installed", "removed", "refused", "failed") {
 			r.Stage = 2
 		}
-		if r.Stage >= 2 && final(r.Agents, "installed", "refused", "failed") {
+		if r.Stage >= 2 && final(r.Agents, "installed", "removed", "refused", "failed") {
 			r.State = "done"
-			if !slices.ContainsFunc(r.Agents, func(n string) bool { return r.status(n).State == "installed" }) {
-				r.State, r.Note = "failed", "no agent installed it"
+			if !slices.ContainsFunc(r.Agents, func(n string) bool { st := r.status(n).State; return st == "installed" || st == "removed" }) {
+				r.State, r.Note = "failed", "no agent took it"
 			}
 		}
 	case "rolling back":
@@ -191,6 +191,10 @@ func (s *Server) fleetStep() {
 			have, blocked := r.reported(c)
 			late := now.Sub(time.Unix(st.T, 0)) > r.timeout()
 			switch {
+			case r.Kind == "uninstall":
+				if st.State == "" {
+					s.fleetAsk(r, name, c, agentCommand{Uninstall: r.Module}, st)
+				}
 			case r.State == "rolling back" && r.Kind == "module":
 				if st.State == "sent" || st.State == "installed" || st.State == "failed" {
 					s.fleetAsk(r, name, c, agentCommand{Rollback: r.Module}, st)
@@ -301,6 +305,8 @@ func (s *Server) fleetAsk(r *Rollout, name string, c *agentConn, cmd agentComman
 			}
 		case cmd.Rollback != "":
 			st.State = "rolled back"
+		case cmd.Uninstall != "":
+			st.State = "removed"
 		case cmd.Revert != "":
 			st.State = "reverting"
 		}
@@ -504,6 +510,12 @@ func (s *Server) createRollout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ro.Module, ro.Version = m.ID, m.Version
+	case "uninstall": // needs no copy on the server: it may be gone already
+		if !nameRe.MatchString(in.Module) || in.Module == "agent" {
+			http.Error(w, "which module? (not the built-in agent)", http.StatusBadRequest)
+			return
+		}
+		ro.Module = in.Module
 	case "agent":
 		ver := ""
 		ro.Binaries = map[string]releaseBin{}
@@ -518,12 +530,12 @@ func (s *Server) createRollout(w http.ResponseWriter, r *http.Request) {
 		}
 		ro.Version = ver
 	default:
-		http.Error(w, `kind is "module" or "agent"`, http.StatusBadRequest)
+		http.Error(w, `kind is "module", "agent" or "uninstall"`, http.StatusBadRequest)
 		return
 	}
 	err := s.st.update(func(st *State) error {
 		for _, o := range st.Rollouts {
-			if o.active() && o.Kind == ro.Kind && o.Module == ro.Module {
+			if o.active() && o.Module == ro.Module && (o.Kind == "agent") == (ro.Kind == "agent") { // installing and uninstalling a module at once neither
 				return fmt.Errorf("roll-out %s of the same is still %s: finish, stop or roll it back first", o.ID, o.State)
 			}
 		}
@@ -582,6 +594,8 @@ func (s *Server) rolloutOp(w http.ResponseWriter, r *http.Request) {
 			ro.State = "paused"
 		case op == "resume" && ro.State == "paused":
 			ro.State, ro.Note = "running", "" // past a failure: advance moves on once the stage is through
+		case op == "rollback" && ro.Kind == "uninstall":
+			return errors.New("an uninstall can't be rolled back: roll the module out again")
 		case op == "rollback" && (ro.active() || ro.State == "done" || ro.State == "failed"):
 			ro.State, ro.Note = "rolling back", ""
 		default:
@@ -635,6 +649,12 @@ func describeFleet(r *http.Request) (what, target string, ok bool) {
 		return "Changed the tags of agent " + v("name"), "agent:" + v("name"), true
 	case "POST /api/fleet/rollouts":
 		return "Started a roll-out", "", true
+	case "DELETE /api/modules/{id}":
+		what = "Uninstalled module " + v("id") + " from the server"
+		if r.URL.Query().Get("remove") == "1" {
+			what += ", with the sources that used it, and from the agents that ran it"
+		}
+		return what, "module:" + v("id"), true
 	case "POST /api/fleet/rollouts/{id}/{op}":
 		return "Roll-out " + v("id") + ": " + v("op"), "rollout:" + v("id"), true
 	case "DELETE /api/fleet/rollouts/{id}":
@@ -939,6 +959,30 @@ func (a *agent) installModule(id, ver string) (string, error) {
 	log.Printf("installed module %s %s from the server", id, ver)
 	a.restartSoon()
 	return "installed " + id + " " + ver, nil
+}
+
+// uninstallModule takes away the copy of module id that the fleet installed, and the one kept for a roll-back, and the
+// agent restarts without it. Root's copy (unidash module install) is root's: if that's all there is, it refuses.
+func (a *agent) uninstallModule(id string) (string, error) {
+	a.fleetMu.Lock()
+	defer a.fleetMu.Unlock()
+	if !nameRe.MatchString(id) || id == "agent" {
+		return "", errors.New("bad module id")
+	}
+	dir := agentInstalledDir()
+	if _, err := os.Stat(filepath.Join(dir, id)); dir == "" || err != nil {
+		if a.mods[id] != nil {
+			return "", refused("root installed " + id + " on this machine (unidash module install, approved in its local policy): only root can remove it")
+		}
+		return "it isn't installed here", nil
+	}
+	os.RemoveAll(filepath.Join(dir, ".prev", id))
+	if err := os.RemoveAll(filepath.Join(dir, id)); err != nil {
+		return "", err
+	}
+	log.Printf("module %s: uninstalled the copy the server installed", id)
+	a.restartSoon()
+	return "removed the installed copy", nil
 }
 
 // rollbackModule puts back the copy of module id that the last install replaced, or removes the installed one.

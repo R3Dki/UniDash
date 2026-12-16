@@ -1,0 +1,6 @@
+{
+  "cases": [
+    { "name": "reports the load", "settings": { "every": "1" }, "for": "5s",
+      "expect": { "fields": ["load.2", "use.2", "cores"], "match": { "use.0": "^[0-9]+(\\.[0-9])?$" } } }
+  ]
+}

@@ -52,6 +52,8 @@ type Server struct {
 	quota    quotas          // what limits count against (quota.go)
 	bases    *profileBases   // the main port's pushes of whole profiles keep their bases here (cluster_profiles.go)
 	assist   assistant       // the assistant's conversations, and the handler its tools go through (assistant.go)
+	drain    drainState      // drain.go: stopping gracefully
+	offsite  offsiteState    // how copying backups off-site goes (backup_offsite.go)
 
 	lastErrMu sync.Mutex
 	lastErr   map[string]string // feed → its error as last logged in events
@@ -80,6 +82,7 @@ type Server struct {
 	fleet   fleetRuntime   // fleet.go: requests to agents on their way
 
 	mux     *http.ServeMux // handler's routes, unwrapped: openapi_test.go checks them against openapi.json
+	places  placesDB       // places.go: where IP addresses are, when it's turned on
 	started time.Time      // for GET /api/info (apiinfo.go)
 }
 
@@ -93,6 +96,7 @@ func newServer(ctx context.Context, st *store, mods map[string]*Module, url stri
 	s := &Server{ctx: ctx, st: st, url: url, internal: rand.Text(), started: time.Now(),
 		agents: map[string]*agentConn{}, runners: map[string]*serverRunner{}, oncallWake: make(chan struct{}, 1)}
 	s.setModules(mods, nil)
+	s.drain.init(ctx)
 	st.view(func(state *State) {
 		r := state.Rules
 		s.rules.Store(&r)
@@ -199,6 +203,8 @@ func (s *Server) start() {
 		defer s.wg.Done()
 		s.fleetLoop() // fleet.go: roll-outs to agents
 	}()
+	s.wg.Go(s.placesLoop) // places.go: the IP places database, when it's on
+
 	s.startLive() // cluster_live.go: feeds from the other instances, and where server sources run
 }
 
@@ -273,10 +279,12 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /oncall/p/{token}", page) // a notification's link (oncall.go)
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
 	mux.HandleFunc("GET /modules/{name}/widget.js", s.widgetJS)
+	mux.HandleFunc("GET /modules/{name}/elements.js", s.widgetJS)
 
+	s.placesRoutes(mux) // places.go
 	mux.HandleFunc("GET /api/me", s.me)
-	mux.HandleFunc("GET /api/info", s.loggedIn(s.info))  // apiinfo.go: version, uptime, what this instance is
-	mux.HandleFunc("GET /api/openapi.json", s.openAPI) // apiinfo.go: this API, described (no login)
+	mux.HandleFunc("GET /api/info", s.loggedIn(s.info)) // apiinfo.go: version, uptime, what this instance is
+	mux.HandleFunc("GET /api/openapi.json", s.openAPI)  // apiinfo.go: this API, described (no login)
 	mux.HandleFunc("POST /api/login", s.login)
 	mux.HandleFunc("POST /api/logout", s.logout)
 	mux.HandleFunc("POST /api/password", s.password)
@@ -285,7 +293,8 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("GET /api/users", s.admin(s.listUsers)) // an organization's admin gets its members
 	mux.HandleFunc("PUT /api/users/{name}", s.serverAdmin(s.putUser))
 	mux.HandleFunc("DELETE /api/users/{name}", s.serverAdmin(s.deleteUser))
-	mux.HandleFunc("PUT /api/users/{name}/sso", s.serverAdmin(s.putUserSSO)) // auth.go: single sign-on may link it
+	mux.HandleFunc("PUT /api/users/{name}/sso", s.serverAdmin(s.putUserSSO))  // auth.go: single sign-on may link it
+	mux.HandleFunc("DELETE /api/users/{name}/2fa", s.serverAdmin(s.reset2FA)) // totp.go: an admin resets their two-factor login
 	mux.HandleFunc("GET /api/permissions", s.admin(s.listPermissions))
 	mux.HandleFunc("GET /api/logins", s.serverAdmin(s.listLogins))
 	mux.HandleFunc("DELETE /api/logins/{id}", s.serverAdmin(s.deleteLogin))
@@ -312,6 +321,11 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/dashboards/{slug}/versions/{n}/restore", s.restoreVersion)
 	mux.HandleFunc("PUT /api/me/favorites", s.putFavorites) // playlists.go
 	mux.HandleFunc("PUT /api/me/home", s.putHome)
+	mux.HandleFunc("GET /api/me/2fa", s.get2FA) // totp.go: the user's own two-factor login
+	mux.HandleFunc("POST /api/me/2fa/setup", s.setup2FA)
+	mux.HandleFunc("POST /api/me/2fa/confirm", s.confirm2FA)
+	mux.HandleFunc("POST /api/me/2fa/off", s.off2FA)
+	mux.HandleFunc("POST /api/me/2fa/recovery", s.recovery2FA)
 	mux.HandleFunc("GET /api/playlists", s.listPlaylists)
 	mux.HandleFunc("POST /api/playlists", s.need(func(u *User) bool { return u.Admin || u.Edit }, s.createPlaylist))
 	mux.HandleFunc("GET /api/playlists/{slug}", s.getPlaylist)
@@ -355,6 +369,13 @@ func (s *Server) handler() http.Handler {
 	mux.HandleFunc("POST /api/backups", s.serverAdmin(s.createBackup))
 	mux.HandleFunc("POST /api/backups/{name}/restore", s.serverAdmin(s.restoreBackup))
 	mux.HandleFunc("DELETE /api/backups/{name}", s.serverAdmin(s.deleteBackup))
+	mux.HandleFunc("GET /api/backups/{name}/download", s.serverAdmin(s.downloadBackup)) // backup_archive.go
+	mux.HandleFunc("POST /api/backups/upload", s.serverAdmin(s.uploadBackup))
+	mux.HandleFunc("PUT /api/backups/encryption", s.serverAdmin(s.putBackupEncryption))
+	mux.HandleFunc("GET /api/backups/offsite", s.serverAdmin(s.listOffsite)) // backup_offsite.go
+	mux.HandleFunc("PUT /api/backups/offsite", s.serverAdmin(s.putOffsite))
+	mux.HandleFunc("POST /api/backups/offsite/test", s.serverAdmin(s.testOffsite))
+	mux.HandleFunc("POST /api/backups/offsite/{file}/import", s.serverAdmin(s.importOffsite))
 	mux.HandleFunc("GET /api/availability", s.admin(s.getAvailability))
 	mux.HandleFunc("GET /api/history", s.getHistory)
 	s.logRoutes(mux)       // logroutes.go: queries, Loki, pushes, tokens, recording
@@ -1203,6 +1224,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 	ping := time.NewTicker(25 * time.Second)
 	defer ping.Stop()
 	w.WriteHeader(http.StatusOK)
+	bw.WriteString("retry: 1000\n\n") // the browser reconnects within a second when the stream ends
 	for {
 		rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
 		frames, dropped := c.take()
@@ -1218,7 +1240,7 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.ctx.Done():
+		case <-s.ending(): // draining, or stopping: the browser reconnects, through a load balancer to another instance
 			return
 		case <-c.wake:
 		case <-ping.C:
@@ -2049,12 +2071,14 @@ func (s *Server) applyRules(in Rules) {
 	})
 }
 
+// widgetJS serves a module's widget.js, or its elements.js (layout_custom.go), as the path asks.
 func (s *Server) widgetJS(w http.ResponseWriter, r *http.Request) {
 	m := s.mods.Load().all[r.PathValue("name")] // also modules on the server only for agents (docs/modules.md)
-	if m == nil || !m.Widget {
+	file := filepath.Base(r.URL.Path)
+	if m == nil || !map[string]bool{"widget.js": m.Widget, "elements.js": m.ElementsJS}[file] {
 		http.NotFound(w, r)
 		return
 	}
 	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	http.ServeFile(w, r, filepath.Join(m.Dir, "widget.js"))
+	http.ServeFile(w, r, filepath.Join(m.Dir, file))
 }

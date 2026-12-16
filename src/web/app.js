@@ -109,9 +109,11 @@ function loginDialog() {
     onsubmit: async e => {
       e.preventDefault();
       const body = { user: user.value.trim(), password: pw.value, remember: remember.checked };
-      if (await attempt(() => api('/login', { method: 'POST', body })) === undefined) return;
+      const r = await attempt(() => api('/login', { method: 'POST', body }));
+      if (r === undefined) return;
       d.close();
-      refresh();
+      if (r?.step) (await import('/static/twofa.js')).loginStep(r, body.remember, refresh); // a code first (totp.go)
+      else refresh();
     },
   }, me.sso && [h('button', { type: 'button', class: 'primary', onclick: () => location.assign('/login/oidc?next=' + encodeURIComponent(location.pathname)) }, me.sso),
     me.adminPasswordsOnly && h('p', { class: 'hint' }, 'Passwords are for administrators only.')],
@@ -157,6 +159,8 @@ async function accountDialog() {
   me.sso && [h('h3', {}, 'Single sign-on'), me.ssoLinked ? h('p', { class: 'hint' }, 'Your account is linked: you can log in with single sign-on.')
     : [h('p', { class: 'hint' }, 'Link your account to log in with single sign-on as well. You log in there as yourself, with the same name.'),
       h('button', { type: 'button', onclick: () => location.assign('/login/oidc?link=1&next=' + encodeURIComponent(location.pathname)) }, 'Link single sign-on')]],
+  h('h3', {}, 'Two-factor login'), h('p', { class: 'hint' }, me.twoFactor ? 'On: logging in asks for a code from your phone.' : 'Off. With it on, logging in also asks for a code from an app on your phone.'),
+  h('button', { type: 'button', onclick: async () => { d.close(); (await import('/static/twofa.js')).manage2FA(); } }, me.twoFactor ? 'Manage two-factor login' : 'Set up two-factor login'),
   h('h3', {}, 'Change password'),
   field('Current password', old), field('New password', nw, 'At least 8 characters'),
   buttons(cancel(() => d), h('button', { class: 'primary' }, 'Change password'))));
@@ -916,6 +920,9 @@ function connect() {
   if (cur.snap) return cur.snap.frames.forEach(take);
   const es = cur.es = new EventSource(`/api/dashboards/${cur.d.slug}/events?${varQuery(cur.vars)}`);
   es.onmessage = e => cur === mine ? take(JSON.parse(e.data)) : es.close();
+  // The browser reconnects by itself when the stream ends, but gives up on an error answer, such as a load
+  // balancer's 502 while the instance behind it is replaced (docs/cluster.md): then this tries again.
+  es.onerror = () => es.readyState === EventSource.CLOSED && setTimeout(() => cur === mine && cur.es === es && connect(), 2000);
 }
 
 // devNote is what "unidash module dev" says about its module (only that throwaway instance sends it): load the page
@@ -1666,7 +1673,8 @@ async function settingsDialog() {
       server ? users.usersSection(changed, me.orgsOn) : users.groupsSection(fill), me.orgsOn && orgs.membersSection(fill),
       server && users.loginsSection(changed), server && users.loginSection(changed), tokensSection(), server && rulesSection(),
       (server || me.orgsOn) && historySection(server, me.orgsOn && me.orgName), server && tracesSection(), recordingSection(), server && backupsSection(fill), availabilitySection(), server && me.cluster && clusterSection(), auditSection(server),
-      server ? orgs.orgsSection(fill) : me.orgsOn && orgs.usageSection(), server && import('/static/assistant.js').then(m => m.assistantSection())].filter(Boolean)));
+      server ? orgs.orgsSection(fill) : me.orgsOn && orgs.usageSection(), server && import('/static/assistant.js').then(m => m.assistantSection()),
+      server && import('/static/places.js').then(m => m.placesSection())].filter(Boolean)));
     if (server) await markProvisioned(body);
   };
   // changed: users or login settings changed, so me may have too (logged out, login turned off or on).
@@ -1747,9 +1755,9 @@ const showLogs = async what => (await import('/static/logs.js')).logsDialog(what
 
 // capLine lists what a module can do, colored by risk, and the programs it needs. A widget.js counts as high risk
 // whatever the capabilities say: it runs in every viewer's browser with their permissions.
-const risks = { power: 'high', control: 'high', shell: 'critical', 'remote-desktop': 'critical', 'widget.js': 'high' };
+const risks = { power: 'high', control: 'high', shell: 'critical', 'remote-desktop': 'critical', 'widget.js': 'high', 'elements.js': 'high' };
 const capLine = m => m.capabilities?.length ? h('p', { class: 'hint' }, 'Can: ',
-  [...m.capabilities, ...(m.widget ? ['widget.js'] : [])].map(c => h('span', { class: 'badge ' + (risks[c] || ''), title: (risks[c] || 'normal') + ' risk' + (c === 'widget.js' ? ": its code runs in every viewer's browser, with their permissions" : '') }, c)),
+  [...m.capabilities, ...(m.widget ? ['widget.js'] : []), ...(m.elementsJS ? ['elements.js'] : [])].map(c => h('span', { class: 'badge ' + (risks[c] || ''), title: (risks[c] || 'normal') + ' risk' + (c.endsWith('.js') ? ": its code runs in every viewer's browser, with their permissions" : '') }, c)),
   m.requires?.length ? ' · needs ' + m.requires.join(', ') : '') : null;
 
 // settingField builds the labelled input for a manifest setting with its saved value. When editing, secrets are

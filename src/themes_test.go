@@ -18,7 +18,7 @@ func TestBundledThemes(t *testing.T) {
 	app, _ := webFiles.ReadFile("web/app.js")
 	shaders, _ := webFiles.ReadFile("web/shaders.js")
 	var builtIn, listed []string // shaders.js's BUILT_IN, and app.js's SHADERS that the settings and themes may name
-	for _, m := range regexp.MustCompile(`(?m)^  (\w+): (?:\w+ \+ )*` + "`").FindAllSubmatch(shaders, -1) {
+	for _, m := range regexp.MustCompile(`(?m)^  (\w+): (?:\w+ \+ )*`+"`").FindAllSubmatch(shaders, -1) {
 		builtIn = append(builtIn, string(m[1]))
 	}
 	if m := regexp.MustCompile(`const SHADERS = \[([^\]]+)\]`).FindSubmatch(app); m != nil {

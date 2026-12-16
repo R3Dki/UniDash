@@ -695,6 +695,17 @@ var s3Hints = map[string]string{
 // do sends a signed request about key ("" for the bucket itself) and reads the answer. A missing
 // object is errNoObject; other failures carry the bucket's own error code and message.
 func (c *s3Client) do(ctx context.Context, method, key string, q url.Values, body []byte) ([]byte, *http.Response, error) {
+	resp, err := c.send(ctx, method, key, q, body)
+	if err != nil {
+		return nil, resp, err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
+	return b, resp, err
+}
+
+// send is do that leaves a successful answer's body open for the caller to read and close, for large objects.
+func (c *s3Client) send(ctx context.Context, method, key string, q url.Values, body []byte) (*http.Response, error) {
 	u := *c.base
 	if c.pathStyle {
 		u.Path += "/" + c.bucket
@@ -706,7 +717,7 @@ func (c *s3Client) do(ctx context.Context, method, key string, q url.Values, bod
 	u.RawQuery = canonicalQuery(q)
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), bytes.NewReader(body))
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	sum := sha256.Sum256(body) // S3 also checks the body against it
 	req.Header.Set("X-Amz-Date", time.Now().UTC().Format(amzTime))
@@ -720,24 +731,24 @@ func (c *s3Client) do(ctx context.Context, method, key string, q url.Values, bod
 		if errors.As(err, new(*tls.CertificateVerificationError)) {
 			err = fmt.Errorf("its certificate isn't trusted here: add its CA to this machine's certificates, or point SSL_CERT_FILE at it (%w)", err)
 		}
-		return nil, nil, err
+		return nil, err
+	}
+	if resp.StatusCode/100 == 2 {
+		return resp, nil
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(io.LimitReader(resp.Body, 256<<20))
-	if resp.StatusCode/100 == 2 {
-		return b, resp, err
-	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	var e struct{ Code, Message string }
 	xml.Unmarshal(b, &e)
 	if resp.StatusCode == http.StatusNotFound && (e.Code == "NoSuchKey" || method == "HEAD") { // not NoSuchBucket
-		return nil, resp, errNoObject
+		return resp, errNoObject
 	}
 	if hint := s3Hints[e.Code]; hint != "" {
-		return nil, resp, fmt.Errorf("%s (%s: %s)", hint, e.Code, cmp.Or(e.Message, resp.Status))
+		return resp, fmt.Errorf("%s (%s: %s)", hint, e.Code, cmp.Or(e.Message, resp.Status))
 	} else if e.Code != "" {
-		return nil, resp, fmt.Errorf("%s: %s", e.Code, cmp.Or(e.Message, resp.Status))
+		return resp, fmt.Errorf("%s: %s", e.Code, cmp.Or(e.Message, resp.Status))
 	}
-	return nil, resp, fmt.Errorf("the bucket answered %s", resp.Status)
+	return resp, fmt.Errorf("the bucket answered %s", resp.Status)
 }
 
 func (c *s3Client) put(ctx context.Context, key string, data []byte) error {
@@ -768,24 +779,39 @@ func (c *s3Client) head(ctx context.Context, key string) (int64, error) {
 
 // list returns up to max keys that start with prefix, in order.
 func (c *s3Client) list(ctx context.Context, prefix string, max int) ([]string, error) {
+	objs, err := c.listObjects(ctx, prefix, max)
+	keys := make([]string, len(objs))
+	for i, o := range objs {
+		keys[i] = o.Key
+	}
+	return keys, err
+}
+
+type s3Object struct {
+	Key  string `xml:"Key"`
+	Size int64  `xml:"Size"`
+}
+
+// listObjects is list with each object's size.
+func (c *s3Client) listObjects(ctx context.Context, prefix string, max int) ([]s3Object, error) {
 	q := url.Values{"list-type": {"2"}, "prefix": {prefix}, "max-keys": {fmt.Sprint(min(max, 1000))}}
-	var keys []string
+	var objs []s3Object
 	for {
 		b, _, err := c.do(ctx, "GET", "", q, nil)
 		if err != nil {
-			return keys, err
+			return objs, err
 		}
 		var r struct {
-			Keys      []string `xml:"Contents>Key"`
-			Truncated bool     `xml:"IsTruncated"`
-			Next      string   `xml:"NextContinuationToken"`
+			Objs      []s3Object `xml:"Contents"`
+			Truncated bool       `xml:"IsTruncated"`
+			Next      string     `xml:"NextContinuationToken"`
 		}
 		if err := xml.Unmarshal(b, &r); err != nil {
-			return keys, err
+			return objs, err
 		}
-		keys = append(keys, r.Keys...)
-		if !r.Truncated || r.Next == "" || len(keys) >= max {
-			return keys[:min(len(keys), max)], nil
+		objs = append(objs, r.Objs...)
+		if !r.Truncated || r.Next == "" || len(objs) >= max {
+			return objs[:min(len(objs), max)], nil
 		}
 		q.Set("continuation-token", r.Next)
 	}

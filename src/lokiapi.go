@@ -298,7 +298,13 @@ func (s *Server) lokiRoutes(mux *http.ServeMux) {
 		mux.HandleFunc("GET "+p+"/index/stats", s.lokiIndexStats)
 		mux.HandleFunc("GET "+p+"/index/volume_range", s.lokiVolumeRange)
 	}
-	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ready\n")) })
+	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
+		if s.drain.on.Load() { // drain.go: load balancers stop sending it requests
+			http.Error(w, "draining", http.StatusServiceUnavailable)
+			return
+		}
+		w.Write([]byte("ready\n"))
+	})
 	mux.HandleFunc("GET /loki/api/v1/status/buildinfo", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"version": "3.0.0", "revision": "unidash-" + version, "branch": "unidash"})
 	})

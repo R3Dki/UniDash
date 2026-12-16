@@ -228,6 +228,7 @@ func (s *Server) me(w http.ResponseWriter, r *http.Request) {
 	if name != "" && u != nil {
 		out["ssoLinked"] = u.SSO != "" && u.SSO != "*" // oidc.go: their account takes single sign-on
 		out["invites"] = len(s.invitesFor(name))       // orgs.go: invitations waiting for an answer
+		out["twoFactor"] = u.TOTP != nil               // totp.go
 	}
 	maps.Copy(out, s.orgInfo(name, u)) // orgs.go
 	if t := s.tokenOf(r); t != nil && u != nil {
@@ -352,8 +353,13 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		User, Password string
 		Remember       bool
+		loginStep      // totp.go: the second step, with the first's ticket
 	}
 	if !readJSON(w, r, &in) {
+		return
+	}
+	if in.Ticket != "" {
+		s.loginCode(w, r, in.loginStep, in.Remember)
 		return
 	}
 	keys := loginKeys(in.User, s.clientAddr(r))
@@ -381,6 +387,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if adminOnly {
 		s.logAudit(auditEntry{User: in.User, Device: device(r), What: "Failed to log in", Error: "passwords are for admins only"})
 		http.Error(w, "passwords are for admins only here; log in with single sign-on", http.StatusForbidden)
+		return
+	}
+	if s.login2FA(w, r, in.User, hash) { // totp.go: a code first
 		return
 	}
 	l, err := s.session(w, r, in.User, "", in.Remember && auto, func(st *State) error {
@@ -553,6 +562,8 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
 		Groups     []string          `json:"groups"`
 		Password   bool              `json:"password"`      // has one; single sign-on users may not
 		SSO        string            `json:"sso,omitempty"` // single sign-on: "linked", "next" (its next one links it) or ""
+		TwoFactor  bool              `json:"twoFactor"`     // totp.go: has it on
+		Require2FA bool              `json:"require2fa"`    // must have it, by their own setting
 		Prov                         // provision_server.go
 	}
 	out := []view{}
@@ -566,7 +577,7 @@ func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) {
 				u = effective(u, me.inOrg())
 			}
 			out = append(out, view{name, u.Admin, u.Edit, append([]string{}, u.Modules...), append([]string{}, u.Actions...), maps.Clone(u.Dashboards),
-				append([]string{}, u.Groups...), u.Password != "", ssoState(u.SSO), u.Prov})
+				append([]string{}, u.Groups...), u.Password != "", ssoState(u.SSO), u.TOTP != nil, u.Require2FA, u.Prov})
 		}
 	})
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
@@ -581,6 +592,7 @@ func (s *Server) putUser(w http.ResponseWriter, r *http.Request) {
 		Modules, Actions []string
 		Dashboards       map[string]string
 		Groups           []string // nil keeps them
+		Require2FA       *bool    // nil keeps it (totp.go)
 	}
 	if !readJSON(w, r, &in) {
 		return
@@ -626,6 +638,9 @@ func (s *Server) putUser(w http.ResponseWriter, r *http.Request) {
 			}
 			slices.Sort(u.Groups)
 			u.Groups = slices.Compact(u.Groups)
+		}
+		if in.Require2FA != nil {
+			u.Require2FA = *in.Require2FA
 		}
 		if hash == "" && old != nil {
 			u.Password = old.Password
@@ -921,6 +936,9 @@ func (l *LoginSettings) check() error {
 		if h != "" && !headerRe.MatchString(h) {
 			return errors.New("bad header name " + clip(h, 64))
 		}
+	}
+	if err := check2FAReq(l.Require2FA); err != nil || l.Grace2FA < 0 || l.Grace2FA > 365 {
+		return cmp.Or(err, errors.New("the days to put two-factor login off are 0 to 365"))
 	}
 	if p.Header != "" && len(p.Trusted) == 0 {
 		return errors.New("logging in through a proxy needs the proxy's addresses")

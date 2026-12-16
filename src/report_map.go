@@ -186,6 +186,9 @@ func (d *dc) worldMap(e *elem, b rect) {
 		d.c.fill(circle(x, y, r*1.8), mix(pc, d.th.card, 0.25))
 		d.c.fill(circle(x, y, r), pc)
 	}
+	if c := optS(e.o, "credit"); c != "" { // where its data came from, like IP places' "IP geolocation by DB-IP"
+		d.say(rect{b.x, b.y + b.h - 12, b.w - 4, 12}, c, d.f(8), d.th.muted, 2)
+	}
 }
 
 // countryCenter is a country code's place, for points given with at: 'IT'.

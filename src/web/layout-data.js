@@ -315,12 +315,28 @@ const there = (v, found) => !(!found || v == null || v === false || v === '' || 
 // one), or with { "not": … } none of those.
 function wanted(v, want) {
   if (isObj(want) && Object.hasOwn(want, 'not')) return !wanted(v, want.not);
+  if (isObj(want) && Object.hasOwn(want, 'ports')) return inPorts(v, want.ports);
   const wants = [].concat(want).map(raw);
   return (Array.isArray(v) ? v : [v]).some(x => wants.includes(raw(x)));
 }
 
+// inPorts says whether v (a number, or a list having one) is in spec, port numbers and ranges like "22, 80, 8000-8100";
+// an empty spec, or an option without a value, lets everything through. As Go's inPorts.
+export function inPorts(v, spec) {
+  if (!isSet(spec) || raw(spec).trim() === '') return true;
+  const parts = raw(spec).split(',').map(p => {
+    const [lo, hi = lo] = p.trim().split('-').map(x => x.trim());
+    const a = /^[+-]?(\d+\.?\d*|\.\d+)$/.test(lo) ? +lo : NaN, b = /^[+-]?(\d+\.?\d*|\.\d+)$/.test(hi) ? +hi : NaN;
+    return [a, b];
+  });
+  return (Array.isArray(v) ? v : [v]).some(x => {
+    const [n, ok] = toNum(x);
+    return ok && parts.some(([a, b]) => n >= a && n <= b);
+  });
+}
+
 const TEXT_KEYS = ['text', 'label', 'detail', 'sub', 'unit', 'empty', 'title'];
-export const CONTAINERS = new Set(['row', 'col', 'grid', 'tabs']); // a tab of tabs is any element, named by its label
+export const CONTAINERS = new Set(['row', 'col', 'grid', 'tabs', 'script']); // a tab of tabs is any element, named by its label; a script element's items are its fallback
 export const INTERACTIVE = new Set(['button', 'select', 'input']);
 
 // resolve is a layout's elements with their data: each spec's options with its text filled in and its value, tone,
@@ -356,6 +372,9 @@ export function build(spec, md) {
   if (value != null) e.value = value;
   const rows = () => listRows(spec, md);
   switch (kind) {
+    case 'script': // drawn by the module's elements.js, with its params filled in as a form button's values are
+      e.params = fillValues(isObj(spec.params) ? spec.params : {}, msg);
+      // fall through: its items are its fallback, as reports draw it
     case 'row': case 'col': case 'grid': case 'tabs':
       e.items = (Array.isArray(spec.items) ? spec.items : []).filter(isObj).map(k => build(k, md)).filter(Boolean);
       break;
@@ -423,7 +442,8 @@ export function build(spec, md) {
       break;
     }
     case 'worldMap':
-      if (isObj(value)) e.regions = Object.fromEntries(Object.entries(value).map(([k, x]) => [k, toNum(x)]).filter(([, x]) => x[1]).map(([k, x]) => [k, x[0]]));
+      if (spec.rows) Object.assign(e, mapRows(spec, md));
+      else if (isObj(value)) e.regions = Object.fromEntries(Object.entries(value).map(([k, x]) => [k, toNum(x)]).filter(([, x]) => x[1]).map(([k, x]) => [k, x[0]]));
       else if (Array.isArray(value)) {
         e.points = value.map(x => isObj(x) ? x : {}).map(m => ({ lat: num(m.lat, NaN), lon: num(m.lon, NaN), value: num(m.value, 0), label: str(m.label), at: m.at }))
           .filter(p => !Number.isNaN(p.lat) && !Number.isNaN(p.lon) || p.at); // shortcut: points "at" a country are placed by the drawing (ui.worldMap's at), not here
@@ -449,6 +469,69 @@ export function build(spec, md) {
       break;
   }
   return e;
+}
+
+// expand is a layout with its module's custom elements (module.json "elements", docs/modules.md, Custom elements) put
+// in, as Go's expandLayout puts them in when a module loads (so a layout from the server has none left; this is for
+// layouts a widget.js builds itself): a template's elements with the use's params filled in, one as it is and several
+// in a col, and a script element as { element: 'script', name, params, items: its fallback }, the use's when on what
+// it becomes. Go checks what this lets through: here a use that's wrong becomes an empty element saying why.
+const PARAM = /\{param\.([A-Za-z0-9_]+)\}/g, ONE_PARAM = /^\{param\.([A-Za-z0-9_]+)\}$/;
+export function expand(layout, defs, stack = [], n = { count: 0 }) {
+  if (!isObj(defs) || !Object.keys(defs).length) return layout;
+  return (layout || []).filter(isObj).map(el => {
+    const d = Object.hasOwn(defs, el.element) && isObj(defs[el.element]) ? defs[el.element] : null;
+    const no = why => ({ element: 'empty', text: `${el.element}: ${why}` });
+    if (++n.count > 1000) return no('its custom elements make more than 1000 elements');
+    if (!d) return CONTAINERS.has(el.element) && Array.isArray(el.items) ? { ...el, items: expand(el.items, defs, stack, n) } : el;
+    if (stack.includes(el.element) || stack.length >= 8) return no('custom elements nest up to 8 deep, and never in themselves');
+    const params = isObj(d.params) ? d.params : {}, { element, when, ...given } = el;
+    const bad = Object.keys(given).find(k => !Object.hasOwn(params, k)) ?? Object.keys(params).find(k => params[k] == null && !Object.hasOwn(given, k));
+    if (bad) return no(`${bad} isn't one of its params, or it needs it`);
+    const vals = Object.fromEntries(Object.keys(params).map(k => [k, Object.hasOwn(given, k) ? given[k] : params[k]]));
+    const inner = (list, more) => expand(fillParams(Array.isArray(list) ? list : [], vals), defs, [...stack, element], n);
+    let got;
+    if (d.script) got = { element: 'script', name: element, params: vals, ...Array.isArray(d.fallback) && { items: inner(d.fallback) } };
+    else {
+      const body = inner(d.layout);
+      got = body.length === 1 && !('when' in el && 'when' in body[0]) ? { ...body[0] } : { element: 'col', items: body };
+    }
+    if ('when' in el) got.when = when;
+    return got;
+  });
+}
+const fillParams = (v, vals) => {
+  if (typeof v === 'string') {
+    const one = ONE_PARAM.exec(v);
+    if (one && Object.hasOwn(vals, one[1])) return vals[one[1]];
+    return v.replace(PARAM, (m, k) => !Object.hasOwn(vals, k) ? m : vals[k] == null ? '' : raw(vals[k]));
+  }
+  if (Array.isArray(v)) return v.map(x => fillParams(x, vals));
+  return isObj(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, fillParams(x, vals)])) : v;
+};
+
+// mapRows is a world map of rows, like a firewall's traffic by place and port: those its where lets through, each
+// row's "value" key (default value) summed by place: by its "region" key's country code when it has one, else as
+// points by lat and lon, rounded to an "area" grid of that many degrees when it has one. As Go's mapRows.
+function mapRows(spec, md) {
+  const vk = str(spec.value) || 'value', region = str(spec.region), area = num(spec.area, 0);
+  const regions = {}, points = new Map();
+  for (const r of listRows(spec, md)) {
+    const m = isObj(r) ? r : {}, [n, ok] = toNum(m[vk]);
+    if (!ok) continue;
+    if (region) {
+      const c = str(m[region]);
+      if (c) regions[c] = (regions[c] ?? 0) + n;
+      continue;
+    }
+    let lat = num(m.lat, NaN), lon = num(m.lon, NaN);
+    if (Number.isNaN(lat) || Number.isNaN(lon)) continue;
+    if (area > 0) [lat, lon] = [Math.floor(lat / area) * area + area / 2, Math.floor(lon / area) * area + area / 2];
+    const k = lat + ',' + lon, p = points.get(k);
+    if (p) p.value += n;
+    else points.set(k, { lat, lon, value: n, label: str(m.label) });
+  }
+  return region ? { regions: Object.keys(regions).length ? regions : undefined } : { points: [...points.values()] };
 }
 
 const str = v => typeof v === 'string' ? v : typeof v === 'number' || typeof v === 'boolean' ? String(v) : '';
