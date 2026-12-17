@@ -84,7 +84,7 @@ sudo ./uninstall.sh server
 
 ## Using it
 
-[docs/dashboards.md](docs/dashboards.md) explains dashboards in full. In short: move the mouse (or tap) on a dashboard and a menu button shows at the bottom left. It opens the menu: your dashboards, *Edit this dashboard*, *Dashboard settings*, *Server settings* and your account.
+[docs/dashboards.md](docs/dashboards.md) explains dashboards in full. In short: move the mouse (or tap) on a dashboard and a menu button shows at the bottom left. It opens the menu: your dashboards, *Edit this dashboard*, *Dashboard settings*, *Server settings* and your account. Settings pages have a search bar at the top: type to find a setting (`/` or Ctrl+F jumps to it).
 
 - **Server settings → Server sources**: run a module on the server, such as weather for your city.
 - **Pushes from devices**: an inverter, a smart plug or a script on a router can send readings to `/api/push/<source>` on UniDash's own address, for a server source whose module takes them, with the push key its *Push key* button makes. See [Pushes from devices](docs/modules.md#pushes-from-devices).

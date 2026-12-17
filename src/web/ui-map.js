@@ -570,7 +570,7 @@ let uid = 0;
 //   ui.worldMap({ IT: 120, US: 900, DE: 310 }, { unit: 'req', links: [{ from: 'IT', to: 'US', value: 40 }] })
 //   ui.worldMap([{ lat: 45.46, lon: 9.19, value: 30, label: 'Milan' }, …], { view: 'europe' })
 // data is regions, { IT: 120 } or [{ id: 'IT', value: 120, label }] (ISO alpha-2 or numeric codes; on the simplified map
-// also continents like europe), shaded on the scale, or points, [{ lat, lon, value, label, color, glow }] (or at: 'IT'
+// also continents like europe), shaded on the scale, or points, [{ lat, lon, value, label, set, color, glow }] (or at: 'IT'
 // or at: [lat, lon] in place of lat and lon), glowing brighter and wider by value. el.mode says which: 'regions' or
 // 'points'. Colors are any CSS color or a tone (accent, good, warn, bad, neutral); left out, they follow the theme.
 // Options:
@@ -580,6 +580,9 @@ let uid = 0;
 //   flow     what runs along the links: 'dashes' (default), 'comet' (a streak with a fading tail), 'pulse' (a dot) or
 //            'none'; flowColor its color (default a lighter link color), flowSpeed how fast (1 normal, 2 twice as fast)
 //   pointColor  the points' color (default tone, or the accent); glow how strong their glow is, 0 (only the dots) to 1
+//   sets     colors for sets of points, { Servers: 'good', Attackers: 'bad' }: a point's set (its set key) colors it
+//            (else the chart colors, in turn), names it in the readout, and has a button in the legend that hides or
+//            shows its points
 //   scale    { min, max } of the colors; by default 0 to the highest value
 //   colors   [low, high], any CSS colors, for the scale; or tone, its high end. Default: faint to full accent
 //   view     where it starts, and where ⌂ goes back to: a continent (europe, asia, africa, north-america,
@@ -641,7 +644,8 @@ export function worldMap(data, o = {}) {
   const probe = h('i', { hidden: true }); // reads the theme's colors for the canvases
   const el = h('div', { class: 'ui-map' }, box, keys, probe);
 
-  let S = null, mode = 'regions', R = [], P = [], L = [], vals = new Map(), labels = new Map(), parts = new Map(), links = o.links || [];
+  const off = new Set(); // sets of points hidden from the legend
+  let S = null, mode = 'regions', R = [], P = [], sets = [], L = [], vals = new Map(), labels = new Map(), parts = new Map(), links = o.links || [];
   let lo = 0, hi = 1, over = false, total = 0, order = [], cur = null, shownAt = [], first = o.view ?? one, mouse = null;
   let W = 0, H = 0, f = 1, view = null, goal = null, anim = 0, moved = false; // moved: the viewer zoomed or dragged it
   const hits = new WeakMap(); // region and link elements → their item
@@ -782,9 +786,13 @@ export function worldMap(data, o = {}) {
     parts = new Map();
     P = [];
     if (mode === 'points') {
+      const named = list.filter(isPt).map(p => p.set ?? '').map(String).filter(Boolean);
+      let auto = 0; // the chart colors go in turn to the sets without one of their own, as report_map.go's
+      sets = [...new Set(named)].map(name => ({ name, c: tc(o.sets?.[name]) || `var(--s${auto++ % 8 + 1})` }));
       for (const p of list.filter(isPt)) {
-        const ll = p.at != null ? where(p.at) : [+p.lon, +p.lat];
-        if (ll && Number.isFinite(ll[0]) && Number.isFinite(ll[1])) P.push({ kind: 'point', src: p, xy: project(...ll), value: num(p.value),
+        const ll = p.at != null ? where(p.at) : [+p.lon, +p.lat], set = String(p.set ?? '');
+        if (off.has(set)) continue;
+        if (ll && Number.isFinite(ll[0]) && Number.isFinite(ll[1])) P.push({ kind: 'point', src: p, xy: project(...ll), value: num(p.value), set,
           label: p.label ?? (typeof p.at === 'string' ? placeName(p.at) : null) });
       }
     } else {
@@ -817,7 +825,7 @@ export function worldMap(data, o = {}) {
     P.sort((a, b) => (a.value || 0) - (b.value || 0)); // the strongest on top
     for (const p of P) {
       p.s = share(p.value);
-      p.c = tc(p.src.color ?? p.src.tone) || pHi;
+      p.c = tc(p.src.color ?? p.src.tone) || sets.find(x => x.name === p.set)?.c || pHi;
       const g = clamp(num(p.src.glow ?? o.glow ?? 1) || 0, 0, 1);
       glows.append(p.glow = svg('circle', { class: 'glow', style: `--c: ${p.c}; opacity: ${((0.3 + 0.7 * p.s) * g).toFixed(2)}` }));
       dots.append(p.dot = svg('circle', { class: 'dot', style: `--c: ${p.c}` }));
@@ -853,7 +861,11 @@ export function worldMap(data, o = {}) {
         const bar = h('i', { style: `background: linear-gradient(90deg, ${ramp(0)}, ${ramp(1)})` });
         items.push(h('span', { class: 'scale' }, fv(lo), bar, fv(hi) + (over ? '+' : '')));
       }
-      if (P.length) items.push(h('span', { class: 'pts' }, h('i', { style: `--c: ${pHi}` }), names.points ?? 'Points'));
+      if (P.some(p => !p.set)) items.push(h('span', { class: 'pts' }, h('i', { style: `--c: ${pHi}` }), names.points ?? 'Points'));
+      for (const { name, c } of sets) { // a button per set: hides its points, or shows them again
+        items.push(h('button', { type: 'button', class: 'pts set', 'aria-pressed': String(!off.has(name)), title: (off.has(name) ? 'Show ' : 'Hide ') + name,
+          onclick: () => { off.has(name) ? off.delete(name) : off.add(name); build(); } }, h('i', { style: `--c: ${c}` }), name));
+      }
       for (const l of L) if (!tones.has(l.c)) tones.set(l.c, l.src.label);
       for (const [c, t] of tones) {
         items.push(h('span', { class: 'lns' }, h('i', { style: `--c: ${c}` }), (tones.size > 1 && t) || names.links || 'Links'));
@@ -1157,7 +1169,7 @@ export function worldMap(data, o = {}) {
     } else if (it.kind === 'point') {
       hovS.append(svg('circle', { class: 'ring', cx: it.sx, cy: it.sy, r: 6 }));
       title = it.label;
-      lines = [[it.c, fv(it.value)]];
+      lines = [[it.c, fv(it.value), it.set || null]];
       [x, y] = [it.sx, it.sy];
     } else {
       hovS.append(svg('path', { class: 'halo', d: it.d, style: `stroke-width: ${it.w + 4}` }));

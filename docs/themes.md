@@ -152,6 +152,7 @@ and network maps' lines. Each kind of link (`cable`, `wifi`, `vpn`, `virtual`) h
 
 | Variable | | Default |
 |---|---|---|
+| `-shape` | how the line runs: `straight`, `curved`, `s` (leaving and reaching each node level, like a flow chart), `elbow` (right angles) or `rounded` (right angles with round corners). A network's own `lines` option wins | `curved` where `-curve` isn't `0`, else `straight` |
 | `-curve` | how far the line bends, as a share of its length: upward for a line read left to right (`0` straight, negative the other way) | `0.2` for Wi-Fi, `0` for the rest |
 | `-dash` | its dash pattern, as SVG's `stroke-dasharray` (`5 4`, `1 4` for dots), or `none` | `5 4` for VPN, `1 4` for virtual, `none` for the rest |
 | `-march` | seconds for the dashes to move one pattern along the line; `0` keeps them still | `0.9` for Wi-Fi (once it's dashed), `0` for the rest |
@@ -163,7 +164,7 @@ and network maps' lines. Each kind of link (`cable`, `wifi`, `vpn`, `virtual`) h
 Dashes stand still and dots stop for reduced motion, and dashes stop past 200 moving lines in sight. Besides those:
 `--link-dot-max`, how many of the busiest links in sight get dots (`40`); `--link-guess`, how faint a guessed link is
 (an opacity, `0.5`); and a glow around every line, `--link-glow` (its size, none by default), in the line's tone, else
-the accent, or in `--link-glow-color`. Reports draw curves, dashes, guesses and the glow (not the moving dots). The
+the accent, or in `--link-glow-color`. Reports draw shapes, curves, dashes, guesses and the glow (not the moving dots). The
 glow costs some speed on maps with hundreds of lines. Once `.ui-network` has a glow, each kind of link can have its
 own, with the kind's class (`.k-cable`, `.k-wifi`, `.k-vpn`, `.k-virtual`):
 

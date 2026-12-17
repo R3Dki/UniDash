@@ -121,10 +121,11 @@ type hub struct {
 
 	combine atomic.Pointer[func(f *feed, off bool, err string)] // cluster mode: setStatus goes here, as other instances count too (cluster_live.go)
 
-	orgOf   func(id string) int                      // a feed's organization (orgs.go); nil: 1
-	intake  func(f *feed, org int, lines, bytes int) // holds log lines to their organization's rates (quota.go); nil: none
-	signals func(f *feed, msg []byte) (int64, bool)  // saves a message of spans or profiles, if it's one (spanstore.go); nil: none
-	late    func(when int64)                         // told of a message an agent printed while away, saved at when (slo.go); nil: none
+	orgOf    func(id string) int                      // a feed's organization (orgs.go); nil: 1
+	intake   func(f *feed, org int, lines, bytes int) // holds log lines to their organization's rates (quota.go); nil: none
+	signals  func(f *feed, msg []byte) (int64, bool)  // saves a message of spans or profiles, if it's one (spanstore.go); nil: none
+	late     func(when int64)                         // told of a message an agent printed while away, saved at when (slo.go); nil: none
+	backfill func(f *feed, msg []byte) bool           // saves a message of past points, if it's one (backfill.go); nil: none
 
 	mu       sync.RWMutex
 	feeds    map[string]*feed
@@ -199,6 +200,9 @@ func (h *hub) publish(f *feed, msg []byte) (seq int64) { return h.publishAt(f, m
 func (h *hub) publishAt(f *feed, msg []byte, when int64) (seq int64) {
 	if when != 0 && h.late != nil {
 		h.late(when)
+	}
+	if h.backfill != nil && h.backfill(f, msg) {
+		return 0
 	}
 	if h.signals != nil {
 		if seq, ok := h.signals(f, msg); ok {

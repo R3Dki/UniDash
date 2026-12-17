@@ -172,6 +172,13 @@ mode, **Done** saves at once; while editing, the settings are saved with the wid
 - **Versions**: its earlier versions, to compare and restore (see [below](#versions)).
 - **Advanced**: the text and card colors, custom CSS for this dashboard, and *Delete dashboard*.
 
+### Finding a setting
+
+*Dashboard settings*, *Server settings* (or *Organization settings*) and the long forms (a source's or an agent's
+module settings, a widget's options) have a search bar at the top. Type and only the sections, fields and list rows
+that match stay; the matching words are marked. A section whose title matches stays whole. Case and accents don't
+matter. `/` or Ctrl+F jumps to the bar, Esc clears it. Short forms have no bar.
+
 ## Time range and variables
 
 The top of a dashboard has a picker for its **time range** (the last 15 minutes to 30 days, or *Custom…* from one date

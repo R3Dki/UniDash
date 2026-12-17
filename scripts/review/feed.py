@@ -1,6 +1,6 @@
 # Feeds the review server's receivers and log modules on this machine, every few seconds: OTLP traces and logs (14318),
 # Zipkin spans (19411), Jaeger spans in Thrift (24268), Pyroscope profiles (14040), syslog over UDP (15514), Loki
-# pushes (13100), and lines appended to app.log in the data folder for the files module. Now and then a bad push, so
+# pushes (13100), firewall log lines over UDP (15515), and lines appended to app.log in the data folder for the files module. Now and then a bad push, so
 # "refused" shows too. Usage: python3 feed.py DATA_DIR
 import json, os, random, socket, struct, sys, time, urllib.error, urllib.request
 
@@ -127,6 +127,16 @@ def syslog(r):
     return "sent"
 
 
+def firewall(r):
+    for _ in range(random.randint(3, 12)):
+        src = f"{random.choice([45, 61, 89, 103, 141, 185, 193, 201])}.{random.randint(0, 255)}.{random.randint(0, 255)}.{random.randint(1, 254)}"
+        proto, dpt = random.choice([("TCP", 22), ("TCP", 22), ("TCP", 23), ("TCP", 445), ("TCP", 3389), ("TCP", 443), ("TCP", 8080), ("UDP", 53), ("UDP", 123)])
+        tag = "[UFW ALLOW]" if dpt in (443, 53) else "[UFW BLOCK]"
+        msg = f"{tag} IN=eth0 OUT= MAC=aa:bb SRC={src} DST=192.0.2.10 LEN=60 TOS=0x00 PROTO={proto} SPT={random.randint(1024, 65535)} DPT={dpt}"
+        SYSLOG.sendto(f"<12>1 {time.strftime('%Y-%m-%dT%H:%M:%S%z')} gateway kernel - - - {msg}".encode(), ("127.0.0.1", 15515))
+    return "sent"
+
+
 def loki(r):
     now = time.time_ns()
     streams = []
@@ -150,7 +160,7 @@ if __name__ == "__main__":
     r = 0
     while True:
         res = {}
-        for name, fn in (("otlp", otlp), ("zipkin", zipkin), ("jaeger", jaeger), ("pyroscope", pyroscope), ("syslog", syslog), ("loki", loki), ("applog", applog)):
+        for name, fn in (("otlp", otlp), ("zipkin", zipkin), ("jaeger", jaeger), ("pyroscope", pyroscope), ("syslog", syslog), ("firewall", firewall), ("loki", loki), ("applog", applog)):
             try:
                 res[name] = fn(r)
             except Exception as e:  # one receiver down shouldn't stop the others

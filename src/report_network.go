@@ -804,20 +804,26 @@ func (d *dc) netDraw(e *elem, b rect) {
 		ux, uy := (bx-ax)/dd, (by-ay)/dd
 		ra, rb := L[ia].r+3, L[ib].r+3
 		curve, dash := d.th.linkLook(l.kind)
+		lineShape := d.th.linkShape(l.kind, e.o["lines"], curve)
 		sgn := -1.0 // a curve bends the same way whichever way the link points, upward read left to right, as ui.network's
 		if ax > bx || ax == bx && ay > by {
 			sgn = 1
 		}
-		bend := curve * dd
-		cx, cy := (ax+bx)/2-uy*sgn*bend, (ay+by)/2+ux*sgn*bend
-		sx, sy, ex, ey := ux, uy, ux, uy // leaving a, reaching b
-		if bend != 0 {
-			n := math.Max(1e-9, math.Hypot(cx-ax, cy-ay))
-			sx, sy = (cx-ax)/n, (cy-ay)/n
-			n = math.Max(1e-9, math.Hypot(bx-cx, by-cy))
-			ex, ey = (bx-cx)/n, (by-cy)/n
+		bend := 0.0
+		if lineShape == "curved" {
+			bend = cmp.Or(curve, 0.2) * dd * sgn
 		}
-		x0, y0, x1, y1 := ax+sx*ra, ay+sy*ra, bx-ex*rb, by-ey*rb
+		pts := trimRoute(linkRoute(lineShape, ax, ay, bx, by, bend), ra, rb)
+		if pts == nil {
+			pts = [][2]float64{{ax + ux*ra, ay + uy*ra}, {bx - ux*rb, by - uy*rb}}
+		}
+		x0, y0, x1, y1 := pts[0][0], pts[0][1], pts[len(pts)-1][0], pts[len(pts)-1][1]
+		ex, ey := ux, uy // reaching b
+		if len(pts) > 2 {
+			px, py := pts[len(pts)-2][0], pts[len(pts)-2][1]
+			n := math.Max(1e-9, math.Hypot(x1-px, y1-py))
+			ex, ey = (x1-px)/n, (y1-py)/n
+		}
 		col := ink
 		if l.tone != "" {
 			col = d.th.tone(l.tone)
@@ -825,18 +831,12 @@ func (d *dc) netDraw(e *elem, b rect) {
 		if l.guess {
 			col = mix(col, d.th.card, d.th.linkGuess)
 		}
-		length := math.Hypot(x1-x0, y1-y0)
+		length := 0.0
+		for i := 1; i < len(pts); i++ {
+			length += math.Hypot(pts[i][0]-pts[i-1][0], pts[i][1]-pts[i-1][1])
+		}
 		crowd := math.Min(room[ia], room[ib]) < 40
 		width := map[bool]float64{true: 1, false: 1.5}[crowd]
-		pts := [][2]float64{{x0, y0}, {x1, y1}}
-		if bend != 0 { // the curve as short straight pieces
-			pts = pts[:0]
-			for i := 0; i <= 24; i++ {
-				t := float64(i) / 24
-				q := 1 - t
-				pts = append(pts, [2]float64{q*q*x0 + 2*q*t*cx + t*t*x1, q*q*y0 + 2*q*t*cy + t*t*y1})
-			}
-		}
 		p := line(pts...)
 		if len(dash) > 0 {
 			p = dashes(pts, dash)
@@ -872,8 +872,16 @@ func (d *dc) netDraw(e *elem, b rect) {
 		}
 		tw := d.c.width(t, d.f(10)) + 12
 		mx, my := x0+ux*length/2, y0+uy*length/2
-		if bend != 0 {
-			mx, my = (x0+2*cx+x1)/4, (y0+2*cy+y1)/4
+		if len(pts) > 2 { // halfway along
+			for i, run := 1, 0.0; i < len(pts); i++ {
+				seg := math.Hypot(pts[i][0]-pts[i-1][0], pts[i][1]-pts[i-1][1])
+				if run+seg >= length/2 {
+					t := (length/2 - run) / math.Max(seg, 1e-9)
+					mx, my = pts[i-1][0]+(pts[i][0]-pts[i-1][0])*t, pts[i-1][1]+(pts[i][1]-pts[i-1][1])*t
+					break
+				}
+				run += seg
+			}
 		}
 		if length > tw+40 && free([4]float64{mx - tw/2, my - 8, mx + tw/2, my + 8}) {
 			d.c.fill(box(rect{mx - tw/2, my - 8, tw, 16}, 8), d.th.card)
@@ -952,6 +960,131 @@ func dashes(pts [][2]float64, pattern []float64) shape {
 		}
 	}
 	return p
+}
+
+// lineShapes are ui-graphs.js's LINE_SHAPES: how a network's links can run.
+var lineShapes = []string{"straight", "curved", "s", "elbow", "rounded"}
+
+// linkShape is how a link of kind runs, as ui.network's shapeOf: the element's lines (one shape, or by kind with link
+// for every other), else the theme's --<kind>-shape or --link-shape, else curved when it has a curve.
+func (th *theme) linkShape(kind string, lines any, curve float64) string {
+	want := []string{}
+	switch v := lines.(type) {
+	case string:
+		want = append(want, v)
+	case map[string]any:
+		w, ok := v[kind].(string)
+		if !ok {
+			w, _ = v["link"].(string)
+		}
+		want = append(want, w)
+	}
+	if v := th.linkVars[kind+"-shape"]; kind != "" && v != "" {
+		want = append(want, v)
+	} else {
+		want = append(want, th.linkVars["link-shape"])
+	}
+	for _, w := range want {
+		if slices.Contains(lineShapes, w) {
+			return w
+		}
+	}
+	if curve != 0 {
+		return "curved"
+	}
+	return "straight"
+}
+
+// linkRoute is the points a link runs through from a to b, as ui-graphs.js's route: two for a straight line, an elbow's
+// corners, or enough along a curve to look smooth; bend is a bow's height, up or down by its sign.
+func linkRoute(shape string, ax, ay, bx, by, bend float64) [][2]float64 {
+	dx, dy := bx-ax, by-ay
+	d := math.Max(1e-9, math.Hypot(dx, dy))
+	across := math.Abs(dx) >= math.Abs(dy)
+	mx, my := (ax+bx)/2, (ay+by)/2
+	curve := func(c1x, c1y, c2x, c2y float64) [][2]float64 {
+		out := make([][2]float64, 0, 25)
+		for i := 0; i <= 24; i++ {
+			t := float64(i) / 24
+			q := 1 - t
+			out = append(out, [2]float64{q*q*q*ax + 3*q*q*t*c1x + 3*q*t*t*c2x + t*t*t*bx, q*q*q*ay + 3*q*q*t*c1y + 3*q*t*t*c2y + t*t*t*by})
+		}
+		return out
+	}
+	corners := [][2]float64{{ax, ay}, {mx, ay}, {mx, by}, {bx, by}}
+	if !across {
+		corners = [][2]float64{{ax, ay}, {ax, my}, {bx, my}, {bx, by}}
+	}
+	flat := math.Abs(dy) < 1
+	if !across {
+		flat = math.Abs(dx) < 1
+	}
+	switch {
+	case shape == "curved":
+		cx, cy := mx-dy/d*bend, my+dx/d*bend
+		return curve(ax+2.0/3*(cx-ax), ay+2.0/3*(cy-ay), bx+2.0/3*(cx-bx), by+2.0/3*(cy-by))
+	case shape == "s" && across:
+		return curve(mx, ay, mx, by)
+	case shape == "s":
+		return curve(ax, my, bx, my)
+	case shape == "elbow" && !flat:
+		return corners
+	case shape == "rounded" && !flat:
+		out := [][2]float64{corners[0]}
+		for _, i := range []int{1, 2} {
+			p, c, n := corners[i-1], corners[i], corners[i+1]
+			r := math.Min(14, math.Min(math.Hypot(c[0]-p[0], c[1]-p[1])/2, math.Hypot(n[0]-c[0], n[1]-c[1])/2))
+			ux, uy := sign(c[0]-p[0]), sign(c[1]-p[1])
+			vx, vy := sign(n[0]-c[0]), sign(n[1]-c[1])
+			ox, oy := c[0]-ux*r+vx*r, c[1]-uy*r+vy*r
+			for j := 0; j <= 6; j++ {
+				a := float64(j) / 6 * math.Pi / 2
+				out = append(out, [2]float64{ox - vx*r*math.Cos(a) + ux*r*math.Sin(a), oy - vy*r*math.Cos(a) + uy*r*math.Sin(a)})
+			}
+		}
+		return append(out, corners[3])
+	}
+	return [][2]float64{{ax, ay}, {bx, by}}
+}
+
+func sign(v float64) float64 {
+	switch {
+	case v > 0:
+		return 1
+	case v < 0:
+		return -1
+	}
+	return 0
+}
+
+// trimRoute cuts ra off pts' start and rb off its end, measured straight from each end, as ui-graphs.js's trim; nil
+// when nothing is left.
+func trimRoute(pts [][2]float64, ra, rb float64) [][2]float64 {
+	cut := func(ps [][2]float64, r float64) [][2]float64 {
+		x0, y0 := ps[0][0], ps[0][1]
+		for i := 1; i < len(ps); i++ {
+			d := math.Hypot(ps[i][0]-x0, ps[i][1]-y0)
+			if d < r {
+				continue
+			}
+			p := ps[i-1]
+			dp := math.Hypot(p[0]-x0, p[1]-y0)
+			t := (r - dp) / math.Max(d-dp, 1e-9)
+			return append([][2]float64{{p[0] + (ps[i][0]-p[0])*t, p[1] + (ps[i][1]-p[1])*t}}, ps[i:]...)
+		}
+		return nil
+	}
+	a := cut(pts, ra)
+	if len(a) < 2 {
+		return nil
+	}
+	slices.Reverse(a)
+	b := cut(a, rb)
+	if len(b) < 2 {
+		return nil
+	}
+	slices.Reverse(b)
+	return b
 }
 
 // linkLooks are links' looks unless the theme says otherwise: each kind's curve and dash pattern, as ui-graphs.js's

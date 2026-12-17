@@ -154,3 +154,37 @@ func TestNetLinkCurves(t *testing.T) {
 		t.Error("the curve isn't beside the chord")
 	}
 }
+
+// TestLinkShapes: every shape runs from a to b, trimmed to the rings, and the element's lines beats the theme's.
+func TestLinkShapes(t *testing.T) {
+	for _, sh := range lineShapes {
+		for _, ab := range [][4]float64{{0, 0, 100, 40}, {0, 0, 30, 100}, {100, 50, 0, 0}} {
+			pts := trimRoute(linkRoute(sh, ab[0], ab[1], ab[2], ab[3], 10), 5, 5)
+			if len(pts) < 2 {
+				t.Fatalf("%s %v: %v", sh, ab, pts)
+			}
+			a, b := pts[0], pts[len(pts)-1]
+			if da, db := math.Hypot(a[0]-ab[0], a[1]-ab[1]), math.Hypot(b[0]-ab[2], b[1]-ab[3]); math.Abs(da-5) > 0.01 || math.Abs(db-5) > 0.01 {
+				t.Errorf("%s %v: ends %v %v are %.2f and %.2f from the centers, not 5", sh, ab, a, b, da, db)
+			}
+		}
+	}
+	if n := len(linkRoute("elbow", 0, 0, 100, 40, 0)); n != 4 {
+		t.Errorf("an elbow has %d points, not 4", n)
+	}
+	th := &theme{linkVars: map[string]string{"link-shape": "elbow"}}
+	for _, c := range []struct {
+		kind  string
+		lines any
+		curve float64
+		want  string
+	}{{"cable", nil, 0, "elbow"}, {"cable", "s", 0, "s"}, {"wifi", map[string]any{"wifi": "rounded", "link": "s"}, 0.2, "rounded"},
+		{"vpn", map[string]any{"wifi": "rounded", "link": "s"}, 0, "s"}, {"cable", "zigzag", 0, "elbow"}} {
+		if got := th.linkShape(c.kind, c.lines, c.curve); got != c.want {
+			t.Errorf("linkShape(%q, %v) = %q, want %q", c.kind, c.lines, got, c.want)
+		}
+	}
+	if got := (&theme{linkVars: map[string]string{}}).linkShape("wifi", nil, 0.2); got != "curved" {
+		t.Errorf("a curve without a shape is %q, not curved", got)
+	}
+}

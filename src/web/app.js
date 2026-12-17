@@ -5,6 +5,7 @@
 import * as ui from './ui.js';
 import { h, icon, field } from './ui.js';
 import { modData } from './layout-data.js';
+import { fold, find, plan, leaves } from './settings-search.js';
 export { h, addStyle, icon, fill, field } from './ui.js';
 
 const main = document.getElementById('main');
@@ -49,6 +50,91 @@ export function modal(title, ...content) {
   d.showModal();
   return d;
 }
+
+// searchSettings returns the search bar of a settings page whose content is root (docs/dashboards.md, Finding a
+// setting): typing hides the sections, fields and list rows that don't match and marks the words that do. It reads the
+// page again whenever it changes, so sections that draw themselves again stay filtered. A form with fewer than min
+// fields gets no bar. The matching is settings-search.js's.
+const SEARCH_GROUP = new Set(['SECTION', 'FORM', 'FIELDSET', 'UL', 'OL']), SEARCH_DIV = new Set(['', 'settings', 'widget-options', 'ui-col', 'presets']);
+const SEARCH_SKIP = new Set(['SELECT', 'OPTION', 'TEXTAREA', 'SCRIPT', 'STYLE', 'DATALIST', 'svg']);
+const searchText = el => [...el.childNodes].map(n => n.nodeType === 3 ? n.data : n.nodeType !== 1 || SEARCH_SKIP.has(n.tagName) ? ''
+  : ['aria-label', 'placeholder', 'title'].map(a => n.getAttribute(a) || '').join(' ') + ' ' + searchText(n)).join(' ');
+function searchTree(el) {
+  const node = { el, text: '', kids: [] };
+  let head = false, lead = true;
+  for (const c of el.children) {
+    if (c.hidden) continue;
+    if (!head && /^(H[2-4]|LEGEND)$/.test(c.tagName)) head = true;
+    else if (head && lead && c.matches('p.hint')) lead = true; // the section's description counts as its heading
+    else {
+      lead = false;
+      node.kids.push(c.matches('.buttons') ? { el: c, keep: true } : SEARCH_GROUP.has(c.tagName) || c.tagName === 'DIV' && SEARCH_DIV.has(c.className) ? searchTree(c)
+        : { el: c, text: searchText(c), pair: c.matches('p.hint') && node.kids.length > 0 });
+      continue;
+    }
+    node.text += searchText(c) + ' ';
+  }
+  return node;
+}
+function searchSettings(root, { min = 0 } = {}) {
+  const input = h('input', { type: 'search', placeholder: 'Search settings', 'aria-label': 'Search settings', 'aria-keyshortcuts': '/ Control+F', autocomplete: 'off', spellcheck: false,
+    oninput: () => apply(),
+    onkeydown: e => {
+      if (e.key !== 'Escape' || !input.value) return; // an empty one lets Esc close the page
+      e.preventDefault();
+      e.stopPropagation();
+      input.value = '';
+      apply();
+    } });
+  const note = h('p', { class: 'hint', 'aria-live': 'polite' });
+  const bar = h('div', { class: 'ss-bar', role: 'search' }, h('label', { class: 'search' }, icon('search'), input), note);
+  const seen = new MutationObserver(() => apply());
+  const apply = () => {
+    seen.disconnect(); // its own changes aren't news
+    for (const m of root.querySelectorAll('mark.ss-mark')) {
+      const p = m.parentNode;
+      m.replaceWith(m.textContent);
+      p.normalize();
+    }
+    const tree = searchTree(root);
+    bar.hidden = leaves(tree) < min;
+    const q = bar.hidden ? '' : fold(input.value.trim());
+    plan(tree, q);
+    const walk = n => n.kids?.forEach(k => { k.el.toggleAttribute('data-ss-hide', !k.show); walk(k); });
+    walk(tree);
+    const n = tree.kids.filter(k => k.show && !k.keep).length;
+    note.textContent = !q ? '' : n ? `${n} ${n === 1 ? 'match' : 'matches'}` : 'No settings match';
+    if (q) {
+      const texts = [], w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, { acceptNode: t => t.parentElement.closest('select, textarea, script, style') ? 2 : 1 });
+      while (w.nextNode()) texts.push(w.currentNode);
+      for (const t of texts) {
+        const at = find(t.data, q);
+        if (!at.length) continue;
+        let end = 0;
+        const parts = [];
+        for (const [a, b] of at) parts.push(t.data.slice(end, a), h('mark', { class: 'ss-mark' }, t.data.slice(a, b))), end = b;
+        parts.push(t.data.slice(end));
+        t.replaceWith(...parts.filter(p => p !== ''));
+      }
+    }
+    seen.observe(root, { childList: true, subtree: true });
+  };
+  apply();
+  return bar;
+}
+// / or Ctrl+F focuses the search bar of the settings page in front.
+addEventListener('keydown', e => {
+  const ctrlF = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key === 'f';
+  if (!ctrlF && (e.key !== '/' || e.ctrlKey || e.metaKey || e.altKey || e.target.closest?.('input, textarea, select') || e.target.isContentEditable)) return;
+  const top = [...document.querySelectorAll('dialog[open]')].pop();
+  const bar = top ? top.querySelector(':scope > .ss-bar') : document.querySelector('.side-panel:not(.leaving) > .ss-bar');
+  if (!bar || bar.hidden) return;
+  e.preventDefault();
+  const input = bar.querySelector('input');
+  input.focus();
+  input.select();
+});
+
 export const buttons = (...b) => h('div', { class: 'buttons' }, ...b);
 export const cancel = d => h('button', { type: 'button', onclick: () => d().close() }, 'Cancel');
 export const bytes = n => n < 1024 ? n + ' B' : n < 1 << 20 ? (n / 1024).toFixed(1) + ' KB'
@@ -1145,6 +1231,7 @@ async function widgetDialog(w) {
   }, libNote, !isPanel && [field('Data', sel), kindField], field('Title', title, cur.d.variables?.length ? 'It can use variables, like $' + cur.d.variables[0].name : null), optsBox,
   buttons(cancel(() => d), !w.lib && me.user && h('button', { type: 'button', onclick: e => { toLib = true; e.target.form.requestSubmit(); } }, 'Apply and save to the library'),
     h('button', { class: 'primary' }, 'Apply'))));
+  d.querySelector('h2').after(searchSettings(d.querySelector('form'), { min: 10 })); // widgets with many options
 }
 
 // optionsEditor is the Edit dialog's form for the options a widget declares in module.json (when its class has no
@@ -1606,6 +1693,7 @@ function settingsPanel() {
     if (how === 'cancel' && !cur?.editing) revert();
   });
   const scroll = el.querySelector('.scroll');
+  scroll.before(searchSettings(scroll));
   const render = () => {
     const top = scroll.scrollTop;
     scroll.replaceChildren(...sections());
@@ -1663,6 +1751,7 @@ async function settingsDialog() {
   const body = h('div', {}, 'Loading…');
   const d = modal(settingsTitle(), body, buttons(h('button', { class: 'primary', onclick: () => d.close() }, 'Close')));
   d.classList.add('admin-settings'); // guardStyles
+  d.querySelector('h2').after(searchSettings(body));
   const fill = async () => {
     // imported late: they import this file
     const [{ backupsSection, availabilitySection }, users, { auditSection }, { historySection, recordingSection, tracesSection }, { tokensSection }, { clusterSection }, orgs] = await Promise.all([
@@ -1806,6 +1895,7 @@ async function sourceDialog(inst, mods, fill) {
   me.serverAdmin && me.orgsOn && h('label', { class: 'check', title: 'An organization’s sources may not reach this server, loopback or cloud metadata (169.254.x.x); main-organization sources aren’t limited. The organization’s admin saving it again takes this back.' },
     internal, 'May reach internal addresses (this server, loopback, cloud metadata)'),
   buttons(cancel(() => d), h('button', { class: 'primary' }, 'Save'))));
+  d.querySelector('h2').after(searchSettings(d.querySelector('form'), { min: 10 })); // modules with many settings
 }
 
 async function agentsSection(fill) {
@@ -1919,6 +2009,7 @@ async function agentConfigDialog(a, fill) {
     h('div', {}, ask), answer),
   rows.map(r => r.box), rows.every(r => r.id === 'agent') && h('p', { class: 'hint' }, 'No modules yet. The agent reports them when it connects.'),
   buttons(cancel(() => d), h('button', { class: 'primary' }, 'Save'))));
+  d.querySelector('h2').after(searchSettings(d.querySelector('form'), { min: 10 }));
 }
 
 function agentDialog(fill) {

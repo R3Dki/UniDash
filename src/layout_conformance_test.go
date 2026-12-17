@@ -128,7 +128,7 @@ func TestLayoutConformanceNode(t *testing.T) {
 	if err != nil {
 		t.Skip("node isn't installed")
 	}
-	cmd := exec.Command(node, "--test", "layout_conformance_test.mjs", "form_data_test.mjs", "term_screen_test.mjs")
+	cmd := exec.Command(node, "--test", "layout_conformance_test.mjs", "form_data_test.mjs", "term_screen_test.mjs", "settings_search_test.mjs")
 	cmd.Env = append(os.Environ(), "TZ=UTC")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
@@ -306,7 +306,11 @@ func elemTree(e *elem) map[string]any {
 		if _, ok := e.value.([]any); ok || e.points != nil {
 			list := []any{}
 			for _, p := range e.points {
-				list = append(list, map[string]any{"lat": p.lat, "lon": p.lon, "value": p.value, "label": p.label})
+				pt := map[string]any{"lat": p.lat, "lon": p.lon, "value": p.value, "label": p.label}
+				if p.set != "" {
+					pt["set"] = p.set
+				}
+				list = append(list, pt)
 			}
 			m["points"] = list
 		}

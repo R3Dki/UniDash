@@ -24,7 +24,8 @@
     "layout": [
       { "element": "worldMap", "rows": "flows", "where": { "port": { "ports": "{opt.ports}" } } },
       { "element": "worldMap", "rows": "flows", "value": "blocked", "area": 10 },
-      { "element": "worldMap", "rows": "flows", "value": "blocked", "region": "country" }
+      { "element": "worldMap", "rows": "flows", "value": "blocked", "region": "country" },
+      { "element": "worldMap", "rows": "flows", "set": "country", "where": { "port": { "ports": "22" } } }
     ],
     "data": {
       "msgs": [{ "flows": [
@@ -39,7 +40,8 @@
     "expect": [
       { "element": "worldMap", "points": [{ "lat": 45.46, "lon": 9.19, "value": 5, "label": "Milan, IT" }, { "lat": 41.9, "lon": 12.5, "value": 2, "label": "Rome, IT" }, { "lat": 52.52, "lon": 13.4, "value": 1, "label": "Berlin, DE" }] },
       { "element": "worldMap", "points": [{ "lat": 45, "lon": 5, "value": 5, "label": "Milan, IT" }, { "lat": 45, "lon": 15, "value": 2, "label": "Rome, IT" }, { "lat": 55, "lon": 15, "value": 1, "label": "Berlin, DE" }] },
-      { "element": "worldMap", "regions": { "IT": 7, "DE": 1, "FR": 3 } }
+      { "element": "worldMap", "regions": { "IT": 7, "DE": 1, "FR": 3 } },
+      { "element": "worldMap", "points": [{ "lat": 45.46, "lon": 9.19, "value": 5, "label": "Milan, IT", "set": "IT" }, { "lat": 41.9, "lon": 12.5, "value": 2, "label": "Rome, IT", "set": "IT" }, { "lat": 52.52, "lon": 13.4, "value": 1, "label": "Berlin, DE", "set": "DE" }] }
     ],
     "opts": { "ports": "22" }
   }

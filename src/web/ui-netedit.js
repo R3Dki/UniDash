@@ -47,7 +47,7 @@ export function netElement(n, spec, env) {
   const optKey = /^\{opt\.(\w+)\}$/.exec(spec.view || '')?.[1]; // a view picked by a choice: picking one here picks it there too
 
   const net = ui.network({ nodes: [], links: [] }, {
-    layout: S().layout === 'flow' ? undefined : 'tree', group: spec.group, height: n.height ?? 'fill', label: n.label || n.title || 'Network', detail: n.detail,
+    layout: S().layout === 'flow' ? undefined : 'tree', group: spec.group, lines: S().lines, height: n.height ?? 'fill', label: n.label || n.title || 'Network', detail: n.detail,
     tools: [], onclick: item => editing && (item.from != null ? linkDialog(item) : nodeDialog(item)),
     onmove: (node, x, y) => editing && !node.group && may(tables().positions) && write(tables().positions, () => R.put(tables().positions, `${cur.view}|${node.id}`, { view: cur.view, element: node.id, x, y, hidden: false })),
   });

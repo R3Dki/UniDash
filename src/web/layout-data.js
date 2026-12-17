@@ -445,7 +445,7 @@ export function build(spec, md) {
       if (spec.rows) Object.assign(e, mapRows(spec, md));
       else if (isObj(value)) e.regions = Object.fromEntries(Object.entries(value).map(([k, x]) => [k, toNum(x)]).filter(([, x]) => x[1]).map(([k, x]) => [k, x[0]]));
       else if (Array.isArray(value)) {
-        e.points = value.map(x => isObj(x) ? x : {}).map(m => ({ lat: num(m.lat, NaN), lon: num(m.lon, NaN), value: num(m.value, 0), label: str(m.label), at: m.at }))
+        e.points = value.map(x => isObj(x) ? x : {}).map(m => ({ lat: num(m.lat, NaN), lon: num(m.lon, NaN), value: num(m.value, 0), label: str(m.label), at: m.at, ...str(m.set) && { set: str(m.set) } }))
           .filter(p => !Number.isNaN(p.lat) && !Number.isNaN(p.lon) || p.at); // shortcut: points "at" a country are placed by the drawing (ui.worldMap's at), not here
       }
       break;
@@ -514,7 +514,7 @@ const fillParams = (v, vals) => {
 // row's "value" key (default value) summed by place: by its "region" key's country code when it has one, else as
 // points by lat and lon, rounded to an "area" grid of that many degrees when it has one. As Go's mapRows.
 function mapRows(spec, md) {
-  const vk = str(spec.value) || 'value', region = str(spec.region), area = num(spec.area, 0);
+  const vk = str(spec.value) || 'value', region = str(spec.region), area = num(spec.area, 0), sk = str(spec.set);
   const regions = {}, points = new Map();
   for (const r of listRows(spec, md)) {
     const m = isObj(r) ? r : {}, [n, ok] = toNum(m[vk]);
@@ -527,9 +527,9 @@ function mapRows(spec, md) {
     let lat = num(m.lat, NaN), lon = num(m.lon, NaN);
     if (Number.isNaN(lat) || Number.isNaN(lon)) continue;
     if (area > 0) [lat, lon] = [Math.floor(lat / area) * area + area / 2, Math.floor(lon / area) * area + area / 2];
-    const k = lat + ',' + lon, p = points.get(k);
+    const set = sk ? str(m[sk]) : '', k = lat + ',' + lon + ',' + set, p = points.get(k); // each set its own points, even at one place
     if (p) p.value += n;
-    else points.set(k, { lat, lon, value: n, label: str(m.label) });
+    else points.set(k, { lat, lon, value: n, label: str(m.label), ...set && { set } });
   }
   return region ? { regions: Object.keys(regions).length ? regions : undefined } : { points: [...points.values()] };
 }

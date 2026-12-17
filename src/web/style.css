@@ -605,7 +605,7 @@ button .ui-spin { width: 14px; height: 14px; border-color: color-mix(in srgb, cu
 .ui-logs .k { color: color-mix(in srgb, var(--s1) 55%, var(--muted)); }
 .ui-logs :is(.u, .p) { color: color-mix(in srgb, var(--s3) 65%, var(--text)); }
 .ui-logs .ln:not([data-lv=info]) :is(.n, .s, .ip, .k, .u, .p, .src) { color: inherit; }
-.ui-logs mark { background: color-mix(in srgb, var(--warn) 42%, transparent); color: inherit; border-radius: 2px; }
+.ui-logs mark, mark.ss-mark { background: color-mix(in srgb, var(--warn) 42%, transparent); color: inherit; border-radius: 2px; }
 .ui-logs .ln.cur { background: var(--accent-soft); box-shadow: inset 2px 0 var(--accent); }
 
 .ui-logs .pill {
@@ -756,6 +756,9 @@ button.ui-chip[aria-pressed=true] { background: var(--accent-soft); border-color
   width: 10px; height: 10px; border-radius: 50%;
   background: radial-gradient(circle, var(--c) 30%, color-mix(in srgb, var(--c) 35%, transparent) 55%, transparent 72%);
 }
+.ui-map .ui-legend button.set { all: unset; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; border-radius: 4px; }
+.ui-map .ui-legend button.set:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ui-map .ui-legend button.set[aria-pressed="false"] { opacity: 0.45; text-decoration: line-through; }
 .ui-map .ui-legend .lns i { width: 14px; height: 2px; border-radius: 1px; background: var(--c); }
 
 /* More inputs: choice buttons, toggle buttons, knobs, the color picker, the 2D pad and text boxes */
@@ -1368,6 +1371,12 @@ body.editing .side-panel { top: 68px; }
 .search { position: relative; display: block; }
 .search .ic { position: absolute; left: 12px; top: 50%; translate: 0 -50%; color: var(--muted); pointer-events: none; }
 .search input { padding-left: 36px; }
+/* The search bar of settings pages (searchSettings in app.js): it stays at the top while the page scrolls. */
+.ss-bar { display: grid; gap: 6px; }
+.ss-bar input { width: 100%; }
+dialog.modal > .ss-bar { position: sticky; top: 0; z-index: 2; margin: -8px -24px 8px; padding: 8px 24px; background: var(--panel); }
+.side-panel > .ss-bar { padding: 14px 24px 0; }
+[data-ss-hide] { display: none !important; }
 .tile {
   display: flex; align-items: center; gap: 10px; padding: 10px;
   background: var(--control); border: 1px solid var(--line); border-radius: var(--radius-control);

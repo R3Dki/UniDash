@@ -60,6 +60,8 @@ SOURCES = {  # name: (module, settings)
     "scheduler": ("scheduler", {}),
     "probe": ("probe", {"every": "30"}),
     "load": ("load", {}),
+    "firewall": ("firewall", {"backend": "syslog", "listen": f"{L}:15515"}),
+    "k8s": ("kubernetes", {"kubeconfig": f"http://{L}:18443"}),
 }
 
 SITE = f"http://{L}:18080"
@@ -131,7 +133,8 @@ RECORDS = {
 NAMES = {"system": "System", "power": "Power", "netmap": "Network map", "weather": "Weather", "logs": "Journal", "files": "Log files",
          "docker": "Docker", "syslog": "Syslog", "loki": "Loki", "otlp": "OpenTelemetry", "zipkin": "Zipkin", "jaeger": "Jaeger",
          "pyroscope": "Pyroscope", "notify": "Notify", "prometheus": "Prometheus", "influxdb": "InfluxDB", "jsonapi": "JSON API",
-         "sql": "SQL", "scheduler": "Scheduler", "probe": "Probe", "load": "Load"}
+         "sql": "SQL", "scheduler": "Scheduler", "probe": "Probe", "load": "Load",
+         "firewall": "Firewall", "kubernetes": "Kubernetes"}
 # Widgets that belong to one source of a module only, as power's PC and panel sources do.
 ONLY = {"server/desk": ["status", "button", "compact"], "server/pcs": ["panel", "list"]}
 

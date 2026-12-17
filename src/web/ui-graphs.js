@@ -458,7 +458,7 @@ function place(ids, links) {
 // LINK_KINDS are how a network's readout names its links' kinds.
 const LINK_KINDS = { cable: 'Cable', wifi: 'Wi-Fi', vpn: 'VPN', virtual: 'Virtual' };
 // LINK_LOOK is how links look unless the theme says otherwise, and KIND_LOOK each kind's own (report_network.go has the same).
-const LINK_LOOK = { curve: 0, dash: 'none', march: 0, dots: 2.5, 'dot-gap': 60, 'dot-speed': 60, 'dot-color': '' };
+const LINK_LOOK = { shape: '', curve: 0, dash: 'none', march: 0, dots: 2.5, 'dot-gap': 60, 'dot-speed': 60, 'dot-color': '' };
 const KIND_LOOK = { wifi: { curve: 0.2, march: 0.9 }, vpn: { dash: '5 4' }, virtual: { dash: '1 4' } };
 // lookOf is a kind's look in the theme's computed style cs: its own variable, else every link's, else its default
 function lookOf(cs, kind) {
@@ -475,6 +475,65 @@ function lookOf(cs, kind) {
   out.period = nums.length && nums.some(n => n > 0) ? nums.reduce((a, b) => a + b, 0) * (nums.length % 2 ? 2 : 1) : 0; // one whole pattern
   if (!out.period) out.dash = 'none';
   return out;
+}
+
+// LINE_SHAPES are how a network's links can run (o.lines, or a theme's --link-shape): straight; curved, a bow (by the
+// kind's -curve, else 0.2); s, leaving and reaching each node level, like a flow chart's; elbow, at right angles; and
+// rounded, at right angles with round corners. Without one, a link with a -curve is curved, else straight.
+export const LINE_SHAPES = ['straight', 'curved', 's', 'elbow', 'rounded'];
+
+// route is the points a link runs through from a to b (node centers), as shape says: two for a straight line, the
+// corners of an elbow, or enough along a curve to look smooth. bend is a bow's height in pixels, up or down by its sign.
+export function route(shape, ax, ay, bx, by, bend) {
+  const dx = bx - ax, dy = by - ay, d = Math.hypot(dx, dy) || 1, across = Math.abs(dx) >= Math.abs(dy), mx = (ax + bx) / 2, my = (ay + by) / 2;
+  const curve = (c1x, c1y, c2x, c2y, n = 24) => Array.from({ length: n + 1 }, (_, i) => { // a cubic Bézier, sampled
+    const t = i / n, q = 1 - t;
+    return [q * q * q * ax + 3 * q * q * t * c1x + 3 * q * t * t * c2x + t * t * t * bx, q * q * q * ay + 3 * q * q * t * c1y + 3 * q * t * t * c2y + t * t * t * by];
+  });
+  const corners = across ? [[ax, ay], [mx, ay], [mx, by], [bx, by]] : [[ax, ay], [ax, my], [bx, my], [bx, by]];
+  switch (shape) {
+    case 'curved': {
+      const cx = mx - dy / d * bend, cy = my + dx / d * bend; // the quadratic's control, as a cubic's
+      return curve(ax + 2 / 3 * (cx - ax), ay + 2 / 3 * (cy - ay), bx + 2 / 3 * (cx - bx), by + 2 / 3 * (cy - by));
+    }
+    case 's': return across ? curve(mx, ay, mx, by) : curve(ax, my, bx, my);
+    case 'elbow': return Math.abs(across ? dy : dx) < 1 ? [[ax, ay], [bx, by]] : corners;
+    case 'rounded': {
+      if (Math.abs(across ? dy : dx) < 1) return [[ax, ay], [bx, by]];
+      const out = [corners[0]];
+      for (const i of [1, 2]) { // each corner as a quarter circle, as big as the shorter of its two legs allows
+        const [px, py] = corners[i - 1], [cx, cy] = corners[i], [nx, ny] = corners[i + 1];
+        const r = Math.min(14, Math.hypot(cx - px, cy - py) / 2, Math.hypot(nx - cx, ny - cy) / 2);
+        const ux = Math.sign(cx - px), uy = Math.sign(cy - py), vx = Math.sign(nx - cx), vy = Math.sign(ny - cy);
+        const ox = cx - ux * r + vx * r, oy = cy - uy * r + vy * r; // its center
+        for (let j = 0; j <= 6; j++) {
+          const a = j / 6 * Math.PI / 2;
+          out.push([ox - vx * r * Math.cos(a) + ux * r * Math.sin(a), oy - vy * r * Math.cos(a) + uy * r * Math.sin(a)]);
+        }
+      }
+      out.push(corners[3]);
+      return out;
+    }
+    default: return [[ax, ay], [bx, by]];
+  }
+}
+
+// trim cuts ra pixels off pts' start and rb off its end (the nodes' rings), measured straight from each end's node, so
+// a line starts at the ring whichever way it leaves; null when nothing is left
+export function trim(pts, ra, rb) {
+  const cut = (ps, r) => {
+    const [x0, y0] = ps[0];
+    for (let i = 1; i < ps.length; i++) {
+      const d = Math.hypot(ps[i][0] - x0, ps[i][1] - y0);
+      if (d < r) continue;
+      const [px, py] = ps[i - 1], dp = Math.hypot(px - x0, py - y0), t = (r - dp) / (d - dp || 1);
+      return [[px + (ps[i][0] - px) * t, py + (ps[i][1] - py) * t], ...ps.slice(i)];
+    }
+    return null;
+  };
+  const a = cut(pts, ra);
+  const b = a && a.length > 1 && cut(a.reverse(), rb);
+  return b && b.length > 1 ? b.reverse() : null;
 }
 
 // ROOTS are the kinds a network's tree hangs from, the first there is.
@@ -599,6 +658,9 @@ const ARROW = 7;
 //            network maps are drawn, whichever way links point; nodes' kind names the root. Without arrowheads
 //   group    a node with this many leaves (nodes linked to it alone) or more shows them as one node, "24 hosts", which
 //            a click opens; Group again closes them. Default 8, in graphs of more than 40 nodes; 0 never
+//   lines    how links run: 'straight', 'curved', 's' (leaving and reaching nodes level, like a flow chart), 'elbow'
+//            (right angles) or 'rounded' (right angles, round corners); or by kind, { wifi: 'curved', link: 'elbow' }
+//            (link: every other kind). Default the theme's --link-shape and --<kind>-shape, else curved where it has a curve
 //   tools    elements put in a row over the graph (hidden while none of them shows)
 //   onclick(item)          a node or link was clicked, tapped, or picked with Enter (not a group: that opens)
 //   onmove(node, x, y)     a node was dragged and dropped at x, y (0–1)
@@ -615,6 +677,9 @@ export function network(graph, o = {}) {
   const beads = _.svg('svg', { class: 'beads', 'aria-hidden': 'true' });
   plot.after(beads);
   const fv = v => format(v, { unit: o.unit ?? '', digits: o.digits }), arrows = o.arrows ?? o.layout !== 'tree';
+  // a link's shape: o.lines, for every link or { kind: shape, link: shape } by kind, else its theme's, else by its curve
+  const shapeOf = (l, lk) => [o.lines && typeof o.lines === 'object' ? o.lines[l.kind] ?? o.lines.link : o.lines, lk.shape]
+    .find(w => LINE_SHAPES.includes(w)) ?? (lk.curve ? 'curved' : 'straight');
   let N0 = [], E0 = [], N = [], E = [], index = new Map(), adj = new Map(), groupOf = new Map(), expanded = new Set();
   let pos = new Map(), moved = new Set(), givens = new Map(), shape = '', look = '', geo = null, at = [], room = [], kMax = 5;
   let k = 1, tx = 0, ty = 0, kd = 1, txd = 0, tyd = 0, world = null, layer = null, nodeEls = [], edgeEls = [], flows = new Map();
@@ -790,18 +855,27 @@ export function network(graph, o = {}) {
   const drawEdge = j => {
     const l = E[j], ia = index.get(l.from), ib = index.get(l.to), c = edgeColor(l), lk = lineLook(l.kind);
     const ax = k * at[ia][0], ay = k * at[ia][1], bx = k * at[ib][0], by = k * at[ib][1], d = Math.hypot(bx - ax, by - ay) || 1, ux = (bx - ax) / d, uy = (by - ay) / d;
-    const ra = radius(ia) + 3, rb = radius(ib) + 3;
+    const ra = radius(ia) + 3, rb = radius(ib) + 3, shape = shapeOf(l, lk);
     // a curve bends the same way whichever way the link points: upward, read left to right
-    const sgn = ax < bx || ax === bx && ay <= by ? -1 : 1, bend = lk.curve * d;
-    const cx = (ax + bx) / 2 - uy * sgn * bend, cy = (ay + by) / 2 + ux * sgn * bend;
+    const sgn = ax < bx || ax === bx && ay <= by ? -1 : 1, bend = shape === 'curved' ? (lk.curve || 0.2) * d * sgn : 0;
+    const pts = (trim(route(shape, ax, ay, bx, by, bend), ra, rb) || [[ax + ux * ra, ay + uy * ra], [bx - ux * rb, by - uy * rb]]).map(p => [r1(p[0]), r1(p[1])]);
+    const bent = pts.length > 2, [x0, y0] = pts[0], [x1, y1] = pts[pts.length - 1];
     const dir = (x, y, px, py) => { const n = Math.hypot(px - x, py - y) || 1; return [(px - x) / n, (py - y) / n]; };
-    const [sx, sy] = bend ? dir(ax, ay, cx, cy) : [ux, uy], [ex, ey] = bend ? dir(cx, cy, bx, by) : [ux, uy]; // leaving a, reaching b
-    const x0 = r1(ax + sx * ra), y0 = r1(ay + sy * ra), x1 = r1(bx - ex * rb), y1 = r1(by - ey * rb), qx = r1(cx), qy = r1(cy);
-    const path = bend ? `M${x0} ${y0}Q${qx} ${qy} ${x1} ${y1}` : `M${x0} ${y0}L${x1} ${y1}`;
+    const [ex, ey] = bent ? dir(...pts[pts.length - 2], x1, y1) : [ux, uy]; // reaching b
+    const path = 'M' + pts.map(p => p[0] + ' ' + p[1]).join('L');
+    const cum = [0];
+    for (let i = 1; i < pts.length; i++) cum.push(cum[i - 1] + Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+    const along = p => { // the point a share p of the way along
+      const want = p * cum[cum.length - 1];
+      let i = 1;
+      while (i < cum.length - 1 && cum[i] < want) i++;
+      const t = (want - cum[i - 1]) / (cum[i] - cum[i - 1] || 1);
+      return [pts[i - 1][0] + (pts[i][0] - pts[i - 1][0]) * t, pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * t];
+    };
     const marches = lk.march > 0 && lk.dash !== 'none';
     const st = [c && `--c: ${c}`, marches && `--march: ${lk.march}s; --march-to: -${lk.period}px`].filter(Boolean).join('; ');
     const g = _.svg('g', { class: 'edge' + (l.kind ? ' k-' + l.kind : '') + (l.guess ? ' guess' : '') + (marches ? ' marches' : ''), 'data-i': N.length + j, style: st || null });
-    const len = Math.hypot(x1 - x0, y1 - y0), crowd = Math.min(space(ia), space(ib)) < 40;
+    const len = cum[cum.length - 1], crowd = Math.min(space(ia), space(ib)) < 40;
     if (!crowd) put(g, 'path', { class: 'hit', d: path });
     put(g, 'path', { class: 'ln', d: path, 'stroke-dasharray': lk.dash !== 'none' ? lk.dash : null });
     if (arrows && !crowd && len > 2 * ARROW) {
@@ -811,11 +885,11 @@ export function network(graph, o = {}) {
     // the label goes midway along the part of the line past the source's stats, where it covers nothing else; on a
     // curve, at its middle
     const t = l.label ?? (l.value != null ? fv(+l.value) : null), src = looks(ia), sw = src.rows.length ? src.r + 12 + src.sw : 0;
-    const s0 = !bend && sw && ux > 0.2 ? _.clamp(sw / ux - ra, 0, len * 0.6) : 0, tw = t == null ? 0 : _.textW(String(t)) + 12;
-    const mx = r1(bend ? (x0 + 2 * qx + x1) / 4 : x0 + ux * (s0 + len) / 2), my = r1(bend ? (y0 + 2 * qy + y1) / 4 : y0 + uy * (s0 + len) / 2);
+    const s0 = !bent && sw && ux > 0.2 ? _.clamp(sw / ux - ra, 0, len * 0.6) : 0, tw = t == null ? 0 : _.textW(String(t)) + 12;
+    const [mx, my] = (bent ? along(0.5) : [x0 + ux * (s0 + len) / 2, y0 + uy * (s0 + len) / 2]).map(r1);
     if (!crowd && t != null && sight(mx, my) && len - s0 > tw + (s0 ? 8 : 40) && free([mx - tw / 2, my - 8, mx + tw / 2, my + 8])) pill(g, mx, my, String(t), 'tag', 16);
     const fl = flows.get(j);
-    if (fl) Object.assign(fl, { x0, y0, x1, y1, len, qx: bend ? qx : null, qy });
+    if (fl) Object.assign(fl, { len, along });
     return g;
   };
 
@@ -883,9 +957,8 @@ export function network(graph, o = {}) {
     if (!seen || !f.el.isConnected) return;
     const still = _.still();
     for (const fl of flows.values()) fl.dots?.forEach((c, j) => {
-      const p = still ? (j + 0.5) / fl.dots.length : (time / 1000 * fl.speed / Math.max(1, fl.len) + j / fl.dots.length) % 1, q = 1 - p;
-      const [x, y] = fl.qx == null ? [fl.x0 + (fl.x1 - fl.x0) * p, fl.y0 + (fl.y1 - fl.y0) * p] // along the line, or the curve
-        : [q * q * fl.x0 + 2 * q * p * fl.qx + p * p * fl.x1, q * q * fl.y0 + 2 * q * p * fl.qy + p * p * fl.y1];
+      const p = still ? (j + 0.5) / fl.dots.length : (time / 1000 * fl.speed / Math.max(1, fl.len) + j / fl.dots.length) % 1;
+      const [x, y] = fl.along(p);
       c.setAttribute('cx', r1(x));
       c.setAttribute('cy', r1(y));
     });

@@ -943,7 +943,7 @@ func (md *modData) build(spec map[string]any) *elem {
 		case []any:
 			for _, x := range v {
 				m, _ := x.(map[string]any)
-				p := mapPoint{lat: optOr(m, "lat", math.NaN()), lon: optOr(m, "lon", math.NaN()), value: optOr(m, "value", 0), label: optS(m, "label")}
+				p := mapPoint{lat: optOr(m, "lat", math.NaN()), lon: optOr(m, "lon", math.NaN()), value: optOr(m, "value", 0), label: optS(m, "label"), set: optS(m, "set")}
 				if c, ok := countryCenter(optS(m, "at")); ok && math.IsNaN(p.lat) {
 					p.lat, p.lon = c.lat, c.lon
 				}
@@ -974,9 +974,12 @@ func (md *modData) build(spec map[string]any) *elem {
 // row's "value" key (default value) summed by place: by its "region" key's country code when it has one, else as
 // points by lat and lon, rounded to an "area" grid of that many degrees when it has one. As layout-data.js's mapRows.
 func (md *modData) mapRows(e *elem, spec map[string]any) {
-	vk, region, area := cmp.Or(optS(spec, "value"), "value"), optS(spec, "region"), optOr(spec, "area", 0.0)
+	vk, region, area, sk := cmp.Or(optS(spec, "value"), "value"), optS(spec, "region"), optOr(spec, "area", 0.0), optS(spec, "set")
 	e.value = nil
-	type at struct{ lat, lon float64 }
+	type at struct {
+		lat, lon float64
+		set      string // each set its own points, even at one place
+	}
 	sums, labels, order := map[at]float64{}, map[at]string{}, []at{}
 	for _, r := range md.rows(spec) {
 		m, _ := r.(map[string]any)
@@ -993,12 +996,15 @@ func (md *modData) mapRows(e *elem, spec map[string]any) {
 			}
 			continue
 		}
-		p := at{optOr(m, "lat", math.NaN()), optOr(m, "lon", math.NaN())}
+		p := at{optOr(m, "lat", math.NaN()), optOr(m, "lon", math.NaN()), ""}
 		if math.IsNaN(p.lat) || math.IsNaN(p.lon) {
 			continue
 		}
 		if area > 0 {
-			p = at{math.Floor(p.lat/area)*area + area/2, math.Floor(p.lon/area)*area + area/2}
+			p = at{math.Floor(p.lat/area)*area + area/2, math.Floor(p.lon/area)*area + area/2, ""}
+		}
+		if sk != "" {
+			p.set = optS(m, sk)
 		}
 		if _, seen := sums[p]; !seen {
 			order = append(order, p)
@@ -1007,7 +1013,7 @@ func (md *modData) mapRows(e *elem, spec map[string]any) {
 		sums[p] += n
 	}
 	for _, p := range order {
-		e.points = append(e.points, mapPoint{lat: p.lat, lon: p.lon, value: sums[p], label: labels[p]})
+		e.points = append(e.points, mapPoint{lat: p.lat, lon: p.lon, value: sums[p], label: labels[p], set: p.set})
 	}
 }
 

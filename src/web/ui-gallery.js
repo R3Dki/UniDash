@@ -478,6 +478,15 @@ document.getElementById('main').append(
     wide('World map: regions and links', "ui.worldMap({ US: 920, IT: 120 }, { unit: 'req', detail: true,\n  links: [{ from: 'US', to: 'DE', value: 90 }] })  // animated links\nmap.zoomTo('europe')  // a continent, a country code or [lon0, lat0, lon1, lat1]",
       ui.row(...['europe', 'asia', 'north-america', 'IT', 'world'].map(t => ui.button(t, () => worldRegions.zoomTo(t), { small: true }))), worldRegions),
     wide('World map: points', "ui.worldMap([{ lat: 45.46, lon: 9.19, value: 30, label: 'Milan' }, …],\n  { view: 'europe', legend: { points: 'Cities' } })", worldPoints),
+    wide('World map: sets of points', "ui.worldMap([{ lat: 45.46, lon: 9.19, value: 30, label: 'Milan', set: 'Servers' }, …],\n  { sets: { Servers: 'good', Attackers: 'bad' } })  // a color per set; the legend's buttons hide or show each\n// sets without a color take the chart colors in turn",
+      ui.worldMap([
+        { lat: 45.46, lon: 9.19, value: 30, label: 'Milan', set: 'Servers' }, { lat: 50.11, lon: 8.68, value: 50, label: 'Frankfurt', set: 'Servers' },
+        { lat: 40.71, lon: -74.0, value: 20, label: 'New York', set: 'Servers' }, { lat: 1.35, lon: 103.8, value: 15, label: 'Singapore', set: 'Servers' },
+        { lat: 55.75, lon: 37.62, value: 80, label: 'Moscow', set: 'Attackers' }, { lat: 39.9, lon: 116.4, value: 60, label: 'Beijing', set: 'Attackers' },
+        { lat: -23.55, lon: -46.63, value: 25, label: 'São Paulo', set: 'Attackers' }, { lat: 6.52, lon: 3.38, value: 18, label: 'Lagos', set: 'Attackers' },
+        { lat: 51.51, lon: -0.13, value: 40, label: 'London', set: 'Users' }, { lat: 34.05, lon: -118.24, value: 35, label: 'Los Angeles', set: 'Users' },
+        { lat: -33.87, lon: 151.21, value: 22, label: 'Sydney', set: 'Users' }, { lat: 35.68, lon: 139.69, value: 45, label: 'Tokyo', set: 'Users' },
+      ], { sets: { Servers: 'good', Attackers: 'bad' }, label: 'Servers, attackers and users', height: 340 })),
     demo('Map scales', "ui.worldMap(data, { scale: { min: 0, max: 100 }, tone: 'warn' })  // fixed\nui.worldMap(data)  // auto: 0 to the highest value",
       ui.label('Fixed 0–100 %'), ui.worldMap(regionLoad, { scale: { min: 0, max: 100 }, tone: 'warn', unit: '%', label: 'Load, fixed 0–100%' }),
       ui.label('Auto'), ui.worldMap(regionLoad, { unit: '%', label: 'Load, auto scale' })),
@@ -500,6 +509,15 @@ document.getElementById('main').append(
       ui.network(services, { unit: 'req/s', label: 'Services', detail: true, height: 340 })),
     wide('Network map', "ui.network({ nodes: [{ id: 'fw', label: 'firewall', sub: '10.0.0.1', icon: 'firewall',\n  stats: [{ label: 'Loss', value: '1.4%', tone: 'warn' }] }, …],\n  links: [{ from: 'ap', to: 'phone', kind: 'wifi' }, …] }, { layout: 'tree' })\n// top down from the ISP; a switch's hosts are one node (click to open); the search button finds a node by name or IP, ⌂ fits it back;\n// names and stats show as there's room, so zoom in for more. Quick with thousands of nodes",
       ui.network(lan, { layout: 'tree', unit: 'Mb/s', label: 'Office network', detail: true, height: 380, group: 8 })),
+    (() => { // the same two graphs with each way links can run
+      const box = ui.h('div', { class: 'shapes' }), names = { straight: 'Straight', curved: 'Curved', s: 'S', elbow: 'Elbow', rounded: 'Rounded' };
+      const draw = lines => box.replaceChildren(ui.grid(2,
+        ui.network(lan, { layout: 'tree', unit: 'Mb/s', label: 'Office network', height: 360, group: 8, lines }),
+        ui.network(services, { unit: 'req/s', label: 'Services', height: 360, lines })));
+      draw('s');
+      return wide('Link shapes', "ui.network(graph, { lines: 's' })  // 'straight', 'curved', 's', 'elbow' or 'rounded'\nui.network(graph, { lines: { wifi: 'curved', link: 'elbow' } })  // by kind\n// or a theme's --link-shape and --wifi-shape",
+        ui.col(ui.segmented(Object.entries(names), 's', draw, { label: 'Lines' }), box));
+    })(),
     wide('Trace waterfall', "ui.waterfall(spans, { onSelect: span => … })  // spans as /api/spans/trace/{id} gives them\n// ▸ or ← → fold, + unfolds all under a span, − folds it; click or Enter selects\nwf.set(spans)  // keeps what's folded and selected",
       (() => {
         const picked = ui.text('Click a span: it shows here.', { muted: true, size: 'sm' });

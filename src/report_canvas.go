@@ -275,7 +275,7 @@ var seriesColors = [8][2]string{{"#2a78d6", "#3987e5"}, {"#eb6834", "#d95926"}, 
 
 var (
 	sheetVar = regexp.MustCompile(`--(base|text|accent|panel|card-line|card|good|warn|bad|radius|link-glow-color|link-glow|link-guess)\s*:\s*([^;}]+)`)
-	linkVar  = regexp.MustCompile(`--([\w-]+-(?:curve|dash))\s*:\s*([^;}]+)`) // network links' look: --wifi-curve, --link-dash…
+	linkVar  = regexp.MustCompile(`--([\w-]+-(?:curve|dash|shape))\s*:\s*([^;}]+)`) // network links' look: --wifi-curve, --link-dash, --link-shape…
 )
 
 // themeOf works out the colors of a dashboard's theme settings (Dashboard.Theme), or of a bundled theme by name instead.

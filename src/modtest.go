@@ -562,6 +562,19 @@ func checkMessages(m *Module, msgs [][]byte) (f *findings, notes []string) {
 	now := time.Now().UnixNano()
 	for i, msg := range msgs {
 		add := func(warn bool, format string, a ...any) { f.add(warn, i+1, format, a...) }
+		if points, ok := backfillPoints(&m.Manifest, msg); ok { // past points: each one as a message of its own, with a time
+			for j, raw := range points {
+				if _, ok := pointTime(raw); !ok {
+					add(false, "backfill point %d has no time (ts, time or t): it isn't saved", j)
+					break
+				}
+			}
+			if db != nil && len(points) > 0 {
+				msg = points[0]
+			} else {
+				continue
+			}
+		}
 		switch {
 		case checkSignals(m, msg, add):
 		case m.Logs != nil && !(db != nil && namesTable(m, msg)): // a log module's figures go to its tables, as logdb.go's
@@ -804,6 +817,9 @@ func (t *tester) preview(res *runResult) error {
 		frames = append(frames, f)
 	}
 	for i, msg := range res.msgs {
+		if _, ok := backfillPoints(&m.Manifest, msg); ok {
+			continue // past points: in history, not the latest messages
+		}
 		var s struct{ Spans, Profiles []json.RawMessage }
 		if (m.Traces != nil || m.Profiles != nil) && json.Unmarshal(msg, &s) == nil && (s.Spans != nil || s.Profiles != nil) {
 			if s.Spans != nil {

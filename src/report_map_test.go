@@ -98,3 +98,21 @@ func TestReportFieldWorld(t *testing.T) {
 		t.Errorf("warm in the middle (%v), the card in the corners (%v, %v; the card %v)", mid, at(3, 3), at(396, 20), card)
 	}
 }
+
+// TestReportMapSets: points of each set are drawn in their set's color, a given tone, else the chart colors in turn.
+func TestReportMapSets(t *testing.T) {
+	th := themeOf(map[string]string{}, "")
+	c := newPNGCanvas(360, 142, 1, th.card)
+	(&dc{c: c, th: th, loc: time.UTC}).worldMap(&elem{o: map[string]any{"sets": map[string]any{"Bad": "bad"}, "legend": false}, points: []mapPoint{
+		{lat: 0, lon: -90, value: 1, set: "Bad"}, {lat: 0, lon: 90, value: 1, set: "Other"}}}, rect{0, 0, 360, 142})
+	at := func(lon float64) color.NRGBA { // a dot's center: one pixel a degree, the equator 84 from the top
+		r, g, b, _ := c.img.At(int(lon+180), 84).RGBA()
+		return color.NRGBA{uint8(r >> 8), uint8(g >> 8), uint8(b >> 8), 255}
+	}
+	if got, want := at(-90), (color.NRGBA{th.bad.R, th.bad.G, th.bad.B, 255}); got != want {
+		t.Errorf("the Bad set's point is %v, not bad's %v", got, want)
+	}
+	if got, want := at(90), (color.NRGBA{th.series[0].R, th.series[0].G, th.series[0].B, 255}); got != want {
+		t.Errorf("the first set without a color is %v, not the first chart color %v", got, want)
+	}
+}

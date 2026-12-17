@@ -177,7 +177,25 @@ func (d *dc) worldMap(e *elem, b rect) {
 		top5 = max(top5, pt.value)
 	}
 	pc := d.th.tone(cmp.Or(optS(e.o, "pointColor"), optS(e.o, "tone"), "accent"))
+	// each set of points in its color, as ui-map.js's: the sets option's tone, else the chart colors in turn
+	given, _ := e.o["sets"].(map[string]any)
+	setColor, sets, auto := map[string]color.NRGBA{}, []string{}, 0
 	for _, pt := range e.points {
+		if _, ok := setColor[pt.set]; pt.set != "" && !ok {
+			if t, _ := given[pt.set].(string); t != "" {
+				setColor[pt.set] = d.th.tone(t)
+			} else {
+				setColor[pt.set] = d.th.series[auto%8]
+				auto++
+			}
+			sets = append(sets, pt.set)
+		}
+	}
+	for _, pt := range e.points {
+		pc := pc
+		if c, ok := setColor[pt.set]; ok {
+			pc = c
+		}
 		x, y := at(pt.lon, pt.lat)
 		r := 3.0
 		if top5 > 0 {
@@ -185,6 +203,17 @@ func (d *dc) worldMap(e *elem, b rect) {
 		}
 		d.c.fill(circle(x, y, r*1.8), mix(pc, d.th.card, 0.25))
 		d.c.fill(circle(x, y, r), pc)
+	}
+	if lx := b.x + 6; len(sets) > 0 && e.o["legend"] != false { // the sets' names in their colors, along the top
+		for _, name := range sets {
+			w := d.c.width(name, d.f(9))
+			if lx+14+w > b.x+b.w {
+				break
+			}
+			d.c.fill(circle(lx+4, b.y+10, 4), setColor[name])
+			d.say(rect{lx + 11, b.y + 4, w + 2, 12}, name, d.f(9), d.th.muted, 0)
+			lx += 24 + w
+		}
 	}
 	if c := optS(e.o, "credit"); c != "" { // where its data came from, like IP places' "IP geolocation by DB-IP"
 		d.say(rect{b.x, b.y + b.h - 12, b.w - 4, 12}, c, d.f(8), d.th.muted, 2)

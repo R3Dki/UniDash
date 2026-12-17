@@ -112,6 +112,7 @@ func newServer(ctx context.Context, st *store, mods map[string]*Module, url stri
 	s.hub.orgOf, s.hub.intake = s.feedOrg, s.intake // orgs.go, quota.go
 	s.hub.signals = s.publishSignals                // spanstore.go
 	s.hub.late = s.lateArrived                      // slo.go
+	s.hub.backfill = s.publishBackfill              // backfill.go
 	if st.pg != nil {                               // follow other instances' changes (pgstate.go)
 		s.pg = st.pg.db
 		s.wg.Add(1)

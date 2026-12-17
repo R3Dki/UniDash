@@ -81,6 +81,9 @@ type Manifest struct {
 	// Push says its server sources take pushes from devices (devpush.go): "message" makes each one a message as it
 	// is, "stdin" hands each one to the run script as a JSON line on its standard input.
 	Push string `json:"push,omitempty"`
+	// Backfill says its messages may carry past points, {"backfill": [{"ts": …, …}, …]}, saved to its history at their
+	// own times (backfill.go): readings a device or a cloud kept that the module fetches later.
+	Backfill bool `json:"backfill,omitempty"`
 	// Records are tables of rows that are edited rather than appended, like a network map's devices: each feed of
 	// the module has its own rows in each (records.go).
 	Records map[string]RecordTable `json:"records,omitempty"`

@@ -84,7 +84,7 @@ type shRow struct {
 
 type mapPoint struct {
 	lat, lon, value float64
-	label           string
+	label, set      string
 }
 
 type flameGraph struct {
